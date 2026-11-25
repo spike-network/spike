@@ -1,14 +1,12 @@
-use super::{ControlPlane, unix_time_millis};
-use futures_util::FutureExt;
+use super::unix_time_millis;
 use sha2::{Digest, Sha256};
 use spike_control_types::{
     ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
     ControlModuleUpdateTasks,
 };
 use std::collections::VecDeque;
-use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 
 const MAX_TASKS: usize = 32;
 
@@ -19,7 +17,7 @@ struct Record {
 
 #[derive(Default)]
 pub(super) struct ModuleUpdates {
-    pub(super) gate: Arc<AsyncMutex<()>>,
+    gate: Arc<AsyncMutex<()>>,
     records: Mutex<VecDeque<Record>>,
 }
 
@@ -31,7 +29,11 @@ pub(super) enum StartError {
 }
 
 impl ModuleUpdates {
-    fn start(
+    pub(super) async fn lock_gate(&self) -> AsyncMutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+
+    pub(super) fn start(
         &self,
         namespace: &str,
         request: &ControlModuleUpdateRequest,
@@ -86,7 +88,7 @@ impl ModuleUpdates {
         Ok((task, Some(guard)))
     }
 
-    fn finish(&self, id: &str, error: Option<String>, error_code: Option<String>) {
+    pub(super) fn finish(&self, id: &str, error: Option<String>, error_code: Option<String>) {
         let mut records = self
             .records
             .lock()
@@ -103,7 +105,7 @@ impl ModuleUpdates {
         }
     }
 
-    fn list(&self, namespace: &str) -> ControlModuleUpdateTasks {
+    pub(super) fn list(&self, namespace: &str) -> ControlModuleUpdateTasks {
         let records = self
             .records
             .lock()
@@ -113,67 +115,6 @@ impl ModuleUpdates {
             task_namespace: namespace.to_owned(),
             tasks: records.iter().map(|record| record.task.clone()).collect(),
         }
-    }
-}
-
-impl ControlPlane {
-    pub fn module_update_tasks(&self) -> ControlModuleUpdateTasks {
-        self.module_updates.list(self.events.namespace())
-    }
-
-    pub fn start_embedded_module_update(
-        self: &Arc<Self>,
-        request: ControlModuleUpdateRequest,
-    ) -> anyhow::Result<ControlModuleUpdateTask> {
-        self.start_module_update(request).map_err(|error| {
-            anyhow::anyhow!(match error {
-                StartError::Invalid => "invalid module operation ID or changes",
-                StartError::Namespace => "module task namespace changed; request not accepted",
-                StartError::Identity => "module operation ID already belongs to different changes",
-                StartError::Busy => "module update busy; request not accepted",
-            })
-        })
-    }
-
-    pub(super) fn start_module_update(
-        self: &Arc<Self>,
-        request: ControlModuleUpdateRequest,
-    ) -> Result<ControlModuleUpdateTask, StartError> {
-        let (task, guard) = self
-            .module_updates
-            .start(self.events.namespace(), &request)?;
-        let Some(guard) = guard else { return Ok(task) };
-        let plane = Arc::clone(self);
-        let profile = self.active_profile_path();
-        tokio::spawn(async move {
-            let _guard = guard;
-            let result = AssertUnwindSafe(plane.update_modules(&request.changes, Some(&profile)))
-                .catch_unwind()
-                .await;
-            // The code names the failure category without parser/profile/URL
-            // details, so it is safe to keep alongside the generic text.
-            let error_code = match &result {
-                Ok(Ok(value)) => value
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-                Ok(Err(error)) => crate::runtime::user_error::status_error_code(error),
-                Err(_) => None,
-            };
-            let error = match result {
-                Ok(Ok(value)) if value.get("error").is_none() => None,
-                // Do not retain parser/profile/URL details in an operation journal.
-                Ok(_) => Some(
-                    "Module update failed; inspect current module and runtime state".to_owned(),
-                ),
-                Err(_) => Some(
-                    "Module update was interrupted by an internal error; inspect current state"
-                        .to_owned(),
-                ),
-            };
-            plane.module_updates.finish(&request.id, error, error_code);
-        });
-        Ok(task)
     }
 }
 

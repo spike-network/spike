@@ -38,6 +38,154 @@ impl ControlPlane {
     pub fn resume_resource_schedulers(&self) {
         self.resource_resume_notify.notify_waiters();
     }
+
+    async fn run_managed_profile_loop(self: Arc<Self>) {
+        loop {
+            let configured = crate::profile::ManagedConfig::from_profile(&self.current().profile);
+            let Ok(Some(managed)) = configured else {
+                self.managed_notify.notified().await;
+                continue;
+            };
+            let jitter = Duration::from_millis(rand::random::<u64>() % 5_000);
+            tokio::select! {
+                _ = wait_resource_refresh(managed.interval.saturating_add(jitter), &self.resource_resume_notify, SystemTime::now) => {}
+                _ = self.managed_notify.notified() => continue,
+            }
+            if let Err(error) = self.refresh_managed_profile(false).await {
+                tracing::warn!(error = %error, "managed profile refresh failed");
+            }
+        }
+    }
+
+    async fn run_provider_refresh_loop(self: Arc<Self>) {
+        let mut retry_delay = None;
+        let mut refresh_succeeded = false;
+        loop {
+            let plan = self.current().provider_refresh;
+            if !plan.enabled() {
+                self.provider_refresh_state.disable(plan);
+                self.provider_refresh_notify.notified().await;
+                retry_delay = None;
+                refresh_succeeded = false;
+                continue;
+            }
+
+            let (delay, backoff) = match retry_delay.take() {
+                Some(delay) => (delay, Some(delay)),
+                None if refresh_succeeded => match scheduled_delay_after_success(plan) {
+                    Some(delay) => (delay, None),
+                    None => {
+                        self.provider_refresh_state.disable(plan);
+                        self.provider_refresh_notify.notified().await;
+                        refresh_succeeded = false;
+                        continue;
+                    }
+                },
+                None => match scheduled_delay(plan) {
+                    Some(delay) => (delay, None),
+                    None => {
+                        self.provider_refresh_state.disable(plan);
+                        self.provider_refresh_notify.notified().await;
+                        refresh_succeeded = false;
+                        continue;
+                    }
+                },
+            };
+            self.provider_refresh_state.schedule(plan, delay, backoff);
+            tokio::select! {
+                _ = wait_resource_refresh(delay, &self.resource_resume_notify, SystemTime::now) => {}
+                _ = self.provider_refresh_notify.notified() => {
+                    retry_delay = None;
+                    refresh_succeeded = false;
+                    continue;
+                }
+            }
+
+            self.provider_refresh_state.begin_attempt();
+            let (error, partial) = match self.refresh_due_providers().await {
+                Ok(outcome) => {
+                    if let Some(reload) = &outcome.reload {
+                        info!(
+                            revision = reload.revision,
+                            failed = outcome.failures.len(),
+                            "provider refresh completed"
+                        );
+                    }
+                    if outcome.failures.is_empty() {
+                        self.provider_refresh_state.record_success();
+                        retry_delay = None;
+                        refresh_succeeded = true;
+                        continue;
+                    }
+                    let error = anyhow::anyhow!(
+                        "failed to refresh {} external resource(s): {}",
+                        outcome.failures.len(),
+                        outcome.failures.join("; ")
+                    );
+                    (error, outcome.reload.is_some())
+                }
+                Err(error) => (error, false),
+            };
+            refresh_succeeded = false;
+            let consecutive_failures = self.provider_refresh_state.record_failure();
+            let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
+            let backoff = retry_backoff(interval, consecutive_failures);
+            retry_delay = Some(backoff);
+            self.events.publish(
+                "provider.refresh-round-failed",
+                serde_json::json!({
+                    "error": format!("{error:#}"),
+                    "consecutive_failures": consecutive_failures,
+                    "backoff_seconds": backoff.as_secs(),
+                    "partial": partial,
+                }),
+            );
+            error!(
+                error = %error,
+                consecutive_failures,
+                backoff_seconds = backoff.as_secs(),
+                "provider refresh failed; keeping previous resources"
+            );
+        }
+    }
+
+    async fn run_group_runtime_loop(self: Arc<Self>) {
+        const TICK: Duration = Duration::from_secs(1);
+        let mut interval = tokio::time::interval(TICK);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut persisted = None;
+        let mut last_attempt = None;
+        loop {
+            interval.tick().await;
+            let snapshot = self.state.load_full();
+            let engine_identity = Arc::as_ptr(&snapshot.engine) as usize;
+            snapshot
+                .engine
+                .schedule_smart_probes(Some(Arc::clone(&snapshot.dns)))
+                .await;
+            let revision = snapshot.engine.group_runtime_revision();
+            let current = (engine_identity, revision);
+            if !group_runtime_persist_due(
+                persisted,
+                current,
+                last_attempt.map(|attempt: tokio::time::Instant| attempt.elapsed()),
+            ) {
+                continue;
+            }
+            last_attempt = Some(tokio::time::Instant::now());
+            let stores = self.current_stores();
+            match stores
+                .group_runtime
+                .replace(snapshot.engine.group_runtime_state().await)
+                .await
+            {
+                Ok(()) => persisted = Some(current),
+                Err(error) => {
+                    warn!(%error, "persist group runtime state failed; keeping in-memory history")
+                }
+            }
+        }
+    }
 }
 
 // A host may suspend its monotonic clock during sleep. Recheck the original
@@ -57,113 +205,11 @@ async fn wait_resource_refresh(delay: Duration, resume: &Notify, now: impl Fn() 
 }
 
 pub(crate) async fn run_managed_profile_scheduler(plane: Arc<ControlPlane>) {
-    loop {
-        let configured = crate::profile::ManagedConfig::from_profile(&plane.current().profile);
-        let Ok(Some(managed)) = configured else {
-            plane.managed_notify.notified().await;
-            continue;
-        };
-        let jitter = Duration::from_millis(rand::random::<u64>() % 5_000);
-        tokio::select! {
-            _ = wait_resource_refresh(managed.interval.saturating_add(jitter), &plane.resource_resume_notify, SystemTime::now) => {}
-            _ = plane.managed_notify.notified() => continue,
-        }
-        if let Err(error) = plane.refresh_managed_profile(false).await {
-            tracing::warn!(error = %error, "managed profile refresh failed");
-        }
-    }
+    plane.run_managed_profile_loop().await;
 }
 
 pub(crate) async fn run_provider_refresh_scheduler(plane: Arc<ControlPlane>) {
-    let mut retry_delay = None;
-    let mut refresh_succeeded = false;
-    loop {
-        let plan = plane.current().provider_refresh;
-        if !plan.enabled() {
-            plane.provider_refresh_state.disable(plan);
-            plane.provider_refresh_notify.notified().await;
-            retry_delay = None;
-            refresh_succeeded = false;
-            continue;
-        }
-
-        let (delay, backoff) = match retry_delay.take() {
-            Some(delay) => (delay, Some(delay)),
-            None if refresh_succeeded => match scheduled_delay_after_success(plan) {
-                Some(delay) => (delay, None),
-                None => {
-                    plane.provider_refresh_state.disable(plan);
-                    plane.provider_refresh_notify.notified().await;
-                    refresh_succeeded = false;
-                    continue;
-                }
-            },
-            None => match scheduled_delay(plan) {
-                Some(delay) => (delay, None),
-                None => {
-                    plane.provider_refresh_state.disable(plan);
-                    plane.provider_refresh_notify.notified().await;
-                    refresh_succeeded = false;
-                    continue;
-                }
-            },
-        };
-        plane.provider_refresh_state.schedule(plan, delay, backoff);
-        tokio::select! {
-            _ = wait_resource_refresh(delay, &plane.resource_resume_notify, SystemTime::now) => {}
-            _ = plane.provider_refresh_notify.notified() => {
-                retry_delay = None;
-                refresh_succeeded = false;
-                continue;
-            }
-        }
-
-        plane.provider_refresh_state.begin_attempt();
-        let (error, partial) = match plane.refresh_due_providers().await {
-            Ok(outcome) => {
-                if let Some(reload) = &outcome.reload {
-                    info!(
-                        revision = reload.revision,
-                        failed = outcome.failures.len(),
-                        "provider refresh completed"
-                    );
-                }
-                if outcome.failures.is_empty() {
-                    plane.provider_refresh_state.record_success();
-                    retry_delay = None;
-                    refresh_succeeded = true;
-                    continue;
-                }
-                let error = anyhow::anyhow!(
-                    "failed to refresh {} external resource(s): {}",
-                    outcome.failures.len(),
-                    outcome.failures.join("; ")
-                );
-                (error, outcome.reload.is_some())
-            }
-            Err(error) => (error, false),
-        };
-        refresh_succeeded = false;
-        let consecutive_failures = plane.provider_refresh_state.record_failure();
-        let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
-        let backoff = retry_backoff(interval, consecutive_failures);
-        retry_delay = Some(backoff);
-        plane.events.publish(
-            "provider.refresh-round-failed",
-            serde_json::json!({
-                "error": format!("{error:#}"),
-                "consecutive_failures": consecutive_failures,
-                "backoff_seconds": backoff.as_secs(),
-                "partial": partial,
-            }),
-        );
-        error!(
-            error = %error,
-            consecutive_failures,
-            backoff_seconds = backoff.as_secs(),
-            "provider refresh failed; keeping previous resources"
-        );
-    }
+    plane.run_provider_refresh_loop().await;
 }
 
 /// Maintain fixed-schedule Smart probes and coalesce automatic group state writes.
@@ -179,41 +225,7 @@ pub(super) fn group_runtime_persist_due(
 }
 
 pub(crate) async fn run_group_runtime_scheduler(plane: Arc<ControlPlane>) {
-    const TICK: Duration = Duration::from_secs(1);
-    let mut interval = tokio::time::interval(TICK);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut persisted = None;
-    let mut last_attempt = None;
-    loop {
-        interval.tick().await;
-        let snapshot = plane.state.load_full();
-        let engine_identity = Arc::as_ptr(&snapshot.engine) as usize;
-        snapshot
-            .engine
-            .schedule_smart_probes(Some(Arc::clone(&snapshot.dns)))
-            .await;
-        let revision = snapshot.engine.group_runtime_revision();
-        let current = (engine_identity, revision);
-        if !group_runtime_persist_due(
-            persisted,
-            current,
-            last_attempt.map(|attempt: tokio::time::Instant| attempt.elapsed()),
-        ) {
-            continue;
-        }
-        last_attempt = Some(tokio::time::Instant::now());
-        let stores = plane.current_stores();
-        match stores
-            .group_runtime
-            .replace(snapshot.engine.group_runtime_state().await)
-            .await
-        {
-            Ok(()) => persisted = Some(current),
-            Err(error) => {
-                warn!(%error, "persist group runtime state failed; keeping in-memory history")
-            }
-        }
-    }
+    plane.run_group_runtime_loop().await;
 }
 
 #[cfg(test)]

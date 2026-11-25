@@ -46,7 +46,7 @@ impl Callback {
     fn notify(&mut self, event: PowerEvent) {
         let wake = sleep_transition(&mut self.sleep, event, || {
             SleepRecord {
-                cutoff: self.plane.conn_log.sleep_connection_cutoff(),
+                cutoff: self.plane.sleep_connection_cutoff(),
                 // Retire before acknowledging sleep so an early reconnect
                 // cannot reuse a pre-sleep transport before the wake callback.
                 epoch: retire_transport_wake_epoch(),
@@ -94,10 +94,7 @@ pub(super) async fn run(plane: Arc<ControlPlane>) -> Result<()> {
             continue;
         };
         crate::runtime::network::invalidate();
-        let cancelled = plane
-            .conn_log
-            .cancel_before_system_wake(wake.sleep.cutoff)
-            .await;
+        let cancelled = plane.cancel_before_system_wake(wake.sleep.cutoff).await;
         // Clear only retired epochs. Concurrent dials and even late old-dial
         // insertions cannot enter the new epoch's reusable scope.
         for engine in [&wake.sleep.engine, &wake.engine] {

@@ -3,8 +3,7 @@ use super::*;
 /// Extended control API.
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(10);
-pub(super) const DEFAULT_CONTROL_EVENT_LIMIT: usize = 200;
-pub(super) const MAX_CONTROL_EVENT_LIMIT: usize = 1_000;
+pub use super::compatible_prometheus_metrics;
 const DEFAULT_GROUP_TEST_TASK_LIMIT: usize = 20;
 const MAX_GROUP_TEST_TASK_LIMIT: usize = 100;
 
@@ -645,12 +644,7 @@ async fn control_guard(
     if let Some(password) = state.password.as_deref() {
         let remote_peer = ban_source(&request, state.scheme);
         if let Some(address) = remote_peer
-            && state
-                .plane
-                .security_bans
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_banned(address, Instant::now())
+            && state.plane.is_control_source_banned(address)
         {
             return control_error(StatusCode::TOO_MANY_REQUESTS, "control source is banned");
         }
@@ -665,12 +659,7 @@ async fn control_guard(
             let authorized = control_request_authorized(&request, password);
             if !authorized {
                 if let Some(address) = remote_peer
-                    && state
-                        .plane
-                        .security_bans
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record_failure(address, Instant::now())
+                    && state.plane.record_control_auth_failure(address)
                 {
                     return control_error(
                         StatusCode::TOO_MANY_REQUESTS,
@@ -685,12 +674,7 @@ async fn control_guard(
                 return control_response(response);
             }
             if let Some(address) = remote_peer {
-                state
-                    .plane
-                    .security_bans
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear_source(address);
+                state.plane.clear_control_source_ban(address);
             }
         }
     }
@@ -701,7 +685,7 @@ async fn control_guard(
         .iter();
     if let Some(namespace) = namespaces.next()
         && (namespaces.next().is_some()
-            || namespace.as_bytes() != state.plane.events.namespace().as_bytes())
+            || namespace.as_bytes() != state.plane.event_namespace().as_bytes())
     {
         return control_error(
             StatusCode::PRECONDITION_FAILED,
@@ -852,29 +836,6 @@ fn coded_control_error(
     control_json(status, value)
 }
 
-pub(super) fn reload_activation_failure(
-    cause: anyhow::Error,
-    rollback: Vec<anyhow::Error>,
-) -> anyhow::Error {
-    if rollback.is_empty() {
-        return cause;
-    }
-    let rollback = rollback
-        .into_iter()
-        .map(|error| format!("{error:#}"))
-        .collect::<Vec<_>>()
-        .join("; ");
-    anyhow::anyhow!("{cause:#}; reload activation rollback failed: {rollback}")
-}
-
-pub(super) fn surge_unsupported_value(error: impl Into<String>) -> Value {
-    serde_json::json!({
-        "ok": false,
-        "unsupported": true,
-        "error": error.into(),
-    })
-}
-
 fn parse_json_value(body: &[u8]) -> std::result::Result<serde_json::Value, &'static str> {
     serde_json::from_slice(body).map_err(|_| "invalid JSON body")
 }
@@ -948,12 +909,7 @@ async fn control_status(State(state): State<ControlApiState>) -> Response {
 }
 
 async fn control_security_bans(State(state): State<ControlApiState>) -> Response {
-    let bans = state
-        .plane
-        .security_bans
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .active(Instant::now());
+    let bans = state.plane.active_security_bans();
     control_json(
         StatusCode::OK,
         serde_json::json!({"schema_version": 1, "ok": true, "bans": bans}),
@@ -961,12 +917,7 @@ async fn control_security_bans(State(state): State<ControlApiState>) -> Response
 }
 
 async fn control_security_bans_clear(State(state): State<ControlApiState>) -> Response {
-    let cleared = state
-        .plane
-        .security_bans
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clear_all();
+    let cleared = state.plane.clear_all_security_bans();
     control_json(
         StatusCode::OK,
         serde_json::json!({"schema_version": 1, "ok": true, "cleared": cleared}),
@@ -1462,492 +1413,6 @@ async fn surge_metrics(State(state): State<ControlApiState>) -> Response {
         .into_response()
 }
 
-pub fn compatible_prometheus_metrics(
-    metrics: &crate::runtime::ControlMetrics,
-    memory_bytes: Option<u64>,
-    active_bans: usize,
-    interface_traffic: &crate::runtime::stats::InterfaceTrafficSnapshot,
-) -> String {
-    use std::fmt::Write as _;
-    let mut output = prometheus_metrics(metrics);
-    let version = prometheus_label(env!("CARGO_PKG_VERSION"));
-    let build = prometheus_label(option_env!("SPIKE_CORE_COMMIT").unwrap_or("unknown"));
-    let system = super::platform::details()
-        .os_version
-        .as_deref()
-        .map(|version| format!("{} {version}", std::env::consts::OS))
-        .unwrap_or_else(|| std::env::consts::OS.to_owned());
-    let system = prometheus_label(&system);
-    let _ = writeln!(
-        output,
-        "# HELP surge_build_info Engine build information.\n\
-         # TYPE surge_build_info gauge\n\
-         surge_build_info{{version=\"{version}\",build=\"{build}\",system=\"{system}\"}} 1"
-    );
-    for (name, help, value) in [
-        (
-            "surge_uptime_seconds",
-            "Engine uptime in seconds.",
-            Some(metrics.uptime_seconds),
-        ),
-        (
-            "surge_memory_bytes",
-            "Physical memory footprint of the engine process (resident bytes on Linux).",
-            memory_bytes,
-        ),
-        (
-            "surge_active_requests",
-            "Current live data-plane connections.",
-            Some(metrics.connections.live as u64),
-        ),
-        (
-            "surge_dns_cache_entries",
-            "Current cached DNS results.",
-            Some(metrics.dns.cache_entries as u64),
-        ),
-        (
-            "surge_active_bans",
-            "Current unauthorized-access bans.",
-            Some(active_bans as u64),
-        ),
-    ] {
-        let _ = writeln!(output, "# HELP {name} {help}\n# TYPE {name} gauge");
-        if let Some(value) = value {
-            let _ = writeln!(output, "{name} {value}");
-        }
-    }
-    output.push_str(
-        "# HELP surge_policy_in_bytes_total Bytes sent to clients per entry policy since engine start.\n\
-         # TYPE surge_policy_in_bytes_total counter\n\
-         # HELP surge_policy_out_bytes_total Bytes received from clients per entry policy since engine start.\n\
-         # TYPE surge_policy_out_bytes_total counter\n",
-    );
-    for policy in &metrics.policy_traffic_totals {
-        let label = prometheus_label(&policy.label);
-        let _ = writeln!(
-            output,
-            "surge_policy_in_bytes_total{{policy=\"{label}\"}} {}",
-            policy.download_bytes
-        );
-        let _ = writeln!(
-            output,
-            "surge_policy_out_bytes_total{{policy=\"{label}\"}} {}",
-            policy.upload_bytes
-        );
-    }
-    if cfg!(any(target_os = "macos", target_os = "linux"))
-        || !interface_traffic.interfaces.is_empty()
-    {
-        output.push_str(if cfg!(target_os = "linux") {
-            "# HELP surge_interface_in_bytes_total Observed physical TCP/UDP bytes received per interface; UDP from packet metadata, TCP from the kernel route lookup (partial transport coverage).\n\
-             # TYPE surge_interface_in_bytes_total counter\n\
-             # HELP surge_interface_out_bytes_total Observed physical TCP/UDP bytes sent per kernel route lookup interface (partial transport coverage).\n\
-             # TYPE surge_interface_out_bytes_total counter\n"
-        } else {
-            "# HELP surge_interface_in_bytes_total Observed physical TCP/UDP bytes received per verified interface (partial transport coverage).\n\
-             # TYPE surge_interface_in_bytes_total counter\n\
-             # HELP surge_interface_out_bytes_total Observed physical TCP/UDP bytes sent per last outbound interface (partial transport coverage).\n\
-             # TYPE surge_interface_out_bytes_total counter\n"
-        });
-        for (interface, traffic) in &interface_traffic.interfaces {
-            let label = prometheus_label(interface);
-            let _ = writeln!(
-                output,
-                "surge_interface_in_bytes_total{{interface=\"{label}\"}} {}",
-                traffic.received_bytes
-            );
-            let _ = writeln!(
-                output,
-                "surge_interface_out_bytes_total{{interface=\"{label}\"}} {}",
-                traffic.sent_bytes
-            );
-        }
-        let _ = writeln!(
-            output,
-            "# HELP spike_tcp_interface_unattributed_in_bytes_total Observed physical TCP receive bytes without a verified interface or admitted label.\n\
-             # TYPE spike_tcp_interface_unattributed_in_bytes_total counter\n\
-             spike_tcp_interface_unattributed_in_bytes_total {}\n\
-             # HELP spike_tcp_interface_unattributed_out_bytes_total Observed physical TCP send bytes without a verified interface or admitted label.\n\
-             # TYPE spike_tcp_interface_unattributed_out_bytes_total counter\n\
-             spike_tcp_interface_unattributed_out_bytes_total {}",
-            interface_traffic.unattributed.received_bytes,
-            interface_traffic.unattributed.sent_bytes,
-        );
-        let _ = writeln!(
-            output,
-            "# HELP spike_udp_interface_unattributed_in_bytes_total Observed physical UDP receive bytes without a verified interface or admitted label.\n\
-             # TYPE spike_udp_interface_unattributed_in_bytes_total counter\n\
-             spike_udp_interface_unattributed_in_bytes_total {}\n\
-             # HELP spike_udp_interface_unattributed_out_bytes_total Observed physical UDP send bytes without a verified interface or admitted label.\n\
-             # TYPE spike_udp_interface_unattributed_out_bytes_total counter\n\
-             spike_udp_interface_unattributed_out_bytes_total {}",
-            interface_traffic.udp_unattributed.received_bytes,
-            interface_traffic.udp_unattributed.sent_bytes,
-        );
-    }
-    output
-}
-
-fn prometheus_label(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('"', "\\\"")
-}
-
-fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
-    let mut output = format!(
-        concat!(
-            "# HELP spike_build_info Spike build information.\n",
-            "# TYPE spike_build_info gauge\n",
-            "spike_build_info{{version=\"{}\"}} 1\n",
-            "# HELP spike_runtime_uptime_seconds Seconds since the runtime control plane started.\n",
-            "# TYPE spike_runtime_uptime_seconds gauge\n",
-            "spike_runtime_uptime_seconds {}\n",
-            "# HELP spike_runtime_started_at_seconds Unix timestamp when the runtime control plane started.\n",
-            "# TYPE spike_runtime_started_at_seconds gauge\n",
-            "spike_runtime_started_at_seconds {}\n",
-            "# HELP spike_runtime_revision Active runtime snapshot revision.\n",
-            "# TYPE spike_runtime_revision gauge\n",
-            "spike_runtime_revision {}\n",
-            "# HELP spike_connections_active Current live data-plane connections.\n",
-            "# TYPE spike_connections_active gauge\n",
-            "spike_connections_active {}\n",
-            "# HELP spike_connections_started_total Data-plane connections started.\n",
-            "# TYPE spike_connections_started_total counter\n",
-            "spike_connections_started_total {}\n",
-            "# HELP spike_connections_finished_total Data-plane connections finished.\n",
-            "# TYPE spike_connections_finished_total counter\n",
-            "spike_connections_finished_total {}\n",
-            "# HELP spike_connections_succeeded_total Successful data-plane connections.\n",
-            "# TYPE spike_connections_succeeded_total counter\n",
-            "spike_connections_succeeded_total {}\n",
-            "# HELP spike_connections_failed_total Failed data-plane connections.\n",
-            "# TYPE spike_connections_failed_total counter\n",
-            "spike_connections_failed_total {}\n",
-            "# HELP spike_connections_idle_timeouts_total Data-plane connections closed after the configured idle timeout.\n",
-            "# TYPE spike_connections_idle_timeouts_total counter\n",
-            "spike_connections_idle_timeouts_total {}\n",
-            "# HELP spike_connection_kill_requests_total Accepted connection cancellation requests.\n",
-            "# TYPE spike_connection_kill_requests_total counter\n",
-            "spike_connection_kill_requests_total {}\n",
-            "# HELP spike_traffic_upload_bytes_total Bytes received from data-plane clients.\n",
-            "# TYPE spike_traffic_upload_bytes_total counter\n",
-            "spike_traffic_upload_bytes_total {}\n",
-            "# HELP spike_traffic_download_bytes_total Bytes sent to data-plane clients.\n",
-            "# TYPE spike_traffic_download_bytes_total counter\n",
-            "spike_traffic_download_bytes_total {}\n",
-            "# HELP spike_connections_active_upload_bytes Bytes received on live data-plane connections.\n",
-            "# TYPE spike_connections_active_upload_bytes gauge\n",
-            "spike_connections_active_upload_bytes {}\n",
-            "# HELP spike_connections_active_download_bytes Bytes sent on live data-plane connections.\n",
-            "# TYPE spike_connections_active_download_bytes gauge\n",
-            "spike_connections_active_download_bytes {}\n",
-            "# HELP spike_traffic_upload_bytes_per_second Process upload rate over the last sampling window.\n",
-            "# TYPE spike_traffic_upload_bytes_per_second gauge\n",
-            "spike_traffic_upload_bytes_per_second {}\n",
-            "# HELP spike_traffic_download_bytes_per_second Process download rate over the last sampling window.\n",
-            "# TYPE spike_traffic_download_bytes_per_second gauge\n",
-            "spike_traffic_download_bytes_per_second {}\n",
-            "# HELP spike_dns_cache_entries Current real-address DNS cache entries.\n",
-            "# TYPE spike_dns_cache_entries gauge\n",
-            "spike_dns_cache_entries {}\n",
-            "# HELP spike_dns_cache_stale_entries Expired real-address DNS cache entries retained for optimistic refresh.\n",
-            "# TYPE spike_dns_cache_stale_entries gauge\n",
-            "spike_dns_cache_stale_entries {}\n",
-            "# HELP spike_dns_refreshing_entries DNS names currently being refreshed.\n",
-            "# TYPE spike_dns_refreshing_entries gauge\n",
-            "spike_dns_refreshing_entries {}\n",
-            "# HELP spike_dns_refresh_successes_total Successful optimistic DNS cache refreshes.\n",
-            "# TYPE spike_dns_refresh_successes_total counter\n",
-            "spike_dns_refresh_successes_total {}\n",
-            "# HELP spike_dns_refresh_failures_total Failed optimistic DNS cache refreshes that retained stale answers.\n",
-            "# TYPE spike_dns_refresh_failures_total counter\n",
-            "spike_dns_refresh_failures_total {}\n",
-            "# HELP spike_dns_fake_ip_entries Current fake-IP mappings.\n",
-            "# TYPE spike_dns_fake_ip_entries gauge\n",
-            "spike_dns_fake_ip_entries {}\n",
-            "# HELP spike_dns_real_ip_mappings Current client-scoped real-IP domain mappings.\n",
-            "# TYPE spike_dns_real_ip_mappings gauge\n",
-            "spike_dns_real_ip_mappings {}\n",
-            "# HELP spike_control_events_sequence Latest runtime event sequence.\n",
-            "# TYPE spike_control_events_sequence gauge\n",
-            "spike_control_events_sequence {}\n",
-            "# HELP spike_control_events_retained Runtime events retained in memory.\n",
-            "# TYPE spike_control_events_retained gauge\n",
-            "spike_control_events_retained {}\n",
-            "# HELP spike_group_test_tasks Group test tasks retained by status.\n",
-            "# TYPE spike_group_test_tasks gauge\n",
-            "spike_group_test_tasks{{status=\"queued\"}} {}\n",
-            "spike_group_test_tasks{{status=\"running\"}} {}\n",
-            "spike_group_test_tasks{{status=\"completed\"}} {}\n",
-            "spike_group_test_tasks{{status=\"cancelled\"}} {}\n",
-            "spike_group_test_tasks{{status=\"failed\"}} {}\n",
-            "# HELP spike_provider_refresh_enabled Whether remote provider refresh is configured.\n",
-            "# TYPE spike_provider_refresh_enabled gauge\n",
-            "spike_provider_refresh_enabled {}\n",
-            "# HELP spike_provider_refreshing Whether a provider refresh is running.\n",
-            "# TYPE spike_provider_refreshing gauge\n",
-            "spike_provider_refreshing {}\n",
-            "# HELP spike_provider_sources Configured remote provider sources.\n",
-            "# TYPE spike_provider_sources gauge\n",
-            "spike_provider_sources{{kind=\"policy\"}} {}\n",
-            "spike_provider_sources{{kind=\"ruleset\"}} {}\n",
-            "spike_provider_sources{{kind=\"include\"}} {}\n",
-            "spike_provider_sources{{kind=\"script\"}} {}\n",
-            "# HELP spike_provider_refresh_attempts_total Provider refresh attempts.\n",
-            "# TYPE spike_provider_refresh_attempts_total counter\n",
-            "spike_provider_refresh_attempts_total {}\n",
-            "# HELP spike_provider_refresh_successes_total Successful provider refresh attempts.\n",
-            "# TYPE spike_provider_refresh_successes_total counter\n",
-            "spike_provider_refresh_successes_total {}\n",
-            "# HELP spike_provider_refresh_failures_total Failed provider refresh attempts.\n",
-            "# TYPE spike_provider_refresh_failures_total counter\n",
-            "spike_provider_refresh_failures_total {}\n",
-            "# HELP spike_provider_refresh_consecutive_failures Current provider refresh failure streak.\n",
-            "# TYPE spike_provider_refresh_consecutive_failures gauge\n",
-            "spike_provider_refresh_consecutive_failures {}\n",
-        ),
-        env!("CARGO_PKG_VERSION"),
-        metrics.uptime_seconds,
-        metrics.started_at_unix,
-        metrics.revision,
-        metrics.connections.live,
-        metrics.connections.started_total,
-        metrics.connections.finished_total,
-        metrics.connections.succeeded_total,
-        metrics.connections.failed_total,
-        metrics.connections.idle_timeouts_total,
-        metrics.connections.kill_requests_total,
-        metrics.traffic.upload_bytes_total,
-        metrics.traffic.download_bytes_total,
-        metrics.traffic.active_upload_bytes,
-        metrics.traffic.active_download_bytes,
-        metrics.traffic.upload_bytes_per_second,
-        metrics.traffic.download_bytes_per_second,
-        metrics.dns.cache_entries,
-        metrics.dns.stale_cache_entries,
-        metrics.dns.refreshing_entries,
-        metrics.dns.refresh_successes_total,
-        metrics.dns.refresh_failures_total,
-        metrics.dns.fake_ip_entries,
-        metrics.dns.real_ip_mappings,
-        metrics.events.sequence,
-        metrics.events.retained,
-        metrics.group_tests.queued,
-        metrics.group_tests.running,
-        metrics.group_tests.completed,
-        metrics.group_tests.cancelled,
-        metrics.group_tests.failed,
-        u8::from(metrics.provider_refresh.enabled),
-        u8::from(metrics.provider_refresh.refreshing),
-        metrics.provider_refresh.policy_providers,
-        metrics.provider_refresh.ruleset_providers,
-        metrics.provider_refresh.include_providers,
-        metrics.provider_refresh.script_providers,
-        metrics.provider_refresh.attempts_total,
-        metrics.provider_refresh.successes_total,
-        metrics.provider_refresh.failures_total,
-        metrics.provider_refresh.consecutive_failures,
-    );
-    use std::fmt::Write as _;
-    let retransmissions = &metrics.smart_tcp_retransmissions;
-    let _ = writeln!(
-        output,
-        concat!(
-            "# HELP spike_smart_tcp_retransmission_samples_total Native TCP counter samples used by smart scoring.\n",
-            "# TYPE spike_smart_tcp_retransmission_samples_total counter\n",
-            "spike_smart_tcp_retransmission_samples_total {}\n",
-            "# HELP spike_smart_tcp_retransmitted_segments_total Retransmitted TCP segments observed by smart scoring.\n",
-            "# TYPE spike_smart_tcp_retransmitted_segments_total counter\n",
-            "spike_smart_tcp_retransmitted_segments_total {}\n",
-            "# HELP spike_smart_tcp_segments_out_total Outbound TCP segments covered by smart retransmission samples.\n",
-            "# TYPE spike_smart_tcp_segments_out_total counter\n",
-            "spike_smart_tcp_segments_out_total {}\n",
-            "# HELP spike_smart_tcp_retransmission_unavailable_total Smart connections without a native TCP counter sample.\n",
-            "# TYPE spike_smart_tcp_retransmission_unavailable_total counter\n",
-            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_platform\"}} {}\n",
-            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"unsupported_transport\"}} {}\n",
-            "spike_smart_tcp_retransmission_unavailable_total{{reason=\"sampling_error\"}} {}",
-        ),
-        retransmissions.samples_total,
-        retransmissions.retransmitted_segments_total,
-        retransmissions.segments_out_total,
-        retransmissions.unsupported_platform_total,
-        retransmissions.unsupported_transport_total,
-        retransmissions.sampling_errors_total,
-    );
-    append_prometheus_histogram(
-        &mut output,
-        "spike_outbound_connect_duration_seconds",
-        "Completed top-level outbound dial latency; successes and failures are included.",
-        &metrics.latency.outbound_connect,
-    );
-    append_prometheus_histogram(
-        &mut output,
-        "spike_first_remote_byte_duration_seconds",
-        "Latency from connection tracking start to the first remote payload byte.",
-        &metrics.latency.first_remote_byte,
-    );
-    append_prometheus_histogram(
-        &mut output,
-        "spike_group_probe_duration_seconds",
-        "Completed group probe latency; successes, failures, and timeouts are included.",
-        &metrics.latency.group_probe,
-    );
-    append_session_pool_metrics(&mut output, &metrics.session_pools);
-    append_policy_traffic_metrics(&mut output, &metrics.policy_traffic_totals);
-    append_ip_rewrite_metrics(&mut output, &metrics.ip_rewrite);
-    output
-}
-
-fn append_ip_rewrite_metrics(
-    output: &mut String,
-    metrics: &crate::runtime::ControlIpRewriteMetrics,
-) {
-    use std::fmt::Write as _;
-    output.push_str(
-        "# HELP spike_ip_rewrite_packets_total Matched TUN ingress packets since engine start.\n\
-         # TYPE spike_ip_rewrite_packets_total counter\n\
-         # HELP spike_ip_rewrite_response_drops_total IP rewrite replies dropped because the egress queue is full.\n\
-         # TYPE spike_ip_rewrite_response_drops_total counter\n",
-    );
-    for (action, count) in [
-        ("reflect", metrics.reflect_packets_total),
-        ("reject", metrics.reject_packets_total),
-        ("drop", metrics.drop_packets_total),
-    ] {
-        let _ = writeln!(
-            output,
-            "spike_ip_rewrite_packets_total{{action=\"{action}\"}} {count}"
-        );
-    }
-    let _ = writeln!(
-        output,
-        "spike_ip_rewrite_response_drops_total {}",
-        metrics.response_drops_total
-    );
-}
-
-fn append_policy_traffic_metrics(
-    output: &mut String,
-    policies: &[crate::runtime::ControlTrafficRank],
-) {
-    use std::fmt::Write as _;
-    output.push_str(
-        "# HELP spike_policy_upload_bytes_total Bytes received from clients per entry policy since engine start.\n\
-         # TYPE spike_policy_upload_bytes_total counter\n\
-         # HELP spike_policy_download_bytes_total Bytes sent to clients per entry policy since engine start.\n\
-         # TYPE spike_policy_download_bytes_total counter\n",
-    );
-    for policy in policies {
-        let label = prometheus_label(&policy.label);
-        let _ = writeln!(
-            output,
-            "spike_policy_upload_bytes_total{{policy=\"{label}\"}} {}",
-            policy.upload_bytes
-        );
-        let _ = writeln!(
-            output,
-            "spike_policy_download_bytes_total{{policy=\"{label}\"}} {}",
-            policy.download_bytes
-        );
-    }
-}
-
-fn append_session_pool_metrics(
-    output: &mut String,
-    pools: &[crate::runtime::ControlSessionPoolMetrics],
-) {
-    use std::fmt::Write as _;
-
-    output.push_str(
-        "# HELP spike_session_pool_keys Current session pool routing keys.\n\
-         # TYPE spike_session_pool_keys gauge\n\
-         # HELP spike_session_pool_sessions Current physical sessions retained by a pool.\n\
-         # TYPE spike_session_pool_sessions gauge\n\
-         # HELP spike_session_pool_active Current sessions with active logical work.\n\
-         # TYPE spike_session_pool_active gauge\n\
-         # HELP spike_session_pool_capacity_keys Maximum routing keys retained by a pool.\n\
-         # TYPE spike_session_pool_capacity_keys gauge\n\
-         # HELP spike_session_pool_capacity_sessions_per_key Maximum physical sessions retained per key.\n\
-         # TYPE spike_session_pool_capacity_sessions_per_key gauge\n\
-         # HELP spike_session_pool_events_total Session pool lifecycle events.\n\
-         # TYPE spike_session_pool_events_total counter\n",
-    );
-    for pool in pools {
-        let name = &pool.name;
-        let _ = writeln!(
-            output,
-            "spike_session_pool_keys{{pool=\"{name}\"}} {}",
-            pool.keys
-        );
-        let _ = writeln!(
-            output,
-            "spike_session_pool_sessions{{pool=\"{name}\"}} {}",
-            pool.sessions
-        );
-        if let Some(active) = pool.active {
-            let _ = writeln!(
-                output,
-                "spike_session_pool_active{{pool=\"{name}\"}} {active}"
-            );
-        }
-        let _ = writeln!(
-            output,
-            "spike_session_pool_capacity_keys{{pool=\"{name}\"}} {}",
-            pool.max_keys
-        );
-        let _ = writeln!(
-            output,
-            "spike_session_pool_capacity_sessions_per_key{{pool=\"{name}\"}} {}",
-            pool.max_sessions_per_key
-        );
-        for (event, value) in [
-            ("reuse", pool.reuses_total),
-            ("miss", pool.misses_total),
-            ("created", pool.created_total),
-            ("rebuild", pool.rebuilds_total),
-            ("eviction", pool.evictions_total),
-            ("failure", pool.failures_total),
-        ] {
-            let _ = writeln!(
-                output,
-                "spike_session_pool_events_total{{pool=\"{name}\",event=\"{event}\"}} {value}"
-            );
-        }
-        if let Some(reason) = &pool.last_failure {
-            let _ = writeln!(
-                output,
-                "spike_session_pool_last_failure{{pool=\"{name}\",reason=\"{reason}\"}} 1"
-            );
-        }
-    }
-}
-
-fn append_prometheus_histogram(
-    output: &mut String,
-    name: &str,
-    help: &str,
-    histogram: &crate::runtime::ControlLatencyHistogram,
-) {
-    use std::fmt::Write as _;
-
-    let _ = writeln!(output, "# HELP {name} {help}");
-    let _ = writeln!(output, "# TYPE {name} histogram");
-    for bucket in &histogram.buckets {
-        let seconds = bucket.upper_bound_ms as f64 / 1_000.0;
-        let _ = writeln!(output, "{name}_bucket{{le=\"{seconds}\"}} {}", bucket.count);
-    }
-    let _ = writeln!(output, "{name}_bucket{{le=\"+Inf\"}} {}", histogram.count);
-    let _ = writeln!(output, "{name}_count {}", histogram.count);
-    let _ = writeln!(
-        output,
-        "{name}_sum {}",
-        histogram.sum_microseconds as f64 / 1_000_000.0
-    );
-}
-
 async fn control_connections(
     State(state): State<ControlApiState>,
     RawQuery(query): RawQuery,
@@ -2065,12 +1530,9 @@ async fn control_events(
     let query = ControlEventQuery::parse(query.as_deref());
     control_json(
         StatusCode::OK,
-        state.plane.events.snapshot_filtered(
-            state
-                .plane
-                .events
-                .resolve_cursor(query.after, query.namespace.as_deref())
-                .0,
+        state.plane.events_snapshot_filtered(
+            query.after,
+            query.namespace.as_deref(),
             query.limit,
             query.kind.as_deref(),
             query.category.as_deref(),
@@ -2083,14 +1545,9 @@ async fn control_logs(State(state): State<ControlApiState>, RawQuery(query): Raw
     let query = ControlEventQuery::parse(query.as_deref());
     control_json(
         StatusCode::OK,
-        state.plane.events.logs(
-            state
-                .plane
-                .events
-                .resolve_cursor(query.after, query.namespace.as_deref())
-                .0,
-            query.limit,
-        ),
+        state
+            .plane
+            .event_logs(query.after, query.namespace.as_deref(), query.limit),
     )
 }
 
@@ -2101,8 +1558,8 @@ async fn control_event_stream(
 ) -> Response {
     let mut query = ControlEventQuery::parse(query.as_deref());
     query.apply_last_event_id(&headers);
-    control_stream(
-        Arc::clone(&state.plane.events),
+    control_plane_stream(
+        &state.plane,
         query.after,
         query.namespace.as_deref(),
         query.kind,
@@ -2144,8 +1601,8 @@ async fn control_log_stream(
 ) -> Response {
     let mut query = ControlEventQuery::parse(query.as_deref());
     query.apply_last_event_id(&headers);
-    control_stream(
-        Arc::clone(&state.plane.events),
+    control_plane_stream(
+        &state.plane,
         query.after,
         query.namespace.as_deref(),
         Some("log".to_string()),
@@ -2228,6 +1685,7 @@ struct ControlStreamState {
     mode: ControlStreamMode,
 }
 
+#[cfg(test)]
 fn control_stream(
     events: Arc<RuntimeEventLog>,
     after: u64,
@@ -2238,10 +1696,50 @@ fn control_stream(
     let receiver = events.subscribe();
     let (after, reset) = events.resolve_cursor(after, namespace);
     let snapshot = events.stream_snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind.as_deref());
+    control_stream_response(
+        receiver,
+        after,
+        reset,
+        snapshot,
+        events.namespace(),
+        kind,
+        mode,
+    )
+}
+
+fn control_plane_stream(
+    plane: &ControlPlane,
+    after: u64,
+    namespace: Option<&str>,
+    kind: Option<String>,
+    mode: ControlStreamMode,
+) -> Response {
+    let (receiver, after, reset, snapshot, event_namespace) =
+        plane.open_event_stream(after, namespace, kind.as_deref());
+    control_stream_response(
+        receiver,
+        after,
+        reset,
+        snapshot,
+        &event_namespace,
+        kind,
+        mode,
+    )
+}
+
+fn control_stream_response(
+    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
+    after: u64,
+    reset: bool,
+    snapshot: crate::runtime::ControlEvents,
+    event_namespace: &str,
+    kind: Option<String>,
+    mode: ControlStreamMode,
+) -> Response {
     let hello = Ok::<_, Infallible>(
         SseEvent::default().event("stream").data(
             serde_json::json!({
-                "event_namespace": events.namespace(),
+                "event_namespace": event_namespace,
                 "resume_after": after,
                 "sequence": snapshot.sequence,
                 "reset": reset,

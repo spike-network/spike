@@ -2,7 +2,9 @@ use super::*;
 use crate::runtime::geoip;
 
 mod gateway;
+mod module_source;
 pub(super) mod resource_refresh;
+mod resources;
 
 struct ReloadCacheTarget {
     profile_path: PathBuf,
@@ -1320,7 +1322,7 @@ impl ControlPlane {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active(Instant::now())
                 .len();
-            super::api::compatible_prometheus_metrics(
+            super::compatible_prometheus_metrics(
                 &metrics,
                 performance::physical_footprint_bytes(),
                 active_bans,
@@ -4449,11 +4451,125 @@ impl ControlPlane {
     }
 
     pub(crate) async fn surge_modules_update(self: &Arc<Self>, body: &Value) -> Result<Value> {
-        let _guard = self.module_updates.gate.lock().await;
+        let _guard = self.module_updates.lock_gate().await;
         match self.update_modules(body, None).await {
             Ok(value) => Ok(value),
             Err(error) => Ok(control_error_value(format!("{error:#}"))),
         }
+    }
+
+    pub(crate) fn sleep_connection_cutoff(&self) -> u64 {
+        self.conn_log.sleep_connection_cutoff()
+    }
+
+    pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
+        self.conn_log.cancel_before_system_wake(cutoff).await
+    }
+
+    pub(crate) async fn reconcile_live_listeners(
+        &self,
+        addrs: Vec<(std::net::SocketAddr, &'static str)>,
+        mtproto_listen: Option<std::net::SocketAddr>,
+        port_forwarding: Vec<crate::profile::PortForwardingConfig>,
+        http_auth: Vec<(std::net::SocketAddr, crate::runtime::ProxyAuth)>,
+    ) -> Result<()> {
+        let mut live = self.listeners.lock().await;
+        live.reconcile_with_http_auth(addrs, mtproto_listen, port_forwarding, http_auth)
+            .await
+    }
+
+    pub(crate) async fn stop_accepting_live_listeners(&self) {
+        let mut live = self.listeners.lock().await;
+        live.stop_accepting().await;
+    }
+
+    pub(super) fn is_control_source_banned(&self, address: std::net::IpAddr) -> bool {
+        self.security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_banned(address, Instant::now())
+    }
+
+    pub(super) fn record_control_auth_failure(&self, address: std::net::IpAddr) -> bool {
+        self.security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_failure(address, Instant::now())
+    }
+
+    pub(super) fn clear_control_source_ban(&self, address: std::net::IpAddr) {
+        self.security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_source(address);
+    }
+
+    pub(super) fn active_security_bans(&self) -> Vec<super::security_ban::ActiveBan> {
+        self.security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active(Instant::now())
+    }
+
+    pub(super) fn clear_all_security_bans(&self) -> usize {
+        self.security_bans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_all()
+    }
+
+    pub(super) fn event_namespace(&self) -> &str {
+        self.events.namespace()
+    }
+
+    pub(super) fn events_snapshot_filtered(
+        &self,
+        after: u64,
+        namespace: Option<&str>,
+        limit: usize,
+        kind: Option<&str>,
+        category: Option<&str>,
+        severity: Option<&str>,
+    ) -> crate::runtime::ControlEvents {
+        let (after, _) = self.events.resolve_cursor(after, namespace);
+        self.events
+            .snapshot_filtered(after, limit, kind, category, severity)
+    }
+
+    pub(super) fn event_logs(
+        &self,
+        after: u64,
+        namespace: Option<&str>,
+        limit: usize,
+    ) -> crate::runtime::ControlLogs {
+        let (after, _) = self.events.resolve_cursor(after, namespace);
+        self.events.logs(after, limit)
+    }
+
+    pub(super) fn open_event_stream(
+        &self,
+        after: u64,
+        namespace: Option<&str>,
+        kind: Option<&str>,
+    ) -> (
+        tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
+        u64,
+        bool,
+        crate::runtime::ControlEvents,
+        String,
+    ) {
+        let receiver = self.events.subscribe();
+        let (after, reset) = self.events.resolve_cursor(after, namespace);
+        let snapshot = self
+            .events
+            .stream_snapshot(after, MAX_CONTROL_EVENT_LIMIT, kind);
+        (
+            receiver,
+            after,
+            reset,
+            snapshot,
+            self.events.namespace().to_owned(),
+        )
     }
 
     pub(super) fn module_catalog(&self) -> Result<crate::runtime::modules::ModuleCatalog> {

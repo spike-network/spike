@@ -1,11 +1,7 @@
 //! Compatible external-resource views over the native inventory and refresh path.
 
-use super::{ControlPlane, ProviderRefreshRequestError, bounded_provider_refresh_error};
-use crate::runtime::ControlProviderRefreshItemStatus::{Failed, Succeeded};
-use crate::runtime::{ControlProvider, ControlProviderAvailability, ControlProviderRefreshItem};
-use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use crate::runtime::{ControlProvider, ControlProviderAvailability};
+use serde_json::{Value, json};
 
 pub(super) fn resource_key(body: &Value) -> Result<&str, &'static str> {
     body.get("key")
@@ -14,7 +10,7 @@ pub(super) fn resource_key(body: &Value) -> Result<&str, &'static str> {
         .ok_or("key is required")
 }
 
-fn resource_defines(providers: Vec<ControlProvider>) -> Value {
+pub(super) fn resource_defines(providers: Vec<ControlProvider>) -> Value {
     let mut defines = Vec::new();
     for provider in providers {
         for reference in &provider.references {
@@ -38,68 +34,6 @@ fn resource_defines(providers: Vec<ControlProvider>) -> Value {
         }
     }
     json!({"defines": defines})
-}
-
-impl ControlPlane {
-    pub(crate) fn surge_external_resources(&self) -> Value {
-        resource_defines(self.list_providers().providers)
-    }
-
-    pub(crate) async fn surge_external_resources_update(
-        self: &Arc<Self>,
-        key: &str,
-    ) -> Result<Value, ProviderRefreshRequestError> {
-        let inventory = self.list_providers().providers;
-        if key != "all" && !inventory.iter().any(|provider| provider.id == key) {
-            return Err(ProviderRefreshRequestError::NotFound);
-        }
-        if !inventory.iter().any(|provider| {
-            provider.source_kind == "remote" && (key == "all" || provider.id == key)
-        }) {
-            return Ok(json!({}));
-        }
-        let results = Arc::new(Mutex::new(
-            BTreeMap::<String, ControlProviderRefreshItem>::new(),
-        ));
-        let recorded = Arc::clone(&results);
-        let progress = move |item: ControlProviderRefreshItem| {
-            recorded
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(item.provider_id.clone(), item);
-        };
-        let result = self
-            .force_refresh_providers_request_with_progress(
-                (key != "all").then_some(key),
-                Some(&progress),
-                true,
-            )
-            .await;
-        let fallback = match result {
-            Ok(_) => None,
-            Err(error @ ProviderRefreshRequestError::Failed(_)) => {
-                Some(bounded_provider_refresh_error(&error))
-            }
-            Err(error) => return Err(error),
-        };
-        let results = results
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut response = Map::new();
-        for (id, item) in results.iter() {
-            let outcome = match item.status {
-                Succeeded => "success".to_owned(),
-                Failed => item
-                    .error
-                    .clone()
-                    .or_else(|| fallback.clone())
-                    .unwrap_or_else(|| "resource update failed".into()),
-                _ => fallback.clone().unwrap_or_else(|| "success".into()),
-            };
-            response.insert(id.clone(), Value::String(outcome));
-        }
-        Ok(Value::Object(response))
-    }
 }
 
 #[cfg(test)]

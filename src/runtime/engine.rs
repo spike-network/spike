@@ -1245,16 +1245,14 @@ async fn run_with_shutdown_source(
     let proxy_auth = opts.proxy_auth.clone();
     let tcp_idle_timeout = opts.limits.tcp_idle_timeout;
     let udp_session_idle_timeout = opts.limits.udp_session_idle_timeout;
-    {
-        let mut live = plane.listeners.lock().await;
-        live.reconcile_with_http_auth(
+    plane
+        .reconcile_live_listeners(
             addrs,
             mtproto_listen,
             state.load().port_forwarding.iter().cloned().collect(),
             plan.http_listener_authentication(),
         )
         .await?;
-    }
     let mut accepted_rx = accepted_rx;
     let mut port_forward_accepted_rx = port_forward_accepted_rx;
     for listener in tproxy_tcp_listeners {
@@ -1446,10 +1444,7 @@ async fn run_with_shutdown_source(
     for runtime in &mut tproxy_udp_runtimes {
         runtime.stop_accepting().await?;
     }
-    {
-        let mut live = plane.listeners.lock().await;
-        live.stop_accepting().await;
-    }
+    plane.stop_accepting_live_listeners().await;
     listener_tasks.abort_all();
     while listener_tasks.join_next().await.is_some() {}
     control_tasks.abort_all();

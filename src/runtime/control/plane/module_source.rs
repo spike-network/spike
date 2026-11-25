@@ -1,4 +1,4 @@
-use super::ControlPlane;
+use super::super::ControlPlane;
 use crate::runtime::modules::{
     LocalModuleSourceStage, module_source_digest, read_module_text, resolve_local_module_file,
 };
@@ -100,7 +100,7 @@ impl ControlPlane {
         )
     }
 
-    pub(super) async fn update_module_source(
+    pub(in crate::runtime::control) async fn update_module_source(
         &self,
         body: &Value,
         expected_profile: Option<&Path>,
