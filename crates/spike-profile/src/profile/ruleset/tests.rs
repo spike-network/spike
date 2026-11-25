@@ -1,0 +1,799 @@
+use super::*;
+use crate::profile::parse::{ParseOptions, parse_file};
+use crate::profile::validate_ruleset_file;
+use std::fs;
+use std::io::Write;
+
+#[test]
+fn failed_sources_keep_local_and_remote_resource_identities() {
+    let root = std::env::temp_dir().join(format!(
+        "spike-mock-ruleset-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let url = "https://example.test/mock-rules";
+    let profile = crate::profile::parse_str(
+        &format!("[Rule]\nRULE-SET,mock-missing.list,DIRECT\nRULE-SET,{url},DIRECT\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: root.clone(),
+            remote_texts: HashMap::from([(url.into(), format!("RULE-SET,{url}"))]),
+            ..Default::default()
+        },
+    );
+    let missing = root
+        .canonicalize()
+        .unwrap()
+        .join("mock-missing.list")
+        .to_string_lossy()
+        .into_owned();
+    assert!(report.source_references.contains_key(&missing));
+    assert!(report.failed_sources.contains(&missing));
+    assert!(report.failed_sources.contains(url));
+    assert!(report.loaded_files.is_empty());
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn resource_references_pair_module_ownership_with_format_through_nested_sources() {
+    let parent = "https://sets.example.test/parent.list";
+    let shared = "https://sets.example.test/shared.list";
+    let mut profile = crate::profile::parse_str(
+        &format!("[Rule]\nRULE-SET,{parent},DIRECT\nDOMAIN-SET,{shared},DIRECT\nRULE-SET,{shared},DIRECT\n"),
+        &ParseOptions::default(),
+    ).unwrap();
+    profile.sections[0].entries[0].set_module("Alpha");
+    profile.sections[0].entries[1].set_module("Beta");
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            remote_texts: HashMap::from([
+                (parent.into(), format!("DOMAIN-SET,{shared}\n")),
+                (shared.into(), String::new()),
+            ]),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+    let reference = |rtype: &str, module: Option<&str>| RulesetSourceReference {
+        rtype: rtype.into(),
+        module: module.map(str::to_owned),
+    };
+    assert_eq!(
+        report.source_references,
+        BTreeMap::from([
+            (
+                parent.into(),
+                BTreeSet::from([reference("RULE-SET", Some("Alpha"))])
+            ),
+            (
+                shared.into(),
+                BTreeSet::from([
+                    reference("DOMAIN-SET", Some("Alpha")),
+                    reference("DOMAIN-SET", Some("Beta")),
+                    reference("RULE-SET", None),
+                ])
+            ),
+        ])
+    );
+    assert_eq!(report.remote_rulesets.len(), 2);
+}
+
+#[test]
+fn inline_resource_ownership_comes_from_its_definition_not_its_caller() {
+    let dir = tempfile_dir();
+    fs::write(dir.join("parent.list"), "DOMAIN-SET,child.list\n").unwrap();
+    fs::write(dir.join("child.list"), "nested.example.test\n").unwrap();
+    let remote = "https://sets.example.test/module.list";
+    let mut profile = crate::profile::parse_str(
+        &format!("[Ruleset Main]\nRULE-SET,parent.list\n[Ruleset Module]\nDOMAIN-SET,{remote}\n[Rule]\nRULE-SET,Main,DIRECT\nRULE-SET,Module,DIRECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    ).unwrap();
+    profile.sections[1].entries[0].set_module("Definition");
+    profile.sections[2].entries[0].set_module("Caller");
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.clone(),
+            remote_texts: HashMap::from([(remote.into(), String::new())]),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+    for name in ["parent.list", "child.list"] {
+        let path = dir
+            .join(name)
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(report.source_references[&path].len(), 1);
+        assert!(
+            report.source_references[&path]
+                .iter()
+                .all(|r| r.module.is_none())
+        );
+    }
+    assert_eq!(
+        report.source_references[remote],
+        BTreeSet::from([RulesetSourceReference {
+            rtype: "DOMAIN-SET".into(),
+            module: Some("Definition".into()),
+        }])
+    );
+    assert_eq!(report.loaded_files.len(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn source_types_follow_actual_nested_expansion() {
+    let dir = tempfile_dir();
+    fs::write(
+        dir.join("rules.list"),
+        "DOMAIN,blocked.example.test\nDOMAIN-SET,domains.list\n",
+    )
+    .unwrap();
+    fs::write(dir.join("domains.list"), "domain.example.test\n").unwrap();
+    let remote = "https://sets.example.test/shared.list";
+    let profile = crate::profile::parse_str(
+        &format!("[Ruleset Inline]\nRULE-SET,rules.list\n[Ruleset Unused]\nRULE-SET,unused.list\n[Rule]\nRULE-SET,Inline,REJECT\nRULE-SET,rules.list,DIRECT\nRULE-SET,LAN,DIRECT\nRULE-SET,{remote},DIRECT\nDOMAIN-SET,{remote},DIRECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    ).unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.clone(),
+            remote_texts: HashMap::from([(remote.into(), String::new())]),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+    let path = |name: &str| {
+        dir.join(name)
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(
+        report.source_types,
+        BTreeMap::from([
+            (path("rules.list"), BTreeSet::from(["RULE-SET".into()])),
+            (path("domains.list"), BTreeSet::from(["DOMAIN-SET".into()])),
+            (
+                remote.into(),
+                BTreeSet::from(["RULE-SET".into(), "DOMAIN-SET".into()])
+            ),
+        ])
+    );
+    assert_eq!(report.remote_rulesets.len(), 1);
+    assert_eq!(report.loaded_files.len(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn expand_remote_ruleset_from_map() {
+    let profile = crate::profile::parse_str(
+        "[Rule]\nRULE-SET,https://rules.example.test/ads.list,REJECT\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut remote = std::collections::HashMap::new();
+    remote.insert(
+        "https://rules.example.test/ads.list".into(),
+        "DOMAIN-SUFFIX,ads.example.test\nDOMAIN,tracker.example.test\n".into(),
+    );
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            remote_texts: remote,
+            ..Default::default()
+        },
+    );
+    assert!(report.rules.iter().any(|r| {
+        r.rule.rtype == "DOMAIN-SUFFIX"
+            && r.rule.value.as_deref() == Some("ads.example.test")
+            && r.rule.policy.as_deref() == Some("REJECT")
+    }));
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("remote expanded"))
+    );
+}
+
+#[test]
+fn nested_remote_refresh_metadata_tracks_reachable_named_sets() {
+    let parent = "https://sets.example.test/parent.list";
+    let child = "https://sets.example.test/child.list";
+    let disabled = "https://sets.example.test/disabled.list";
+    let profile = crate::profile::parse_str(
+        &format!("[Ruleset Unused]\nRULE-SET,https://sets.example.test/unused.list\n[Ruleset Used]\nRULE-SET,{parent},update-interval=-1\n[Rule]\nRULE-SET,Used,REJECT\nFINAL,DIRECT\n"),
+        &ParseOptions::default(),
+    ).unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            remote_update_interval: Duration::from_secs(300),
+            remote_texts: HashMap::from([(
+                parent.into(),
+                format!(
+                    "DOMAIN-SET,{child},update-interval=120\nDOMAIN-SET,{child},update-interval=-1\nDOMAIN-SET,{child},update-interval=60\nDOMAIN-SET,{disabled},update-interval=-1\n"
+                ),
+            )]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        report.remote_rulesets,
+        vec![
+            RemoteRuleset {
+                url: parent.into(),
+                update_interval: None
+            },
+            RemoteRuleset {
+                url: child.into(),
+                update_interval: Some(Duration::from_secs(60))
+            },
+            RemoteRuleset {
+                url: disabled.into(),
+                update_interval: None
+            },
+        ]
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn wildcard_rules_inherit_policy_and_flags() {
+    let profile = crate::profile::parse_str(
+        "[Ruleset Wildcards]\n\
+         DOMAIN-WILDCARD,cdn[1-3]-*.example.test\n\
+         [Rule]\n\
+         RULE-SET,Wildcards,REJECT,extended-matching\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            ..Default::default()
+        },
+    );
+    let wildcard = report
+        .rules
+        .iter()
+        .find(|expanded| expanded.rule.rtype == "DOMAIN-WILDCARD")
+        .expect("wildcard rule should expand");
+    assert_eq!(wildcard.rule.policy.as_deref(), Some("REJECT"));
+    assert!(
+        wildcard
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag == "extended-matching")
+    );
+}
+
+#[test]
+fn one_extended_domain_entry_enables_matching_for_the_whole_set() {
+    let profile = crate::profile::parse_str(
+        "[Ruleset Domains]\n\
+         DOMAIN,first.example.test\n\
+         IP-CIDR,192.0.2.0/24\n\
+         DOMAIN-KEYWORD,trigger,extended-matching\n\
+         [Rule]\n\
+         RULE-SET,Domains,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            ..Default::default()
+        },
+    );
+
+    let first = report
+        .rules
+        .iter()
+        .find(|expanded| expanded.rule.value.as_deref() == Some("first.example.test"))
+        .expect("first domain should expand");
+    assert!(
+        first
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+    );
+    let cidr = report
+        .rules
+        .iter()
+        .find(|expanded| expanded.rule.rtype == "IP-CIDR")
+        .expect("CIDR should expand");
+    assert!(
+        !cidr
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("extended-matching")),
+        "the domain-only modifier must not leak to incompatible entries"
+    );
+}
+
+#[test]
+fn remote_inventory_includes_host_set_bindings_once() {
+    let profile = crate::profile::parse_str(
+        "[Host]\n\
+         DOMAIN-SET:https://sets.example.test/domains.list = 192.0.2.10\n\
+         RULE-SET:https://sets.example.test/rules.list = server:192.0.2.53\n\
+         [Rule]\n\
+         RULE-SET,https://sets.example.test/rules.list,DIRECT\n\
+         FINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        collect_remote_ruleset_urls(&profile),
+        [
+            "https://sets.example.test/rules.list".to_string(),
+            "https://sets.example.test/domains.list".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn remote_inventory_merges_effective_update_intervals() {
+    let profile = crate::profile::parse_str(
+        "[Host]\n\
+         DOMAIN-SET:https://sets.example.test/hosts.list = 192.0.2.10\n\
+         [Rule]\n\
+         RULE-SET,https://sets.example.test/shared.list,DIRECT,update-interval=-1\n\
+         DOMAIN-SET,https://sets.example.test/shared.list,DIRECT,update-interval=120\n\
+         RULE-SET,https://sets.example.test/shared.list,DIRECT,update-interval=60\n\
+         RULE-SET,https://sets.example.test/disabled.list,DIRECT,update-interval=-1\n\
+         DOMAIN-SET,https://sets.example.test/zero.list,DIRECT,update-interval=0\n\
+         FINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        collect_remote_rulesets(&profile, Duration::from_secs(300)),
+        [
+            RemoteRuleset {
+                url: "https://sets.example.test/shared.list".into(),
+                update_interval: Some(Duration::from_secs(60)),
+            },
+            RemoteRuleset {
+                url: "https://sets.example.test/disabled.list".into(),
+                update_interval: None,
+            },
+            RemoteRuleset {
+                url: "https://sets.example.test/zero.list".into(),
+                update_interval: Some(Duration::from_secs(300)),
+            },
+            RemoteRuleset {
+                url: "https://sets.example.test/hosts.list".into(),
+                update_interval: Some(Duration::from_secs(300)),
+            },
+        ]
+    );
+}
+
+#[test]
+fn inline_members_keep_their_physical_source_for_local_references() {
+    let dir = tempfile_dir();
+    let child = dir.join("child");
+    fs::create_dir(&child).unwrap();
+    let root = dir.join("Example.conf");
+    fs::write(&root, "[Ruleset Outer]\n#!include child/Inline.conf\n[Rule]\nRULE-SET,Outer,REJECT\nFINAL,DIRECT\n").unwrap();
+    fs::write(
+        child.join("Inline.conf"),
+        "[Ruleset Outer]\nRULE-SET,Rules.list\n",
+    )
+    .unwrap();
+    fs::write(child.join("Rules.list"), "DOMAIN,correct.example.test\n").unwrap();
+    fs::write(dir.join("Rules.list"), "DOMAIN,wrong.example.test\n").unwrap();
+    let profile = parse_file(&root, &ParseOptions::default()).unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.clone(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+    );
+    assert!(report.rules.iter().any(|entry| entry.rule.value.as_deref()
+        == Some("correct.example.test")
+        && entry.rule.policy.as_deref() == Some("REJECT")));
+    assert!(
+        !report
+            .rules
+            .iter()
+            .any(|entry| entry.rule.value.as_deref() == Some("wrong.example.test"))
+    );
+    validate_ruleset_file(&root, "Outer", None).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn expand_local_ruleset() {
+    let dir = tempfile_dir();
+    let set_path = dir.join("ads.list");
+    fs::write(
+        &set_path,
+        "DOMAIN-SUFFIX,ads.example\nDOMAIN,tracker.test\n",
+    )
+    .unwrap();
+
+    let conf = dir.join("main.conf");
+    let mut f = fs::File::create(&conf).unwrap();
+    writeln!(
+        f,
+        "[Proxy]\nA = http, 1.1.1.1, 80\n[Rule]\nRULE-SET,ads.list,REJECT\nFINAL,A\n"
+    )
+    .unwrap();
+
+    let profile = parse_file(
+        &conf,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.clone(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != Severity::Error),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(report.rules.iter().any(|r| {
+        r.rule.rtype == "DOMAIN-SUFFIX"
+            && r.rule.value.as_deref() == Some("ads.example")
+            && r.rule.policy.as_deref() == Some("REJECT")
+    }));
+    assert!(report.rules.iter().any(|r| r.rule.rtype == "FINAL"));
+}
+
+#[test]
+fn pre_matching_ruleset_rejects_unsupported_child_types() {
+    let dir = tempfile_dir();
+    let set_path = dir.join("invalid-pre-match.list");
+    fs::write(
+        &set_path,
+        "DOMAIN,blocked.example.test\n\
+         AND,((DEST-PORT,443),(PROTOCOL,TCP))\n",
+    )
+    .unwrap();
+    let profile = crate::profile::parse_str(
+        "[Rule]\nRULE-SET,invalid-pre-match.list,REJECT,pre-matching\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let diagnostics = validate_rulesets(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir,
+            ..Default::default()
+        },
+    );
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Error
+            && diagnostic
+                .message
+                .contains("unsupported rule type `PROTOCOL`")
+    }));
+}
+
+#[test]
+fn expand_domain_set_dot_suffix() {
+    let dir = tempfile_dir();
+    let set_path = dir.join("dom.txt");
+    fs::write(&set_path, ".google.com\nexample.com\n").unwrap();
+    let conf = dir.join("main.conf");
+    fs::write(&conf, "[Rule]\nDOMAIN-SET,dom.txt,DIRECT\nFINAL,DIRECT\n").unwrap();
+    let profile = parse_file(&conf, &ParseOptions::default()).unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir,
+            ..Default::default()
+        },
+    );
+    assert!(report.rules.iter().any(|r| {
+        r.rule.rtype == "DOMAIN-SUFFIX" && r.rule.value.as_deref() == Some("google.com")
+    }));
+    assert!(
+        report.rules.iter().any(|r| {
+            r.rule.rtype == "DOMAIN" && r.rule.value.as_deref() == Some("example.com")
+        })
+    );
+}
+
+#[test]
+fn expansion_stops_at_the_configured_byte_budget() {
+    let profile = crate::profile::parse_str(
+        "[Ruleset Many]\n\
+         DOMAIN,one.example.test\n\
+         DOMAIN,two.example.test\n\
+         DOMAIN,three.example.test\n\
+         [Rule]\n\
+         RULE-SET,Many,REJECT\n\
+         FINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let baseline = expand_profile_rules(&profile, &ExpandOptions::default());
+    let budget = baseline.rules.iter().take(2).map(expanded_rule_bytes).sum();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            max_expanded_rule_bytes: budget,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(report.rules.len(), 2);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("expansion budget exceeded"))
+            .count(),
+        1
+    );
+    assert!(
+        report
+            .rules
+            .iter()
+            .all(|expanded| expanded.rule.rtype == "DOMAIN")
+    );
+}
+
+#[test]
+#[ignore = "release-only million-entry resource regression"]
+fn large_resources_have_no_entry_count_limit() {
+    const COUNT: usize = 1_000_001;
+    for (kind, line) in [
+        ("DOMAIN-SET", "example.test\n"),
+        ("RULE-SET", "DOMAIN,example.test\n"),
+    ] {
+        let source = line.repeat(COUNT);
+        let entries = if kind == "DOMAIN-SET" {
+            crate::profile::domain_set_entries(&source)
+        } else {
+            crate::profile::ruleset_resource_entries(&source)
+        }
+        .unwrap();
+        assert_eq!(entries.len(), COUNT);
+        assert!(entries.iter().all(|entry| entry.error.is_none()));
+        drop(entries);
+        let profile = crate::profile::parse_str(
+            &format!("[Rule]\n{kind},https://sets.example.test/mock-list,DIRECT\n"),
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                remote_texts: HashMap::from([(
+                    "https://sets.example.test/mock-list".into(),
+                    source,
+                )]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.severity != Severity::Error),
+            "{:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.rules.len(), COUNT);
+    }
+}
+
+#[test]
+fn repeated_local_set_reuses_the_canonical_source() {
+    let dir = tempfile_dir();
+    fs::write(dir.join("shared.list"), "DOMAIN,shared.example.test\n").unwrap();
+    let profile = crate::profile::parse_str(
+        "[Rule]\n\
+         RULE-SET,shared.list,REJECT\n\
+         RULE-SET,shared.list,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir,
+            ..Default::default()
+        },
+    );
+
+    assert_eq!(report.loaded_files.len(), 1);
+    assert!(report.rules.iter().any(|expanded| {
+        expanded.rule.value.as_deref() == Some("shared.example.test")
+            && expanded.rule.policy.as_deref() == Some("REJECT")
+    }));
+    assert!(report.rules.iter().any(|expanded| {
+        expanded.rule.value.as_deref() == Some("shared.example.test")
+            && expanded.rule.policy.as_deref() == Some("DIRECT")
+    }));
+}
+
+#[test]
+fn expand_builtin_rulesets_into_runtime_rules() {
+    let profile = crate::profile::parse_str(
+        "[Rule]\nRULE-SET,lan,Private,no-resolve\nRULE-SET,SYSTEM,System\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let report = expand_profile_rules(&profile, &ExpandOptions::default());
+
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        report
+            .rules
+            .iter()
+            .all(|expanded| !expanded.rule.rtype.eq_ignore_ascii_case("RULE-SET"))
+    );
+    let local = report
+        .rules
+        .iter()
+        .find(|expanded| {
+            expanded.rule.rtype == "DOMAIN-SUFFIX"
+                && expanded.rule.value.as_deref() == Some("local")
+        })
+        .unwrap();
+    assert_eq!(local.rule.policy.as_deref(), Some("Private"));
+    assert_eq!(local.origin, "builtin:LAN");
+    assert!(
+        local
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("no-resolve"))
+    );
+
+    let captive = report
+        .rules
+        .iter()
+        .find(|expanded| expanded.rule.value.as_deref() == Some("captive.apple.com"))
+        .unwrap();
+    assert_eq!(captive.rule.policy.as_deref(), Some("System"));
+    assert_eq!(captive.origin, "builtin:SYSTEM");
+    assert!(report.rules.iter().any(|expanded| {
+        expanded.rule.rtype == "PROCESS-NAME" && expanded.rule.value.as_deref() == Some("trustd")
+    }));
+    assert!(report.rules.iter().any(|expanded| {
+        expanded.rule.rtype == "PROCESS-NAME" && expanded.rule.value.as_deref() == Some("netbiosd")
+    }));
+    assert!(report.rules.iter().all(|expanded| {
+        expanded.origin != "builtin:SYSTEM" || expanded.rule.rtype != "USER-AGENT"
+    }));
+    assert_eq!(
+        report
+            .rules
+            .iter()
+            .filter(|expanded| expanded.origin == "builtin:LAN")
+            .count(),
+        LAN_RULESET.len()
+    );
+    assert_eq!(
+        report
+            .rules
+            .iter()
+            .filter(|expanded| expanded.origin == "builtin:SYSTEM")
+            .count(),
+        SYSTEM_RULESET.len()
+    );
+}
+
+#[test]
+fn missing_file_errors() {
+    let profile = crate::profile::parse_str(
+        "[Rule]\nRULE-SET,nope.list,DIRECT\nFINAL,DIRECT\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let diags = validate_rulesets(&profile, &ExpandOptions::default());
+    assert!(diags.iter().any(|d| d.message.contains("not found")));
+}
+
+fn tempfile_dir() -> PathBuf {
+    // Parallel tests can read the same clock value.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut d = std::env::temp_dir();
+    d.push(format!(
+        "spike-ruleset-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&d).unwrap();
+    d
+}
