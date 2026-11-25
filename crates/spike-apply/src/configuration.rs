@@ -608,7 +608,7 @@ impl<'a> Session<'a> {
                 .host
                 .reload(self.bound.as_ref().ok_or("Runtime identity was lost")?)
                 .message("Restoring the runtime configuration failed")?,
-            "restart" | "start" | "stop" => self.restore_running(running)?,
+            "restart" | "start" | "stop" => self.restore_running(running, false)?,
             _ => {}
         }
         if let Some(profile) = profile {
@@ -674,16 +674,23 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    pub(crate) fn restore_running(&self, running: bool) -> Step<()> {
+    pub(crate) fn restore_running(&self, running: bool, interruptible: bool) -> Step<()> {
         if running {
             self.host
                 .restart_applied()
                 .message("Spike could not restart the applied configuration")?;
-            self.host.wait_ready(self.frozen.as_deref())
+            self.host.wait_ready_mode(
+                if interruptible {
+                    self.frozen.as_deref()
+                } else {
+                    None
+                },
+                interruptible,
+            )
         } else {
             self.host.stop().message("Spike could not be stopped")?;
             self.host
-                .wait_stopped()
+                .wait_stopped_mode(interruptible)
                 .message("Spike did not stop before the deadline")
         }
     }
@@ -733,7 +740,7 @@ impl<'a> Session<'a> {
                 .sync_subscriptions(&baseline.join("active.uci"))
                 .message("Restoring subscription schedules failed")?;
             if journal.runtime {
-                self.restore_running(journal.running)?;
+                self.restore_running(journal.running, true)?;
                 recovered = true;
             }
             self.terminal(

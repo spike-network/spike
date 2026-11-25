@@ -137,9 +137,9 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
             let baseline = session.baseline.clone();
             if journal.running {
                 session.restore_files(&baseline, journal.legacy)?;
-                session.restore_running(true)?;
+                session.restore_running(true, true)?;
             } else {
-                session.restore_running(false)?;
+                session.restore_running(false, true)?;
                 if baseline.join("active.uci").is_file() {
                     session.restore_files(&baseline, journal.legacy)?;
                 }

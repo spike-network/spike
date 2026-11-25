@@ -248,14 +248,14 @@ impl Host<'_> {
     }
 
     pub(crate) fn wait_stopped(&self) -> io::Result<()> {
-        self.wait_stopped_inner(true)
+        self.wait_stopped_mode(true)
     }
 
     pub(crate) fn core_wait_stopped(&self) -> io::Result<()> {
-        self.wait_stopped_inner(false)
+        self.wait_stopped_mode(false)
     }
 
-    fn wait_stopped_inner(&self, interruptible: bool) -> io::Result<()> {
+    pub(crate) fn wait_stopped_mode(&self, interruptible: bool) -> io::Result<()> {
         for _ in 0..20 {
             if self.pids()?.is_empty() {
                 return Ok(());
@@ -266,14 +266,18 @@ impl Host<'_> {
     }
 
     pub(crate) fn wait_ready(&self, frozen: Option<&Path>) -> Result<(), String> {
-        self.wait_ready_inner(frozen, true)
+        self.wait_ready_mode(frozen, true)
     }
 
     pub(crate) fn core_wait_ready(&self) -> Result<(), String> {
-        self.wait_ready_inner(None, false)
+        self.wait_ready_mode(None, false)
     }
 
-    fn wait_ready_inner(&self, frozen: Option<&Path>, interruptible: bool) -> Result<(), String> {
+    pub(crate) fn wait_ready_mode(
+        &self,
+        frozen: Option<&Path>,
+        interruptible: bool,
+    ) -> Result<(), String> {
         for elapsed in 0..bounded(&value("apply_ready_timeout", frozen, "120"), 120, 10, 600) {
             if let Ok(identity) = self.identity()
                 && self

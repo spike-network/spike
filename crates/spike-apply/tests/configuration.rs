@@ -1124,3 +1124,87 @@ fn client_policy_collection_keeps_versions_while_readers_hold_the_store() {
     assert!(!old.exists());
     assert!(store.join(format!("{digest}.sgmodule")).exists());
 }
+
+#[test]
+fn signal_during_wait_ready_completes_multi_poll_rollback() {
+    let fixture = transaction_fixture();
+    let initial = submit(&fixture, "start", None);
+    assert_eq!(fixture.terminal(&initial)["result"], "succeeded");
+    assert!(fixture.path("running").exists());
+
+    // Modify the profile and report restart_required from reload preview so apply
+    // enters restart -> waiting_ready, then require two readiness polls during rollback.
+    fs::write(
+        fixture.path("etc/profiles/example.conf"),
+        "[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    fixture.script(
+        "mock-init",
+        r#"
+        printf '%s\n' "$*" >> "$MOCK_ROOT/init.log"
+        case "$1" in
+            render_candidate) cp "$MOCK_ROOT/etc/profiles/example.conf" "$2" ;;
+            sync_subscriptions) : ;;
+            start)
+                : > "$MOCK_ROOT/running"
+                : > "$MOCK_ROOT/candidate-started" ;;
+            restart)
+                : > "$MOCK_ROOT/running"
+                : > "$MOCK_ROOT/rollback-started"
+                printf '0\n' > "$MOCK_ROOT/rollback-polls" ;;
+            stop) rm -f "$MOCK_ROOT/running" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    fixture.script(
+        "mock-api",
+        r#"
+        case "$2" in
+            /spike/reload/preview)
+                printf '%s\n' '{"ok":true,"restart_required":["mock"]}' ;;
+            /spike/ready)
+                if [ -f "$MOCK_ROOT/rollback-started" ]; then
+                    count="$(cat "$MOCK_ROOT/rollback-polls")"
+                    count=$((count + 1))
+                    printf '%s\n' "$count" > "$MOCK_ROOT/rollback-polls"
+                    if [ "$count" -lt 2 ]; then
+                        exit 1
+                    fi
+                    printf '%s\n' '{"ok":true,"status":"ready"}'
+                    exit 0
+                fi
+                if [ -f "$MOCK_ROOT/candidate-started" ]; then
+                    exit 1
+                fi
+                printf '%s\n' '{"ok":true,"status":"ready"}' ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+
+    let id = submit(&fixture, "apply", None);
+    fixture.wait(&id, |state| state["phase"] == "waiting_ready");
+    let pid: libc::pid_t = fs::read_to_string(fixture.path("lock/pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: pid belongs to the live worker process started by this test fixture.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let terminal = fixture.terminal(&id);
+    assert_eq!(terminal["phase"], "rolled_back", "{terminal}");
+    assert_eq!(terminal["result"], "failed", "{terminal}");
+    let polls: u32 = fs::read_to_string(fixture.path("rollback-polls"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        polls >= 2,
+        "rollback should survive multiple readiness polls: {polls}"
+    );
+    assert!(!fixture.path("state/configuration-recovery").exists());
+}
