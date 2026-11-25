@@ -1,7 +1,7 @@
 //! Single-use construction, ownership and retirement for a private draft graph.
 
-use super::{EditorControl, EditorDraftConfiguration};
-use crate::runtime::ProxyEditorStorage;
+use super::{DraftControl, EditorDraftConfiguration};
+use crate::runtime::{ControlPlane, ProxyEditorStorage};
 use anyhow::{Result, ensure};
 use std::path::Path;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ impl EditorDraftTestSession {
     /// failure also retains the owner and can be retried with `retire`.
     pub async fn prepare_from_source(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         timeout: Duration,
@@ -123,7 +123,7 @@ impl EditorDraftTestSession {
             "Editor preparation timeout must be in (0, 60s]"
         );
         self.prepare_until(
-            control,
+            DraftControl::new(control.as_ref()),
             source,
             definition,
             super::EditorDraftDependencies::default(),
@@ -138,7 +138,7 @@ impl EditorDraftTestSession {
     /// callers retain this owner when cleanup fails or the future is dropped.
     pub async fn test_protocol_from_source(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         timeout: Duration,
@@ -162,13 +162,14 @@ impl EditorDraftTestSession {
 
     pub(super) async fn test_protocol_from_source_until(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         dependencies: super::EditorDraftDependencies,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
+        let control = DraftControl::new(control.as_ref());
         self.prepare_until(
             control,
             source,
@@ -184,7 +185,7 @@ impl EditorDraftTestSession {
 
     async fn prepare_until(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         source: EditorDraftTestSource<'_>,
         definition: &crate::profile::ProxyDefinition,
         dependencies: super::EditorDraftDependencies,
@@ -218,7 +219,7 @@ impl EditorDraftTestSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(anyhow::anyhow!("Editor preparation cancelled")),
-                _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
+                _ = control.plane().editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Editor preparation timed out")),
                 result = operation => result,
             }
@@ -243,7 +244,7 @@ impl EditorDraftTestSession {
     /// verification and directory cleanup all succeed.
     pub async fn run_http(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         url: &str,
         timeout: Duration,
         cancellation: &CancellationToken,
@@ -253,7 +254,7 @@ impl EditorDraftTestSession {
             "Editor test timeout must be in (0, 60s]"
         );
         self.run_probe(
-            control,
+            DraftControl::new(control.as_ref()),
             tokio::time::Instant::now() + timeout,
             cancellation,
             async |draft| {
@@ -276,7 +277,7 @@ impl EditorDraftTestSession {
     /// leave the private graph; raw errors may contain draft credentials.
     pub async fn run_protocol(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
@@ -284,13 +285,17 @@ impl EditorDraftTestSession {
             !timeout.is_zero() && timeout <= Duration::from_secs(60),
             "Editor test timeout must be in (0, 60s]"
         );
-        self.run_protocol_until(control, tokio::time::Instant::now() + timeout, cancellation)
-            .await
+        self.run_protocol_until(
+            DraftControl::new(control.as_ref()),
+            tokio::time::Instant::now() + timeout,
+            cancellation,
+        )
+        .await
     }
 
     async fn run_protocol_until(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
     ) -> Result<EditorProtocolProbeResult> {
@@ -319,7 +324,7 @@ impl EditorDraftTestSession {
 
     async fn run_probe<T>(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         deadline: tokio::time::Instant,
         cancellation: &CancellationToken,
         probe: impl AsyncFnOnce(&EditorDraftConfiguration) -> Result<T>,
@@ -342,7 +347,7 @@ impl EditorDraftTestSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err(anyhow::anyhow!("Editor test cancelled")),
-                _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
+                _ = control.plane().editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Editor test timed out")),
                 result = operation => result,
             }
@@ -357,7 +362,7 @@ impl EditorDraftTestSession {
                 let verification = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => Err(anyhow::anyhow!("Editor test cancelled")),
-                    _ = control.plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
+                    _ = control.plane().editor_stop_token().cancelled() => Err(anyhow::anyhow!("Configuration runtime is stopping")),
                     _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Editor test timed out")),
                     result = control.verify_editor_draft_configuration(draft) => result,
                 };

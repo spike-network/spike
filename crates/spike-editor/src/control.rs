@@ -47,3 +47,15 @@ impl From<Arc<ControlPlane>> for EditorControl {
         Self { plane }
     }
 }
+
+impl From<EditorControl> for Arc<ControlPlane> {
+    fn from(control: EditorControl) -> Self {
+        control.plane
+    }
+}
+
+impl AsRef<ControlPlane> for EditorControl {
+    fn as_ref(&self) -> &ControlPlane {
+        &self.plane
+    }
+}

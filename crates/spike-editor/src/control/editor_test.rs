@@ -220,6 +220,21 @@ impl EditorTestInputs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DraftControl<'a> {
+    plane: &'a ControlPlane,
+}
+
+impl<'a> DraftControl<'a> {
+    pub(super) fn new(plane: &'a ControlPlane) -> Self {
+        Self { plane }
+    }
+
+    pub(super) fn plane(self) -> &'a ControlPlane {
+        self.plane
+    }
+}
+
 impl EditorControl {
     #[doc(hidden)]
     pub async fn discard_unpublished_editor_tailscale_publication(
@@ -299,6 +314,69 @@ impl EditorControl {
     #[doc(hidden)]
     pub async fn build_editor_draft_configuration_with_dependency_drafts(
         &self,
+        inputs: EditorTestInputs,
+        definition: &crate::profile::ProxyDefinition,
+        storage: crate::runtime::ProxyEditorStorageLease,
+        dependencies: EditorDraftDependencies,
+    ) -> Result<EditorDraftConfiguration> {
+        DraftControl::new(&self.plane)
+            .build_editor_draft_configuration_with_dependency_drafts(
+                inputs,
+                definition,
+                storage,
+                dependencies,
+            )
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn verify_editor_draft_configuration(
+        &self,
+        draft: &EditorDraftConfiguration,
+    ) -> Result<()> {
+        DraftControl::new(&self.plane)
+            .verify_editor_draft_configuration(draft)
+            .await
+    }
+
+    /// Capture the editor source namespace together with the observed runtime
+    /// and network version. This neither saves the draft nor starts connectors.
+    #[doc(hidden)]
+    pub async fn read_editor_test_inputs(
+        &self,
+        path: &Path,
+        expected_binding: Option<&str>,
+        expected_revision: u64,
+    ) -> Result<EditorTestInputs> {
+        DraftControl::new(&self.plane)
+            .read_editor_test_inputs(path, expected_binding, expected_revision)
+            .await
+    }
+
+    /// Verify before construction and before returning results. A successful
+    /// check is a boundary observation, not a lock across subsequent execution.
+    #[doc(hidden)]
+    pub async fn verify_editor_test_inputs(&self, inputs: &EditorTestInputs) -> Result<()> {
+        DraftControl::new(&self.plane)
+            .verify_editor_test_inputs(inputs)
+            .await
+    }
+
+    /// Read network-dependent inputs only from this verified snapshot. Any
+    /// returned strong reference must be released by the session owner; the
+    /// binding itself does not keep the active graph alive after reload.
+    #[doc(hidden)]
+    pub fn read_editor_test_runtime_snapshot(
+        &self,
+        inputs: &EditorTestInputs,
+    ) -> Result<Arc<RuntimeSnapshot>> {
+        DraftControl::new(&self.plane).read_editor_test_runtime_snapshot(inputs)
+    }
+}
+
+impl DraftControl<'_> {
+    pub(super) async fn build_editor_draft_configuration_with_dependency_drafts(
+        self,
         inputs: EditorTestInputs,
         definition: &crate::profile::ProxyDefinition,
         storage: crate::runtime::ProxyEditorStorageLease,
@@ -577,9 +655,8 @@ impl EditorControl {
         Ok(())
     }
 
-    #[doc(hidden)]
-    pub async fn verify_editor_draft_configuration(
-        &self,
+    pub(super) async fn verify_editor_draft_configuration(
+        self,
         draft: &EditorDraftConfiguration,
     ) -> Result<()> {
         self.verify_editor_draft_configuration_with_source_guard(draft, || async {
@@ -592,8 +669,8 @@ impl EditorControl {
         .await
     }
 
-    async fn verify_editor_draft_configuration_with_source_guard<F, Fut>(
-        &self,
+    pub(super) async fn verify_editor_draft_configuration_with_source_guard<F, Fut>(
+        self,
         draft: &EditorDraftConfiguration,
         verify_sources: F,
     ) -> Result<()>
@@ -687,52 +764,37 @@ impl EditorControl {
         Ok(())
     }
 
-    /// Capture the editor source namespace together with the observed runtime
-    /// and network version. This neither saves the draft nor starts connectors.
-    #[doc(hidden)]
-    pub async fn read_editor_test_inputs(
-        &self,
+    pub(super) async fn read_editor_test_inputs(
+        self,
         path: &Path,
         expected_binding: Option<&str>,
         expected_revision: u64,
     ) -> Result<EditorTestInputs> {
         self.ensure_editor_test_runtime_open()?;
-        let inputs = EditorTestInputs::load(
-            self.plane.as_ref(),
-            path,
-            expected_binding,
-            expected_revision,
-        )
-        .await?;
+        let inputs =
+            EditorTestInputs::load(self.plane, path, expected_binding, expected_revision).await?;
         self.ensure_editor_test_runtime_open()?;
         Ok(inputs)
     }
 
-    /// Verify before construction and before returning results. A successful
-    /// check is a boundary observation, not a lock across subsequent execution.
-    #[doc(hidden)]
-    pub async fn verify_editor_test_inputs(&self, inputs: &EditorTestInputs) -> Result<()> {
+    pub(super) async fn verify_editor_test_inputs(self, inputs: &EditorTestInputs) -> Result<()> {
         self.ensure_editor_test_runtime_open()?;
-        inputs.verify(self.plane.as_ref()).await?;
+        inputs.verify(self.plane).await?;
         self.ensure_editor_test_runtime_open()?;
         Ok(())
     }
 
-    /// Read network-dependent inputs only from this verified snapshot. Any
-    /// returned strong reference must be released by the session owner; the
-    /// binding itself does not keep the active graph alive after reload.
-    #[doc(hidden)]
-    pub fn read_editor_test_runtime_snapshot(
-        &self,
+    pub(super) fn read_editor_test_runtime_snapshot(
+        self,
         inputs: &EditorTestInputs,
     ) -> Result<Arc<RuntimeSnapshot>> {
         self.ensure_editor_test_runtime_open()?;
-        let snapshot = inputs.verify_runtime(self.plane.as_ref())?;
+        let snapshot = inputs.verify_runtime(self.plane)?;
         self.ensure_editor_test_runtime_open()?;
         Ok(snapshot)
     }
 
-    fn ensure_editor_test_runtime_open(&self) -> Result<()> {
+    fn ensure_editor_test_runtime_open(self) -> Result<()> {
         ensure!(
             !self.plane.editor_runtime_stopping(),
             "Configuration runtime is stopping; retry after restart"

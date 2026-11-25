@@ -1,7 +1,9 @@
 //! Single-use draft authorization with retained identity and cleanup ownership.
 
-use super::{EditorControl, EditorDraftConfiguration, EditorTailscaleAuthorizationProgress};
-use crate::runtime::{ProxyEditorStorage, outbound::tailscale::authorization::DraftAuthorization};
+use super::{DraftControl, EditorDraftConfiguration, EditorTailscaleAuthorizationProgress};
+use crate::runtime::{
+    ControlPlane, ProxyEditorStorage, outbound::tailscale::authorization::DraftAuthorization,
+};
 use anyhow::{Result, anyhow, ensure};
 use std::sync::Arc;
 use std::time::Duration;
@@ -574,7 +576,7 @@ impl EditorTailscaleAuthorizationSession {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_current(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         guard: &crate::runtime::control::EditorActivationGuard<'_>,
         preview_id: &str,
         publication_id: &str,
@@ -652,7 +654,7 @@ impl EditorTailscaleAuthorizationSession {
         candidate.save_plan.verify(
             &current,
             &candidate.graph,
-            control.plane.editor_reload_config(),
+            control.plane().editor_reload_config(),
         )?;
         candidate
             .graph
@@ -669,7 +671,7 @@ impl EditorTailscaleAuthorizationSession {
         snapshot.hijack = crate::runtime::dns::spawn_hijack_servers(
             Arc::clone(&snapshot.dns),
             control
-                .plane
+                .plane()
                 .editor_reload_config()
                 .transparent_hijack_port(),
         );
@@ -678,16 +680,16 @@ impl EditorTailscaleAuthorizationSession {
         let snapshot = candidate.graph.0.take().expect("unique graph transfer");
         let stores = Arc::clone(&candidate.stores);
         let reload = control
-            .plane
+            .plane()
             .editor_activate_prepared_snapshot(guard, current, snapshot, Arc::clone(&stores))
             .await?;
-        let active = control.plane.editor_loaded_snapshot();
+        let active = control.plane().editor_loaded_snapshot();
         ensure!(
             Arc::as_ptr(&active) as usize == expected_address
-                && Arc::ptr_eq(&control.plane.current_stores(), &stores),
+                && Arc::ptr_eq(&control.plane().current_stores(), &stores),
             "Activated runtime ownership changed"
         );
-        control.plane.editor_publish_activation(&reload);
+        control.plane().editor_publish_activation(&reload);
         #[cfg(test)]
         if let Some((started, gate)) = self.activation_receipt_gate.take() {
             started.notify_one();
@@ -707,7 +709,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) fn decide_current_activation(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -805,7 +807,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) fn commit_save_only(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -910,7 +912,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn verify_authorized_until(
         &self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
@@ -920,7 +922,7 @@ impl EditorTailscaleAuthorizationSession {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(anyhow!("File publication cancelled")),
-                _ = control.plane.editor_stop_token().cancelled() => return Err(anyhow!("Publication runtime is stopping")),
+                _ = control.plane().editor_stop_token().cancelled() => return Err(anyhow!("Publication runtime is stopping")),
                 _ = tokio::time::sleep_until(deadline) => return Err(anyhow!("File publication expired")),
                 result = control.verify_editor_draft_configuration_with_source_guard(draft, || async {
                     control.read_editor_test_runtime_snapshot(&draft.inputs)?;
@@ -954,10 +956,10 @@ impl EditorTailscaleAuthorizationSession {
             registration.verify()?;
         }
         if let Some(binding) = &self.prepared_identity {
-            binding.verify(&control.plane.editor_directories().state_dir)?;
+            binding.verify(&control.plane().editor_directories().state_dir)?;
         }
         if self.candidate_runtime.is_some() {
-            self.verify_candidate_runtime(&control.plane.editor_directories().state_dir)?;
+            self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         }
         if self.production_candidate.is_some() {
             self.verify_production_candidate(control)?;
@@ -1450,13 +1452,13 @@ impl EditorTailscaleAuthorizationSession {
         Ok(intent)
     }
 
-    fn verify_production_candidate(&self, control: &EditorControl) -> Result<()> {
+    fn verify_production_candidate(&self, control: DraftControl<'_>) -> Result<()> {
         let candidate = self
             .production_candidate
             .as_ref()
             .ok_or_else(|| anyhow!("Production candidate missing"))?;
         self.verify_candidate_snapshot(
-            &control.plane.editor_directories().state_dir,
+            &control.plane().editor_directories().state_dir,
             &candidate.graph,
         )?;
         candidate.previous_selection.verify()?;
@@ -1466,7 +1468,7 @@ impl EditorTailscaleAuthorizationSession {
         candidate.save_plan.verify(
             &current,
             &candidate.graph,
-            control.plane.editor_reload_config(),
+            control.plane().editor_reload_config(),
         )?;
         let (profile_path, _) = self.candidate_namespace()?;
         let revision = self
@@ -1482,10 +1484,13 @@ impl EditorTailscaleAuthorizationSession {
                 && candidate.graph.profile_path == profile_path
                 && candidate.stores.profile == std::fs::canonicalize(profile_path)?
                 && candidate.graph.engine.runtime_directories()
-                    == control.plane.editor_directories()
+                    == control.plane().editor_directories()
                 && candidate.graph.engine.editor_storage_lease().is_none()
                 && !candidate.graph.scripts.enabled()
-                && Arc::ptr_eq(&candidate.original_stores, &control.plane.current_stores())
+                && Arc::ptr_eq(
+                    &candidate.original_stores,
+                    &control.plane().current_stores()
+                )
                 && self
                     .publication
                     .as_ref()
@@ -1499,7 +1504,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) fn exchange_registration_selection(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -1510,7 +1515,7 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
             "Selection exchange is not authorized"
         );
-        self.verify_candidate_runtime(&control.plane.editor_directories().state_dir)?;
+        self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         self.verify_production_candidate(control)?;
         ensure!(
             self.copy_save_preview
@@ -1588,14 +1593,14 @@ impl EditorTailscaleAuthorizationSession {
                 &check,
             )?
         };
-        self.verify_candidate_runtime(&control.plane.editor_directories().state_dir)?;
+        self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         self.verify_production_candidate(control)?;
         Ok(receipt)
     }
 
     pub(super) async fn prepare_production_runtime(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -1605,7 +1610,7 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
             "Production candidate is not authorized"
         );
-        self.verify_candidate_runtime(&control.plane.editor_directories().state_dir)?;
+        self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         ensure!(
             self.copy_save_preview
                 .as_ref()
@@ -1639,34 +1644,34 @@ impl EditorTailscaleAuthorizationSession {
             let (profile_path, namespace) = self.candidate_namespace()?;
             let draft = self.draft.as_ref().expect("verified draft");
             let current = control.read_editor_test_runtime_snapshot(&draft.inputs)?;
-            let original_stores = control.plane.current_stores();
+            let original_stores = control.plane().current_stores();
             let stores = if original_stores.is_profile(profile_path).await {
                 Arc::clone(&original_stores)
             } else {
                 Arc::new(
                     crate::runtime::snapshot::RuntimeStores::open_for_reload(
                         profile_path,
-                        &control.plane.editor_directories().state_dir,
+                        &control.plane().editor_directories().state_dir,
                     )
                     .await,
                 )
             };
-            let gateway = control.plane.editor_gateway_config();
-            let metrics = control.plane.editor_runtime_metrics();
+            let gateway = control.plane().editor_gateway_config();
+            let metrics = control.plane().editor_runtime_metrics();
             let mut options = crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
-                control.plane.editor_directories(),
+                control.plane().editor_directories(),
                 control
-                    .plane
+                    .plane()
                     .editor_reload_config()
                     .active_listener_security(),
                 &metrics,
             );
             options.editor_source_directories = None;
-            options.bundled_geodata = Some(control.plane.editor_bundled_geodata());
+            options.bundled_geodata = Some(control.plane().editor_bundled_geodata());
             options.gateway_config = gateway.as_deref();
             options.candidate_listener_security = Some(
                 control
-                    .plane
+                    .plane()
                     .editor_reload_config()
                     .candidate_listener_security(),
             );
@@ -1674,14 +1679,15 @@ impl EditorTailscaleAuthorizationSession {
             // process's listener overrides. Only reload inherits its port.
             options.mtproto_port = if current.profile_path == profile_path {
                 control
-                    .plane
+                    .plane()
                     .editor_reload_config()
                     .effective()
                     .mtproto_port
             } else {
                 None
             };
-            options.disable_skip_proxy = control.plane.editor_reload_config().disable_skip_proxy();
+            options.disable_skip_proxy =
+                control.plane().editor_reload_config().disable_skip_proxy();
             options.remote_policy = Some(&current);
             let revision = draft
                 .inputs
@@ -1692,7 +1698,7 @@ impl EditorTailscaleAuthorizationSession {
                 profile_path,
                 revision,
                 &stores,
-                control.plane.editor_directories(),
+                control.plane().editor_directories(),
                 options,
                 namespace,
                 self.prepared_identity.as_ref().expect("verified identity"),
@@ -1700,7 +1706,7 @@ impl EditorTailscaleAuthorizationSession {
             .await
             .map_err(|error| EditorTailscaleSaveRejection::from_production_build(&error))?;
             let save_plan =
-                ProductionSavePlan::new(&current, &graph, control.plane.editor_reload_config())?;
+                ProductionSavePlan::new(&current, &graph, control.plane().editor_reload_config())?;
             self.production_candidate = Some(ProductionCandidate {
                 graph: super::EditorDraftBuildGraph(Some(graph)),
                 save_plan,
@@ -1716,7 +1722,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_candidate_runtime(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         preview_id: &str,
         publication_id: &str,
         token: &str,
@@ -1748,7 +1754,7 @@ impl EditorTailscaleAuthorizationSession {
             .prepared_identity
             .as_ref()
             .ok_or_else(|| anyhow!("Candidate identity is not published"))?;
-        binding.verify(&control.plane.editor_directories().state_dir)?;
+        binding.verify(&control.plane().editor_directories().state_dir)?;
         self.verify_candidate_files()?;
         if self.candidate_runtime.is_none() {
             #[cfg(test)]
@@ -1777,9 +1783,9 @@ impl EditorTailscaleAuthorizationSession {
                 &stores,
                 storage.directories(),
                 crate::runtime::snapshot::SnapshotLoadOptions {
-                    bundled_geodata: Some(control.plane.editor_bundled_geodata()),
+                    bundled_geodata: Some(control.plane().editor_bundled_geodata()),
                     ..crate::runtime::snapshot::SnapshotLoadOptions::for_editor(
-                        control.plane.editor_directories(),
+                        control.plane().editor_directories(),
                         &security,
                         &metrics,
                     )
@@ -1798,7 +1804,7 @@ impl EditorTailscaleAuthorizationSession {
             candidate.dns.close_proxy_editor_admission()?;
             self.candidate_runtime = Some(candidate);
         }
-        self.verify_candidate_runtime(&control.plane.editor_directories().state_dir)?;
+        self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         Ok(publication_id.into())
     }
 
@@ -2382,7 +2388,7 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn prepare_from_source_until(
         &mut self,
-        control: &EditorControl,
+        control: DraftControl<'_>,
         request: EditorTailscaleAuthorizationRequest,
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
@@ -2444,7 +2450,7 @@ impl EditorTailscaleAuthorizationSession {
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(anyhow!("Draft authorization cancelled")),
-            _ = control.plane.editor_stop_token().cancelled() => Err(anyhow!("Configuration runtime is stopping")),
+            _ = control.plane().editor_stop_token().cancelled() => Err(anyhow!("Configuration runtime is stopping")),
             _ = tokio::time::sleep_until(deadline) => Err(anyhow!("Draft authorization timed out")),
             result = operation => result.map_err(|_| anyhow!("Draft authorization source is unavailable, read-only or invalid")),
         };
@@ -2458,7 +2464,7 @@ impl EditorTailscaleAuthorizationSession {
     /// one absolute deadline; observing progress cannot extend it.
     pub async fn authorize(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         cancellation: &CancellationToken,
         observe: impl FnMut(EditorTailscaleAuthorizationProgress) -> Result<()>,
     ) -> Result<()> {
@@ -2473,11 +2479,12 @@ impl EditorTailscaleAuthorizationSession {
 
     pub(super) async fn authorize_until(
         &mut self,
-        control: &EditorControl,
+        control: &(impl AsRef<ControlPlane> + Sync),
         cancellation: &CancellationToken,
         deadline: tokio::time::Instant,
         mut observe: impl FnMut(EditorTailscaleAuthorizationProgress) -> Result<()>,
     ) -> Result<()> {
+        let control = DraftControl::new(control.as_ref());
         ensure!(
             self.phase == Phase::Ready,
             "Draft authorization session already used"
@@ -2503,7 +2510,7 @@ impl EditorTailscaleAuthorizationSession {
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => break Err(anyhow!("Draft authorization cancelled")),
-                    _ = control.plane.editor_stop_token().cancelled() => break Err(anyhow!("Configuration runtime is stopping")),
+                    _ = control.plane().editor_stop_token().cancelled() => break Err(anyhow!("Configuration runtime is stopping")),
                     _ = tokio::time::sleep_until(deadline) => break Err(anyhow!("Draft authorization timed out")),
                     result = &mut operation => break result.map_err(|_| anyhow!("Draft authorization failed")),
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
@@ -2522,7 +2529,7 @@ impl EditorTailscaleAuthorizationSession {
         self.retire_workers(RETIREMENT_TIMEOUT).await?;
         let outcome = outcome.and_then(|()| {
             ensure!(
-                !cancellation.is_cancelled() && !control.plane.editor_stop_token().is_cancelled(),
+                !cancellation.is_cancelled() && !control.plane().editor_stop_token().is_cancelled(),
                 "Draft authorization cancelled"
             );
             ensure!(
@@ -2554,7 +2561,7 @@ impl EditorTailscaleAuthorizationSession {
                         .verify_identity(draft.inputs.sources.path(), &identity)?;
                     ensure!(
                         !cancellation.is_cancelled()
-                            && !control.plane.editor_stop_token().is_cancelled()
+                            && !control.plane().editor_stop_token().is_cancelled()
                             && tokio::time::Instant::now() < deadline,
                         "Draft authorization expired or cancelled"
                     );
@@ -2797,7 +2804,7 @@ impl EditorTailscaleAuthorizationSession {
 }
 
 async fn verify_until(
-    control: &EditorControl,
+    control: DraftControl<'_>,
     draft: &EditorDraftConfiguration,
     cancellation: &CancellationToken,
     deadline: tokio::time::Instant,
@@ -2805,7 +2812,7 @@ async fn verify_until(
     tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(anyhow!("Draft authorization cancelled")),
-        _ = control.plane.editor_stop_token().cancelled() => Err(anyhow!("Configuration runtime is stopping")),
+        _ = control.plane().editor_stop_token().cancelled() => Err(anyhow!("Configuration runtime is stopping")),
         _ = tokio::time::sleep_until(deadline) => Err(anyhow!("Draft authorization timed out")),
         result = control.verify_editor_draft_configuration(draft) => result.map_err(|_| anyhow!("Draft authorization sources or network changed")),
     }

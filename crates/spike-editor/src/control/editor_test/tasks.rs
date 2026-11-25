@@ -4,7 +4,7 @@ use super::{
     EditorControl, EditorDraftTestSession, EditorDraftTestSource, EditorProtocolProbeResult,
 };
 use crate::profile::ProxyDefinition;
-use crate::runtime::ProxyEditorStorage;
+use crate::runtime::{ControlPlane, ProxyEditorStorage};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -140,23 +140,24 @@ impl EditorDraftTestTasks {
 
     pub(super) fn start(
         &self,
-        control: EditorControl,
+        control: impl Into<Arc<ControlPlane>>,
         parent: &Path,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        let directories = control.plane.editor_directories().clone();
-        self.start_with_storage(control, request, || {
+        let plane = control.into();
+        let directories = plane.editor_directories().clone();
+        self.start_with_storage(plane, request, || {
             ProxyEditorStorage::create(parent, &directories)
         })
     }
 
     fn start_in_temporary_storage(
         &self,
-        control: EditorControl,
+        plane: Arc<ControlPlane>,
         request: EditorDraftTestRequest,
     ) -> Result<EditorDraftTestTask> {
-        let directories = control.plane.editor_directories().clone();
-        self.start_with_storage(control, request, || {
+        let directories = plane.editor_directories().clone();
+        self.start_with_storage(plane, request, || {
             let mut storage = self
                 .temporary_storage
                 .lock()
@@ -171,7 +172,7 @@ impl EditorDraftTestTasks {
 
     fn start_with_storage(
         &self,
-        control: EditorControl,
+        plane: Arc<ControlPlane>,
         request: EditorDraftTestRequest,
         create_storage: impl FnOnce() -> Result<ProxyEditorStorage>,
     ) -> Result<EditorDraftTestTask> {
@@ -205,7 +206,7 @@ impl EditorDraftTestTasks {
             tokio::runtime::Handle::try_current().context("Editor test executor unavailable")?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         ensure!(
-            !state.closed && !control.plane.editor_stop_token().is_cancelled(),
+            !state.closed && !plane.editor_stop_token().is_cancelled(),
             "Editor tests are stopping"
         );
         let permit = Arc::clone(&self.active)
@@ -255,7 +256,7 @@ impl EditorDraftTestTasks {
             let mut session = session.lock().await;
             let outcome = session
                 .test_protocol_from_source_until(
-                    &control,
+                    &plane,
                     EditorDraftTestSource {
                         path: &request.path,
                         expected_binding: request.expected_binding.as_deref(),
@@ -284,7 +285,7 @@ impl EditorDraftTestTasks {
                 entry.view.error = Some("Editor test cleanup is required".into());
             } else {
                 entry.permit.take();
-                if cancel.is_cancelled() || control.plane.editor_stop_token().is_cancelled() {
+                if cancel.is_cancelled() || plane.editor_stop_token().is_cancelled() {
                     entry.view.status = EditorDraftTestTaskStatus::Cancelled;
                 } else {
                     match outcome {
@@ -490,7 +491,7 @@ impl EditorControl {
         self.plane
             .extensions()
             .get_or_init::<EditorDraftTestTasks>()
-            .start_in_temporary_storage(self.clone(), request)
+            .start_in_temporary_storage(Arc::clone(&self.plane), request)
     }
 
     #[doc(hidden)]
@@ -502,7 +503,7 @@ impl EditorControl {
         self.plane
             .extensions()
             .get_or_init::<EditorDraftTestTasks>()
-            .start(self.clone(), parent, request)
+            .start(Arc::clone(&self.plane), parent, request)
     }
 
     #[doc(hidden)]
