@@ -1,7 +1,6 @@
 //! Live compiled bindings may follow only a transaction-pinned record relocation.
 
-use super::{RecordFingerprint, RegisteredIdentity, RegistrationGuard, read_record};
-use crate::runtime::private_fs::{Inspect as _, InspectAt as _};
+use super::{RecordFingerprint, RegisteredIdentity, RegistrationGuard};
 use anyhow::{Result, anyhow, ensure};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -42,17 +41,13 @@ pub(super) fn track(identity: &Arc<RegisteredIdentity>) -> Result<()> {
     // Publication admission and the catalogue snapshot cannot miss a binding
     // resolved before pending appeared but attached after handoff preparation.
     ensure!(
-        identity.anchors[2]
-            .dir
-            .stat_at(format!(
-                ".{}.pending",
-                identity.selected_record_name().trim_end_matches(".json")
-            ))
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && super::exchange_settled(
-                &identity.anchors[2],
-                identity.public_record_name.trim_end_matches(".json")
-            ),
+        identity.anchors[2].is_entry_missing(format!(
+            ".{}.pending",
+            identity.selected_record_name().trim_end_matches(".json")
+        )) && super::exchange_settled(
+            &identity.anchors[2],
+            identity.public_record_name.trim_end_matches(".json")
+        ),
         "Identity publication began before compilation completed"
     );
     identity.state_directory(&identity.anchors[0].path)?;
@@ -71,12 +66,7 @@ pub(super) fn live_selections() -> Vec<(String, String)> {
         .iter()
         .filter_map(Weak::upgrade)
         .map(|identity| {
-            let directory = identity.anchors[4]
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned();
+            let directory = identity.anchors[4].file_name_string();
             (identity.public_record_name.clone(), directory)
         })
         .collect()
@@ -89,8 +79,8 @@ pub(super) fn admit_committed(
 ) -> Result<()> {
     let mut compiled = COMPILED.lock().unwrap_or_else(|error| error.into_inner());
     verify_journal()?;
-    let root = identity.anchors[0].dir.stat()?;
-    let directory = identity.anchors[4].dir.stat()?;
+    let root = identity.anchors[0].stat()?;
+    let directory = identity.anchors[4].stat()?;
     ensure!(
         identity.candidate_only
             && identity.record_name == format!(".{}.pending", guard.scope)
@@ -170,7 +160,7 @@ impl PreviousSelectionHandoff {
                     .map_err(|_| anyhow!("Invalid previous digest"))?,
             };
             for binding in observed {
-                let root = binding.anchors[0].dir.stat()?;
+                let root = binding.anchors[0].stat()?;
                 if [root.dev(), root.ino()] == guard.storage_inode
                     && binding.selected_record_name() == format!("{}.json", guard.scope)
                     && binding.record == fingerprint
@@ -241,7 +231,8 @@ impl PreviousSelectionHandoff {
         self.verify_owner(owner)?;
         for binding in &self.bindings {
             ensure!(
-                read_record(&binding.anchors[2].dir, &self.relocation.alternatives[1])?
+                binding.anchors[2]
+                    .read_record(&self.relocation.alternatives[1])?
                     .is_some_and(|(_, fingerprint)| fingerprint == binding.record),
                 "Committed identity relocation changed"
             );
@@ -269,7 +260,8 @@ impl PreviousSelectionHandoff {
 
 impl RegisteredIdentity {
     pub(super) fn verify_record_selection(&self) -> Result<()> {
-        let current = read_record(&self.anchors[2].dir, self.selected_record_name())?
+        let current = self.anchors[2]
+            .read_record(self.selected_record_name())?
             .map(|(_, fingerprint)| fingerprint);
         if current.as_ref() == Some(&self.record) {
             return Ok(());
@@ -287,7 +279,8 @@ impl RegisteredIdentity {
         {
             ensure!(
                 !self.is_candidate_only()
-                    && read_record(&self.anchors[2].dir, &relocation.alternatives[1])?
+                    && self.anchors[2]
+                        .read_record(&relocation.alternatives[1])?
                         .is_some_and(|(_, fingerprint)| fingerprint == self.record),
                 "Committed identity relocation changed"
             );
@@ -302,7 +295,8 @@ impl RegisteredIdentity {
             "Identity handoff replacement changed"
         );
         for name in &relocation.alternatives {
-            if read_record(&self.anchors[2].dir, name)?
+            if self.anchors[2]
+                .read_record(name)?
                 .is_some_and(|(_, fingerprint)| fingerprint == self.record)
             {
                 return Ok(());

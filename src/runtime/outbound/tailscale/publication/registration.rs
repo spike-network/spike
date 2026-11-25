@@ -7,7 +7,7 @@ use crate::runtime::outbound::tailscale::{
     registry::{self, Anchor, Record},
     staging::StagedIdentity,
 };
-use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
+use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -769,9 +769,36 @@ struct File {
 }
 
 impl File {
+    fn has_name(&self, expected: &str) -> bool {
+        self.name == expected
+    }
+
+    fn rename_to(
+        &mut self,
+        directory: &Anchor,
+        target: String,
+        expected_current: Option<&str>,
+    ) -> Result<()> {
+        if self.name == target {
+            return Ok(());
+        }
+        if let Some(expected) = expected_current {
+            ensure!(self.name == expected, "Previous save selection changed");
+        }
+        selection::rename_selection(directory, &self.name, &target, false)?;
+        self.name = target;
+        Ok(())
+    }
+
+    fn swap_with(&mut self, directory: &Anchor, other: &mut Self) -> Result<()> {
+        selection::rename_selection(directory, &self.name, &other.name, true)?;
+        std::mem::swap(&mut self.name, &mut other.name);
+        Ok(())
+    }
+
     fn create(anchor: &Anchor, name: String) -> Result<Self> {
         anchor.verify()?;
-        let handle = anchor.dir.open_with(
+        let handle = anchor.open_with(
             &name,
             cap_std::fs::OpenOptions::new()
                 .read(true)
@@ -793,7 +820,7 @@ impl File {
 
     fn previous(anchor: &Anchor, name: String, scope: &str) -> Result<Option<Self>> {
         anchor.verify()?;
-        let mut handle = match anchor.dir.open_with(
+        let mut handle = match anchor.open_with(
             &name,
             cap_std::fs::OpenOptions::new().read(true).no_follow(),
         ) {
@@ -863,7 +890,7 @@ impl File {
                 && [info.dev(), info.ino()] == self.inode
                 && info.len() == self.bytes.len() as u64
         };
-        let mut observed = anchor.dir.open_with(
+        let mut observed = anchor.open_with(
             &self.name,
             cap_std::fs::OpenOptions::new().read(true).no_follow(),
         )?;
@@ -891,7 +918,7 @@ impl File {
                     == <[u8; 32]>::from(Sha256::digest(&self.bytes))
                 && safe(&after)
                 && safe(&self.handle.stat()?)
-                && safe(&anchor.dir.stat_at(&self.name)?)
+                && safe(&anchor.stat_at(&self.name)?)
                 && before.modified()? == after.modified()?,
             "Registration contents changed"
         );
@@ -901,7 +928,7 @@ impl File {
     fn discard(&mut self, anchor: &Anchor) -> Result<()> {
         if !self.removed {
             self.verify(anchor)?;
-            anchor.dir.remove_file(&self.name)?;
+            anchor.remove_file(&self.name)?;
             self.removed = true;
         }
         anchor.sync()
@@ -917,7 +944,7 @@ pub(super) fn hex(value: &str, length: usize) -> bool {
 
 fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
     parent.verify()?;
-    match private_fs::create_private_dir(&parent.dir, name) {
+    match parent.create_private_child(name) {
         Ok(()) => {}
         Err(error) if !exclusive && error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(_) => return Err(anyhow!("Registration directory unavailable")),
@@ -1042,10 +1069,7 @@ impl Registration {
         let record_name = format!("{scope}.json");
         let previous = File::previous(&registry, record_name.clone(), scope)?;
         ensure!(
-            registry
-                .dir
-                .stat_at(format!(".{scope}.pending"))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            registry.is_entry_missing(format!(".{scope}.pending"))
                 && registry::exchange_settled(&registry, scope),
             "Previous identity preparation needs recovery"
         );
@@ -1058,10 +1082,7 @@ impl Registration {
                 .ok_or_else(|| anyhow!("Previous registered identity missing"))?;
             identity.verify()?;
             ensure!(
-                identity
-                    .dir
-                    .stat_at("spike-pending-publication")
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                identity.is_entry_missing("spike-pending-publication"),
                 "Previous identity publication needs recovery"
             );
             previous.verify(&registry)?;
@@ -1131,7 +1152,7 @@ impl Registration {
             anchor.verify()?;
         }
         let held = self.lock.stat()?;
-        let named = self.anchors[2].dir.stat_at("spike-publication.lock")?;
+        let named = self.anchors[2].stat_at("spike-publication.lock")?;
         ensure!(
             held.is_file()
                 && held.uid() == private_fs::current_owner()
@@ -1158,10 +1179,7 @@ impl Registration {
                 self.record_name.clone()
             };
             ensure!(
-                self.anchors[2]
-                    .dir
-                    .stat_at(&absent)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                self.anchors[2].is_entry_missing(&absent),
                 "Registry target appeared"
             );
         }
@@ -1181,8 +1199,8 @@ impl Registration {
         for anchor in self.anchors.iter().rev() {
             anchor.sync()?;
         }
-        let directory = self.anchors[4].dir.stat()?;
-        let root = self.anchors[0].dir.stat()?;
+        let directory = self.anchors[4].stat()?;
+        let root = self.anchors[0].stat()?;
         Ok(RegistrationGuard {
             transaction: self.transaction.clone(),
             storage_inode: [root.dev(), root.ino()],
@@ -1213,10 +1231,7 @@ impl Registration {
             previous.verify(&self.anchors[2])?;
         } else {
             ensure!(
-                self.anchors[2]
-                    .dir
-                    .stat_at(&self.record_name)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                self.anchors[2].is_entry_missing(&self.record_name),
                 "Previous registry target changed"
             );
         }
@@ -1277,7 +1292,7 @@ impl Registration {
                 candidate.discard(&self.anchors[2])?;
             }
             self.anchors[4].verify()?;
-            self.anchors[3].dir.remove_dir(&self.id)?;
+            self.anchors[3].remove_dir(&self.id)?;
             self.directory_removed = true;
         }
         self.anchors[3].sync()?;

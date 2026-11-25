@@ -116,11 +116,110 @@ impl Anchor {
         );
         self.verify()
     }
+
+    pub fn open_with(
+        &self,
+        name: impl AsRef<Path>,
+        options: &cap_std::fs::OpenOptions,
+    ) -> io::Result<cap_std::fs::File> {
+        self.dir.open_with(name, options)
+    }
+
+    pub fn stat(&self) -> io::Result<Stat> {
+        self.dir.stat()
+    }
+
+    pub fn stat_at(&self, name: impl AsRef<Path>) -> io::Result<Stat> {
+        self.dir.stat_at(name)
+    }
+
+    pub fn is_entry_missing(&self, name: impl AsRef<Path>) -> bool {
+        self.dir
+            .stat_at(name)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub fn entries(&self) -> io::Result<cap_std::fs::ReadDir> {
+        self.dir.entries()
+    }
+
+    pub fn remove_file(&self, name: impl AsRef<Path>) -> io::Result<()> {
+        self.dir.remove_file(name)
+    }
+
+    pub fn create_private_child(&self, name: &str) -> io::Result<()> {
+        private_fs::create_private_dir(&self.dir, name)
+    }
+
+    pub(in crate::runtime::outbound::tailscale) fn remove_dir(
+        &self,
+        name: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.dir.remove_dir(name)
+    }
+
+    pub(in crate::runtime::outbound::tailscale) fn remove_dir_all(
+        &self,
+        name: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.dir.remove_dir_all(name)
+    }
+
+    pub(in crate::runtime::outbound::tailscale) fn rename_entry(
+        &self,
+        from: impl AsRef<Path>,
+        to: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.dir.rename(from, &self.dir, to)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::runtime::outbound::tailscale) fn rename_no_replace(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> io::Result<()> {
+        private_fs::rename_no_replace(&self.dir, from, to)
+    }
+
+    #[cfg(windows)]
+    pub(in crate::runtime::outbound::tailscale) fn hard_link_entry(
+        &self,
+        src: impl AsRef<Path>,
+        dst: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        self.dir.hard_link(src, &self.dir, dst)
+    }
+
+    #[cfg(unix)]
+    pub(in crate::runtime::outbound::tailscale) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.dir.as_raw_fd()
+    }
+
+    fn read_record(&self, name: &str) -> Result<Option<(Record, RecordFingerprint)>> {
+        read_record(&self.dir, name)
+    }
+
+    fn open_private_file(&self, name: &str, limit: u64) -> Result<Option<cap_std::fs::File>> {
+        open_private_file(&self.dir, name, limit)
+    }
+
+    fn matches_file_name(&self, expected: &str) -> bool {
+        self.path.file_name().is_some_and(|name| name == expected)
+    }
+
+    pub(super) fn file_name_string(&self) -> String {
+        self.path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
 }
 
 /// Takes the registry writer lock shared by publication and maintenance.
 pub fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
-    let lock = registry.dir.open_with(
+    let lock = registry.open_with(
         "spike-publication.lock",
         cap_std::fs::OpenOptions::new()
             .read(true)
@@ -130,7 +229,7 @@ pub fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
             .no_follow(),
     )?;
     let info = lock.stat()?;
-    let named = registry.dir.stat_at("spike-publication.lock")?;
+    let named = registry.stat_at("spike-publication.lock")?;
     ensure!(
         info.is_file()
             && info.uid() == private_fs::current_owner()
@@ -156,10 +255,7 @@ pub(super) fn exchange_name(scope: &str) -> String {
 }
 
 pub fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
-    registry
-        .dir
-        .stat_at(exchange_name(scope))
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    registry.is_entry_missing(exchange_name(scope))
 }
 
 /// Finishes an interrupted selection exchange of `scope` under the registry
@@ -171,7 +267,7 @@ pub fn exchange_settled(registry: &Anchor, scope: &str) -> bool {
 /// the exchange (or its rollback).
 #[cfg(windows)]
 pub fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
-    let entry = |name: &str| match registry.dir.stat_at(name) {
+    let entry = |name: &str| match registry.stat_at(name) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(anyhow!("Identity registry unavailable")),
@@ -195,10 +291,10 @@ pub fn settle_exchange(registry: &Anchor, scope: &str) -> Result<()> {
                     .any(|named| (named.dev(), named.ino()) == (held.dev(), held.ino())),
                 "Identity selection exchange is inconsistent"
             );
-            registry.dir.remove_file(&temporary)?;
+            registry.remove_file(&temporary)?;
         }
-        (None, Some(_)) => private_fs::rename_no_replace(&registry.dir, &temporary, &pending)?,
-        (Some(_), None) => private_fs::rename_no_replace(&registry.dir, &temporary, &public)?,
+        (None, Some(_)) => registry.rename_no_replace(&temporary, &pending)?,
+        (Some(_), None) => registry.rename_no_replace(&temporary, &public)?,
         (None, None) => return Err(anyhow!("Identity selection exchange is inconsistent")),
     }
     registry.sync()
@@ -390,7 +486,6 @@ impl RegisteredIdentity {
             .owner_only()
             .no_follow();
         let file = identity
-            .dir
             .open_with("spike-writer.lock", &options)
             .map_err(|_| anyhow!("Identity writer lock unavailable"))?;
         let metadata = file
@@ -421,7 +516,6 @@ impl RegisteredIdentity {
             "Registered identity is already in use or cannot be locked"
         );
         let named = identity
-            .dir
             .stat_at("spike-writer.lock")
             .map_err(|_| anyhow!("Identity writer lock changed"))?;
         ensure!(
@@ -460,7 +554,8 @@ impl RegisteredIdentity {
         }
         if let Some(selection) = selection {
             ensure!(
-                read_record(&self.anchors[2].dir, selection)?
+                self.anchors[2]
+                    .read_record(selection)?
                     .is_some_and(|(_, record)| record == self.record),
                 "Prepared selection record changed"
             );
@@ -473,13 +568,15 @@ impl RegisteredIdentity {
                 !self.is_candidate_only(),
                 "Candidate identity requires a runtime commit handoff"
             );
-            match identity.dir.stat_at("spike-pending-publication") {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                _ => return Err(anyhow!("Registered identity publication is not committed")),
-            }
+            ensure!(
+                identity.is_entry_missing("spike-pending-publication"),
+                "Registered identity publication is not committed"
+            );
         }
         ensure!(
-            open_private_file(&identity.dir, "tailscaled.state", MAX_STATE_BYTES)?.is_some(),
+            identity
+                .open_private_file("tailscaled.state", MAX_STATE_BYTES)?
+                .is_some(),
             "Registered identity state is missing"
         );
         Ok(identity.path.clone())
@@ -510,17 +607,14 @@ impl RegisteredIdentity {
         let public = format!("{}.json", guard.scope);
         self.checked_state_directory_at(state_root, true, exchanged.then_some(public.as_str()))?;
         self.verify_previous_selection_at(guard, exchanged)?;
-        let root = self.anchors[0].dir.stat()?;
+        let root = self.anchors[0].stat()?;
         let identity = &self.anchors[4];
-        let directory = identity.dir.stat()?;
+        let directory = identity.stat()?;
         ensure!(
             [root.dev(), root.ino()] == guard.storage_inode
                 && [directory.dev(), directory.ino()] == guard.directory_inode
                 && directory.mode() == guard.directory_mode
-                && identity
-                    .path
-                    .file_name()
-                    .is_some_and(|name| name == guard.identity.as_str())
+                && identity.matches_file_name(&guard.identity)
                 && self.candidate_only
                 && self.record_name == format!(".{}.pending", guard.scope)
                 && [self.record.inode.0, self.record.inode.1] == guard.candidate.inode
@@ -531,7 +625,8 @@ impl RegisteredIdentity {
             ("tailscaled.state", &guard.state, MAX_STATE_BYTES),
             ("spike-pending-publication", &guard.marker, MAX_RECORD_BYTES),
         ] {
-            let mut file = open_private_file(&identity.dir, name, limit)?
+            let mut file = identity
+                .open_private_file(name, limit)?
                 .ok_or_else(|| anyhow!("Prepared identity artifact missing"))?;
             let before = file.stat()?;
             let mut digest = Sha256::new();
@@ -547,7 +642,7 @@ impl RegisteredIdentity {
                 digest.update(&buffer[..count]);
             }
             let after = file.stat()?;
-            let named = identity.dir.stat_at(name)?;
+            let named = identity.stat_at(name)?;
             ensure!(
                 [before.dev(), before.ino()] == expected.inode
                     && [after.dev(), after.ino()] == expected.inode
@@ -582,7 +677,7 @@ impl RegisteredIdentity {
         } else {
             format!("{}.json", guard.scope)
         };
-        let current = read_record(&self.anchors[2].dir, &name)?;
+        let current = self.anchors[2].read_record(&name)?;
         ensure!(
             match (current, &guard.previous) {
                 (None, None) => true,
@@ -648,10 +743,7 @@ fn resolve_binding(
     let scope_name = hex_prefix(&scope.0, 64);
     if candidate.is_none() {
         ensure!(
-            registry
-                .dir
-                .stat_at(format!(".{scope_name}.pending"))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+            registry.is_entry_missing(format!(".{scope_name}.pending")),
             "Identity preparation requires a commit or recovery handoff"
         );
     }
@@ -668,7 +760,7 @@ fn resolve_binding(
     } else {
         format!("{scope_name}.json")
     };
-    let Some((record, fingerprint)) = read_record(&registry.dir, &record_name)? else {
+    let Some((record, fingerprint)) = registry.read_record(&record_name)? else {
         return Ok(None);
     };
     ensure!(

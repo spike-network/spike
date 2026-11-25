@@ -4,9 +4,9 @@
 //! publication journal or preparation exists. Live compiled bindings and
 //! daemon writer locks always keep their identity.
 
-use super::{Anchor, Record, handoff, lock_writer, read_record, valid_hex};
+use super::{Anchor, Record, handoff, lock_writer, valid_hex};
 use crate::runtime::outbound::tailscale::{TailscaleConfig, hex_prefix, identity::IdentityScope};
-use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _};
+use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _};
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -41,13 +41,13 @@ pub fn populated(state_root: &Path) -> Result<bool> {
     let Some((_, tail, registry)) = open(state_root)? else {
         return Ok(false);
     };
-    for entry in registry.dir.entries()? {
+    for entry in registry.entries()? {
         if entry?.file_name() != "spike-publication.lock" {
             return Ok(true);
         }
     }
     Ok(match tail.child("registered-v1")? {
-        Some(identities) => identities.dir.entries()?.next().is_some(),
+        Some(identities) => identities.entries()?.next().is_some(),
         None => false,
     })
 }
@@ -123,18 +123,7 @@ pub fn reclaim_unused(
         summary.plan == plan,
         "Unused Tailscale logins changed; review them again"
     );
-    for name in selected.records.iter().chain(&selected.leftovers) {
-        maintenance.registry.verify()?;
-        maintenance.registry.dir.remove_file(name)?;
-    }
-    maintenance.registry.sync()?;
-    if let Some(identities) = &maintenance.identities {
-        for (name, _writer) in &selected.identities {
-            identities.verify()?;
-            identities.dir.remove_dir_all(name)?;
-        }
-        identities.sync()?;
-    }
+    maintenance.reclaim(&selected)?;
     Ok(summary)
 }
 
@@ -183,31 +172,7 @@ pub fn unlink(state_root: &Path, pairs: &[(String, String)]) -> Result<usize> {
     let Some(maintenance) = Maintenance::lock(state_root)? else {
         return Ok(0);
     };
-    let live = handoff::live_selections();
-    let mut removed = 0;
-    for (keep, drop) in pairs {
-        ensure!(
-            valid_hex(keep, 64) && valid_hex(drop, 64),
-            "Identity scope is invalid"
-        );
-        let name = format!("{drop}.json");
-        let (Some((kept, _)), Some((dropped, _))) = (
-            maintenance.record(&format!("{keep}.json"))?,
-            maintenance.record(&name)?,
-        ) else {
-            continue;
-        };
-        // A runtime still compiled for the old owner keeps its record until
-        // unused logins are reclaimed.
-        if kept.identity != dropped.identity || live.iter().any(|(record, _)| *record == name) {
-            continue;
-        }
-        maintenance.registry.verify()?;
-        maintenance.registry.dir.remove_file(&name)?;
-        removed += 1;
-    }
-    maintenance.registry.sync()?;
-    Ok(removed)
+    maintenance.unlink_pairs(pairs)
 }
 
 fn open(state_root: &Path) -> Result<Option<(Anchor, Anchor, Anchor)>> {
@@ -288,11 +253,11 @@ impl Maintenance {
         let lock = lock_writer(&registry)?;
         if let Some(journal) = tail.child("transactions-v1")? {
             ensure!(
-                journal.dir.entries()?.next().is_none(),
+                journal.entries()?.next().is_none(),
                 "Tailscale login publication needs recovery first"
             );
         }
-        for entry in registry.dir.entries()? {
+        for entry in registry.entries()? {
             let name = entry?
                 .file_name()
                 .into_string()
@@ -309,7 +274,50 @@ impl Maintenance {
     }
 
     fn record(&self, name: &str) -> Result<Option<(Record, super::RecordFingerprint)>> {
-        read_record(&self.registry.dir, name)
+        self.registry.read_record(name)
+    }
+
+    fn reclaim(&self, selected: &Plan) -> Result<()> {
+        for name in selected.records.iter().chain(&selected.leftovers) {
+            self.registry.verify()?;
+            self.registry.remove_file(name)?;
+        }
+        self.registry.sync()?;
+        if let Some(identities) = &self.identities {
+            for (name, _writer) in &selected.identities {
+                identities.verify()?;
+                identities.remove_dir_all(name)?;
+            }
+            identities.sync()?;
+        }
+        Ok(())
+    }
+
+    fn unlink_pairs(&self, pairs: &[(String, String)]) -> Result<usize> {
+        let live = handoff::live_selections();
+        let mut removed = 0;
+        for (keep, drop) in pairs {
+            ensure!(
+                valid_hex(keep, 64) && valid_hex(drop, 64),
+                "Identity scope is invalid"
+            );
+            let name = format!("{drop}.json");
+            let (Some((kept, _)), Some((dropped, _))) =
+                (self.record(&format!("{keep}.json"))?, self.record(&name)?)
+            else {
+                continue;
+            };
+            // A runtime still compiled for the old owner keeps its record until
+            // unused logins are reclaimed.
+            if kept.identity != dropped.identity || live.iter().any(|(record, _)| *record == name) {
+                continue;
+            }
+            self.registry.verify()?;
+            self.registry.remove_file(&name)?;
+            removed += 1;
+        }
+        self.registry.sync()?;
+        Ok(removed)
     }
 
     fn write(&self, name: &str, record: &Record) -> Result<()> {
@@ -317,7 +325,6 @@ impl Maintenance {
         self.registry.verify()?;
         let mut file = self
             .registry
-            .dir
             .open_with(
                 &temporary,
                 cap_std::fs::OpenOptions::new()
@@ -330,9 +337,7 @@ impl Maintenance {
         file.write_all(&serde_json::to_vec(record)?)?;
         file.sync_all()?;
         self.registry.verify()?;
-        self.registry
-            .dir
-            .rename(&temporary, &self.registry.dir, name)?;
+        self.registry.rename_entry(&temporary, name)?;
         self.registry.sync()?;
         ensure!(
             self.record(name)?
@@ -349,7 +354,7 @@ impl Maintenance {
             .collect();
         let mut plan = Plan::empty();
         let mut kept = BTreeSet::new();
-        for entry in self.registry.dir.entries()? {
+        for entry in self.registry.entries()? {
             let name = entry?
                 .file_name()
                 .into_string()
@@ -376,7 +381,7 @@ impl Maintenance {
         }
         if let Some(identities) = &self.identities {
             identities.verify()?;
-            for entry in identities.dir.entries()? {
+            for entry in identities.entries()? {
                 let Ok(name) = entry?.file_name().into_string() else {
                     continue;
                 };
@@ -387,10 +392,7 @@ impl Maintenance {
                     continue;
                 };
                 ensure!(
-                    identity
-                        .dir
-                        .stat_at("spike-pending-publication")
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
+                    identity.is_entry_missing("spike-pending-publication"),
                     "Tailscale login publication needs recovery first"
                 );
                 match writer(&identity)? {
@@ -413,7 +415,7 @@ enum Writer {
 
 /// Holds an identity's daemon writer lock so no daemon can start on it.
 fn writer(identity: &Anchor) -> Result<Writer> {
-    let file = match identity.dir.open_with(
+    let file = match identity.open_with(
         "spike-writer.lock",
         cap_std::fs::OpenOptions::new().read(true).no_follow(),
     ) {
@@ -426,7 +428,7 @@ fn writer(identity: &Anchor) -> Result<Writer> {
         return Ok(Writer::Held);
     }
     let held = file.stat()?;
-    let named = identity.dir.stat_at("spike-writer.lock")?;
+    let named = identity.stat_at("spike-writer.lock")?;
     ensure!(
         named.dev() == held.dev() && named.ino() == held.ino(),
         "Identity writer lock changed"

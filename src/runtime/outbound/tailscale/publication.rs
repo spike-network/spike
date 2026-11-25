@@ -3,7 +3,7 @@
 //! journal publishes are handled by `spike_editor::tailscale::publication`.
 
 use super::registry::Anchor;
-use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
+use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use std::io::Read;
 
@@ -72,7 +72,7 @@ pub fn verify_journal_snapshot(
     for anchor in anchors {
         anchor.verify()?;
     }
-    let directory = &anchors.last().expect("journal directory").dir;
+    let directory = anchors.last().expect("journal directory");
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).no_follow();
     let mut file = directory

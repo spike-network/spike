@@ -691,7 +691,7 @@ fn private_file(anchor: &Anchor, name: &str, limit: u64) -> Result<cap_std::fs::
     anchor.verify()?;
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true).no_follow();
-    let file = anchor.dir.open_with(name, &options)?;
+    let file = anchor.open_with(name, &options)?;
     let metadata = file.stat()?;
     ensure!(
         metadata.is_file()
@@ -701,7 +701,7 @@ fn private_file(anchor: &Anchor, name: &str, limit: u64) -> Result<cap_std::fs::
             && metadata.len() <= limit,
         "Publication artifact is unsafe"
     );
-    let named = anchor.dir.stat_at(name)?;
+    let named = anchor.stat_at(name)?;
     ensure!(
         named.is_file() && named.dev() == metadata.dev() && named.ino() == metadata.ino(),
         "Publication artifact changed"
@@ -717,7 +717,7 @@ fn registration_artifacts(
     allow_saved: bool,
 ) -> Result<()> {
     let guard = &checkpoint.registration;
-    let root = anchors[0].dir.stat()?;
+    let root = anchors[0].stat()?;
     ensure!(
         [root.dev(), root.ino()] == guard.storage_inode,
         "Registration storage changed"
@@ -739,14 +739,14 @@ fn registration_artifacts(
         .child(&guard.identity)?
         .ok_or_else(|| anyhow!("Registered identity missing"))?;
     let verify_directory = || -> Result<()> {
-        let metadata = identity.dir.stat()?;
+        let metadata = identity.stat()?;
         ensure!(
             [metadata.dev(), metadata.ino()] == guard.directory_inode
                 && metadata.mode() == guard.directory_mode,
             "Registered identity directory changed"
         );
         let mut count = 0;
-        for entry in identity.dir.entries()? {
+        for entry in identity.entries()? {
             count += 1;
             ensure!(
                 count <= if allow_saved { 3 } else { 2 },
@@ -776,7 +776,7 @@ fn registration_artifacts(
             );
             let (observed, _) = read(&mut file, limit, budget, false)?;
             let held = file.stat()?;
-            let named = anchor.dir.stat_at(name)?;
+            let named = anchor.stat_at(name)?;
             ensure!(
                 observed.inode == expected.inode
                     && observed.sha256 == expected.sha256
@@ -790,11 +790,7 @@ fn registration_artifacts(
             );
             anchor.verify()
         };
-    let admitted = allow_saved
-        && identity
-            .dir
-            .stat_at("spike-pending-publication")
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let admitted = allow_saved && identity.is_entry_missing("spike-pending-publication");
     if admitted {
         // Committed official state is mutable; a changed content hash is not
         // permission to discard a live identity or undo the save decision.
@@ -812,13 +808,12 @@ fn registration_artifacts(
     let public = format!("{}.json", guard.scope);
     let exchanged = allow_exchange
         && registry
-            .dir
             .stat_at(&public)
             .is_ok_and(|metadata| [metadata.dev(), metadata.ino()] == guard.candidate.inode);
     ensure!(!allow_saved || exchanged, "Saved public selection changed");
     // Version-1 journals also exist from the earlier public-record preparation.
     // Recognize that layout only through exact sealed artifact fingerprints.
-    let private = match registry.dir.stat_at(&pending) {
+    let private = match registry.stat_at(&pending) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
@@ -856,18 +851,12 @@ fn registration_artifacts(
         );
     } else if private && !exchanged {
         ensure!(
-            registry
-                .dir
-                .stat_at(&public)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            registry.is_entry_missing(&public),
             "Public registration appeared"
         );
     } else if exchanged {
         ensure!(
-            registry
-                .dir
-                .stat_at(&pending)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            registry.is_entry_missing(&pending),
             "Unexpected pending registration after exchange"
         );
     }
@@ -1141,12 +1130,7 @@ fn classify(
         let pending = anchors[1]
             .child("pending-v1")?
             .ok_or_else(|| anyhow!("Pending identities missing"))?;
-        if discarding
-            && pending
-                .dir
-                .stat_at(format!("{}.state", record.staged.id))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
+        if discarding && pending.is_entry_missing(format!("{}.state", record.staged.id)) {
             pending.verify()?;
             return Ok(());
         }
@@ -1164,7 +1148,7 @@ fn classify(
             observed.inode == record.staged.inode && observed.sha256 == record.staged.sha256,
             "Pending identity changed"
         );
-        let named = pending.dir.stat_at(format!("{}.state", record.staged.id))?;
+        let named = pending.stat_at(format!("{}.state", record.staged.id))?;
         ensure!(
             named.is_file() && [named.dev(), named.ino()] == observed.inode,
             "Pending identity name changed"
@@ -1353,11 +1337,7 @@ fn discard_unpublished_in(
 ) -> Result<bool> {
     let journal = &anchors[2];
     let name = format!("{id}.json");
-    if journal
-        .dir
-        .stat_at(&name)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    {
+    if journal.is_entry_missing(&name) {
         return Ok(false);
     }
     let mut file = match locked {
@@ -1380,7 +1360,7 @@ fn discard_unpublished_in(
             0,
         )?;
         if execute {
-            journal.dir.remove_file(&name)?;
+            journal.remove_file(&name)?;
             journal.sync()?;
         }
         return Ok(true);
@@ -1418,7 +1398,7 @@ fn discard_unpublished_in(
     );
     let references = staging_references(&decoded);
     // A retained preparation may be referenced by another attempt after restart.
-    for (index, entry) in journal.dir.entries()?.enumerate() {
+    for (index, entry) in journal.entries()?.enumerate() {
         ensure!(index < 32, "Publication journal count exceeds the limit");
         let other_name = entry?
             .file_name()
@@ -1456,12 +1436,7 @@ fn discard_unpublished_in(
         .ok_or_else(|| anyhow!("Pending identities missing"))?;
     let state_name = format!("{}.state", record.staged.id);
     let verify_pending = |budget: &mut Budget<'_>, allow_absent: bool| -> Result<bool> {
-        if allow_absent
-            && pending
-                .dir
-                .stat_at(&state_name)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
+        if allow_absent && pending.is_entry_missing(&state_name) {
             pending.verify()?;
             return Ok(false);
         }
@@ -1475,7 +1450,7 @@ fn discard_unpublished_in(
             observed.inode == record.staged.inode && observed.sha256 == record.staged.sha256,
             "Pending identity changed"
         );
-        let named = pending.dir.stat_at(&state_name)?;
+        let named = pending.stat_at(&state_name)?;
         ensure!(
             named.is_file() && [named.dev(), named.ino()] == observed.inode,
             "Pending identity name changed"
@@ -1515,7 +1490,7 @@ fn discard_unpublished_in(
         );
         let mut options = cap_std::fs::OpenOptions::new();
         options.append(true).no_follow();
-        let mut writer = journal.dir.open_with(&name, &options)?;
+        let mut writer = journal.open_with(&name, &options)?;
         let metadata = writer.stat()?;
         ensure!(
             [metadata.dev(), metadata.ino()] == observed.inode,
@@ -1541,7 +1516,7 @@ fn discard_unpublished_in(
         checkpoint_artifacts(checkpoint, budget, true, true)?;
     }
     if verify_pending(budget, true)? {
-        pending.dir.remove_file(&state_name)?;
+        pending.remove_file(&state_name)?;
     }
     // Complete directory durability even when a prior attempt already removed the state.
     pending.sync()?;
@@ -1552,7 +1527,7 @@ fn discard_unpublished_in(
         &bytes,
         bytes.len(),
     )?;
-    journal.dir.remove_file(&name)?;
+    journal.remove_file(&name)?;
     journal.sync()?;
     Ok(true)
 }
@@ -1567,7 +1542,7 @@ pub(crate) fn inspect_all(
     };
     let journal = &anchors[2];
     let mut ids = Vec::new();
-    for entry in journal.dir.entries()? {
+    for entry in journal.entries()? {
         ensure!(
             ids.len() < 32,
             "Publication journal count exceeds the limit"

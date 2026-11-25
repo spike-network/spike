@@ -994,6 +994,23 @@ impl SessionActivity {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .elapsed()
     }
+
+    fn acquire_lease(self: &Arc<Self>) -> TailscaleSessionLease {
+        self.touch();
+        self.active.fetch_add(1, Ordering::AcqRel);
+        TailscaleSessionLease {
+            activity: Arc::clone(self),
+        }
+    }
+
+    fn release_lease(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.touch();
+    }
+
+    fn is_idle_for(&self, idle_keepalive: Duration) -> bool {
+        self.active.load(Ordering::Acquire) == 0 && self.idle_for() >= idle_keepalive
+    }
 }
 
 pub(crate) struct TailscaleSessionLease {
@@ -1002,8 +1019,7 @@ pub(crate) struct TailscaleSessionLease {
 
 impl Drop for TailscaleSessionLease {
     fn drop(&mut self) {
-        self.activity.active.fetch_sub(1, Ordering::AcqRel);
-        self.activity.touch();
+        self.activity.release_lease();
     }
 }
 
@@ -1290,11 +1306,7 @@ impl TailscaleSession {
     }
 
     pub(crate) fn lease(self: &Arc<Self>) -> TailscaleSessionLease {
-        self.activity.touch();
-        self.activity.active.fetch_add(1, Ordering::AcqRel);
-        TailscaleSessionLease {
-            activity: Arc::clone(&self.activity),
-        }
+        self.activity.acquire_lease()
     }
 
     fn spawn_idle_reaper(self: &Arc<Self>, idle_keepalive: Option<Duration>) {
@@ -1309,9 +1321,7 @@ impl TailscaleSession {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                if session.activity.active.load(Ordering::Acquire) != 0
-                    || session.activity.idle_for() < idle_keepalive
-                {
+                if !session.activity.is_idle_for(idle_keepalive) {
                     continue;
                 }
                 let Ok(mut child) = session.child.lock() else {

@@ -431,7 +431,7 @@ impl PreparedPublication {
         let mut anchors = vec![root];
         for name in ["tailscale", "transactions-v1"] {
             let parent = anchors.last().expect("journal parent");
-            match private_fs::create_private_dir(&parent.dir, name) {
+            match parent.create_private_child(name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(anyhow!("Identity publication directory unavailable")),
@@ -453,7 +453,6 @@ impl PreparedPublication {
         let file = anchors
             .last()
             .expect("journal directory")
-            .dir
             .open_with(&name, &options)
             .map_err(|_| anyhow!("Create identity publication journal failed"))?;
         let metadata = file
@@ -716,7 +715,7 @@ impl PreparedPublication {
                 .next()
                 .ok_or_else(|| anyhow!("Prepared journal missing"))??;
             let guard = registration.checkpoint()?;
-            let root = self.anchors[0].dir.stat()?;
+            let root = self.anchors[0].stat()?;
             ensure!(
                 prepared.version == version
                     && prepared.plan_sha256 == plan_sha256
@@ -1001,7 +1000,6 @@ impl PreparedPublication {
             self.anchors
                 .last()
                 .expect("journal directory")
-                .dir
                 .remove_file(&self.name)
                 .map_err(|_| anyhow!("Retire identity publication journal failed"))?;
             self.removed = true;

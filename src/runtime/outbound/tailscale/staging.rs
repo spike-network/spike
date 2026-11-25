@@ -1,7 +1,7 @@
 //! Unpublished official state. Only the authorization owner may retire it.
 
 use super::{identity::AuthorizedIdentity, registry::Anchor};
-use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
+use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -40,7 +40,7 @@ pub fn inspect_pending_count(
     };
     pending.verify()?;
     let mut count = 0;
-    for entry in pending.dir.entries()? {
+    for entry in pending.entries()? {
         ensure!(
             !cancel.is_cancelled(),
             "Identity staging inspection cancelled"
@@ -57,7 +57,7 @@ pub fn inspect_pending_count(
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             });
         ensure!(valid_name, "Unexpected identity staging entry");
-        let metadata = pending.dir.stat_at(&name)?;
+        let metadata = pending.stat_at(&name)?;
         ensure!(
             metadata.is_file()
                 && metadata.uid() == private_fs::current_owner()
@@ -137,7 +137,7 @@ impl StagedIdentity {
         let mut anchors = vec![root];
         for name in ["tailscale", "pending-v1"] {
             let parent = anchors.last().expect("staging parent");
-            match private_fs::create_private_dir(&parent.dir, name) {
+            match parent.create_private_child(name) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return Err(anyhow!("Identity staging directory unavailable")),
@@ -163,7 +163,6 @@ impl StagedIdentity {
         let file = anchors
             .last()
             .expect("staging directory")
-            .dir
             .open_with(&name, &options)
             .map_err(|_| anyhow!("Create private staged identity failed"))?;
         let metadata = file
@@ -228,15 +227,10 @@ impl StagedIdentity {
 
     pub(super) fn read_verified_state(&self) -> Result<Vec<u8>> {
         self.id()?;
-        let file = self
-            .anchors
-            .last()
-            .expect("staging directory")
-            .dir
-            .open_with(
-                &self.name,
-                cap_std::fs::OpenOptions::new().read(true).no_follow(),
-            )?;
+        let file = self.anchors.last().expect("staging directory").open_with(
+            &self.name,
+            cap_std::fs::OpenOptions::new().read(true).no_follow(),
+        )?;
         let metadata = file.stat()?;
         ensure!(
             (metadata.dev(), metadata.ino()) == self.inode,
@@ -258,7 +252,7 @@ impl StagedIdentity {
         for anchor in &self.anchors {
             anchor.verify()?;
         }
-        let directory = &self.anchors.last().expect("staging directory").dir;
+        let directory = self.anchors.last().expect("staging directory");
         let mut options = cap_std::fs::OpenOptions::new();
         options.read(true).no_follow();
         let mut file = directory
@@ -324,7 +318,6 @@ impl StagedIdentity {
         self.anchors
             .last()
             .expect("staging directory")
-            .dir
             .remove_file(&self.name)
             .map_err(|_| anyhow!("Retire staged identity failed"))?;
         self.cleaned = true;

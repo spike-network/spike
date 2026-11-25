@@ -6,12 +6,16 @@ use crate::runtime::outbound::tailscale::publication::{
 use super::*;
 
 #[cfg(unix)]
-fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bool) -> Result<()> {
-    use std::os::fd::AsRawFd as _;
+pub(super) fn rename_selection(
+    directory: &Anchor,
+    source: &str,
+    target: &str,
+    exchange: bool,
+) -> Result<()> {
     directory.verify()?;
     let source = std::ffi::CString::new(source)?;
     let target = std::ffi::CString::new(target)?;
-    let fd = directory.dir.as_raw_fd();
+    let fd = directory.raw_fd();
     #[cfg(target_os = "macos")]
     let result = unsafe {
         libc::renameatx_np(
@@ -58,9 +62,13 @@ fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bo
 /// it; readers refuse the scope while that name exists, and an interrupted
 /// exchange is settled before the next one and by recovery.
 #[cfg(windows)]
-fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bool) -> Result<()> {
+pub(super) fn rename_selection(
+    directory: &Anchor,
+    source: &str,
+    target: &str,
+    exchange: bool,
+) -> Result<()> {
     use crate::runtime::outbound::tailscale::registry::{exchange_name, settle_exchange};
-    use crate::runtime::private_fs::rename_no_replace;
     let scope_of = |name: &str| {
         name.strip_suffix(".json")
             .or_else(|| name.strip_prefix('.')?.split('.').next())
@@ -75,23 +83,25 @@ fn rename_selection(directory: &Anchor, source: &str, target: &str, exchange: bo
     );
     directory.verify()?;
     settle_exchange(directory, &scope)?;
-    let dir = &directory.dir;
     if !exchange {
-        rename_no_replace(dir, source, target)
+        directory
+            .rename_no_replace(source, target)
             .map_err(|_| anyhow!("Identity selection rename failed"))?;
         return Ok(());
     }
     let temporary = exchange_name(&scope);
-    dir.hard_link(target, dir, &temporary)
+    directory
+        .hard_link_entry(target, &temporary)
         .map_err(|_| anyhow!("Identity selection exchange failed"))?;
-    if dir.rename(source, dir, target).is_err() {
-        let _ = dir.remove_file(&temporary);
+    if directory.rename_entry(source, target).is_err() {
+        let _ = directory.remove_file(&temporary);
         return Err(anyhow!("Identity selection exchange failed"));
     }
-    if rename_no_replace(dir, &temporary, source).is_err() {
+    if directory.rename_no_replace(&temporary, source).is_err() {
         // Undo the move; whatever remains is settled to one complete layout.
-        let _ = rename_no_replace(dir, target, source)
-            .and_then(|()| rename_no_replace(dir, &temporary, target));
+        let _ = directory
+            .rename_no_replace(target, source)
+            .and_then(|()| directory.rename_no_replace(&temporary, target));
         return Err(anyhow!("Identity selection exchange failed"));
     }
     Ok(())
@@ -110,7 +120,7 @@ impl Registration {
                 && self
                     .candidate
                     .as_ref()
-                    .is_some_and(|file| file.name == self.record_name),
+                    .is_some_and(|file| file.has_name(&self.record_name)),
             "Save selection has not been exchanged"
         );
         self.verify()
@@ -138,19 +148,12 @@ impl Registration {
         let pending = format!(".{scope}.pending");
         let retired = format!(".{scope}.{}.retired", self.transaction);
         if let Some(previous) = self.previous.as_mut() {
-            if previous.name != retired {
-                ensure!(previous.name == pending, "Previous save selection changed");
-                rename_selection(&self.anchors[2], &previous.name, &retired, false)?;
-                previous.name = retired;
-            }
+            previous.rename_to(&self.anchors[2], retired, Some(&pending))?;
             previous.verify(&self.anchors[2])?;
         }
         self.anchors[2].sync()?;
         ensure!(
-            self.anchors[2]
-                .dir
-                .stat_at(&pending)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            self.anchors[2].is_entry_missing(&pending),
             "Saved selection still has a pending entry"
         );
         handoff.retain_committed(&self.lifetime)?;
@@ -174,10 +177,7 @@ impl Registration {
             previous.verify(&self.anchors[2])?;
         }
         ensure!(
-            self.anchors[4]
-                .dir
-                .stat_at("spike-pending-publication")
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            self.anchors[4].is_entry_missing("spike-pending-publication"),
             "Saved identity marker reappeared"
         );
         permit.verify_journal()
@@ -202,11 +202,9 @@ impl Registration {
                 .as_mut()
                 .ok_or_else(|| anyhow!("Selection candidate missing"))?;
             if let Some(previous) = self.previous.as_mut() {
-                rename_selection(&self.anchors[2], &candidate.name, &previous.name, true)?;
-                std::mem::swap(&mut candidate.name, &mut previous.name);
+                candidate.swap_with(&self.anchors[2], previous)?;
             } else {
-                rename_selection(&self.anchors[2], &candidate.name, &self.record_name, false)?;
-                candidate.name = self.record_name.clone();
+                candidate.rename_to(&self.anchors[2], self.record_name.clone(), None)?;
             }
             // Preserve the physical layout before any fallible verification/sync.
             self.selection_exchanged
@@ -229,12 +227,10 @@ impl Registration {
             .as_mut()
             .ok_or_else(|| anyhow!("Selection candidate missing"))?;
         if let Some(previous) = self.previous.as_mut() {
-            rename_selection(&self.anchors[2], &candidate.name, &previous.name, true)?;
-            std::mem::swap(&mut candidate.name, &mut previous.name);
+            candidate.swap_with(&self.anchors[2], previous)?;
         } else {
             let pending = format!(".{}.pending", self.record_name.trim_end_matches(".json"));
-            rename_selection(&self.anchors[2], &candidate.name, &pending, false)?;
-            candidate.name = pending;
+            candidate.rename_to(&self.anchors[2], pending, None)?;
         }
         self.selection_exchanged
             .store(false, std::sync::atomic::Ordering::Release);
