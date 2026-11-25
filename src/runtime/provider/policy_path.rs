@@ -55,13 +55,13 @@ pub struct ExternalProxy {
 /// Returns only the `[Proxy]` sections of a complete profile, so other
 /// sections (often large rule sets) are neither parsed nor kept in memory.
 fn proxy_sections(text: &str) -> Option<String> {
-    if !(text.contains("[Proxy]") || text.contains("[proxy]")) {
+    if !text.contains('[') {
         return None;
     }
     let mut out = String::new();
     let mut inside = false;
     for line in text.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_inline_comment(line.trim()).0.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             inside = trimmed[1..trimmed.len() - 1]
                 .trim()
@@ -586,5 +586,23 @@ FINAL,A
             uniquify_name("Provider/Node", &exists, &mut next_suffixes),
             "Provider/Node #5"
         );
+    }
+
+    #[test]
+    fn proxy_sections_strip_inline_comments_on_section_headers() {
+        let profile = "\
+[General] # header comment
+loglevel = info
+
+[Proxy] # primary nodes
+Node-A = http, 192.0.2.1, 8080
+
+[Rule] # trailing rules
+FINAL,DIRECT
+";
+        let proxies = parse_policy_list(profile);
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].name, "Node-A");
+        assert_eq!(proxies[0].body, "http, 192.0.2.1, 8080");
     }
 }
