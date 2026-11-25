@@ -3260,18 +3260,18 @@ impl ControlPlane {
                 return Err(reload_activation_failure(error, rollback));
             }
         }
-        if same_profile {
-            snap.engine
-                .inherit_compatible_group_state(&current.engine)
-                .await;
-        }
         // Provider downloads are intentionally complete before taking this
         // short lock. Re-apply the latest persisted choices under the same
-        // lock as the snapshot swap so a selection made while the candidate
-        // was loading cannot be lost at activation.
+        // lock as the snapshot swap so a selection or avoidance update made
+        // while the candidate was loading cannot be lost at activation.
         let (prev, selection_warnings) = {
             let _selection_guard = self.selection_lock.lock().await;
             let _outbound_guard = self.outbound_lock.lock().await;
+            if same_profile {
+                snap.engine
+                    .inherit_compatible_group_state(&current.engine)
+                    .await;
+            }
             let fallback_policy = snap
                 .router
                 .inherit_outbound_mode(&current.router, snap.engine.table());
