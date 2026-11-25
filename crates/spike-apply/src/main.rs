@@ -1,44 +1,65 @@
 #[cfg(unix)]
+#[path = "runtime/activation.rs"]
 mod activation;
 #[cfg(unix)]
+#[path = "config/configuration.rs"]
 mod configuration;
 #[cfg(unix)]
+#[path = "journal/core_journal.rs"]
 mod core_journal;
 #[cfg(unix)]
+#[path = "journal/core_transition.rs"]
 mod core_transition;
 #[cfg(unix)]
+#[path = "config/digest.rs"]
 mod digest;
 #[cfg(unix)]
+#[path = "journal/journal.rs"]
 mod journal;
 #[cfg(unix)]
+#[path = "runtime/lease.rs"]
 mod lease;
 #[cfg(unix)]
+#[path = "runtime/operation.rs"]
 mod operation;
 #[cfg(unix)]
+#[path = "runtime/outcome.rs"]
 mod outcome;
 #[cfg(unix)]
+#[path = "journal/private_file.rs"]
 mod private_file;
 #[cfg(unix)]
+#[path = "config/profile.rs"]
 mod profile;
 #[cfg(unix)]
+#[path = "journal/proof.rs"]
 mod proof;
 #[cfg(unix)]
+#[path = "publish/publication.rs"]
 mod publication;
 #[cfg(unix)]
+#[path = "publish/query.rs"]
 mod query;
 #[cfg(unix)]
+#[path = "publish/release.rs"]
 mod release;
 #[cfg(unix)]
+#[path = "runtime/signal.rs"]
 mod signal;
 #[cfg(unix)]
+#[path = "config/snapshot.rs"]
 mod snapshot;
 #[cfg(unix)]
+#[path = "config/source.rs"]
 mod source;
 #[cfg(unix)]
+#[path = "config/subscription.rs"]
 mod subscription;
 #[cfg(unix)]
+#[path = "publish/system.rs"]
 mod system;
 #[cfg(unix)]
+#[path = "runtime/worker.rs"]
 mod worker;
 
 #[cfg(unix)]

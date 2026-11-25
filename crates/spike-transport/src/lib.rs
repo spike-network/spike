@@ -4,34 +4,53 @@
 //! concrete proxy protocol.  Routing and policy stay in `spike-core`, while
 //! protocol implementations may live in core or a dedicated protocol crate.
 
+#[path = "stream/datagram.rs"]
 mod datagram;
+#[path = "crypto/ech/mod.rs"]
 pub mod ech;
+#[path = "crypto/hpke/mod.rs"]
 mod hpke;
+#[path = "crypto/reality/mod.rs"]
 pub mod reality;
 #[cfg(any(target_os = "linux", windows, test))]
+#[path = "route/route_cache.rs"]
 mod route_cache;
 #[cfg(target_os = "linux")]
+#[path = "route/route_interface.rs"]
 mod route_interface;
+#[path = "socket/socket.rs"]
 mod socket;
 #[cfg(any(unix, windows))]
+#[path = "socket/socket_interface.rs"]
 mod socket_interface;
+#[path = "stream/stream.rs"]
 mod stream;
+#[path = "socket/tasks.rs"]
 pub mod tasks;
+#[path = "stream/tcp_connection.rs"]
 mod tcp_connection;
+#[path = "stream/tcp_retransmission.rs"]
 mod tcp_retransmission;
+#[path = "crypto/tls.rs"]
 mod tls;
+#[path = "stream/traffic.rs"]
 mod traffic;
 #[cfg(unix)]
+#[path = "socket/udp_interface.rs"]
 mod udp_interface;
 #[cfg(windows)]
-#[path = "udp_interface_windows.rs"]
+#[path = "socket/udp_interface_windows.rs"]
 mod udp_interface;
+#[path = "stream/udp_traffic.rs"]
 mod udp_traffic;
 #[cfg(any(windows, test))]
+#[path = "route/windows_interface_policy.rs"]
 mod windows_interface_policy;
 #[cfg(any(windows, test))]
+#[path = "route/windows_packet_info.rs"]
 mod windows_packet_info;
 #[cfg(windows)]
+#[path = "route/windows_route_interface.rs"]
 mod windows_route_interface;
 
 pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
