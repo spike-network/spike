@@ -46,6 +46,19 @@ const CONTROL_EXIT_UNAVAILABLE: u8 = 3;
 const CONTROL_EXIT_AUTHENTICATION: u8 = 4;
 const CONTROL_EXIT_ERROR: u8 = 5;
 const DEFAULT_CONTROL_URL: &str = "http://127.0.0.1:6153";
+
+/// Worker stack for runtimes that carry traffic. An HTTP exchange or a group
+/// probe nests several large futures on one poll stack, and unoptimized
+/// builds overflow the 2 MiB default. The reservation is committed only as it
+/// is used. The embedded library uses the same size.
+const SERVING_THREAD_STACK: usize = 8 * 1024 * 1024;
+
+fn serving_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(SERVING_THREAD_STACK)
+        .build()
+}
 static RAW_OUTPUT: AtomicBool = AtomicBool::new(false);
 static CLIENT_DEFAULTS: Mutex<ClientDefaults> = Mutex::new(ClientDefaults {
     remote: None,
@@ -2041,7 +2054,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             allow_listener_owner_pid,
             json,
         } => {
-            let runtime = tokio::runtime::Runtime::new()?;
+            let runtime = serving_runtime()?;
             let report = runtime.block_on(doctor(DoctorOptions {
                 profile: file,
                 directories,
@@ -2216,7 +2229,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 })
                 .transpose()?;
 
-            let rt = tokio::runtime::Runtime::new()?;
+            let rt = serving_runtime()?;
             rt.block_on(runtime_run(
                 RunOptions {
                     profile: file,
