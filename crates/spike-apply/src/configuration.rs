@@ -600,9 +600,15 @@ impl<'a> Session<'a> {
                 .restore()
                 .message("Restoring the previous Profile failed")?;
         }
-        self.host
-            .sync_subscriptions(&uci)
-            .message("Restoring subscription schedules failed")?;
+        if uci.is_file() {
+            self.host
+                .sync_subscriptions(&uci)
+                .message("Restoring subscription schedules failed")?;
+        } else if profile.is_some() && self.host.paths.config.is_file() {
+            self.host
+                .sync_subscriptions(&self.host.paths.config)
+                .message("Restoring subscription schedules failed")?;
+        }
         match self.record.action_taken.as_str() {
             "reload" if running => self
                 .host

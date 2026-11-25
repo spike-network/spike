@@ -1208,3 +1208,27 @@ fn signal_during_wait_ready_completes_multi_poll_rollback() {
     );
     assert!(!fixture.path("state/configuration-recovery").exists());
 }
+
+#[test]
+fn fresh_router_profile_write_rolls_back_without_prior_snapshot_baseline() {
+    let fixture = transaction_fixture();
+    fs::write(fixture.path("spike.uci"), "1\n# mock-fresh-enabled\n").unwrap();
+    let profile = fixture.path("etc/profiles/example.conf");
+    let original = b"[Rule]\nFINAL,DIRECT\n";
+    let updated = b"[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n";
+    fs::write(&profile, original).unwrap();
+    fs::write(fixture.path("fail-sync"), b"").unwrap();
+    assert!(!fixture.path("state/active.snapshot").exists());
+
+    let id = submit(&fixture, "profile-write", Some("example.conf"));
+    fixture.wait(&id, |state| state["phase"] == "awaiting_input");
+    let op_dir = fixture.path(&format!("operations/{id}"));
+    fs::write(op_dir.join("input.conf"), updated).unwrap();
+    fs::write(op_dir.join("input.ready"), b"1\n").unwrap();
+
+    let terminal = fixture.terminal(&id);
+    assert_eq!(terminal["phase"], "rolled_back", "{terminal}");
+    assert_eq!(terminal["result"], "failed", "{terminal}");
+    assert_eq!(fs::read(&profile).unwrap(), original);
+    assert!(!fixture.path("state/profile-recovery").exists());
+}
