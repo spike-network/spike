@@ -2076,11 +2076,34 @@ fn write_replacing(path: &Path, text: &str) -> Result<()> {
         .file_name()
         .context("profile path has no file name")?
         .to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let permissions = std::fs::metadata(path)?.permissions();
-    let written = std::fs::write(&temporary, text)
-        .and_then(|()| std::fs::set_permissions(&temporary, permissions))
-        .and_then(|()| std::fs::rename(&temporary, path));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(
+        ".{name}.{}.{nanos:x}.{nonce}.tmp",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options
+            .mode(permissions.mode() & 0o777)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        file.set_permissions(permissions)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
@@ -2644,5 +2667,43 @@ mod feature_label_tests {
         assert_eq!(feature_changeability(&unavailable, true), "fixed");
         let system_proxy = json!({"name": "system_proxy", "mutable": true, "available": true});
         assert_eq!(feature_changeability(&system_proxy, true), "mutable");
+    }
+
+    #[test]
+    fn write_replacing_preserves_permissions_and_rejects_oversized_section_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "spike-management-cli-replace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("mock.conf");
+        std::fs::write(&target, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        super::write_replacing(&target, "[Rule]\nFINAL,REJECT\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "[Rule]\nFINAL,REJECT\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            super::read_bounded_section_input(&b"ok"[..], 2).unwrap(),
+            "ok"
+        );
+        assert!(super::read_bounded_section_input(&b"too-long"[..], 2).is_err());
     }
 }
