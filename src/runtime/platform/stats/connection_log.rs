@@ -1218,6 +1218,27 @@ impl ConnectionLog {
             active_download_bytes,
         }
     }
+
+    #[cfg(feature = "bench-internals")]
+    pub(super) async fn seed_bench_live_views(
+        &self,
+        trace: &crate::runtime::ControlConnectionDecisionTrace,
+    ) {
+        let mut state = self.state.write().await;
+        for connection in state.live.values_mut() {
+            let view = Arc::make_mut(&mut connection.view);
+            view.decision_trace = Some(trace.clone());
+            view.process = Some(crate::runtime::ControlProcessMetadata {
+                pid: Some(42),
+                uid: Some(1000),
+                name: Some("mock-client".into()),
+                path: Some("/usr/bin/mock-client".into()),
+                cgroup: Some("/mock.slice".into()),
+                container: None,
+                lookup: "matched".into(),
+            });
+        }
+    }
 }
 
 // Capture one metadata version and the live scalar values under the state lock.

@@ -271,6 +271,7 @@ impl Policy<Full<Bytes>, anyhow::Error> for RedirectPolicy {
 mod tests {
     use super::*;
     use crate::runtime::dns::{build_query, tests};
+    #[cfg(target_os = "macos")]
     use crate::runtime::{PolicyEngine, geoip::GeoDb, router::Router};
     use hyper::Response;
     use std::convert::Infallible;

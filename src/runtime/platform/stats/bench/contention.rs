@@ -65,22 +65,7 @@ async fn measure(live_count: usize, readers: usize, operations: usize) -> Report
             .await,
         );
     }
-    {
-        let mut state = log.state.write().await;
-        for connection in state.live.values_mut() {
-            let view = Arc::make_mut(&mut connection.view);
-            view.decision_trace = Some(trace.clone());
-            view.process = Some(crate::runtime::ControlProcessMetadata {
-                pid: Some(42),
-                uid: Some(1000),
-                name: Some("mock-client".into()),
-                path: Some("/usr/bin/mock-client".into()),
-                cgroup: Some("/mock.slice".into()),
-                container: None,
-                lookup: "matched".into(),
-            });
-        }
-    }
+    log.seed_bench_live_views(&trace).await;
     black_box(log.snapshot().await);
 
     let poll_interval = Duration::from_millis(100);

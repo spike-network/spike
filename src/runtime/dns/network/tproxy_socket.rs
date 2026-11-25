@@ -2,11 +2,9 @@
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
-use anyhow::Result;
-#[cfg(not(target_os = "linux"))]
-use anyhow::bail;
 #[cfg(target_os = "linux")]
 use anyhow::ensure;
+use anyhow::{Result, bail};
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 #[cfg(target_os = "linux")]
@@ -671,7 +669,7 @@ fn sockaddr_in_v4(address: libc::sockaddr_in) -> std::io::Result<SocketAddrV4> {
 }
 
 #[cfg(target_os = "linux")]
-fn sockaddr_in_v6(address: libc::sockaddr_in6) -> std::io::Result<SocketAddrV6> {
+pub(crate) fn sockaddr_in_v6(address: libc::sockaddr_in6) -> std::io::Result<SocketAddrV6> {
     if i32::from(address.sin6_family) != libc::AF_INET6 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -5,30 +5,18 @@ use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::{CaptureIpv6Mode, CapturePlanIssue, CapturePlanReport};
 use crate::runtime::dns::has_wildcard_hijack_binds;
 use crate::runtime::general::GeneralSettings;
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{Result, bail, ensure};
+#[cfg(not(target_os = "linux"))]
+use anyhow::bail;
+use anyhow::{Result, ensure};
 use serde::Serialize;
-#[cfg(target_os = "linux")]
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
 use std::fmt;
-#[cfg(target_os = "linux")]
-use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 use std::net::SocketAddr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::net::{SocketAddrV4, SocketAddrV6};
-#[cfg(target_os = "linux")]
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex};
-#[cfg(target_os = "linux")]
-use tokio::io::Interest;
 use tokio::net::{TcpListener, UdpSocket};
 
 /// Version of the machine-readable `spike tproxy-plan --json` contract.
@@ -1135,7 +1123,7 @@ mod tests {
     #[test]
     fn converts_ipv6_original_destination_with_scope() {
         let expected: Ipv6Addr = "2001:db8::25".parse().unwrap();
-        let converted = sockaddr_in_v6(libc::sockaddr_in6 {
+        let converted = crate::runtime::dns::tproxy_socket::sockaddr_in_v6(libc::sockaddr_in6 {
             sin6_family: libc::AF_INET6 as libc::sa_family_t,
             sin6_port: 53_u16.to_be(),
             sin6_flowinfo: 17,
@@ -1155,7 +1143,7 @@ mod tests {
     #[test]
     fn rejects_mismatched_ipv6_sockaddr_family() {
         assert!(
-            sockaddr_in_v6(libc::sockaddr_in6 {
+            crate::runtime::dns::tproxy_socket::sockaddr_in_v6(libc::sockaddr_in6 {
                 sin6_family: libc::AF_INET as libc::sa_family_t,
                 sin6_port: 0,
                 sin6_flowinfo: 0,

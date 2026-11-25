@@ -2369,6 +2369,7 @@ fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, 
 #[doc(hidden)]
 pub mod bench {
     use super::*;
+    use crate::runtime::network::tun_packet::TunUdpFlow;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod driver;
