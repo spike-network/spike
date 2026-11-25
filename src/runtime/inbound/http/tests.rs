@@ -1804,6 +1804,115 @@ async fn response_script_receives_decoded_chunked_gzip_body() {
     );
 }
 
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn response_script_changing_only_trailers_marks_exchange_modified() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-trailer-only-script-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let script = fixture.0.join("TrailerOnly.js");
+    std::fs::write(
+        &script,
+        r#"$done({trailers: {"X-Script-Trailer": "changed"}});"#,
+    )
+    .unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\ndns-server=192.0.2.53\n\
+             [Script]\nTrailerOnly = type=http-response,pattern=^http://trailer-only.example.test/,script-path={},requires-body=true\n\
+             [Rule]\nFINAL,DIRECT\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: std::time::Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+            fixture.0.join("capture"),
+        )),
+        process: Default::default(),
+    };
+    let log = ConnectionLog::new(16);
+    let connection = log
+        .start(
+            "127.0.0.1:1000".into(),
+            "trailer-only.example.test".into(),
+            80,
+            "DIRECT".into(),
+            "http",
+        )
+        .await;
+    ctx.activity
+        .bind(connection.id(), connection.activity_marker());
+    let mut response = ParsedResponseHead {
+        status: 200,
+        status_line: "HTTP/1.1 200 OK".into(),
+        fields: vec![HeaderField {
+            name: "Transfer-Encoding".into(),
+            value: "chunked".into(),
+        }],
+        body: ResponseBodyKind::Chunked,
+        upgrade_protocols: Vec::new(),
+        connection_tokens: HashSet::new(),
+    };
+    let mut trailers = vec![HeaderField {
+        name: "X-Mock-Trailer".into(),
+        value: "original".into(),
+    }];
+    let _ = apply_response_script(
+        Some(&ctx),
+        "http://trailer-only.example.test/item",
+        &mut response,
+        Vec::new(),
+        &mut trailers,
+    )
+    .await
+    .unwrap();
+    ctx.activity.clear_binding();
+    assert_eq!(trailers.len(), 1);
+    assert_eq!(trailers[0].name, "X-Script-Trailer");
+    assert_eq!(trailers[0].value, "changed");
+    let (_, live, _) = log.snapshot().await;
+    assert!(
+        live.iter()
+            .any(|entry| entry.id == connection.id() && entry.modified),
+        "changing response trailers must mark exchange modified"
+    );
+}
+
 #[tokio::test]
 async fn retired_engine_closes_idle_keep_alive_client_connections() {
     use crate::runtime::snapshot::{RuntimeStores, load_snapshot};

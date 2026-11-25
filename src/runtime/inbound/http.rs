@@ -3241,11 +3241,15 @@ async fn apply_response_script_optional(
             .collect();
     }
     if let (Some(trailers), Some(replacement)) = (trailers, result.trailers) {
-        *trailers = replacement
+        let next_trailers = replacement
             .into_iter()
             .map(|(name, value)| validated_trailer(name, value))
-            .collect::<Result<_>>()
+            .collect::<Result<Vec<_>>>()
             .context("http-response script returned invalid trailers")?;
+        if field_pairs(&next_trailers) != field_pairs(trailers) {
+            mark_exchange_modified(&ctx.activity);
+        }
+        *trailers = next_trailers;
     }
     if let Some(next_body) = result.body {
         if body.as_deref() != Some(next_body.as_slice()) {
