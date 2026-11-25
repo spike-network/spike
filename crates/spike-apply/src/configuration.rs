@@ -218,12 +218,19 @@ impl<'a> Session<'a> {
             None
         };
         if requested == "restart" {
-            return self.restart(
+            let result = self.restart(
                 journal
                     .as_mut()
                     .expect("restart uses a configuration journal"),
                 pids.len() == 1,
             );
+            if result.is_err()
+                && let Some(journal) = journal.as_ref()
+                && !journal.mutation
+            {
+                let _ = journal::clear(&journal.dir);
+            }
+            return result;
         }
         let result = self.transition(requested, running, journal.as_mut(), profile);
         if result.is_err()
@@ -502,6 +509,7 @@ impl<'a> Session<'a> {
             return journal::clear(&journal.dir)
                 .message("Cleaning up configuration recovery failed");
         }
+        check_interrupted()?;
         journal
             .mark_mutation()
             .and_then(|()| journal.mark_runtime())
