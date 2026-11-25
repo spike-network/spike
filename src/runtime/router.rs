@@ -225,11 +225,7 @@ struct TemporaryRuleState {
     hits: BTreeMap<u64, Arc<AtomicU64>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct DynamicPolicyRoutes {
-    pub domain_suffixes: Vec<String>,
-    pub addresses: Vec<IpAddr>,
-}
+pub(crate) use crate::runtime::network::DynamicPolicyRoutes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OwnedDynamicPolicyRoutes {
@@ -858,7 +854,37 @@ impl Router {
             dynamic.remove(policy);
         }
     }
+}
 
+impl crate::runtime::network::DynamicRouteTarget for Router {
+    fn replace_dynamic_policy_routes(&self, policy: &str, owner: u64, routes: DynamicPolicyRoutes) {
+        Router::replace_dynamic_policy_routes(self, policy, owner, routes);
+    }
+
+    fn clear_dynamic_policy_routes(&self, policy: &str, owner: u64) {
+        Router::clear_dynamic_policy_routes(self, policy, owner);
+    }
+}
+
+impl crate::runtime::group::RuntimePolicyRouter for Router {
+    fn match_policy_with_resolved(
+        &self,
+        meta: &RequestMeta,
+        geoip: Option<&crate::runtime::geoip::GeoDb>,
+        resolved: crate::runtime::outbound::ResolvedAddresses,
+    ) -> (String, crate::runtime::outbound::ResolvedAddresses) {
+        let detail = self.match_meta_with_resolved_addresses(meta, geoip, resolved);
+        (detail.policy, detail.resolved_addresses)
+    }
+
+    fn as_dynamic_route_target(
+        self: Arc<Self>,
+    ) -> Arc<dyn crate::runtime::network::DynamicRouteTarget> {
+        self
+    }
+}
+
+impl Router {
     fn dynamic_policy(&self, host: &str, ip: Option<IpAddr>) -> Option<String> {
         let routes = self
             .dynamic_routes

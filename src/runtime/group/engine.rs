@@ -58,6 +58,21 @@ pub enum PolicyAvoidanceAction {
     Clear,
 }
 
+pub(crate) trait RuntimePolicyRouter:
+    crate::runtime::network::DynamicRouteTarget + Send + Sync
+{
+    fn match_policy_with_resolved(
+        &self,
+        meta: &crate::runtime::network::RequestMeta,
+        geoip: Option<&crate::runtime::geoip::GeoDb>,
+        resolved: ResolvedAddresses,
+    ) -> (String, ResolvedAddresses);
+
+    fn as_dynamic_route_target(
+        self: Arc<Self>,
+    ) -> Arc<dyn crate::runtime::network::DynamicRouteTarget>;
+}
+
 pub struct PolicyEngine {
     pub(in crate::runtime::group) table: PolicyTable,
     pub(in crate::runtime::group) history: history::HistoryIdentities,
@@ -94,7 +109,7 @@ pub struct PolicyEngine {
     /// Optional live connection table used by explicit active-route retests.
     pub(in crate::runtime::group) connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
     pub(in crate::runtime::group) runtime_router:
-        StdMutex<Option<std::sync::Weak<crate::runtime::router::Router>>>,
+        StdMutex<Option<std::sync::Weak<dyn RuntimePolicyRouter>>>,
     runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
     /// Routes connections that WireGuard peers open through this node.
     peer_inbound: tokio::sync::watch::Sender<
@@ -952,13 +967,15 @@ impl PolicyEngine {
         }
     }
 
-    pub(crate) fn attach_runtime_router(
+    pub(crate) fn attach_runtime_router<R: RuntimePolicyRouter + 'static>(
         &self,
-        router: &Arc<crate::runtime::router::Router>,
+        router: &Arc<R>,
         geoip: &Arc<crate::runtime::geoip::GeoDb>,
     ) {
+        let weak: std::sync::Weak<dyn RuntimePolicyRouter> =
+            Arc::downgrade(&(Arc::clone(router) as Arc<dyn RuntimePolicyRouter>));
         if let Ok(mut slot) = self.runtime_router.lock() {
-            *slot = Some(Arc::downgrade(router));
+            *slot = Some(weak);
         }
         if let Ok(mut slot) = self.runtime_geoip.lock() {
             *slot = Some(Arc::downgrade(geoip));
@@ -1001,23 +1018,23 @@ impl PolicyEngine {
                     crate::runtime::outbound::resolve_addresses(&host, port, engine.dial_options())
                         .await?;
                 let resolved = ResolvedAddresses::resolved(addresses.iter().map(SocketAddr::ip));
-                let meta = crate::runtime::router::RequestMeta {
+                let meta = crate::runtime::network::RequestMeta {
                     host: host.clone(),
                     port,
                     ip: addresses.first().map(SocketAddr::ip),
                     protocol: Some("TCP".into()),
                     ..Default::default()
                 };
-                let detail =
-                    router.match_meta_with_resolved_addresses(&meta, Some(&geoip), resolved);
+                let (matched_policy, resolved_addresses) =
+                    router.match_policy_with_resolved(&meta, Some(&geoip), resolved);
                 engine
                     .dial_inner(
-                        &detail.policy,
+                        &matched_policy,
                         &host,
                         port,
                         vec![entry_policy],
                         DialContext {
-                            target_addresses: detail.resolved_addresses,
+                            target_addresses: resolved_addresses,
                             probe_resolver: None,
                             proxy_target: None,
                         },
@@ -1070,11 +1087,18 @@ impl PolicyEngine {
 
     pub(in crate::runtime::group) fn runtime_router_handle(
         &self,
-    ) -> Option<std::sync::Weak<crate::runtime::router::Router>> {
+    ) -> Option<std::sync::Weak<dyn RuntimePolicyRouter>> {
         self.runtime_router
             .lock()
             .ok()
             .and_then(|router| router.clone())
+    }
+
+    pub(in crate::runtime::group) fn runtime_dynamic_route_target(
+        &self,
+    ) -> Option<std::sync::Weak<dyn crate::runtime::network::DynamicRouteTarget>> {
+        let router = self.runtime_router_handle()?.upgrade()?;
+        Some(Arc::downgrade(&router.as_dynamic_route_target()))
     }
 
     pub(crate) fn tailscale_route_sink(
@@ -1085,7 +1109,7 @@ impl PolicyEngine {
         if !config.auto_add_magic_dns_rule() {
             return None;
         }
-        let router = self.runtime_router_handle()?;
+        let router = self.runtime_dynamic_route_target()?;
         Some(crate::runtime::outbound::tailscale::DynamicRouteSink::new(
             router, policy,
         ))

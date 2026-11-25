@@ -94,11 +94,11 @@ pub(crate) struct SessionRequest {
 
 #[derive(Debug)]
 pub(crate) struct DynamicRouteSink {
-    router: Mutex<Weak<crate::runtime::router::Router>>,
+    router: Mutex<Weak<dyn crate::runtime::network::DynamicRouteTarget>>,
     policy: String,
     owner: u64,
     /// Routes last published, so a new router can receive them at once.
-    published: Mutex<Option<crate::runtime::router::DynamicPolicyRoutes>>,
+    published: Mutex<Option<crate::runtime::network::DynamicPolicyRoutes>>,
 }
 
 impl Clone for DynamicRouteSink {
@@ -108,7 +108,10 @@ impl Clone for DynamicRouteSink {
 }
 
 impl DynamicRouteSink {
-    pub(crate) fn new(router: Weak<crate::runtime::router::Router>, policy: &str) -> Self {
+    pub(crate) fn new(
+        router: Weak<dyn crate::runtime::network::DynamicRouteTarget>,
+        policy: &str,
+    ) -> Self {
         Self {
             router: Mutex::new(router),
             policy: policy.to_string(),
@@ -117,14 +120,14 @@ impl DynamicRouteSink {
         }
     }
 
-    fn current_router(&self) -> Weak<crate::runtime::router::Router> {
+    fn current_router(&self) -> Weak<dyn crate::runtime::network::DynamicRouteTarget> {
         self.router
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    fn replace(&self, routes: crate::runtime::router::DynamicPolicyRoutes) -> bool {
+    fn replace(&self, routes: crate::runtime::network::DynamicPolicyRoutes) -> bool {
         let Some(router) = self.current_router().upgrade() else {
             return false;
         };
@@ -144,7 +147,7 @@ impl DynamicRouteSink {
 
     /// Publish to `router` from now on, starting with the routes already
     /// known. The previous router is being replaced and keeps its copy.
-    fn retarget(&self, router: Weak<crate::runtime::router::Router>) {
+    fn retarget(&self, router: Weak<dyn crate::runtime::network::DynamicRouteTarget>) {
         *self
             .router
             .lock()
@@ -2523,7 +2526,7 @@ pub(crate) struct SessionRebinding {
     session: Arc<TailscaleSession>,
     key: PoolKey,
     transport: PolicyTransportDials,
-    router: Option<Weak<crate::runtime::router::Router>>,
+    router: Option<Weak<dyn crate::runtime::network::DynamicRouteTarget>>,
 }
 
 impl SessionRebinding {
@@ -2571,7 +2574,7 @@ pub(crate) fn adopt_session(
     directories: &RuntimeDirectories,
     dial_options: super::DialOptions,
     transport: PolicyTransportDials,
-    router: Option<Weak<crate::runtime::router::Router>>,
+    router: Option<Weak<dyn crate::runtime::network::DynamicRouteTarget>>,
 ) -> Option<SessionRebinding> {
     let binaries = Binaries::resolve().ok()?;
     let key = |scope| PoolKey {
@@ -3160,8 +3163,8 @@ fn spawn_dynamic_route_monitor(
 
 fn dynamic_routes_from_status(
     value: &serde_json::Value,
-) -> crate::runtime::router::DynamicPolicyRoutes {
-    let mut routes = crate::runtime::router::DynamicPolicyRoutes::default();
+) -> crate::runtime::network::DynamicPolicyRoutes {
+    let mut routes = crate::runtime::network::DynamicPolicyRoutes::default();
     if let Some(suffix) = value
         .get("CurrentTailnet")
         .and_then(|tailnet| tailnet.get("MagicDNSSuffix"))

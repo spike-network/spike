@@ -8,10 +8,7 @@
 //! replies come back here to be encrypted for the peer.
 
 use super::{NETSTACK_MTU, NETWORK_PACKET_QUEUE, WireGuardConfig};
-use crate::runtime::capture::tun_packet::TunPacketSink;
-use crate::runtime::capture::tun_tcp::{
-    TunUdpDatagram, parse_ipv4_udp_packet, parse_ipv6_udp_packet,
-};
+use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpDatagram, parse_udp_packet};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -247,7 +244,7 @@ impl PeerInbound {
 
     pub(super) fn accept(&mut self, packet: Bytes, now: Instant) -> Option<Bytes> {
         #[cfg(target_os = "macos")]
-        if crate::runtime::capture::peer_host::is_candidate(&packet, &self.local) {
+        {
             let handler = self.host.0.borrow().clone();
             if let Some(handler) = handler
                 && handler.forward_host_packet(&packet, &self.local, &self.host.1)
@@ -266,23 +263,17 @@ impl PeerInbound {
                     tracing::debug!("dropping WireGuard peer TCP packet at forwarding queue limit");
                 }
             }
-            Route::Udp => {
-                let datagram = match packet.first().map(|byte| byte >> 4) {
-                    Some(4) => parse_ipv4_udp_packet(&packet),
-                    _ => parse_ipv6_udp_packet(&packet),
-                };
-                match datagram {
-                    Ok(Some(datagram)) => {
-                        if self.udp.try_send(datagram).is_err() {
-                            tracing::debug!("dropping WireGuard peer UDP datagram at queue limit");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::debug!(error, "dropping malformed WireGuard peer UDP packet");
+            Route::Udp => match parse_udp_packet(&packet) {
+                Ok(Some(datagram)) => {
+                    if self.udp.try_send(datagram).is_err() {
+                        tracing::debug!("dropping WireGuard peer UDP datagram at queue limit");
                     }
                 }
-            }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(error, "dropping malformed WireGuard peer UDP packet");
+                }
+            },
             Route::Drop => {}
         }
         None

@@ -12,6 +12,7 @@ mod state;
 mod stun;
 mod test_capability;
 
+pub(crate) use engine::RuntimePolicyRouter;
 #[cfg(test)]
 use engine::probe_udp_policy_at_port;
 pub use engine::{PolicyAvoidanceAction, PolicyEngine, http_probe_once};

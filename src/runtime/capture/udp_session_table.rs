@@ -2,10 +2,10 @@
 
 use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
-use crate::runtime::capture::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::http_inspect::{QuicHello, QuicHelloAssembler};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host};
+use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::router::{RequestMeta, classify_udp_protocol};
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{

@@ -1926,6 +1926,24 @@ pub fn import_share_links(text: &str) -> Vec<crate::profile::ShareLinkImport> {
     imports
 }
 
+impl PolicyTable {
+    pub(crate) fn refresh_specs(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::PolicyGroupRefreshSpec> {
+        self.groups
+            .values()
+            .filter_map(|group| {
+                let policy_path = group.policy_path.clone()?;
+                Some(crate::runtime::provider::refresh::PolicyGroupRefreshSpec {
+                    name: group.name.clone(),
+                    policy_path,
+                    update_interval: group.policy_path_update_interval,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Cache-only observations through the same loader and compiler as the draft.
 /// Keep the generation pinned across both reads; no runtime is constructed.
 pub async fn read_editor_policy_path_binding(

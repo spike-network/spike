@@ -1,6 +1,6 @@
 //! Bounded, runtime-owned L3 paths from tunnel peers to host services.
 
-use super::tun_packet::TunPacketSink;
+use crate::runtime::network::tun_packet::TunPacketSink;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -673,7 +673,9 @@ fn deliver(packet: Vec<u8>, original: &[u8], target: &TunPacketSink, errors: &Tu
             tracing::debug!("host peer packet queue is full or stopped");
         }
     } else if packet[0] >> 4 == 4 && !Ipv4Packet::new_unchecked(&packet).dont_frag() {
-        if let Ok(fragments) = super::tun_packet::fragment_ipv4_packet(&packet, target.mtu()) {
+        if let Ok(fragments) =
+            crate::runtime::network::tun_packet::fragment_ipv4_packet(&packet, target.mtu())
+        {
             for fragment in fragments {
                 target.try_send_packet(fragment);
             }

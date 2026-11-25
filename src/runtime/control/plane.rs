@@ -2668,7 +2668,7 @@ impl ControlPlane {
         let base_dir = snap.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let mut providers = list_external_providers(
             &snap.ruleset_resources,
-            snap.engine.table(),
+            &snap.engine.table().refresh_specs(),
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
@@ -2677,7 +2677,7 @@ impl ControlPlane {
         );
         providers.extend(crate::runtime::provider::refresh::list_geodata_providers(
             &snap.general,
-            &snap.geoip,
+            &snap.geoip.provider_status(),
             &self.directories.cache_dir,
         ));
         providers
@@ -3174,7 +3174,7 @@ impl ControlPlane {
         if matches!(reason, SnapshotActivationReason::Profile { .. }) {
             prepared.provider_refresh = ProviderRefreshPlan::from_resources(
                 &prepared.ruleset_resources,
-                prepared.engine.table(),
+                &prepared.engine.table().refresh_specs(),
                 cache_view,
                 &self.directories.cache_dir,
                 (

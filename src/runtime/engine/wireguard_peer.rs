@@ -8,13 +8,13 @@ use super::{
     TransparentClient, TransparentPath, handle_scoped_transparent_tcp, handle_transparent_dns_tcp,
 };
 use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::capture::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::capture::tun_tcp::TunUdpDatagram;
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,
 };
 use crate::runtime::inbound;
+use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::outbound::wireguard::{PeerInboundHandler, PeerInboundIo, PeerTcpConnection};
 use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
@@ -73,6 +73,9 @@ impl PeerInboundHandler for WireGuardPeerHandler {
         local: &[IpAddr],
         replies: &TunPacketSink,
     ) -> bool {
+        if !crate::runtime::capture::peer_host::is_candidate(packet, local) {
+            return false;
+        }
         crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
             &self.conn_log.runtime_metrics(),
         )

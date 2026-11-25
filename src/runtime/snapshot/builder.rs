@@ -748,7 +748,7 @@ async fn load_snapshot_inner(
     };
     let provider_refresh = ProviderRefreshPlan::from_resources(
         &ruleset_resources,
-        engine.table(),
+        &engine.table().refresh_specs(),
         cache_root,
         &source_directories.cache_dir,
         (general.geoip_maxmind_url.as_deref(), geoip.loaded()),

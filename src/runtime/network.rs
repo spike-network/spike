@@ -9,12 +9,24 @@ pub use outlet::NetworkUnavailable;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_route;
+pub(crate) mod tun_packet;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
 
 /// Alias of the adapter the Windows service creates. It is never a physical
 /// outlet, even when a stale route still points at it.
 pub const WINDOWS_TUN_ADAPTER: &str = "Spike";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DynamicPolicyRoutes {
+    pub domain_suffixes: Vec<String>,
+    pub addresses: Vec<IpAddr>,
+}
+
+pub(crate) trait DynamicRouteTarget: std::fmt::Debug + Send + Sync {
+    fn replace_dynamic_policy_routes(&self, policy: &str, owner: u64, routes: DynamicPolicyRoutes);
+    fn clear_dynamic_policy_routes(&self, policy: &str, owner: u64);
+}
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 

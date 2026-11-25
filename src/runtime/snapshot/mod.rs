@@ -27,6 +27,89 @@ use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, Selecti
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+struct ActiveRemoteFetchRouter {
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
+}
+
+impl crate::runtime::provider::remote_cache::RemoteFetchRouter for ActiveRemoteFetchRouter {
+    fn engine_identity(&self) -> usize {
+        Arc::as_ptr(&self.engine) as usize
+    }
+
+    fn dial_options(&self) -> crate::runtime::outbound::DialOptions {
+        self.engine.dial_options()
+    }
+
+    fn match_route(
+        &self,
+        meta: &crate::runtime::network::RequestMeta,
+        resolved: crate::runtime::outbound::ResolvedAddresses,
+    ) -> crate::runtime::provider::remote_cache::RemoteRouteMatch {
+        let route =
+            self.router
+                .match_meta_with_resolved_addresses(meta, Some(&self.geoip), resolved);
+        crate::runtime::provider::remote_cache::RemoteRouteMatch {
+            policy: route.policy,
+            rule_type: route.rule_type,
+            resolved_addresses: route.resolved_addresses,
+        }
+    }
+
+    fn explain_policy_error<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        protocol: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.engine
+                .explain_policy(policy, host, protocol)
+                .await
+                .error
+        })
+    }
+
+    fn dial_with_resolution<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        port: u16,
+        resolved: crate::runtime::outbound::ResolvedAddresses,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = anyhow::Result<spike_transport::AnyStream>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.engine
+                .dial_with_resolution(policy, host, port, resolved, None, None)
+                .await
+        })
+    }
+}
+
+impl crate::runtime::provider::remote_cache::RemoteFetchPolicy {
+    pub(crate) fn active(
+        router: Arc<Router>,
+        engine: Arc<PolicyEngine>,
+        geoip: Arc<GeoDb>,
+    ) -> Self {
+        let metrics = engine.runtime_metrics();
+        Self::with_routing(
+            metrics,
+            Arc::new(ActiveRemoteFetchRouter {
+                router,
+                engine,
+                geoip,
+            }),
+        )
+    }
+}
+
 /// Script event queued for background execution with the owning snapshot kept alive.
 pub struct ScriptEvent {
     pub name: &'static str,

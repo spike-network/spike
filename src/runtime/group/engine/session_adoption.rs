@@ -76,7 +76,7 @@ impl PolicyEngine {
                         .filter(|underlying| *underlying != "DIRECT");
                     let router = config
                         .auto_add_magic_dns_rule()
-                        .then(|| self.runtime_router_handle())
+                        .then(|| self.runtime_dynamic_route_target())
                         .flatten();
                     let scopes = [
                         (

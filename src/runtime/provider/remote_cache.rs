@@ -163,7 +163,7 @@ fn remote_fetch_flight(key: &RemoteFetchFlightKey) -> Arc<RemoteFetchFlight> {
 /// outbound as an explicit bootstrap policy instead of a separate HTTP stack.
 #[derive(Clone, Default)]
 pub struct RemoteFetchPolicy {
-    routing: Option<RemotePolicyRouting>,
+    routing: Option<Arc<dyn RemoteFetchRouter>>,
     metrics: Option<Arc<crate::runtime::stats::RuntimeMetrics>>,
     pub(crate) require_cache_writes: bool,
     pub pinned_cache: bool,
@@ -173,11 +173,35 @@ pub struct RemoteFetchPolicy {
     pub(crate) bootstrap_tfo_override: Option<bool>,
 }
 
-#[derive(Clone)]
-struct RemotePolicyRouting {
-    router: Arc<crate::runtime::router::Router>,
-    engine: Arc<crate::runtime::group::PolicyEngine>,
-    geoip: Arc<crate::runtime::geoip::GeoDb>,
+pub(crate) struct RemoteRouteMatch {
+    pub(crate) policy: String,
+    pub(crate) rule_type: String,
+    pub(crate) resolved_addresses: crate::runtime::outbound::ResolvedAddresses,
+}
+
+pub(crate) trait RemoteFetchRouter: Send + Sync {
+    fn engine_identity(&self) -> usize;
+    fn dial_options(&self) -> crate::runtime::outbound::DialOptions;
+    fn match_route(
+        &self,
+        meta: &crate::runtime::network::RequestMeta,
+        resolved: crate::runtime::outbound::ResolvedAddresses,
+    ) -> RemoteRouteMatch;
+    fn explain_policy_error<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        protocol: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
+    fn dial_with_resolution<'a>(
+        &'a self,
+        policy: &'a str,
+        host: &'a str,
+        port: u16,
+        resolved: crate::runtime::outbound::ResolvedAddresses,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<spike_transport::AnyStream>> + Send + 'a>,
+    >;
 }
 
 impl std::fmt::Debug for RemoteFetchPolicy {
@@ -197,22 +221,17 @@ impl RemoteFetchPolicy {
         }
     }
 
-    pub(crate) fn active(
-        router: Arc<crate::runtime::router::Router>,
-        engine: Arc<crate::runtime::group::PolicyEngine>,
-        geoip: Arc<crate::runtime::geoip::GeoDb>,
+    pub(crate) fn with_routing(
+        metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
+        routing: Arc<dyn RemoteFetchRouter>,
     ) -> Self {
         Self {
-            metrics: Some(engine.runtime_metrics()),
+            metrics: Some(metrics),
             require_cache_writes: false,
             pinned_cache: false,
             cache_generation: None,
             bootstrap_tfo_override: None,
-            routing: Some(RemotePolicyRouting {
-                router,
-                engine,
-                geoip,
-            }),
+            routing: Some(routing),
         }
     }
 
@@ -525,7 +544,7 @@ async fn fetch_url_cached_inner(
         policy_engine: fetch_policy
             .routing
             .as_ref()
-            .map(|routing| Arc::as_ptr(&routing.engine) as usize),
+            .map(|routing| routing.engine_identity()),
         traffic_owner: fetch_policy
             .metrics
             .as_ref()
@@ -888,7 +907,7 @@ async fn classify_remote_fetch(
     let ipv4_only = fetch_policy
         .routing
         .as_ref()
-        .is_some_and(|routing| !routing.engine.dial_options().ipv6);
+        .is_some_and(|routing| !routing.dial_options().ipv6);
     let mut resolved_ips = bootstrap_host_addresses(host).await;
     if ipv4_only {
         resolved_ips.retain(IpAddr::is_ipv4);
@@ -914,7 +933,7 @@ async fn classify_remote_fetch(
         });
     };
 
-    let meta = crate::runtime::router::RequestMeta {
+    let meta = crate::runtime::network::RequestMeta {
         host: host.to_string(),
         port,
         ip: resolved_ip,
@@ -923,11 +942,7 @@ async fn classify_remote_fetch(
         dns_failed: resolved_ip.is_none() && host.parse::<IpAddr>().is_err(),
         ..Default::default()
     };
-    let route = routing.router.match_meta_with_resolved_addresses(
-        &meta,
-        Some(&routing.geoip),
-        resolved_addresses,
-    );
+    let route = routing.match_route(&meta, resolved_addresses);
     if crate::runtime::general::GeneralSettings::is_reject_policy(&route.policy) {
         bail!(
             "{resource_kind} request to {safe_url} blocked by policy `{}` (rule {})",
@@ -935,12 +950,10 @@ async fn classify_remote_fetch(
             route.rule_type
         );
     }
-    let explanation = routing
-        .engine
-        .explain_policy(&route.policy, host, protocol)
+    let explanation_error = routing
+        .explain_policy_error(&route.policy, host, protocol)
         .await;
-    let bootstrap_error = explanation
-        .error
+    let bootstrap_error = explanation_error
         .as_deref()
         .filter(|error| error.contains("has no members"))
         .map(str::to_string);
@@ -1032,7 +1045,7 @@ async fn fetch_once_native(
             let stream = dial_bootstrap_direct(
                 host,
                 port,
-                routing.engine.dial_options(),
+                routing.dial_options(),
                 classified.resolved_addresses.clone(),
                 resource_kind,
             )
@@ -1044,14 +1057,11 @@ async fn fetch_once_native(
             )
         } else {
             let stream = routing
-                .engine
                 .dial_with_resolution(
                     &classified.selected_policy,
                     host,
                     port,
                     classified.resolved_addresses.clone(),
-                    None,
-                    None,
                 )
                 .await
                 .with_context(|| {

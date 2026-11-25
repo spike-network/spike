@@ -3,7 +3,6 @@
 use crate::profile::{DEFAULT_RULESET_UPDATE_INTERVAL, RemoteRuleset};
 #[cfg(test)]
 use crate::profile::{Profile, collect_remote_rulesets};
-use crate::runtime::policy::PolicyTable;
 use crate::runtime::provider::remote_cache;
 use crate::runtime::{
     ControlGeodataDatabase, ControlProviderAvailability, ControlProviderFreshness,
@@ -11,14 +10,64 @@ use crate::runtime::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::warn;
 
 pub use super::cache_generation::ProviderLoadOutcome;
 pub(crate) use super::cache_generation::bounded_provider_refresh_item_error;
 pub(crate) const RULESET_REFRESH_INTERVAL: Duration = DEFAULT_RULESET_UPDATE_INTERVAL;
+pub(crate) const GEOIP_REFRESH_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(crate) type ProviderRefreshProgress = dyn Fn(ControlProviderRefreshItem) + Send + Sync;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyGroupRefreshSpec {
+    pub name: String,
+    pub policy_path: String,
+    pub update_interval: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GeodataProviderStatus {
+    pub country_loaded: bool,
+    pub country_source: Option<PathBuf>,
+    pub asn_loaded: bool,
+    pub asn_source: Option<PathBuf>,
+}
+
+/// Resolve the GeoIP database path from its file override or the configured cache root.
+pub fn db_path(cache_root: &Path) -> PathBuf {
+    absolute_override("SPIKE_GEOIP_DB").unwrap_or_else(|| cache_root.join("GeoLite2-Country.mmdb"))
+}
+
+pub(crate) fn absolute_override(key: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(key) {
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            return Some(path);
+        }
+        warn!(
+            key,
+            "ignoring relative geodata file override; file override must be absolute"
+        );
+    }
+    None
+}
+
+pub fn asn_db_path(cache_root: &Path) -> PathBuf {
+    absolute_override("SPIKE_ASN_DB").unwrap_or_else(|| cache_root.join("GeoLite2-ASN.mmdb"))
+}
+
+pub(crate) fn cache_refresh_after(path: &Path, interval: Duration) -> Duration {
+    let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
+        return Duration::ZERO;
+    };
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    interval.saturating_sub(age)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptResource {
@@ -47,7 +96,7 @@ impl ProviderRefreshPlan {
     #[cfg(test)]
     pub(crate) fn from_profile(
         profile: &Profile,
-        table: &PolicyTable,
+        policy_groups: &[PolicyGroupRefreshSpec],
         cache_root: &std::path::Path,
         country: (Option<&str>, bool),
         asn: (Option<&str>, bool),
@@ -55,7 +104,7 @@ impl ProviderRefreshPlan {
     ) -> Self {
         Self::from_resources(
             &collect_remote_rulesets(profile, RULESET_REFRESH_INTERVAL),
-            table,
+            policy_groups,
             cache_root,
             cache_root,
             country,
@@ -68,7 +117,7 @@ impl ProviderRefreshPlan {
     /// GeoIP databases live outside cache generations under `geodata_root`.
     pub(crate) fn from_resources(
         rulesets: &[RemoteRuleset],
-        table: &PolicyTable,
+        policy_groups: &[PolicyGroupRefreshSpec],
         cache_root: &std::path::Path,
         geodata_root: &std::path::Path,
         country: (Option<&str>, bool),
@@ -78,16 +127,13 @@ impl ProviderRefreshPlan {
         let policy_cache = cache_root.join("policy-path");
         let mut plan = Self::default();
 
-        for group in table.groups.values() {
-            let Some(url) = group
-                .policy_path
-                .as_deref()
-                .filter(|path| remote_cache::looks_like_url(path))
-            else {
+        for group in policy_groups {
+            if !remote_cache::looks_like_url(&group.policy_path) {
                 continue;
-            };
+            }
+            let url = group.policy_path.as_str();
             plan.policy_providers += 1;
-            let Some(interval) = group.policy_path_update_interval.map(normalize_interval) else {
+            let Some(interval) = group.update_interval.map(normalize_interval) else {
                 // Automatic updates are off, but a missing cache is still fetched once.
                 // The default period only paces that fetch and its retries.
                 if remote_cache::next_refresh_after(&policy_cache, "", url, Duration::MAX).is_zero()
@@ -119,7 +165,7 @@ impl ProviderRefreshPlan {
             geodata_refresh_after(geodata_root, country, asn, geoip_auto_update)
         {
             plan.geoip_provider = true;
-            plan.consider(remaining, crate::runtime::geoip::GEOIP_REFRESH_INTERVAL);
+            plan.consider(remaining, GEOIP_REFRESH_INTERVAL);
         }
 
         plan
@@ -188,22 +234,15 @@ pub(crate) fn geodata_refresh_after<'a>(
         (
             ControlGeodataDatabase::Country,
             country,
-            crate::runtime::geoip::db_path(cache_root),
+            db_path(cache_root),
         ),
-        (
-            ControlGeodataDatabase::Asn,
-            asn,
-            crate::runtime::geoip::asn_db_path(cache_root),
-        ),
+        (ControlGeodataDatabase::Asn, asn, asn_db_path(cache_root)),
     ]
     .into_iter()
     .filter_map(|(database, (url, loaded), path)| {
         let url = url.filter(|url| !url.is_empty())?;
         let remaining = if loaded {
-            crate::runtime::geoip::cache_refresh_after(
-                &path,
-                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL,
-            )
+            cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL)
         } else {
             Duration::ZERO
         };
@@ -530,7 +569,7 @@ impl ExternalProvider {
 
 pub(crate) fn list_external_providers(
     rulesets: &[RemoteRuleset],
-    table: &PolicyTable,
+    policy_groups: &[PolicyGroupRefreshSpec],
     cache_root: &Path,
     base_dir: &Path,
     includes: &[super::remote_include::RemoteIncludeResource],
@@ -540,14 +579,12 @@ pub(crate) fn list_external_providers(
     let policy_cache = cache_root.join("policy-path");
     let mut providers = Vec::new();
 
-    let mut groups: Vec<_> = table.groups.values().collect();
+    let mut groups: Vec<_> = policy_groups.iter().collect();
     groups.sort_by(|left, right| left.name.cmp(&right.name));
     for group in groups {
-        let Some(source) = group.policy_path.as_deref() else {
-            continue;
-        };
+        let source = group.policy_path.as_str();
         let remote = remote_cache::looks_like_url(source);
-        let interval = group.policy_path_update_interval.map(normalize_interval);
+        let interval = group.update_interval.map(normalize_interval);
         let last_updated_unix = if remote {
             remote_cache::cache_mtime_unix(&policy_cache, "", source)
         } else {
@@ -719,56 +756,60 @@ fn control_rule_reference(
 
 pub(crate) fn list_geodata_providers(
     general: &crate::runtime::general::GeneralSettings,
-    database: &crate::runtime::geoip::GeoDb,
+    database: &GeodataProviderStatus,
     cache_root: &Path,
 ) -> Vec<ExternalProvider> {
     [
         (
-            ControlGeodataDatabase::Country,
             "geoip",
             general.geoip_maxmind_url.as_deref(),
             general.geoip_maxmind_module.as_deref(),
-            database.database_info().is_some(),
-            crate::runtime::geoip::db_path(cache_root),
+            database.country_loaded,
+            database.country_source.as_deref(),
+            db_path(cache_root),
         ),
         (
-            ControlGeodataDatabase::Asn,
             "asn",
             general.asn_maxmind_url.as_deref(),
             general.asn_maxmind_module.as_deref(),
-            database.asn_database_info().is_some(),
-            crate::runtime::geoip::asn_db_path(cache_root),
+            database.asn_loaded,
+            database.asn_source.as_deref(),
+            asn_db_path(cache_root),
         ),
     ]
     .into_iter()
-    .filter_map(|(kind, type_name, url, module, loaded, cache_path)| {
-        let remote = url.filter(|url| !url.is_empty());
-        let (source, path) = if let Some(url) = remote {
-            (url.to_owned(), cache_path.as_path())
-        } else {
-            let path = database.source_path(kind)?;
-            (path.to_string_lossy().into_owned(), path)
-        };
-        Some(ExternalProvider {
-            id: provider_id(type_name, "", &source),
-            type_name: type_name.into(),
-            source,
-            source_kind: if remote.is_some() { "remote" } else { "local" }.into(),
-            ruleset_types: Vec::new(),
-            references: vec![ControlProviderReference {
-                type_name: "data".into(),
-                from_module: remote.and(module).map(str::to_owned),
-            }],
-            group: None,
-            status: if loaded { "ready" } else { "missing" }.into(),
-            last_updated_unix: remote_cache::file_mtime_unix(path),
-            update_interval_seconds: if remote.is_some() && !general.disable_geoip_db_auto_update {
-                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL.as_secs()
+    .filter_map(
+        |(type_name, url, module, loaded, source_path, cache_path)| {
+            let remote = url.filter(|url| !url.is_empty());
+            let (source, path) = if let Some(url) = remote {
+                (url.to_owned(), cache_path.as_path())
             } else {
-                0
-            },
-        })
-    })
+                let path = source_path?;
+                (path.to_string_lossy().into_owned(), path)
+            };
+            Some(ExternalProvider {
+                id: provider_id(type_name, "", &source),
+                type_name: type_name.into(),
+                source,
+                source_kind: if remote.is_some() { "remote" } else { "local" }.into(),
+                ruleset_types: Vec::new(),
+                references: vec![ControlProviderReference {
+                    type_name: "data".into(),
+                    from_module: remote.and(module).map(str::to_owned),
+                }],
+                group: None,
+                status: if loaded { "ready" } else { "missing" }.into(),
+                last_updated_unix: remote_cache::file_mtime_unix(path),
+                update_interval_seconds: if remote.is_some()
+                    && !general.disable_geoip_db_auto_update
+                {
+                    GEOIP_REFRESH_INTERVAL.as_secs()
+                } else {
+                    0
+                },
+            })
+        },
+    )
     .collect()
 }
 
@@ -829,6 +870,7 @@ pub fn provider_id(kind: &str, key: &str, source: &str) -> String {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::policy::PolicyTable;
 
     #[tokio::test]
     async fn geodata_inventory_uses_loaded_paths_and_keeps_disabled_remote_sources_visible() {
@@ -843,8 +885,7 @@ mod tests {
         };
         let general = crate::runtime::general::GeneralSettings::default();
         assert!(
-            list_geodata_providers(&general, &crate::runtime::geoip::GeoDb::empty(), &root)
-                .is_empty()
+            list_geodata_providers(&general, &GeodataProviderStatus::default(), &root).is_empty()
         );
         let database = crate::runtime::geoip::load_geoip_with_bundled(
             crate::runtime::geoip::GeoipSources {
@@ -860,7 +901,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let local = list_geodata_providers(&general, &database, &root);
+        let status = database.provider_status();
+        let local = list_geodata_providers(&general, &status, &root);
         assert_eq!(local.len(), 2);
         for (row, path) in local.iter().zip([
             bundled.country.as_ref().unwrap(),
@@ -885,7 +927,7 @@ mod tests {
             asn_maxmind_module: Some("Beta".into()),
             ..Default::default()
         };
-        let remote = list_geodata_providers(&general, &database, &root);
+        let remote = list_geodata_providers(&general, &status, &root);
         for (row, owner) in remote.iter().zip(["Alpha", "Beta"]) {
             assert_eq!(row.source_kind, "remote");
             assert_eq!(row.status, "ready");
@@ -899,12 +941,11 @@ mod tests {
             );
             assert_eq!(
                 row.update_interval_seconds,
-                crate::runtime::geoip::GEOIP_REFRESH_INTERVAL.as_secs()
+                GEOIP_REFRESH_INTERVAL.as_secs()
             );
         }
         general.disable_geoip_db_auto_update = true;
-        let missing =
-            list_geodata_providers(&general, &crate::runtime::geoip::GeoDb::empty(), &root);
+        let missing = list_geodata_providers(&general, &GeodataProviderStatus::default(), &root);
         for (row, previous) in missing.iter().zip(&remote) {
             assert_eq!(row.id, previous.id);
             assert_eq!(row.status, "missing");
@@ -944,7 +985,7 @@ mod tests {
         let table = PolicyTable::from_profile(&profile).unwrap();
         let list = list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &root,
             &root,
             &[],
@@ -996,7 +1037,7 @@ mod tests {
         assert_eq!(expired.next_refresh_after, Some(Duration::ZERO));
         let due = due_external_providers(list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &root,
             &root,
             &[],
@@ -1012,7 +1053,7 @@ mod tests {
         assert_eq!(missing.script_providers, 1);
         let list = list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &root,
             &root,
             &[],
@@ -1049,7 +1090,7 @@ mod tests {
         let base = std::env::temp_dir();
         let list = list_external_providers(
             &collect_remote_rulesets(&profile, RULESET_REFRESH_INTERVAL),
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             &base,
             &[],
@@ -1189,7 +1230,7 @@ mod tests {
         let cache_root = std::env::temp_dir().join("spike-provider-refresh-plan-test");
         let plan = ProviderRefreshPlan::from_profile(
             &profile,
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             (None, false),
             (None, false),
@@ -1220,7 +1261,7 @@ mod tests {
 
         let plan = ProviderRefreshPlan::from_profile(
             &profile,
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             (None, false),
             (None, false),
@@ -1233,7 +1274,7 @@ mod tests {
 
         let providers = list_external_providers(
             &collect_remote_rulesets(&profile, RULESET_REFRESH_INTERVAL),
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             &std::env::temp_dir(),
             &[],
@@ -1260,7 +1301,7 @@ mod tests {
 
         let plan = ProviderRefreshPlan::from_profile(
             &profile,
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             (None, false),
             (None, false),
@@ -1277,7 +1318,7 @@ mod tests {
 
         let providers = list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             &std::env::temp_dir(),
             &[],
@@ -1310,7 +1351,7 @@ mod tests {
         .unwrap();
         let inventory = list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &root,
             &root,
             &resources,
@@ -1330,7 +1371,7 @@ mod tests {
         std::fs::write(cache, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let inventory = list_external_providers(
             &[],
-            &table,
+            &table.refresh_specs(),
             &root,
             &root,
             &[resources[0].clone(), resources[0].clone()],
@@ -1524,7 +1565,7 @@ mod tests {
 
         let plan = ProviderRefreshPlan::from_profile(
             &profile,
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             (Some("https://geoip.invalid/country.mmdb"), false),
             (None, false),
@@ -1555,7 +1596,7 @@ mod tests {
 
         let plan = ProviderRefreshPlan::from_profile(
             &profile,
-            &table,
+            &table.refresh_specs(),
             &cache_root,
             (None, false),
             (Some("https://geoip.invalid/asn.mmdb"), false),

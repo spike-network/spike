@@ -12,8 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn};
 
-pub(crate) const GEOIP_REFRESH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+pub(crate) use crate::runtime::provider::refresh::{
+    GEOIP_REFRESH_INTERVAL, absolute_override, cache_refresh_after,
+};
+pub use crate::runtime::provider::refresh::{asn_db_path, db_path};
 const MAX_GEOIP_SIZE: usize = 100 * 1024 * 1024;
 
 /// Read-only host resources, never used as download destinations.
@@ -230,6 +232,21 @@ impl GeoDb {
         None
     }
 
+    pub(crate) fn provider_status(
+        &self,
+    ) -> crate::runtime::provider::refresh::GeodataProviderStatus {
+        crate::runtime::provider::refresh::GeodataProviderStatus {
+            country_loaded: self.database_info().is_some(),
+            country_source: self
+                .source_path(crate::runtime::ControlGeodataDatabase::Country)
+                .map(Path::to_path_buf),
+            asn_loaded: self.asn_database_info().is_some(),
+            asn_source: self
+                .source_path(crate::runtime::ControlGeodataDatabase::Asn)
+                .map(Path::to_path_buf),
+        }
+    }
+
     /// Autonomous System Number for `IP-ASN` rules (needs ASN-capable MMDB).
     pub fn asn(&self, ip: IpAddr) -> Option<u32> {
         let reader = self.asn_reader.as_ref().or(self.reader.as_ref())?;
@@ -250,29 +267,6 @@ fn is_privateish(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v) => v.is_loopback() || v.is_unspecified(),
     }
-}
-
-/// Resolve the GeoIP database path from its file override or the configured cache root.
-pub fn db_path(cache_root: &Path) -> PathBuf {
-    absolute_override("SPIKE_GEOIP_DB").unwrap_or_else(|| cache_root.join("GeoLite2-Country.mmdb"))
-}
-
-fn absolute_override(key: &str) -> Option<PathBuf> {
-    if let Ok(p) = std::env::var(key) {
-        let path = PathBuf::from(p);
-        if path.is_absolute() {
-            return Some(path);
-        }
-        warn!(
-            key,
-            "ignoring relative geodata file override; file override must be absolute"
-        );
-    }
-    None
-}
-
-pub fn asn_db_path(cache_root: &Path) -> PathBuf {
-    absolute_override("SPIKE_ASN_DB").unwrap_or_else(|| cache_root.join("GeoLite2-ASN.mmdb"))
 }
 
 const MAX_EDITOR_DATABASE_BYTES: usize = 100 * 1024 * 1024;
@@ -617,19 +611,6 @@ fn decode_database_download(
     }
     database
         .ok_or_else(|| anyhow::anyhow!("geodata archive does not contain the requested database"))
-}
-
-pub(crate) fn cache_refresh_after(
-    path: &Path,
-    interval: std::time::Duration,
-) -> std::time::Duration {
-    let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
-        return std::time::Duration::ZERO;
-    };
-    let age = std::time::SystemTime::now()
-        .duration_since(modified)
-        .unwrap_or_default();
-    interval.saturating_sub(age)
 }
 
 #[cfg(test)]

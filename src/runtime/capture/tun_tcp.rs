@@ -5,16 +5,24 @@ use crate::profile::IpRewriteRules;
 use crate::runtime::capture::CaptureSnapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
-use crate::runtime::capture::tun_packet::{
-    Ipv4FragmentKey, TunPacketSink, TunPackets, TunUdpFlow, fragment_ipv4_packet,
-    internet_checksum, ipv4_fragment_metadata, ipv6_pseudo_header,
+pub(crate) use crate::runtime::network::tun_packet::TunUdpDatagram;
+#[cfg(test)]
+use crate::runtime::network::tun_packet::TunUdpFlow;
+use crate::runtime::network::tun_packet::parse_udp_packet;
+use crate::runtime::network::tun_packet::{
+    Ipv4FragmentKey, TunPacketSink, TunPackets, fragment_ipv4_packet, internet_checksum,
+    ipv4_fragment_metadata, ipv6_pseudo_header, parse_ipv6_transport, valid_unicast_ip_endpoint,
 };
 #[cfg(all(test, unix))]
-use crate::runtime::capture::tun_packet::{
+use crate::runtime::network::tun_packet::{
     encode_ipv4_udp_admin_prohibited, encode_ipv6_udp_admin_prohibited,
 };
 #[cfg(any(all(test, unix), feature = "bench-internals"))]
-use crate::runtime::capture::tun_packet::{encode_ipv4_udp_reply, encode_ipv6_udp_reply};
+use crate::runtime::network::tun_packet::{encode_ipv4_udp_reply, encode_ipv6_udp_reply};
+#[cfg(test)]
+pub(crate) use crate::runtime::network::tun_packet::{
+    parse_ipv4_udp_packet, parse_ipv6_udp_packet,
+};
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
 use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::{TunDevice, TunDeviceConfig};
@@ -679,12 +687,6 @@ pub(crate) struct TunAcceptedConnection {
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub permit: OwnedSemaphorePermit,
-}
-
-#[derive(Debug)]
-pub(crate) struct TunUdpDatagram {
-    pub flow: TunUdpFlow,
-    pub payload: Vec<u8>,
 }
 
 pub(crate) struct TunUdpIo {
@@ -2121,166 +2123,6 @@ struct ParsedTcpPacket {
     initial_syn: bool,
 }
 
-pub(crate) fn parse_ipv4_udp_packet(
-    packet: &[u8],
-) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
-    let Some(version_and_header_length) = packet.first().copied() else {
-        return Err("empty IP packet");
-    };
-    if version_and_header_length >> 4 != 4 {
-        return Ok(None);
-    }
-    if packet.len() < 20 {
-        return Err("IPv4 packet is shorter than its minimum header");
-    }
-    let ip_header_length = usize::from(version_and_header_length & 0x0f) * 4;
-    if ip_header_length < 20 || packet.len() < ip_header_length {
-        return Err("IPv4 header length is invalid");
-    }
-    let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    if total_length < ip_header_length || total_length > packet.len() {
-        return Err("IPv4 total length is invalid");
-    }
-    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment & 0x3fff != 0 || packet[9] != 17 {
-        return Ok(None);
-    }
-    if total_length < ip_header_length + 8 {
-        return Err("IPv4 total length does not contain a UDP header");
-    }
-    let udp = &packet[ip_header_length..total_length];
-    let udp_length = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
-    if udp_length < 8 || udp_length != udp.len() {
-        return Err("UDP length is invalid");
-    }
-    let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-    let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
-    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
-    if !valid_unicast_endpoint(source_ip, source_port)
-        || !valid_unicast_endpoint(destination_ip, destination_port)
-    {
-        return Err("UDP flow endpoints must be unicast addresses and nonzero ports");
-    }
-    Ok(Some(TunUdpDatagram {
-        flow: TunUdpFlow {
-            source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
-            destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
-        },
-        payload: udp[8..].to_vec(),
-    }))
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Ipv6Transport {
-    next_header: u8,
-    offset: usize,
-    total_len: usize,
-    source: Ipv6Addr,
-    destination: Ipv6Addr,
-}
-
-fn parse_ipv6_transport(packet: &[u8]) -> std::result::Result<Option<Ipv6Transport>, &'static str> {
-    if packet.first().is_none_or(|byte| byte >> 4 != 6) {
-        return Ok(None);
-    }
-    if packet.len() < 40 {
-        return Err("IPv6 packet is shorter than its fixed header");
-    }
-    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
-    let total_len = 40usize
-        .checked_add(payload_len)
-        .ok_or("IPv6 payload length overflow")?;
-    if total_len > packet.len() {
-        return Err("IPv6 payload length exceeds the captured packet");
-    }
-    let mut next_header = packet[6];
-    let mut offset = 40usize;
-    for _ in 0..8 {
-        match next_header {
-            0 | 43 | 60 => {
-                if offset + 2 > total_len {
-                    return Err("truncated IPv6 extension header");
-                }
-                let header_len = (usize::from(packet[offset + 1]) + 1) * 8;
-                if header_len < 8 || offset + header_len > total_len {
-                    return Err("invalid IPv6 extension header length");
-                }
-                next_header = packet[offset];
-                offset += header_len;
-            }
-            44 => return Ok(None),
-            51 => {
-                if offset + 2 > total_len {
-                    return Err("truncated IPv6 authentication header");
-                }
-                let header_len = (usize::from(packet[offset + 1]) + 2) * 4;
-                if header_len < 8 || offset + header_len > total_len {
-                    return Err("invalid IPv6 authentication header length");
-                }
-                next_header = packet[offset];
-                offset += header_len;
-            }
-            50 | 59 => return Ok(None),
-            _ => {
-                let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
-                let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
-                return Ok(Some(Ipv6Transport {
-                    next_header,
-                    offset,
-                    total_len,
-                    source,
-                    destination,
-                }));
-            }
-        }
-    }
-    Err("IPv6 extension header chain is too deep")
-}
-
-pub(crate) fn parse_ipv6_udp_packet(
-    packet: &[u8],
-) -> std::result::Result<Option<TunUdpDatagram>, &'static str> {
-    let Some(transport) = parse_ipv6_transport(packet)? else {
-        return Ok(None);
-    };
-    if transport.next_header != 17 {
-        return Ok(None);
-    }
-    if transport.total_len < transport.offset + 8 {
-        return Err("IPv6 packet does not contain a UDP header");
-    }
-    let udp = &packet[transport.offset..transport.total_len];
-    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
-    if udp_len < 8 || udp_len != udp.len() {
-        return Err("IPv6 UDP length is invalid");
-    }
-    let source_port = u16::from_be_bytes([udp[0], udp[1]]);
-    let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
-    if !valid_unicast_ip_endpoint(IpAddr::V6(transport.source), source_port)
-        || !valid_unicast_ip_endpoint(IpAddr::V6(transport.destination), destination_port)
-    {
-        return Err("IPv6 UDP flow endpoints must be unicast addresses and nonzero ports");
-    }
-    let pseudo_header = ipv6_pseudo_header(transport.source, transport.destination, udp_len, 17)
-        .map_err(|_| "IPv6 UDP pseudo-header length exceeds the supported packet size")?;
-    if internet_checksum(&[&pseudo_header, udp]) != 0 {
-        return Err("IPv6 UDP checksum is invalid");
-    }
-    Ok(Some(TunUdpDatagram {
-        flow: TunUdpFlow {
-            source: SocketAddr::V6(SocketAddrV6::new(transport.source, source_port, 0, 0)),
-            destination: SocketAddr::V6(SocketAddrV6::new(
-                transport.destination,
-                destination_port,
-                0,
-                0,
-            )),
-        },
-        payload: udp[8..].to_vec(),
-    }))
-}
-
 fn parse_ipv4_icmp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<TunIcmpPacket>, &'static str> {
@@ -2422,17 +2264,6 @@ fn encode_ipv6_icmp_packet(
     Ok(packet)
 }
 
-fn valid_unicast_endpoint(ip: Ipv4Addr, port: u16) -> bool {
-    port != 0 && !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
-}
-
-fn valid_unicast_ip_endpoint(ip: IpAddr, port: u16) -> bool {
-    match ip {
-        IpAddr::V4(ip) => valid_unicast_endpoint(ip, port),
-        IpAddr::V6(ip) => port != 0 && !ip.is_unspecified() && !ip.is_multicast(),
-    }
-}
-
 fn parse_ipv4_tcp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
@@ -2469,8 +2300,8 @@ fn parse_ipv4_tcp_packet(
     let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
     let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
     let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if !valid_unicast_endpoint(source_ip, source_port)
-        || !valid_unicast_endpoint(destination_ip, destination_port)
+    if !valid_unicast_ip_endpoint(IpAddr::V4(source_ip), source_port)
+        || !valid_unicast_ip_endpoint(IpAddr::V4(destination_ip), destination_port)
     {
         return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
     }
@@ -3120,12 +2951,7 @@ impl TunPacketIngress<'_> {
                 return Ok(());
             }
         }
-        let parsed_udp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-            parse_ipv6_udp_packet(&packet)
-        } else {
-            parse_ipv4_udp_packet(&packet)
-        };
-        match parsed_udp {
+        match parse_udp_packet(&packet) {
             Ok(Some(datagram)) => {
                 if accepting {
                     match udp_tx.try_send(datagram) {

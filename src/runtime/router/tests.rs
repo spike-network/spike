@@ -3074,7 +3074,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
         std::env::temp_dir().join(format!("spike-nested-plan-{:016x}", rand::random::<u64>()));
     let plan = crate::runtime::provider::refresh::ProviderRefreshPlan::from_resources(
         &sources.resources,
-        &table,
+        &table.refresh_specs(),
         &cache_root,
         &cache_root,
         (None, false),
@@ -3085,7 +3085,7 @@ async fn local_named_and_host_lists_discover_nested_remote_dependencies() {
     assert_eq!(plan.interval, Some(Duration::from_secs(20)));
     let inventory = crate::runtime::provider::refresh::list_external_providers(
         &sources.resources,
-        &table,
+        &table.refresh_specs(),
         &cache_root,
         Path::new("."),
         &[],
