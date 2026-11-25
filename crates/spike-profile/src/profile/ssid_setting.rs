@@ -182,14 +182,13 @@ pub(super) fn validate_ssid_settings(profile: &Profile) -> Vec<Diagnostic> {
 /// Line of an effective `include-all-networks = true`, if any.
 fn include_all_networks_line(profile: &Profile) -> Option<(usize, Option<std::path::PathBuf>)> {
     let entry = profile
-        .first_section("General")?
-        .entries
-        .iter()
-        .rev()
-        .find(|entry| {
+        .sections_named("General")
+        .flat_map(|section| section.entries.iter())
+        .filter(|entry| {
             matches!(entry, Entry::KeyValue { key, .. }
                 if key.eq_ignore_ascii_case("include-all-networks"))
-        })?;
+        })
+        .last()?;
     let Entry::KeyValue { value, .. } = entry else {
         return None;
     };
@@ -239,6 +238,23 @@ mod tests {
         assert!(
             suspend_warnings(
                 "[General]\ninclude-all-networks = true\ninclude-all-networks = false\n\
+                 [SSID Setting]\nSSID:Mock-A suspend=true\n"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            suspend_warnings(
+                "[General]\nloglevel = info\n\
+                 [General]\ninclude-all-networks = true\n\
+                 [SSID Setting]\nSSID:Mock-A suspend=true\n"
+            )
+            .len(),
+            1
+        );
+        assert!(
+            suspend_warnings(
+                "[General]\ninclude-all-networks = true\n\
+                 [General]\ninclude-all-networks = false\n\
                  [SSID Setting]\nSSID:Mock-A suspend=true\n"
             )
             .is_empty()
