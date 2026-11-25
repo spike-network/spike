@@ -10,17 +10,15 @@ use crate::runtime::{
     ControlProviderReference, ControlProviderRefresh, ControlProviderRefreshItem,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use super::cache_generation::ProviderLoadOutcome;
+pub(crate) use super::cache_generation::bounded_provider_refresh_item_error;
 pub(crate) const RULESET_REFRESH_INTERVAL: Duration = DEFAULT_RULESET_UPDATE_INTERVAL;
 pub(crate) type ProviderRefreshProgress = dyn Fn(ControlProviderRefreshItem) + Send + Sync;
-
-pub(crate) fn bounded_provider_refresh_item_error(detail: impl AsRef<str>) -> String {
-    detail.as_ref().chars().take(512).collect()
-}
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_JITTER: Duration = Duration::from_secs(60);
@@ -390,51 +388,6 @@ pub struct ProviderItemState {
 #[derive(Debug, Default)]
 pub struct ProviderItemStates {
     inner: Mutex<std::collections::HashMap<String, ProviderItemState>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderLoadOutcome {
-    pub kind: String,
-    pub source: String,
-    pub error: Option<String>,
-}
-
-/// Candidate-owned results: cache hits do not clear errors, and successes are
-/// published only with the snapshot that actually activates their contents.
-#[derive(Debug, Default)]
-pub struct ProviderLoadOutcomes {
-    inner: Mutex<BTreeMap<(String, String), Option<String>>>,
-}
-
-impl ProviderLoadOutcomes {
-    pub fn record(&self, kind: &str, source: &str, error: Option<String>) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
-            (kind.into(), source.into()),
-            error.map(bounded_provider_refresh_item_error),
-        );
-    }
-
-    pub(crate) fn fail_if_recorded(&self, kind: &str, source: &str, error: &str) {
-        let mut outcomes = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(outcome) = outcomes.get_mut(&(kind.into(), source.into()))
-            && outcome.is_none()
-        {
-            *outcome = Some(bounded_provider_refresh_item_error(error));
-        }
-    }
-
-    // Draining prevents a network-context activation from replaying results of
-    // its reused cache generation and clearing a more recent refresh error.
-    pub fn take(&self) -> Vec<ProviderLoadOutcome> {
-        std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .map(|((kind, source), error)| ProviderLoadOutcome {
-                kind,
-                source,
-                error,
-            })
-            .collect()
-    }
 }
 
 impl ProviderItemStates {

@@ -1,16 +1,16 @@
 //! Shared HTTP(S) fetch + disk cache for policy-path / RULE-SET / DOMAIN-SET.
 
 use super::cache_generation::CacheGeneration;
+pub use super::cache_generation::{cache_file, write_cache_atomic};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -323,13 +323,6 @@ pub fn redact_remote_url(raw: &str) -> String {
 /// `redact_remote_url` separately at their own security boundaries.
 pub fn display_remote_resource(raw: &str) -> String {
     raw.to_string()
-}
-
-pub fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
-    let mut h = Sha256::new();
-    h.update(url.as_bytes());
-    let hex = hex::encode(h.finalize());
-    cache_dir.join(namespace).join(format!("{hex}.txt"))
 }
 
 pub(crate) fn discard_cache_file(path: &Path) {
@@ -1667,43 +1660,6 @@ async fn ensure_cache_directory(
 fn read_bounded_text(path: &Path, max_bytes: usize, reject_symlink: bool) -> Result<String> {
     let bytes = read_bounded_bytes(path, max_bytes, reject_symlink)?;
     String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
-}
-
-pub fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
-    let parent = path.parent().context("cache path has no parent")?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("cache path has no valid file name")?;
-    let temp_prefix = format!(".{name}.");
-    let _ = crate::atomic_file::cleanup_stale_temps(parent, &temp_prefix, ".tmp");
-    let temporary = parent.join(format!(
-        "{temp_prefix}{}.{}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> Result<()> {
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-            .with_context(|| format!("replace cache {}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
 }
 
 pub(crate) async fn write_staged_cache_entry(

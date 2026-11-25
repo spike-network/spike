@@ -2,8 +2,10 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -165,17 +167,110 @@ impl CacheRead {
     }
 }
 
+pub(crate) fn bounded_provider_refresh_item_error(detail: impl AsRef<str>) -> String {
+    detail.as_ref().chars().take(512).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderLoadOutcome {
+    pub kind: String,
+    pub source: String,
+    pub error: Option<String>,
+}
+
+/// Candidate-owned results: cache hits do not clear errors, and successes are
+/// published only with the snapshot that actually activates their contents.
+#[derive(Debug, Default)]
+pub struct ProviderLoadOutcomes {
+    inner: Mutex<BTreeMap<(String, String), Option<String>>>,
+}
+
+impl ProviderLoadOutcomes {
+    pub fn record(&self, kind: &str, source: &str, error: Option<String>) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            (kind.into(), source.into()),
+            error.map(bounded_provider_refresh_item_error),
+        );
+    }
+
+    pub(crate) fn fail_if_recorded(&self, kind: &str, source: &str, error: &str) {
+        let mut outcomes = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(outcome) = outcomes.get_mut(&(kind.into(), source.into()))
+            && outcome.is_none()
+        {
+            *outcome = Some(bounded_provider_refresh_item_error(error));
+        }
+    }
+
+    // Draining prevents a network-context activation from replaying results of
+    // its reused cache generation and clearing a more recent refresh error.
+    pub fn take(&self) -> Vec<ProviderLoadOutcome> {
+        std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_iter()
+            .map(|((kind, source), error)| ProviderLoadOutcome {
+                kind,
+                source,
+                error,
+            })
+            .collect()
+    }
+}
+
+pub fn cache_file(cache_dir: &Path, namespace: &str, url: &str) -> PathBuf {
+    let mut h = Sha256::new();
+    h.update(url.as_bytes());
+    let hex = hex::encode(h.finalize());
+    cache_dir.join(namespace).join(format!("{hex}.txt"))
+}
+
+pub fn write_cache_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path.parent().context("cache path has no parent")?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("cache path has no valid file name")?;
+    let temp_prefix = format!(".{name}.");
+    let _ = crate::atomic_file::cleanup_stale_temps(parent, &temp_prefix, ".tmp");
+    let temporary = parent.join(format!(
+        "{temp_prefix}{}.{}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> Result<()> {
+        let mut file = options
+            .open(&temporary)
+            .with_context(|| format!("create {}", temporary.display()))?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+            .with_context(|| format!("replace cache {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 pub struct CacheGeneration {
     root: PathBuf,
     source: PathBuf,
     directory: PathBuf,
     // Releasing the exclusive file lock also marks this generation committed.
     lock: Mutex<Option<FileLease>>,
-    provider_loads: super::refresh::ProviderLoadOutcomes,
+    provider_loads: ProviderLoadOutcomes,
 }
 
 impl CacheGeneration {
-    pub fn provider_loads(&self) -> &super::refresh::ProviderLoadOutcomes {
+    pub fn provider_loads(&self) -> &ProviderLoadOutcomes {
         &self.provider_loads
     }
     pub async fn begin(root: &Path) -> Result<Self> {
@@ -374,7 +469,7 @@ impl CacheGeneration {
                 .context("generation has no name")?
                 .to_string(),
         };
-        super::remote_cache::write_cache_atomic(
+        write_cache_atomic(
             &self.directory.join(PREPARED),
             &serde_json::to_vec(&current)?,
         )?;
@@ -467,7 +562,6 @@ fn sync_directory(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::provider::remote_cache::{cache_file, write_cache_atomic};
 
     struct Fixture(PathBuf);
 
