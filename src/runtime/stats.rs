@@ -215,16 +215,18 @@ impl TrafficHistory {
         self.dirty.store(true, Ordering::Release);
     }
 
-    fn record_connection(&self, connection: &ControlConnection) {
+    fn record_connection_at(&self, connection: &ControlConnection, now_unix_ms: u64) {
         let upload = connection.upload_bytes;
         let download = connection.download_bytes;
         if upload == 0 && download == 0 {
             return;
         }
+        let (day_start, week_start, month_start) = traffic_period_starts(now_unix_ms / 1_000);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roll_traffic_periods(&mut state, day_start, week_start, month_start);
         let route = if connection_is_direct(connection) {
             &mut state.direct
         } else {
@@ -875,7 +877,8 @@ impl RuntimeMetrics {
     }
 
     fn record_finished_connection(&self, connection: &ControlConnection) {
-        self.traffic_history.record_connection(connection);
+        self.traffic_history
+            .record_connection_at(connection, unix_time_millis());
     }
 
     pub(crate) fn sample_traffic_rate(&self, now: Instant, sampled_at_unix_ms: u64) {
@@ -3387,8 +3390,14 @@ mod metrics_and_error_tests {
             sampled_at_unix_ms: 1_700_000_000_000,
             ..TrafficMetricsSnapshot::default()
         });
-        history.record_connection(&traffic_connection(1, "DIRECT", "direct.example", 400, 600));
-        history.record_connection(&traffic_connection(2, "Proxy", "proxy.example", 100, 300));
+        history.record_connection_at(
+            &traffic_connection(1, "DIRECT", "direct.example", 400, 600),
+            1_700_000_000_000,
+        );
+        history.record_connection_at(
+            &traffic_connection(2, "Proxy", "proxy.example", 100, 300),
+            1_700_000_000_000,
+        );
 
         let overview = history.snapshot(TrafficMetricsSnapshot {
             upload_bytes_total: 1_000,
@@ -3445,10 +3454,11 @@ mod metrics_and_error_tests {
         ));
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("traffic.json");
+        let now = unix_time_millis();
         let metrics = RuntimeMetrics::new_persistent(path.clone()).await;
         metrics.add_upload_bytes(10);
         metrics.add_download_bytes(20);
-        metrics.flush_traffic_history(1_700_000_000_000).await;
+        metrics.flush_traffic_history(now).await;
         metrics.add_upload_bytes(30);
         metrics.add_download_bytes(140);
         metrics.record_finished_connection(&traffic_connection(
@@ -3459,11 +3469,11 @@ mod metrics_and_error_tests {
             160,
         ));
 
-        metrics.flush_traffic_history(1_700_000_000_500).await;
+        metrics.flush_traffic_history(now + 500).await;
 
         let restored = TrafficHistory::open(path).await;
         let overview = restored.snapshot(TrafficMetricsSnapshot {
-            sampled_at_unix_ms: 1_700_000_001_000,
+            sampled_at_unix_ms: now + 1_000,
             ..TrafficMetricsSnapshot::default()
         });
         assert_eq!(overview.today.totals.upload_bytes, 40);
@@ -3491,11 +3501,23 @@ mod metrics_and_error_tests {
         };
         let history = TrafficHistory::default();
         observe(&history, at(1, 30));
-        history.record_connection(&traffic_connection(1, "DIRECT", "a.example.test", 1, 2));
+        history.record_connection_at(
+            &traffic_connection(1, "DIRECT", "a.example.test", 1, 2),
+            at(1, 30),
+        );
         observe(&history, at(1, 31));
-        history.record_connection(&traffic_connection(2, "DIRECT", "a.example.test", 10, 20));
-        history.record_connection(&traffic_connection(3, "Proxy", "a.example.test", 300, 0));
-        history.record_connection(&traffic_connection(4, "DIRECT", "b.example.test", 0, 0));
+        history.record_connection_at(
+            &traffic_connection(2, "DIRECT", "a.example.test", 10, 20),
+            at(1, 31),
+        );
+        history.record_connection_at(
+            &traffic_connection(3, "Proxy", "a.example.test", 300, 0),
+            at(1, 31),
+        );
+        history.record_connection_at(
+            &traffic_connection(4, "DIRECT", "b.example.test", 0, 0),
+            at(1, 31),
+        );
 
         let today = history.stat_records(ControlTrafficStatPeriod::Today, at(1, 31));
         assert_eq!(
@@ -3550,6 +3572,43 @@ mod metrics_and_error_tests {
             skipped.started_at_unix,
             traffic_period_starts(at(3, 1) / 1_000).2
         );
+    }
+
+    #[test]
+    fn connection_recorded_before_first_observe_totals_survives_subsequent_observations() {
+        use crate::runtime::ControlTrafficStatPeriod;
+
+        let now = jiff::civil::datetime(2024, 6, 15, 12, 0, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .unwrap()
+            .timestamp()
+            .as_millisecond() as u64;
+        let history = TrafficHistory::default();
+        history.record_connection_at(
+            &traffic_connection(1, "Proxy", "early.example.test", 120, 480),
+            now,
+        );
+        history.observe_totals(TrafficMetricsSnapshot {
+            upload_bytes_total: 120,
+            download_bytes_total: 480,
+            sampled_at_unix_ms: now + 1_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        let overview = history.snapshot(TrafficMetricsSnapshot {
+            upload_bytes_total: 120,
+            download_bytes_total: 480,
+            sampled_at_unix_ms: now + 2_000,
+            ..TrafficMetricsSnapshot::default()
+        });
+        assert_eq!(overview.proxied.upload_bytes, 120);
+        assert_eq!(overview.proxied.download_bytes, 480);
+        assert_eq!(overview.rankings.domains[0].label, "early.example.test");
+
+        let today = history.stat_records(ControlTrafficStatPeriod::Today, now + 2_000);
+        assert_eq!(today.records.len(), 1);
+        assert_eq!(today.records[0].host, "early.example.test");
+        assert_eq!(today.records[0].upload_bytes, 120);
+        assert_eq!(today.records[0].download_bytes, 480);
     }
 
     #[test]
