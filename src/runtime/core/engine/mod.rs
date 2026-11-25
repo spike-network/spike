@@ -780,10 +780,11 @@ async fn run_with_shutdown_source(
     snapshot::log_selection_warnings(&snap);
     snap.general
         .log_deferred(opts.routes.is_some() || opts.tproxy.is_some());
+    let (groups, leaves) = snap.engine.policy_counts();
     info!(
         revision = snap.revision,
-        groups = snap.engine.table().groups.len(),
-        leaves = snap.engine.table().leaves.len(),
+        groups,
+        leaves,
         rules = snap.router.rule_count(),
         geoip = snap.geoip.loaded(),
         dns_servers = snap.dns.config().servers.len(),

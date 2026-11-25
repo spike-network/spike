@@ -913,6 +913,85 @@ impl PolicyTable {
         self.leaves.keys()
     }
 
+    pub fn group_count(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn leaf_count(&self) -> usize {
+        self.leaves.len()
+    }
+
+    pub fn has_groups(&self) -> bool {
+        !self.groups.is_empty()
+    }
+
+    pub fn sorted_group_names(&self) -> Vec<String> {
+        let mut names = self.groups.keys().cloned().collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    pub(crate) fn group_values(&self) -> impl Iterator<Item = &GroupDef> {
+        self.groups.values()
+    }
+
+    pub(crate) fn ordered_groups(&self) -> impl Iterator<Item = &GroupDef> {
+        self.group_order
+            .iter()
+            .filter_map(|name| self.groups.get(name))
+    }
+
+    pub(crate) fn leaf_entries(&self) -> impl Iterator<Item = (&String, &LeafPolicy)> {
+        self.leaves.iter()
+    }
+
+    pub(crate) fn policy_names(&self) -> impl Iterator<Item = &str> {
+        self.leaves
+            .keys()
+            .chain(self.groups.keys())
+            .map(String::as_str)
+    }
+
+    pub(crate) fn leaf_key(&self, name: &str) -> Option<&str> {
+        self.leaves.get_key_value(name).map(|(key, _)| key.as_str())
+    }
+
+    pub(crate) fn find_leaf_entry(&self, name: &str) -> Option<(&String, &LeafPolicy)> {
+        self.leaves
+            .get_key_value(name)
+            .or_else(|| self.leaves.iter().find(|(key, _)| key.as_str() == name))
+    }
+
+    pub(crate) fn udp_capable_leaf_names(&self) -> Vec<String> {
+        self.leaves
+            .iter()
+            .filter(|(_, leaf)| leaf.outbound.udp_capable())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub(crate) fn tunnel_leaf_names(&self) -> Vec<&str> {
+        self.leaves
+            .iter()
+            .filter(|(_, leaf)| {
+                matches!(
+                    leaf.outbound,
+                    Outbound::WireGuard(_) | Outbound::Tailscale(_)
+                )
+            })
+            .map(|(policy, _)| policy.as_str())
+            .collect()
+    }
+
+    pub(crate) fn set_subnet_network(
+        &mut self,
+        network: Option<Arc<crate::profile::SubnetNetwork>>,
+    ) {
+        for group in self.groups.values_mut() {
+            group.subnet_network = network.clone();
+        }
+    }
+
     /// Fetch/parse each group's `policy-path` and inject proxies as leaves + members.
     ///
     /// After all policy-paths load, re-expands `include-other-group` so nested

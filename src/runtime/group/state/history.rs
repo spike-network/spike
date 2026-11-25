@@ -62,7 +62,7 @@ impl HistoryIdentities {
             routes: HashMap::new(),
             probe_transport_groups: HashSet::new(),
         };
-        for group in table.groups.values() {
+        for group in table.group_values() {
             if let Some(fingerprint) = identity(&group.name, None) {
                 result
                     .groups
@@ -101,11 +101,7 @@ impl HistoryIdentities {
     pub(super) fn bind(&self, state: &GroupRuntimeState) -> BoundHistoryIdentities<'_> {
         BoundHistoryIdentities {
             configuration: self,
-            selected: state
-                .selected
-                .iter()
-                .map(|(group, member)| (policy_identity_key(group), policy_identity_key(member)))
-                .collect(),
+            selected: state.selected_identity_map(),
             fingerprints: RefCell::new(HashMap::new()),
         }
     }
@@ -195,8 +191,7 @@ pub(super) fn transport_fingerprints(
 
 fn group_settings_index(table: &PolicyTable) -> HashMap<String, Fingerprint> {
     table
-        .groups
-        .values()
+        .group_values()
         .map(|group| {
             (
                 policy_identity_key(&group.name),

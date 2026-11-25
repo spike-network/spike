@@ -5,7 +5,7 @@ use crate::runtime::group::{
     GROUP_PROBE_CONCURRENCY, PolicyEngine, ProbeBatchCoverage, ProbeTarget, selection_first,
 };
 use crate::runtime::observability::events::RuntimeEventLog;
-use crate::runtime::policy::{GroupDef, PolicyTable};
+use crate::runtime::policy::GroupDef;
 use crate::runtime::{
     CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION, ControlGroupTestResult, ControlGroupTestTask,
     ControlGroupTestTaskStatus, ControlGroupTestTasks,
@@ -110,12 +110,10 @@ impl GroupTestTaskManager {
         member: Option<&str>,
     ) -> Result<ControlGroupTestTask> {
         let definition = engine
-            .table()
             .find_group(group)
             .cloned()
             .with_context(|| format!("unknown group `{group}`"))?;
-        let (requested, configured, testing_all) =
-            group_members(engine.table(), &definition, member)?;
+        let (requested, configured, testing_all) = group_members(&engine, &definition, member)?;
         // Nested groups expand to a flat leaf list; de-duped for a global pool.
         let leaves = engine
             .expand_group_probe_targets(&definition, configured)
@@ -587,17 +585,19 @@ mod progress_event_tests {
 }
 
 fn group_members(
-    table: &PolicyTable,
+    engine: &PolicyEngine,
     definition: &GroupDef,
     requested: Option<&str>,
 ) -> Result<(Option<String>, Vec<String>, bool)> {
     if let Some(requested) = requested {
-        let member = table.group_member(definition, requested).with_context(|| {
-            format!(
-                "`{requested}` is not a member of group `{}`",
-                definition.name
-            )
-        })?;
+        let member = engine
+            .group_member(definition, requested)
+            .with_context(|| {
+                format!(
+                    "`{requested}` is not a member of group `{}`",
+                    definition.name
+                )
+            })?;
         return Ok((Some(member.clone()), vec![member], false));
     }
     let mut members = definition.members.clone();

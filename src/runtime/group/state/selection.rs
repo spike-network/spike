@@ -40,18 +40,18 @@ pub(super) fn url_test_first<'a>(
     let mut current = None;
     let mut unknown = None;
     let mut unavailable = None;
-    let winner = state.url_test_winner.get(&group.name);
+    let winner = state.url_test_winner_for(&group.name);
     let mut key = health_key(&group.name, "");
     let prefix_len = key.len();
     for member in &group.members {
         key.truncate(prefix_len);
         key.push_str(member);
-        match url_test_rank(group, state.health.get(&key)) {
+        match url_test_rank(group, state.member_health_by_key(&key)) {
             UrlTestRank::Healthy(rtt) => {
                 if best.is_none_or(|(_, best_rtt)| rtt < best_rtt) {
                     best = Some((member, rtt));
                 }
-                if winner == Some(member) {
+                if winner == Some(member.as_str()) {
                     current = Some((member, rtt));
                 }
             }
@@ -79,8 +79,7 @@ pub(super) fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec
     let mut unknown: Vec<String> = Vec::new();
     let mut unavailable: Vec<String> = Vec::new();
     for member in &group.members {
-        let key = health_key(&group.name, member);
-        match url_test_rank(group, state.health.get(&key)) {
+        match url_test_rank(group, state.member_health(&group.name, member)) {
             UrlTestRank::Healthy(rtt) => {
                 good.push((member.clone(), rtt));
             }
@@ -92,11 +91,11 @@ pub(super) fn url_test_order(group: &GroupDef, state: &GroupRuntimeState) -> Vec
     }
 
     if let Some((_, best)) = good.iter().min_by_key(|(_, rtt)| *rtt).cloned()
-        && let Some(current) = state.url_test_winner.get(&group.name)
+        && let Some(current) = state.url_test_winner_for(&group.name)
         && let Some((_, current_rtt)) = good.iter().find(|(member, _)| member == current)
         && *current_rtt <= best.saturating_add(group.tolerance_ms)
     {
-        let mut order = vec![current.clone()];
+        let mut order = vec![current.to_string()];
         good.sort_by_key(|(_, rtt)| *rtt);
         for (member, _) in &good {
             if member != current {
@@ -155,7 +154,7 @@ pub(super) fn avoidance_view<'a>(
     group: &'a GroupDef,
     state: &GroupRuntimeState,
 ) -> Cow<'a, GroupDef> {
-    if state.avoided_members.is_empty() || !group.kind.honors_avoidance() {
+    if !state.has_avoided_members() || !group.kind.honors_avoidance() {
         return Cow::Borrowed(group);
     }
     let (avoided, kept): (Vec<&String>, Vec<&String>) = group
@@ -200,8 +199,7 @@ pub(super) fn group_member_is_available(
     member: &str,
 ) -> bool {
     state
-        .health
-        .get(&health_key(&group.name, member))
+        .member_health(&group.name, member)
         .is_none_or(|health| {
             health.alive
                 && health
@@ -218,7 +216,7 @@ pub(super) fn smart_order(
     now: Instant,
     cursor: u64,
 ) -> (Vec<String>, bool) {
-    if let Some(selected) = state.selected.get(&group.name).cloned()
+    if let Some(selected) = state.selected_member(&group.name).map(str::to_owned)
         && group.members.iter().any(|member| member == &selected)
     {
         let mut order = vec![selected.clone()];
@@ -251,8 +249,7 @@ pub(super) fn smart_order(
         .into_iter()
         .map(|member| {
             let health = state
-                .health
-                .get(&health_key(&group.name, member))
+                .member_health(&group.name, member)
                 .cloned()
                 .unwrap_or_default();
             let priority = group.smart_priority_adjustment(member);

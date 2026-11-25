@@ -47,13 +47,7 @@ pub(super) fn reload_facts<'a>(
                 semantic.update(snapshot.router.rules_content_binding().as_bytes());
             }
             "snapshot.groups" => {
-                semantic.update(
-                    snapshot
-                        .engine
-                        .table()
-                        .policy_path_content_binding()
-                        .as_bytes(),
-                );
+                semantic.update(snapshot.engine.policy_path_content_binding().as_bytes());
             }
             _ => {}
         }

@@ -117,8 +117,7 @@ impl PolicyEngine {
                 });
             }
             visited.push(group.name.clone());
-            let manual =
-                group.kind.supports_manual_selection() && state.selected.contains_key(&group.name);
+            let manual = group.kind.supports_manual_selection() && state.has_selection(&group.name);
             let preferred = previous
                 .iter()
                 .find(|choice| choice.group == group.name)
@@ -194,9 +193,9 @@ impl PolicyEngine {
         preferred: Option<&str>,
     ) -> Result<String> {
         if group.kind.supports_manual_override()
-            && let Some(selected) = state.selected.get(&group.name)
+            && let Some(selected) = state.selected_member(&group.name)
         {
-            return Ok(selected.clone());
+            return Ok(selected.to_string());
         }
         let view = avoidance_view(group, state);
         let group: &GroupDef = &view;
@@ -209,8 +208,7 @@ impl PolicyEngine {
                         .iter()
                         .filter(|member| {
                             state
-                                .health
-                                .get(&health_key(&group.name, member))
+                                .member_health(&group.name, member)
                                 .is_none_or(|health| health.alive)
                         })
                         .collect::<Vec<_>>();
@@ -230,8 +228,7 @@ impl PolicyEngine {
                         .find(|member| member.as_str() == preferred);
                     if let Some(member) = configured
                         && state
-                            .health
-                            .get(&health_key(&group.name, member))
+                            .member_health(&group.name, member)
                             .is_none_or(|health| !health.in_cooldown())
                     {
                         return Ok((*member).clone());
@@ -298,7 +295,11 @@ impl PolicyEngine {
             visited.push(group.name.clone());
 
             let manual_member = if group.kind.supports_manual_selection() {
-                self.state.read().await.selected.get(&group.name).cloned()
+                self.state
+                    .read()
+                    .await
+                    .selected_member(&group.name)
+                    .map(str::to_owned)
             } else {
                 None
             };

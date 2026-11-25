@@ -29,21 +29,22 @@ impl SnapshotActivationPlan {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let changes = reload_changes_with_startup(current, candidate, config, &original_startup)?;
+        let (groups, leaves) = candidate.engine.policy_counts();
         let reload = crate::runtime::ControlReload {
             schema_version: crate::runtime::CONTROL_RELOAD_SCHEMA_VERSION,
             ok: true,
             message: format!(
                 "reloaded {} groups={} leaves={} rules={}",
                 candidate.profile_path.display(),
-                candidate.engine.table().groups.len(),
-                candidate.engine.table().leaves.len(),
+                groups,
+                leaves,
                 candidate.router.rule_count(),
             ),
             revision: candidate.revision,
             profile: candidate.profile_path.display().to_string(),
             loaded_at_unix: candidate.loaded_at_unix,
-            groups: candidate.engine.table().groups.len(),
-            leaves: candidate.engine.table().leaves.len(),
+            groups,
+            leaves,
             rules: candidate.router.rule_count(),
             classification: changes.classification(),
             hot_applied: changes.hot_applied,

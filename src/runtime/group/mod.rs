@@ -56,10 +56,9 @@ use probe::{
     build_probe_request_with_user_agent, choose_random_load_balance_member, collect_nested_groups,
     configured_group_member, contextual_member_probe_health, duration_millis, fnv_hash,
     group_has_probe_samples, is_auto_group_kind, measure_probe_rounds, measure_udp_dns_probe,
-    migrate_group_choice, parse_http_url_ex, prepare_probe_stream, probe_based_winner,
-    probe_test_url, probe_timeout, read_http_response_headers, restore_group_choice, resume_probe,
-    retransmission_source_from_str, uses_native_tailscale_probe, uses_native_wireguard_probe,
-    waiting_for_probe,
+    parse_http_url_ex, prepare_probe_stream, probe_based_winner, probe_test_url, probe_timeout,
+    read_http_response_headers, resume_probe, retransmission_source_from_str,
+    uses_native_tailscale_probe, uses_native_wireguard_probe, waiting_for_probe,
 };
 #[cfg(test)]
 use probe::{probe_route_identity, response_allows_connection_reuse, validate_http_status_line};
@@ -208,7 +207,7 @@ struct PolicyExplainContext<'a> {
 }
 
 fn canonical_policy_name<'a>(table: &'a PolicyTable, policy: &str) -> Option<&'a str> {
-    if let Some((name, _)) = table.leaves.get_key_value(policy) {
+    if let Some(name) = table.leaf_key(policy) {
         return Some(name);
     }
     table.find_group(policy).map(|group| group.name.as_str())
@@ -310,11 +309,11 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
     let mut underlying_dependents: HashMap<String, Vec<String>> = HashMap::new();
     // Readers treat a missing dependents entry as none, so only policies
     // that something depends on get one.
-    for name in table.leaves.keys().chain(table.groups.keys()) {
+    for name in table.policy_names() {
         generations.insert(policy_identity_key(name), AtomicU64::new(1));
     }
 
-    for group in table.groups.values() {
+    for group in table.group_values() {
         for member in group.members.iter().chain(group.default_member.iter()) {
             if let Some(member) = canonical_policy_name(table, member) {
                 group_dependents
@@ -324,7 +323,7 @@ fn policy_generation_index(table: &PolicyTable) -> PolicyGenerationIndex {
             }
         }
     }
-    for (leaf_name, leaf) in &table.leaves {
+    for (leaf_name, leaf) in table.leaf_entries() {
         if let Some(underlying) = leaf.underlying.as_deref()
             && let Some(underlying) = canonical_policy_name(table, underlying)
         {

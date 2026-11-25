@@ -516,7 +516,7 @@ pub(super) async fn handle_scoped_transparent_tcp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if snap.dns.should_hijack(destination) || snap.engine.table().is_tunnel_self_dns(destination) {
+    if snap.dns.should_hijack(destination) || snap.engine.is_tunnel_self_dns(destination) {
         return handle_transparent_dns_tcp(
             client,
             source,

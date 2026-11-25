@@ -138,7 +138,7 @@ async fn run_manager<S: CaptureSnapshot>(
                     Err(_) => continue,
                 };
                 if snapshot.dns().should_hijack(datagram.destination)
-                    || snapshot.engine().table().is_tunnel_self_dns(datagram.destination)
+                    || snapshot.engine().is_tunnel_self_dns(datagram.destination)
                 {
                     let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
                         Ok(permit) => permit,

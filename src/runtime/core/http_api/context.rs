@@ -1,6 +1,5 @@
 use crate::runtime::dns::DnsResolver;
 use crate::runtime::group::PolicyEngine;
-use crate::runtime::policy::PolicyTable;
 use crate::runtime::router::{OutboundMode, Router};
 use anyhow::{Context, Result};
 use futures_util::stream::{self, StreamExt};
@@ -65,7 +64,7 @@ pub(crate) async fn test_context_policies(
     let url = body
         .get("url")
         .and_then(Value::as_str)
-        .unwrap_or(&engine.table().proxy_test_url);
+        .unwrap_or(engine.proxy_test_url());
     match engine
         .test_policies(&names, url, Some(Arc::clone(dns)))
         .await
@@ -134,7 +133,6 @@ pub(crate) async fn policies_http_api_value(
     let mut value = serde_json::json!({ "policies": names, "details": policies });
     if include_external {
         value["external-policies"] = engine
-            .table()
             .external_leaves()
             .iter()
             .map(|(name, group)| {
@@ -154,12 +152,9 @@ pub(crate) async fn list_context_policies(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlPolicy> {
     let engine_scope = format!("{engine:p}");
-    let directories = engine.runtime_directories().clone();
     let dial_options = engine.dial_options();
     let policies = engine
-        .table()
-        .leaves
-        .iter()
+        .leaf_entries()
         .map(|(name, leaf)| {
             let tailscale = match &leaf.outbound {
                 crate::runtime::outbound::Outbound::Tailscale(config) => Some(Arc::clone(config)),
@@ -185,7 +180,6 @@ pub(crate) async fn list_context_policies(
         .map(
             |(name, policy_type, udp, underlying, tailscale, wireguard, ecn, test_capabilities)| {
                 let engine_scope = engine_scope.clone();
-                let directories = directories.clone();
                 async move {
                     let chained = underlying
                         .as_deref()
@@ -196,14 +190,14 @@ pub(crate) async fn list_context_policies(
                     );
                     let tailscale = match tailscale {
                         Some(config) => Some(control_tailscale_status(
-                            crate::runtime::outbound::tailscale::runtime_status(
-                                &scope,
-                                &config,
-                                &directories,
-                                chained,
-                                POLICY_STATUS_TIMEOUT,
-                            )
-                            .await,
+                            engine
+                                .tailscale_runtime_status(
+                                    &scope,
+                                    &config,
+                                    chained,
+                                    POLICY_STATUS_TIMEOUT,
+                                )
+                                .await,
                         )),
                         None => None,
                     };
@@ -288,7 +282,6 @@ pub(crate) fn apply_outbound_request(
     let global_policy = match (request.policy, request.mode) {
         (Some(requested), _) => Some(
             engine
-                .table()
                 .canonical_policy_name(requested.trim())
                 .with_context(|| format!("unknown global outbound policy `{requested}`"))?,
         ),
@@ -298,7 +291,6 @@ pub(crate) fn apply_outbound_request(
             )?;
             Some(
                 engine
-                    .table()
                     .canonical_policy_name(remembered.trim())
                     .with_context(|| format!("unknown global outbound policy `{remembered}`"))?,
             )
@@ -317,12 +309,9 @@ pub(crate) fn apply_outbound_request(
 pub(crate) async fn list_context_groups(
     engine: &PolicyEngine,
 ) -> Vec<crate::runtime::ControlGroup> {
-    let table = engine.table();
     let mut out = Vec::new();
-    for name in &table.group_order {
-        let Some(g) = table.groups.get(name) else {
-            continue;
-        };
+    for g in engine.ordered_groups() {
+        let name = &g.name;
         let selection = engine.current_selection_snapshot(name).await;
         let selected = selection
             .as_ref()
@@ -337,7 +326,7 @@ pub(crate) async fn list_context_groups(
             .iter()
             .map(|member| {
                 let mut info = control_group_member_info(
-                    table,
+                    engine,
                     member,
                     probe_snapshots.get(member),
                     udp_probe_snapshots.get(member),
@@ -440,7 +429,7 @@ fn control_tailscale_status(
 
 /// Resolve a group member name to protocol metadata for UI labels.
 fn control_group_member_info(
-    table: &PolicyTable,
+    engine: &PolicyEngine,
     member: &str,
     last_test: Option<&crate::runtime::group::GroupProbeSnapshot>,
     last_udp_test: Option<&crate::runtime::group::GroupUdpProbeSnapshot>,
@@ -449,9 +438,9 @@ fn control_group_member_info(
         ("direct", true)
     } else if crate::runtime::reject::RejectPolicy::from_name(member).is_some() {
         ("reject", false)
-    } else if let Some(leaf) = table.find_leaf(member) {
+    } else if let Some(leaf) = engine.find_leaf(member) {
         (leaf.outbound.kind(), leaf.outbound.udp_capable())
-    } else if let Some(group) = table.find_group(member) {
+    } else if let Some(group) = engine.find_group(member) {
         (
             group.kind.as_str(),
             // Nested groups may resolve to UDP-capable leaves; keep the label

@@ -170,11 +170,10 @@ impl PolicyEngine {
         let table = self.table();
         let mut incomplete = Vec::new();
         let mut projection = ProbeProjection::new(&self.probe_projection, state);
-        for group in table.groups.values() {
+        for group in table.group_values() {
             for member in group.members.iter().chain(group.default_member.iter()) {
                 if state
-                    .health
-                    .get(&health_key(&group.name, member))
+                    .member_health(&group.name, member)
                     .is_some_and(|health| health.last_probe.is_some())
                     && contextual_member_probe_health(table, group, member, &mut projection)
                         .is_none_or(|health| health.last_probe.is_none())
@@ -185,7 +184,7 @@ impl PolicyEngine {
         }
         let mut queue = VecDeque::new();
         for (group, member) in incomplete {
-            state.health.remove(&health_key(&group, &member));
+            state.remove_member_health(&group, &member);
             queue.push_back(policy_identity_key(&group));
         }
         let mut visited = HashSet::new();
@@ -196,9 +195,7 @@ impl PolicyEngine {
             let Some(group) = table.find_group(&key) else {
                 continue;
             };
-            state.last_eval.remove(&group.name);
-            state.url_test_winner.remove(&group.name);
-            state.smart_last_selected.remove(&group.name);
+            state.clear_group_evaluation(&group.name);
             for parent in self.group_dependents.get(&key).into_iter().flatten() {
                 if let Some(parent_group) = table.find_group(parent) {
                     for member in parent_group
@@ -207,7 +204,7 @@ impl PolicyEngine {
                         .chain(parent_group.default_member.iter())
                     {
                         if member == &group.name {
-                            state.health.remove(&health_key(&parent_group.name, member));
+                            state.remove_member_health(&parent_group.name, member);
                         }
                     }
                 }
@@ -637,10 +634,12 @@ impl PolicyEngine {
             let route = probe_route_identity(self.table(), &member)
                 .context("UDP probe policy is not a leaf")?;
             let state = self.state.read().await;
+            let (network_epoch, transport_revision, automatic_transport_revision) =
+                state.capture_probe_revisions(&route);
             ProbeTarget {
-                network_epoch: state.network_epoch,
-                transport_revision: state.probe_route_revision(&route),
-                automatic_transport_revision: state.automatic_probe_route_revision(&route),
+                network_epoch,
+                transport_revision,
+                automatic_transport_revision,
                 route,
                 paths: vec![vec![member.clone()]],
                 member,

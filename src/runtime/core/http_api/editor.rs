@@ -63,7 +63,7 @@ impl EditorHttpApi<'_> {
                 if name.is_empty() {
                     return Ok(control_error_value("group_name is required"));
                 }
-                let Some(group) = self.engine.table().find_group(name) else {
+                let Some(group) = self.engine.find_group(name) else {
                     return Ok(control_error_value(format!("unknown group `{name}`")));
                 };
                 match self
@@ -219,7 +219,7 @@ impl EditorHttpApi<'_> {
                 let Some(name) = http_api_param(&body, &query, "group_name") else {
                     return Ok(control_error_value("group_name is required"));
                 };
-                let Some(group) = self.engine.table().find_group(&name) else {
+                let Some(group) = self.engine.find_group(&name) else {
                     return Ok(control_error_value(format!("group `{name}` was not found")));
                 };
                 match self.engine.current_selection(&group.name).await {

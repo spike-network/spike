@@ -35,15 +35,9 @@ impl RuntimeSnapshot {
         cfg.use_system_resolvers = upstreams.use_system_resolvers;
         cfg.tfo_override = upstreams.tfo_override;
         cfg.validate_capture_dns_endpoints()?;
-        let mut table = self.engine.table().clone();
-        for group in table.groups.values_mut() {
-            group.subnet_network = Some(Arc::clone(&network));
-        }
-        let engine = PolicyEngine::with_runtime_context(
-            table,
-            self.engine
-                .dial_options()
-                .with_tfo_override(upstreams.tfo_override),
+        let engine = self.engine.fork_for_network_context(
+            Arc::clone(&network),
+            upstreams.tfo_override,
             metrics,
             directories.clone(),
         );

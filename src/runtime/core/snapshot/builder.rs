@@ -632,9 +632,7 @@ async fn load_snapshot_inner(
     } else {
         None
     };
-    for group in table.groups.values_mut() {
-        group.subnet_network = network_context.clone();
-    }
+    table.set_subnet_network(network_context.clone());
     let engine = PolicyEngine::with_runtime_context(
         table,
         crate::runtime::outbound::DialOptions {
@@ -712,8 +710,8 @@ async fn load_snapshot_inner(
         .await
     }
     .context("load rulesets")?;
-    router
-        .validate_policy_references(engine.table())
+    engine
+        .validate_router_policies(&router)
         .context("validate routing policy references")?;
     let ruleset_content_binding = ruleset_sources.content_binding();
     let local_ruleset_texts = ruleset_sources.local_texts;
@@ -748,7 +746,7 @@ async fn load_snapshot_inner(
     };
     let provider_refresh = ProviderRefreshPlan::from_resources(
         &ruleset_resources,
-        &engine.table().refresh_specs(),
+        &engine.refresh_specs(),
         cache_root,
         &source_directories.cache_dir,
         (general.geoip_maxmind_url.as_deref(), geoip.loaded()),
@@ -1059,11 +1057,7 @@ pub(in crate::runtime) async fn apply_group_selections(
 
     // A reload candidate may have read an earlier selection snapshot while
     // loading dependencies. Absence in the activation snapshot clears it too.
-    for group in engine.table().groups.values() {
-        if group.kind.supports_manual_selection() && !valid.contains_key(&group.name) {
-            let _ = engine.clear_member_selection(&group.name).await;
-        }
-    }
+    engine.clear_unpersisted_manual_selections(&valid).await;
 
     if valid != persisted
         && let Err(error) = selection_store.replace(valid).await

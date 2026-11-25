@@ -20,7 +20,7 @@ impl ProbeTarget {
         &self,
         state: &GroupRuntimeState,
     ) -> Option<&'static str> {
-        if self.network_epoch != state.network_epoch {
+        if !state.matches_network_epoch(self.network_epoch) {
             Some("network changed")
         } else if self.transport_revision != state.probe_route_revision(&self.route) {
             Some("underlying selection changed")
@@ -139,13 +139,15 @@ impl TargetCollector<'_> {
             if validation_error.is_none() {
                 self.identities.insert(route.clone(), self.targets.len());
             }
+            let (network_epoch, transport_revision, automatic_transport_revision) =
+                self.state.capture_probe_revisions(&route);
             self.targets.push(ProbeTarget {
                 member: member.to_string(),
                 leaf,
-                transport_revision: self.state.probe_route_revision(&route),
-                automatic_transport_revision: self.state.automatic_probe_route_revision(&route),
+                transport_revision,
+                automatic_transport_revision,
                 route,
-                network_epoch: self.state.network_epoch,
+                network_epoch,
                 paths: vec![path],
                 validation_error,
             });

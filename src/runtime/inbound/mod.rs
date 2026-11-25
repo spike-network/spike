@@ -224,7 +224,6 @@ async fn resolve_policy_meta_inner(
 
 pub(crate) fn group_for_policy(engine: &PolicyEngine, policy: &str) -> String {
     engine
-        .table()
         .find_group(policy)
         .map(|group| group.name.clone())
         .unwrap_or_default()

@@ -103,8 +103,7 @@ impl ThroughputTaskManager {
             "throughput test policy must not be empty"
         );
         ensure!(
-            engine.table().find_leaf(&policy).is_some()
-                || engine.table().find_group(&policy).is_some(),
+            engine.has_policy(&policy),
             "unknown throughput test policy `{policy}`"
         );
         engine.ensure_leaf_test_supported(&policy, PolicyTestKind::Throughput)?;

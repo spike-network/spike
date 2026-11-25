@@ -51,12 +51,7 @@ fn active_route_retest_decision(
 }
 
 /// How a request changes the set of policies automatic groups avoid.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PolicyAvoidanceAction {
-    Add,
-    Remove,
-    Clear,
-}
+pub use super::state::PolicyAvoidanceAction;
 
 pub(crate) type BoxPolicyDatagramFuture<'a> = std::pin::Pin<
     Box<
@@ -227,25 +222,12 @@ impl PolicyEngine {
             directories,
         );
         let state = self.state.read().await.fork_for_editor();
-        let oldest = state
-            .sticky
-            .iter()
-            .map(|(key, affinity)| {
-                std::cmp::Reverse((affinity.last_access.load(Ordering::Relaxed), key.clone()))
-            })
-            .collect();
-        let clock = state
-            .sticky
-            .values()
-            .map(|affinity| affinity.last_access.load(Ordering::Relaxed))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let (eviction_index, clock) = state.sticky_eviction_snapshot();
         engine.sticky_clock.store(clock, Ordering::Relaxed);
         *engine
             .sticky_eviction
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = StickyEvictionIndex { oldest };
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = eviction_index;
         *engine.state.write().await = state;
         Ok((engine, target))
     }
@@ -295,13 +277,10 @@ impl PolicyEngine {
         );
         let mut initial_state = GroupRuntimeState::default();
         for group in table
-            .groups
-            .values()
+            .group_values()
             .filter(|group| group.kind == GroupKind::Smart)
         {
-            initial_state
-                .smart_cursor
-                .insert(group.name.clone(), AtomicU64::new(0));
+            initial_state.init_smart_cursor(group.name.clone(), 0);
         }
         let (smart_feedback_tx, smart_feedback_rx) =
             tokio::sync::mpsc::channel(SMART_FEEDBACK_QUEUE_CAPACITY);
@@ -358,9 +337,9 @@ impl PolicyEngine {
     /// shared mutable state, then filter them against the edited policy table.
     pub async fn inherit_compatible_editor_state(&self, previous: &PolicyEngine) {
         let previous_state = previous.state.read().await.fork_for_editor();
-        for (group, member) in &previous_state.selected {
+        for (group, member) in previous_state.selected_entries() {
             // Obsolete manual choices are handled as during ordinary reload.
-            let _ = self.select_member(group, member).await;
+            let _ = self.select_member(&group, &member).await;
         }
         self.inherit_compatible_group_state_from(previous, &previous_state)
             .await;
@@ -374,17 +353,17 @@ impl PolicyEngine {
         let mut state = self.state.write().await;
         let history = self.history.bind(&state);
         let previous_history = previous.history.bind(previous_state);
-        for (route, sample) in &previous_state.probe_health {
+        for (route, sample) in previous_state.route_probe_entries() {
             if history
                 .route(route)
                 .is_some_and(|fingerprint| Some(fingerprint) == previous_history.route(route))
             {
-                state.probe_health.insert(route.clone(), sample.clone());
+                state.set_route_probe_health(route.clone(), sample.clone());
             }
         }
         let mut sticky_affinities = Vec::new();
 
-        for group in self.table.groups.values() {
+        for group in self.table.group_values() {
             let Some(previous_group) = previous.table.find_group(&group.name) else {
                 continue;
             };
@@ -410,45 +389,26 @@ impl PolicyEngine {
                 ) {
                     continue;
                 }
-                let Some(health) = previous_state
-                    .health
-                    .get(&health_key(&previous_group.name, previous_member))
+                let Some(health) =
+                    previous_state.member_health(&previous_group.name, previous_member)
                 else {
                     continue;
                 };
-                state
-                    .health
-                    .insert(health_key(&group.name, member), health.clone());
+                state.set_member_health(&group.name, member, health.clone());
             }
 
             let compatible_group = history.group(&group.name).is_some_and(|fingerprint| {
                 Some(fingerprint) == previous_history.group(&previous_group.name)
             });
             if compatible_group {
-                if let Some(last_eval) = previous_state.last_eval.get(&previous_group.name) {
-                    state.last_eval.insert(group.name.clone(), *last_eval);
-                }
-                migrate_group_choice(
-                    &previous_state.url_test_winner,
-                    &mut state.url_test_winner,
-                    previous_group,
-                    group,
-                );
-                migrate_group_choice(
-                    &previous_state.smart_last_selected,
-                    &mut state.smart_last_selected,
-                    previous_group,
-                    group,
-                );
+                state.migrate_group_evaluation(previous_state, previous_group, group);
             }
             if group.kind == GroupKind::LoadBalance && group.persistent && previous_group.persistent
             {
-                let previous_prefix = format!("{}\\0", previous_group.name);
-                for (key, affinity) in &previous_state.sticky {
-                    let Some(host) = key.strip_prefix(&previous_prefix) else {
-                        continue;
-                    };
-                    let Some(member) = configured_group_member(group, &affinity.member) else {
+                for (host, affinity_member, last_access) in
+                    previous_state.sticky_entries_for_group(&previous_group.name)
+                {
+                    let Some(member) = configured_group_member(group, affinity_member) else {
                         continue;
                     };
                     if !history.compatible_member(
@@ -456,34 +416,22 @@ impl PolicyEngine {
                         group,
                         previous_group,
                         member,
-                        &affinity.member,
+                        affinity_member,
                     ) {
                         continue;
                     }
                     sticky_affinities.push((
-                        affinity.last_access.load(Ordering::Relaxed),
+                        last_access,
                         format!("{}\\0{host}", group.name),
                         member.to_string(),
                     ));
                 }
             }
             if group.kind == GroupKind::Smart {
-                if compatible_group
-                    && let Some(cursor) = previous_state.smart_cursor.get(&previous_group.name)
-                {
-                    state.smart_cursor.insert(
-                        group.name.clone(),
-                        AtomicU64::new(cursor.load(Ordering::Relaxed)),
-                    );
+                if compatible_group {
+                    state.migrate_smart_cursor(previous_state, &previous_group.name, &group.name);
                 }
-                let previous_prefix = format!("{}\0", previous_group.name);
-                for (key, record) in &previous_state.smart_sites {
-                    let Some((rest, _)) = key
-                        .strip_prefix(&previous_prefix)
-                        .and_then(|rest| rest.rsplit_once('\0'))
-                    else {
-                        continue;
-                    };
+                for (rest, record) in previous_state.smart_sites_for_group(&previous_group.name) {
                     let Some(member) = configured_group_member(group, &record.member) else {
                         continue;
                     };
@@ -510,12 +458,8 @@ impl PolicyEngine {
             }
         }
 
-        state.avoided = previous_state
-            .avoided
-            .iter()
-            .filter_map(|policy| self.table.canonical_policy_name(policy))
-            .collect();
-        self.rebuild_avoided_members(&mut state);
+        let inherited_avoided = previous_state.inherited_avoided_policies(&self.table);
+        state.set_inherited_avoided_policies(inherited_avoided, &self.table);
 
         sticky_affinities.sort_unstable_by(|left, right| {
             left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1))
@@ -526,14 +470,7 @@ impl PolicyEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (_, key, member) in sticky_affinities {
             let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
-            insert_sticky_affinity(
-                &mut state.sticky,
-                &mut sticky_eviction,
-                key,
-                member,
-                access,
-                MAX_STICKY_AFFINITIES,
-            );
+            state.record_sticky_member(key, member, access, &mut sticky_eviction);
         }
         self.invalidate_missing_probe_history(&mut state);
         drop(state);
@@ -554,7 +491,7 @@ impl PolicyEngine {
                 .history_fingerprint
                 .is_some_and(|fingerprint| Some(fingerprint) == history.route(&route))
             {
-                state.probe_health.insert(
+                state.set_route_probe_health(
                     route,
                     MemberHealth::restore_probe_route(saved, now, now_unix_ms),
                 );
@@ -572,20 +509,15 @@ impl PolicyEngine {
                 .history_fingerprint
                 .is_some_and(|fingerprint| Some(fingerprint) == history.group(&group.name));
             if compatible {
-                if let Some(saved) = saved_group.last_eval_unix_ms
-                    && now_unix_ms.saturating_sub(saved) < duration_millis(group.interval)
-                    && let Some(saved) = instant_from_unix_ms(saved, now, now_unix_ms)
-                {
-                    state.last_eval.insert(group.name.clone(), saved);
-                }
-                restore_group_choice(
-                    &mut state.url_test_winner,
+                let last_eval = saved_group.last_eval_unix_ms.and_then(|saved| {
+                    (now_unix_ms.saturating_sub(saved) < duration_millis(group.interval))
+                        .then(|| instant_from_unix_ms(saved, now, now_unix_ms))
+                        .flatten()
+                });
+                state.restore_group_evaluation(
                     group,
+                    last_eval,
                     saved_group.url_test_winner.as_deref(),
-                );
-                restore_group_choice(
-                    &mut state.smart_last_selected,
-                    group,
                     saved_group.smart_last_selected.as_deref(),
                 );
             }
@@ -610,8 +542,9 @@ impl PolicyEngine {
                     .unwrap_or(f64::INFINITY);
                 let use_score =
                     saved_member.use_score * (1.0 - use_score_age_seconds / 7_200.0).max(0.0);
-                state.health.insert(
-                    health_key(&group.name, member),
+                state.set_member_health(
+                    &group.name,
+                    member,
                     MemberHealth {
                         decision: DecisionHealth {
                             rtt_ms: saved_member.rtt_ms,
@@ -704,8 +637,7 @@ impl PolicyEngine {
         let mut groups = Vec::new();
         for group in self
             .table
-            .groups
-            .values()
+            .group_values()
             .filter(|group| is_auto_group_kind(group.kind))
         {
             let members = group
@@ -713,7 +645,7 @@ impl PolicyEngine {
                 .iter()
                 .chain(group.default_member.iter())
                 .filter_map(|member| {
-                    let health = state.health.get(&health_key(&group.name, member))?;
+                    let health = state.member_health(&group.name, member)?;
                     let use_score = health.decayed_use_score(now);
                     Some(PersistedGroupMemberState {
                         name: member.clone(),
@@ -758,13 +690,11 @@ impl PolicyEngine {
                     })
                 })
                 .collect();
-            let group_prefix = format!("{}\0", group.name);
             let smart_sites = if group.kind == GroupKind::Smart {
                 state
-                    .smart_sites
-                    .iter()
-                    .filter_map(|(key, record)| {
-                        let (site, _) = key.strip_prefix(&group_prefix)?.rsplit_once('\0')?;
+                    .smart_sites_for_group(&group.name)
+                    .into_iter()
+                    .filter_map(|(site, record)| {
                         let (protocol, host) = site.split_once('\0')?;
                         if now.duration_since(record.recorded_at) >= SMART_SITE_TTL {
                             return None;
@@ -791,18 +721,18 @@ impl PolicyEngine {
                 history_fingerprint: history.group(&group.name),
                 kind: group.kind.as_str().into(),
                 last_eval_unix_ms: state
-                    .last_eval
-                    .get(&group.name)
-                    .map(|at| unix_ms_for_instant(*at, now, now_unix_ms)),
-                url_test_winner: state.url_test_winner.get(&group.name).cloned(),
-                smart_last_selected: state.smart_last_selected.get(&group.name).cloned(),
+                    .last_eval_at(&group.name)
+                    .map(|at| unix_ms_for_instant(at, now, now_unix_ms)),
+                url_test_winner: state.url_test_winner_for(&group.name).map(str::to_owned),
+                smart_last_selected: state
+                    .smart_last_selected_for(&group.name)
+                    .map(str::to_owned),
                 members,
                 smart_sites,
             });
         }
         let probe_routes = state
-            .probe_health
-            .iter()
+            .route_probe_entries()
             .filter_map(|(route, sample)| {
                 Some(sample.persist_probe_route(route, history.route(route)?, now, now_unix_ms))
             })
@@ -829,8 +759,7 @@ impl PolicyEngine {
     ) {
         let groups = self
             .table
-            .groups
-            .values()
+            .group_values()
             .filter(|group| group.kind == GroupKind::Smart)
             .cloned()
             .collect::<Vec<_>>();
@@ -1202,7 +1131,7 @@ impl PolicyEngine {
     /// matched, or which accept connections from tailnet or WireGuard peers.
     /// Other Tailscale and WireGuard policies remain lazy.
     pub async fn warm_dynamic_policy_routes(self: &Arc<Self>, probe_resolver: Arc<DnsResolver>) {
-        for (policy, leaf) in &self.table.leaves {
+        for (policy, leaf) in self.table.leaf_entries() {
             if let Outbound::WireGuard(config) = &leaf.outbound {
                 if !config.peer_access() || self.table.derived_leaf(policy).is_some() {
                     continue;
@@ -1293,6 +1222,161 @@ impl PolicyEngine {
         &self.table
     }
 
+    pub fn policy_counts(&self) -> (usize, usize) {
+        (self.table.group_count(), self.table.leaf_count())
+    }
+
+    pub fn policy_path_content_binding(&self) -> blake3::Hash {
+        self.table.policy_path_content_binding()
+    }
+
+    pub fn uses_runtime_directories(
+        &self,
+        directories: &crate::runtime::RuntimeDirectories,
+    ) -> bool {
+        &self.directories == directories
+    }
+
+    #[cfg(test)]
+    pub(crate) fn validate_editor_isolation_from(&self, source: &PolicyEngine) -> Result<()> {
+        self.directories
+            .validate_editor_isolation(&source.directories)
+    }
+
+    pub(crate) fn is_tunnel_self_dns(&self, destination: SocketAddr) -> bool {
+        self.table.is_tunnel_self_dns(destination)
+    }
+
+    pub(crate) fn find_group(&self, name: &str) -> Option<&GroupDef> {
+        self.table.find_group(name)
+    }
+
+    pub(crate) fn find_leaf(&self, name: &str) -> Option<&LeafPolicy> {
+        self.table.find_leaf(name)
+    }
+
+    pub(crate) fn has_policy(&self, name: &str) -> bool {
+        self.table.has_policy(name)
+    }
+
+    pub(crate) fn canonical_policy_name(&self, name: &str) -> Option<String> {
+        self.table.canonical_policy_name(name)
+    }
+
+    pub(crate) fn proxy_test_url(&self) -> &str {
+        &self.table.proxy_test_url
+    }
+
+    pub(crate) fn external_leaves(&self) -> &[(String, String)] {
+        self.table.external_leaves()
+    }
+
+    pub(crate) fn refresh_specs(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::PolicyGroupRefreshSpec> {
+        self.table.refresh_specs()
+    }
+
+    pub(crate) fn group_member(&self, group: &GroupDef, member: &str) -> Option<String> {
+        self.table.group_member(group, member)
+    }
+
+    pub(crate) fn udp_capable_leaf_names(&self) -> Vec<String> {
+        self.table.udp_capable_leaf_names()
+    }
+
+    pub(crate) fn ordered_groups(&self) -> impl Iterator<Item = &GroupDef> {
+        self.table.ordered_groups()
+    }
+
+    pub(crate) fn group_values(&self) -> impl Iterator<Item = &GroupDef> {
+        self.table.group_values()
+    }
+
+    pub(crate) fn leaf_entries(&self) -> impl Iterator<Item = (&String, &LeafPolicy)> {
+        self.table.leaf_entries()
+    }
+
+    pub(crate) fn validate_router_policies(
+        &self,
+        router: &crate::runtime::router::Router,
+    ) -> Result<()> {
+        router.validate_policy_references(&self.table)
+    }
+
+    pub(crate) fn inherit_router_outbound_mode(
+        &self,
+        next: &crate::runtime::router::Router,
+        previous: &crate::runtime::router::Router,
+    ) -> Option<String> {
+        next.inherit_outbound_mode(previous, &self.table)
+    }
+
+    pub(crate) fn fork_for_network_context(
+        &self,
+        network: Arc<crate::profile::SubnetNetwork>,
+        tfo_override: Option<bool>,
+        metrics: Arc<RuntimeMetrics>,
+        directories: crate::runtime::RuntimeDirectories,
+    ) -> Arc<Self> {
+        let mut table = self.table.clone();
+        table.set_subnet_network(Some(network));
+        Self::with_runtime_context(
+            table,
+            self.dial_options().with_tfo_override(tfo_override),
+            metrics,
+            directories,
+        )
+    }
+
+    pub(crate) async fn clear_unpersisted_manual_selections(
+        &self,
+        valid: &std::collections::BTreeMap<String, String>,
+    ) {
+        for group in self.table.group_values() {
+            if group.kind.supports_manual_selection() && !valid.contains_key(&group.name) {
+                let _ = self.clear_member_selection(&group.name).await;
+            }
+        }
+    }
+
+    pub(crate) async fn open_tailscale_session(
+        &self,
+        request: crate::runtime::outbound::tailscale::SessionRequest,
+    ) -> Result<Arc<crate::runtime::outbound::tailscale::TailscaleSession>> {
+        crate::runtime::outbound::tailscale::session_reused(request, &self.directories).await
+    }
+
+    pub(crate) async fn open_external_process(
+        self: &Arc<Self>,
+        leaf_name: &str,
+        config: Arc<crate::runtime::outbound::external::ExternalConfig>,
+    ) -> Result<Arc<crate::runtime::outbound::external::ExternalProcess>> {
+        crate::runtime::outbound::external::process_reused(
+            format!("{:p}:{leaf_name}", Arc::as_ptr(self)),
+            config,
+            &self.directories,
+        )
+        .await
+    }
+
+    pub(crate) async fn tailscale_runtime_status(
+        &self,
+        scope: &str,
+        config: &crate::runtime::outbound::tailscale::TailscaleConfig,
+        chained: bool,
+        timeout: Duration,
+    ) -> crate::runtime::outbound::tailscale::TailscaleRuntimeStatus {
+        crate::runtime::outbound::tailscale::runtime_status(
+            scope,
+            config,
+            &self.directories,
+            chained,
+            timeout,
+        )
+        .await
+    }
+
     pub fn dial_options(&self) -> outbound::DialOptions {
         self.dial_opts
             .with_interface(self.capture_interface.load().as_deref().copied())
@@ -1374,8 +1458,7 @@ impl PolicyEngine {
         let _finalization = self.probe_finalization_gate.write().await;
         let automatic_groups = self
             .table
-            .groups
-            .values()
+            .group_values()
             .filter(|group| {
                 matches!(
                     group.kind,
@@ -1393,30 +1476,7 @@ impl PolicyEngine {
             .map(|group| policy_identity_key(group))
             .collect::<HashSet<_>>();
         let mut state = self.state.write().await;
-        state.network_epoch = state.network_epoch.wrapping_add(1);
-        state.probe_health.clear();
-        state.health.clear();
-        state.last_eval.clear();
-        state
-            .url_test_winner
-            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
-        state
-            .smart_last_selected
-            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
-        state.smart_sites.retain(|key, _| {
-            key.split_once('\0')
-                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
-        });
-        state.smart_sites_by_age.retain(|(_, key)| {
-            key.split_once('\0')
-                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
-        });
-        state.sticky.clear();
-        self.sticky_eviction
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .oldest
-            .clear();
+        state.invalidate_for_network_change(&automatic_keys, &self.sticky_eviction);
         drop(state);
 
         for group in automatic_groups {
@@ -1471,9 +1531,7 @@ impl PolicyEngine {
         state: &GroupRuntimeState,
     ) -> Option<String> {
         let group = self.table.find_group(group)?;
-        if !self.history.is_probe_transport_group(&group.name)
-            || state.selected.contains_key(&group.name)
-        {
+        if !self.history.is_probe_transport_group(&group.name) || state.has_selection(&group.name) {
             return None;
         }
         let view = avoidance_view(group, state);
@@ -1527,15 +1585,7 @@ impl PolicyEngine {
         manual: bool,
     ) {
         let changed = self.dependent_policy_keys(group);
-        for policy in &changed {
-            let revisions = if manual {
-                &mut state.probe_transport_revisions
-            } else {
-                &mut state.automatic_probe_transport_revisions
-            };
-            let revision = revisions.entry(policy.clone()).or_default();
-            *revision = revision.wrapping_add(1);
-        }
+        state.bump_probe_transport_revisions(&changed, manual);
         let mut affected = HashSet::new();
         for ((member, route), owners) in &self.probe_owners {
             if !route
@@ -1545,38 +1595,14 @@ impl PolicyEngine {
             {
                 continue;
             }
-            state.probe_health.remove(route);
+            state.remove_route_probe_health(route);
             let member = canonical_policy_name(self.table(), member).unwrap_or(member);
             for owner in self.probe_direct_owner_names(member, route) {
-                state.health.remove(&health_key(&owner, member));
+                state.remove_member_health(&owner, member);
             }
             affected.extend(owners.iter().cloned());
         }
-        for owner in &affected {
-            state.last_eval.remove(owner);
-            state.url_test_winner.remove(owner);
-            state.smart_last_selected.remove(owner);
-        }
-        let affected = affected
-            .iter()
-            .map(|name| policy_identity_key(name))
-            .collect::<HashSet<_>>();
-        state.smart_sites.retain(|key, _| {
-            key.split_once('\0')
-                .is_none_or(|(group, _)| !affected.contains(group))
-        });
-        state
-            .smart_sites_by_age
-            .retain(|(_, key)| state.smart_sites.contains_key(key));
-        state.sticky.retain(|key, _| {
-            key.split_once("\\0")
-                .is_none_or(|(group, _)| !affected.contains(&policy_identity_key(group)))
-        });
-        self.sticky_eviction
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .oldest
-            .retain(|entry| state.sticky.contains_key(&entry.0.1));
+        state.invalidate_for_affected_groups(&affected, &self.sticky_eviction);
         self.invalidate_missing_probe_history(state);
         self.mark_group_runtime_dirty();
     }
@@ -1726,7 +1752,7 @@ impl PolicyEngine {
     /// Manually select a configured member for a group.
     /// Policies automatic groups currently avoid, in canonical spelling.
     pub async fn avoided_policies(&self) -> Vec<String> {
-        self.state.read().await.avoided.iter().cloned().collect()
+        self.state.read().await.avoided_policies_list()
     }
 
     /// Change the avoided policy set and return the resulting list. Unknown
@@ -1746,36 +1772,24 @@ impl PolicyEngine {
             .collect::<Result<Vec<_>>>()?;
         let _finalization = self.probe_finalization_gate.write().await;
         let mut state = self.state.write().await;
-        let mut avoided = state.avoided.clone();
-        match action {
-            PolicyAvoidanceAction::Add => avoided.extend(names),
-            PolicyAvoidanceAction::Remove => {
-                for name in &names {
-                    avoided.remove(name);
-                }
-            }
-            PolicyAvoidanceAction::Clear => avoided.clear(),
-        }
-        if avoided != state.avoided {
-            let affected = self
-                .table
-                .groups
-                .values()
-                .filter(|group| group.kind.honors_avoidance())
-                .map(|group| group.name.clone())
-                .collect::<Vec<_>>();
-            let previous_choices = affected
-                .iter()
-                .map(|group| self.stable_automatic_probe_choice(group, &state))
-                .collect::<Vec<_>>();
-            let previous_members = std::mem::take(&mut state.avoided_members);
-            state.avoided = avoided;
-            self.rebuild_avoided_members(&mut state);
+        let avoided = state.compute_avoided_update(action, &names);
+        let affected = self
+            .table
+            .group_values()
+            .filter(|group| group.kind.honors_avoidance())
+            .map(|group| group.name.clone())
+            .collect::<Vec<_>>();
+        let previous_choices = affected
+            .iter()
+            .map(|group| self.stable_automatic_probe_choice(group, &state))
+            .collect::<Vec<_>>();
+        if let Some(previous_members) = state.replace_avoided_policies(avoided, &self.table) {
             for (group, previous) in affected.iter().zip(previous_choices) {
                 let touches = self.table.find_group(group).is_some_and(|group| {
-                    group.members.iter().any(|member| {
-                        previous_members.contains(member) || state.avoided_members.contains(member)
-                    })
+                    group
+                        .members
+                        .iter()
+                        .any(|member| previous_members.contains(member) || state.is_avoided(member))
                 });
                 if touches {
                     self.invalidate_changed_automatic_underlying(group, previous, &mut state);
@@ -1783,7 +1797,7 @@ impl PolicyEngine {
                 }
             }
         }
-        Ok(state.avoided.iter().cloned().collect())
+        Ok(state.avoided_policies_list())
     }
 
     /// Members of an automatic group that are marked avoided.
@@ -1800,30 +1814,11 @@ impl PolicyEngine {
             .collect()
     }
 
-    fn rebuild_avoided_members(&self, state: &mut GroupRuntimeState) {
-        state.avoided_members.clear();
-        if state.avoided.is_empty() {
-            return;
-        }
-        for name in self.table.leaves.keys().chain(self.table.groups.keys()) {
-            let avoided = state.avoided.contains(name)
-                || self
-                    .table
-                    .derived_leaf(name)
-                    .is_some_and(|derived| state.avoided.contains(&derived.base));
-            if avoided {
-                state.avoided_members.insert(name.to_string());
-            }
-        }
-    }
-
     pub async fn select_member(&self, group: &str, member: &str) -> Result<(String, String)> {
         let (group, member) = self.canonical_selection(group, member)?;
         let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
-        let changed = st.selected.get(&group) != Some(&member);
-        if changed {
-            st.selected.insert(group.clone(), member.clone());
+        if st.set_selection(&group, &member) {
             self.invalidate_manual_underlying_history(&group, &mut st);
             self.bump_policy_generation(&group);
         }
@@ -1847,8 +1842,7 @@ impl PolicyEngine {
         let group = group.name.clone();
         let _finalization = self.probe_finalization_gate.write().await;
         let mut state = self.state.write().await;
-        let changed = state.selected.remove(&group).is_some();
-        if changed {
+        if state.clear_selection(&group) {
             self.invalidate_manual_underlying_history(&group, &mut state);
             self.bump_policy_generation(&group);
         }
@@ -1861,7 +1855,11 @@ impl PolicyEngine {
         if !group.kind.supports_manual_override() {
             return None;
         }
-        self.state.read().await.selected.get(&group.name).cloned()
+        self.state
+            .read()
+            .await
+            .selected_member(&group.name)
+            .map(str::to_owned)
     }
 
     pub(in crate::runtime::group) async fn manual_override(
@@ -1871,7 +1869,11 @@ impl PolicyEngine {
         if !group.kind.supports_manual_override() {
             return None;
         }
-        self.state.read().await.selected.get(&group.name).cloned()
+        self.state
+            .read()
+            .await
+            .selected_member(&group.name)
+            .map(str::to_owned)
     }
 
     pub(crate) async fn current_selection_snapshot(
@@ -1894,7 +1896,7 @@ impl PolicyEngine {
                 basis: "cycle_substitute",
             });
         }
-        if let Some(selected) = state.selected.get(&g.name).cloned()
+        if let Some(selected) = state.selected_member(&g.name).map(str::to_owned)
             && self
                 .table
                 .validate_group_member_underlying(&g.name, &selected)
@@ -1963,9 +1965,8 @@ impl PolicyEngine {
             },
             GroupKind::UrlTest => {
                 let winner = st
-                    .url_test_winner
-                    .get(&g.name)
-                    .cloned()
+                    .url_test_winner_for(&g.name)
+                    .map(str::to_owned)
                     .filter(kept)
                     .filter(|member| {
                         self.table
@@ -1983,9 +1984,8 @@ impl PolicyEngine {
             }
             GroupKind::Smart => {
                 let last_selected = st
-                    .smart_last_selected
-                    .get(&g.name)
-                    .cloned()
+                    .smart_last_selected_for(&g.name)
+                    .map(str::to_owned)
                     .filter(kept)
                     .filter(|member| {
                         self.table
@@ -2170,14 +2170,7 @@ impl PolicyEngine {
 
         let leaf_entry = self
             .table
-            .leaves
-            .get_key_value(policy)
-            .or_else(|| {
-                self.table
-                    .leaves
-                    .iter()
-                    .find(|(name, _)| name.as_str() == policy)
-            })
+            .find_leaf_entry(policy)
             .with_context(|| format!("unknown policy `{policy}`"))?;
         let (leaf_name, leaf) = leaf_entry;
         visited.push(leaf_name.clone());
@@ -2233,16 +2226,16 @@ impl PolicyEngine {
                 )
         };
         if group.kind.supports_manual_override()
-            && let Some(selected) = state.selected.get(&group.name)
+            && let Some(selected) = state.selected_member(&group.name)
         {
-            return Ok((selected.clone(), "manual_override"));
+            return Ok((selected.to_string(), "manual_override"));
         }
         let view = avoidance_view(group, state);
         let group: &GroupDef = &view;
         match group.kind {
             GroupKind::Select | GroupKind::Other => {
-                if let Some(selected) = state.selected.get(&group.name) {
-                    return Ok((selected.clone(), "manual_selection"));
+                if let Some(selected) = state.selected_member(&group.name) {
+                    return Ok((selected.to_string(), "manual_selection"));
                 }
                 if let Some(default) = &group.default_member {
                     return Ok((default.clone(), "configured_default"));
@@ -2303,10 +2296,10 @@ impl PolicyEngine {
                 if group.persistent {
                     let sticky_key =
                         format!("{}\\0{}", group.name, target_host.to_ascii_lowercase());
-                    if let Some(affinity) = state.sticky.get(&sticky_key)
-                        && pool.iter().any(|candidate| candidate == &affinity.member)
+                    if let Some(member) = state.sticky_member(&sticky_key)
+                        && pool.iter().any(|candidate| candidate == member)
                     {
-                        return Ok((affinity.member.clone(), "existing_host_affinity"));
+                        return Ok((member.to_string(), "existing_host_affinity"));
                     }
                     let index = fnv_hash(target_host) as usize % pool.len();
                     return Ok((pool[index].clone(), "host_hash_preview"));
@@ -2314,11 +2307,7 @@ impl PolicyEngine {
                 Ok((pool[0].clone(), "random_candidate_preview"))
             }
             GroupKind::Smart => {
-                let cursor = state
-                    .smart_cursor
-                    .get(&group.name)
-                    .map(|cursor| cursor.load(Ordering::Relaxed))
-                    .unwrap_or(0);
+                let cursor = state.smart_cursor_value(&group.name);
                 let member =
                     smart_order(group, target_host, protocol, state, Instant::now(), cursor)
                         .0
@@ -2347,13 +2336,9 @@ impl PolicyEngine {
         }
         let now = Instant::now();
         let state = self.state.read().await;
-        let group_prefix = format!("{}\0", group.name);
         let mut latest_site_delay_by_member = HashMap::new();
         let mut site_records = 0;
-        for (key, record) in &state.smart_sites {
-            if !key.starts_with(&group_prefix) {
-                continue;
-            }
+        for (_, record) in state.smart_sites_for_group(&group.name) {
             if now.duration_since(record.recorded_at) >= SMART_SITE_TTL {
                 continue;
             }
@@ -2375,8 +2360,7 @@ impl PolicyEngine {
             .iter()
             .map(|member| {
                 let health = state
-                    .health
-                    .get(&health_key(&group.name, member))
+                    .member_health(&group.name, member)
                     .cloned()
                     .unwrap_or_default();
                 let use_score = health.decayed_use_score(now);
@@ -2447,7 +2431,9 @@ impl PolicyEngine {
             .collect();
         Some(crate::runtime::ControlSmartGroup {
             most_used,
-            last_selected: state.smart_last_selected.get(&group.name).cloned(),
+            last_selected: state
+                .smart_last_selected_for(&group.name)
+                .map(str::to_owned),
             site_records,
             members,
         })
@@ -2623,7 +2609,7 @@ impl PolicyEngine {
         url: &str,
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<Vec<GroupProbeResult>> {
-        let mut names = self.table.leaves.keys().cloned().collect::<Vec<_>>();
+        let mut names = self.table.leaf_names().cloned().collect::<Vec<_>>();
         names.sort_by(|left, right| {
             left.to_ascii_lowercase()
                 .cmp(&right.to_ascii_lowercase())
@@ -2952,10 +2938,7 @@ impl PolicyEngine {
         let covered = |target: &ProbeTarget| {
             target.validation_error.is_none()
                 && coverage.routes.get(&target.route) == Some(&target.transport_revision)
-                && state
-                    .probe_health
-                    .get(&target.route)
-                    .is_some_and(|health| health.last_probe.is_some())
+                && state.route_has_probe(&target.route)
         };
         (
             targets.iter().any(covered),
@@ -2970,7 +2953,9 @@ impl PolicyEngine {
     ) {
         let _finalization = self.probe_finalization_gate.write().await;
         let mut state = self.state.write().await;
-        if coverage.network_epoch != Some(state.network_epoch)
+        if !coverage
+            .network_epoch
+            .is_some_and(|epoch| state.matches_network_epoch(epoch))
             || coverage
                 .routes
                 .iter()
@@ -2978,7 +2963,7 @@ impl PolicyEngine {
         {
             return;
         }
-        state.last_eval.remove(&group.name);
+        state.clear_last_eval(&group.name);
         drop(state);
 
         // Children first so every group-typed member has an effective health
@@ -3000,8 +2985,7 @@ impl PolicyEngine {
                 self.state
                     .write()
                     .await
-                    .last_eval
-                    .insert(nested_group.name.clone(), Instant::now());
+                    .record_last_eval(&nested_group.name, Instant::now());
             }
         }
         self.sync_group_member_health(group).await;
@@ -3009,12 +2993,10 @@ impl PolicyEngine {
         let sampled_scope_complete = {
             let state = self.state.read().await;
             coverage.valid
-                && coverage.routes.keys().all(|route| {
-                    state
-                        .probe_health
-                        .get(route)
-                        .is_some_and(|health| health.last_probe.is_some())
-                })
+                && coverage
+                    .routes
+                    .keys()
+                    .all(|route| state.route_has_probe(route))
         };
         if (group.kind == GroupKind::Smart && sampled_scope_complete)
             || self.group_probe_coverage(group, coverage).await.1
@@ -3022,8 +3004,7 @@ impl PolicyEngine {
             self.state
                 .write()
                 .await
-                .last_eval
-                .insert(group.name.clone(), Instant::now());
+                .record_last_eval(&group.name, Instant::now());
         }
 
         // A child group test can update probe snapshots for other automatic
@@ -3119,15 +3100,13 @@ impl PolicyEngine {
     ) {
         let checked_at = Instant::now();
         for member in group.members.iter().chain(group.default_member.iter()) {
-            let key = health_key(&group.name, member);
             let Some(snapshot) = state
-                .health
-                .get(&key)
+                .member_health(&group.name, member)
                 .and_then(|health| health.last_probe.clone())
             else {
                 continue;
             };
-            let health = state.health.entry(key).or_default();
+            let health = state.member_health_or_default(&group.name, member);
             health.alive = snapshot.ok;
             health.checked_at = Some(checked_at);
             if snapshot.ok {
@@ -3158,7 +3137,7 @@ impl PolicyEngine {
                 .or_else(|| group.default_member.clone())
         };
         let previous = selected(&state);
-        let override_active = state.selected.contains_key(&group.name);
+        let override_active = state.has_selection(&group.name);
         Self::reapply_completed_probe_batch(group, &mut state);
 
         let current = selected(&state);
@@ -3197,7 +3176,7 @@ impl PolicyEngine {
         let has_updates = !updates.is_empty();
         for (member, health) in updates {
             let Some(health) = health else {
-                if let Some(previous) = state.health.get_mut(&health_key(&group.name, &member)) {
+                if let Some(previous) = state.member_health_mut(&group.name, &member) {
                     previous.last_probe = None;
                     previous.last_udp_probe = None;
                     previous.displayed_test = DisplayedTestResult::default();
@@ -3206,10 +3185,7 @@ impl PolicyEngine {
                 }
                 continue;
             };
-            let member_health = state
-                .health
-                .entry(health_key(&group.name, &member))
-                .or_default();
+            let member_health = state.member_health_or_default(&group.name, &member);
             changed |= member_health.record_reachability(
                 health.alive,
                 health.rtt_ms,
@@ -3250,15 +3226,7 @@ impl PolicyEngine {
     ) -> bool {
         let mut state = self.state.write().await;
         let previous = self.stable_automatic_probe_choice(group, &state);
-        let changed = state
-            .url_test_winner
-            .get(group)
-            .is_none_or(|current| current != winner);
-        if changed {
-            state
-                .url_test_winner
-                .insert(group.to_string(), winner.to_string());
-        }
+        let changed = state.set_url_test_winner(group, winner);
         self.invalidate_changed_automatic_underlying(group, previous, &mut state);
         drop(state);
         if changed {
@@ -3274,15 +3242,7 @@ impl PolicyEngine {
         member: &str,
     ) -> bool {
         let mut state = self.state.write().await;
-        let changed = state
-            .smart_last_selected
-            .get(group)
-            .is_none_or(|current| current != member);
-        if changed {
-            state
-                .smart_last_selected
-                .insert(group.to_string(), member.to_string());
-        }
+        let changed = state.set_smart_last_selected(group, member);
         drop(state);
         if changed {
             self.mark_group_runtime_dirty();
@@ -4687,15 +4647,11 @@ impl PolicyEngine {
     ) -> Vec<String> {
         let now = Instant::now();
         let state = self.state.read().await;
-        let cursor = state
-            .smart_cursor
-            .get(&group.name)
-            .map(|cursor| cursor.load(Ordering::Relaxed))
-            .unwrap_or(0);
+        let cursor = state.smart_cursor_value(&group.name);
         let (order, advance_cursor) =
             smart_order(group, target_host, protocol, &state, now, cursor);
-        if advance_cursor && let Some(cursor) = state.smart_cursor.get(&group.name) {
-            cursor.fetch_add(1, Ordering::Relaxed);
+        if advance_cursor {
+            state.advance_smart_cursor(&group.name);
         }
         order
     }
@@ -4729,8 +4685,7 @@ impl PolicyEngine {
             .filter(|(record, _)| record.member == primary)
             .map(|(_, delay)| delay as f64);
         let primary_delay = state
-            .health
-            .get(&health_key(&group.name, primary))
+            .member_health(&group.name, primary)
             .and_then(|health| health.first_data_delay_ms);
         smart_backup_interval(site_delay, primary_delay)
     }
@@ -4936,7 +4891,7 @@ impl PolicyEngine {
     ) {
         let now = Instant::now();
         let mut state = self.state.write().await;
-        let health = state.health.entry(health_key(group, member)).or_default();
+        let health = state.member_health_or_default(group, member);
         let route_changed = !health.alive;
         health.alive = true;
         health.checked_at = Some(now);
@@ -4947,9 +4902,7 @@ impl PolicyEngine {
         ));
         health.use_score = health.decayed_use_score(now) + 1.0;
         health.use_score_updated_at = Some(now);
-        state
-            .smart_last_selected
-            .insert(group.to_string(), member.to_string());
+        state.set_smart_last_selected(group, member);
         drop(state);
         self.mark_group_runtime_dirty();
         if route_changed {
@@ -4969,7 +4922,7 @@ impl PolicyEngine {
         let delay_ms = delay.as_secs_f64() * 1_000.0;
         let mut state = self.state.write().await;
         state.prune_expired_smart_sites_if_due(now);
-        let health = state.health.entry(health_key(group, member)).or_default();
+        let health = state.member_health_or_default(group, member);
         let route_changed = !health.alive;
         health.alive = true;
         health.fail_streak = 0;
@@ -4979,9 +4932,7 @@ impl PolicyEngine {
         if protocol.eq_ignore_ascii_case("UDP") {
             health.use_score = health.decayed_use_score(now) + 1.0;
             health.use_score_updated_at = Some(now);
-            state
-                .smart_last_selected
-                .insert(group.to_string(), member.to_string());
+            state.set_smart_last_selected(group, member);
         }
         state.insert_smart_site(
             smart_site_key(group, target_host, protocol),
@@ -5009,7 +4960,7 @@ impl PolicyEngine {
         let now = Instant::now();
         let mut state = self.state.write().await;
         state.prune_expired_smart_sites_if_due(now);
-        let health = state.health.entry(health_key(group, member)).or_default();
+        let health = state.member_health_or_default(group, member);
         let route_changed = health.alive;
         health.alive = false;
         health.fail_streak = health.fail_streak.saturating_add(1);
@@ -5057,7 +5008,7 @@ impl PolicyEngine {
         observation: TcpRetransmissionObservation,
     ) {
         let mut state = self.state.write().await;
-        let health = state.health.entry(health_key(group, member)).or_default();
+        let health = state.member_health_or_default(group, member);
         health.tcp_retransmission_source = observation.source;
         self.metrics
             .observe_smart_tcp_retransmission(observation.source, observation.sample);
@@ -5177,13 +5128,13 @@ impl PolicyEngine {
         group: &GroupDef,
     ) -> Result<String> {
         let st = self.state.read().await;
-        if let Some(sel) = st.selected.get(&group.name)
+        if let Some(sel) = st.selected_member(&group.name)
             && self
                 .table
                 .validate_group_member_underlying(&group.name, sel)
                 .is_ok()
         {
-            return Ok(sel.clone());
+            return Ok(sel.to_string());
         }
         drop(st);
         if group.kind == GroupKind::Subnet {
@@ -5250,7 +5201,7 @@ impl PolicyEngine {
         let cache = if tracing::enabled!(tracing::Level::DEBUG) {
             let state = self.state.read().await;
             Some(GroupProbeCacheSnapshot::new(
-                state.last_eval.get(&group.name).copied(),
+                state.last_eval_at(&group.name),
                 group.interval,
                 Instant::now(),
             ))
@@ -5318,16 +5269,13 @@ impl PolicyEngine {
         if group.persistent {
             let sticky_key = format!("{}\\0{}", group.name, host.to_ascii_lowercase());
             let st = self.state.read().await;
-            if let Some(affinity) = st.sticky.get(&sticky_key)
-                && pool.iter().any(|candidate| candidate == &affinity.member)
-            {
-                let access = self.sticky_clock.fetch_add(1, Ordering::Relaxed);
-                affinity.last_access.store(access, Ordering::Relaxed);
-                self.sticky_eviction
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .record(&st.sticky, &sticky_key, access, MAX_STICKY_AFFINITIES);
-                return Ok(affinity.member.clone());
+            if let Some(member) = st.touch_sticky_member(
+                &sticky_key,
+                &pool,
+                &self.sticky_clock,
+                &self.sticky_eviction,
+            ) {
+                return Ok(member);
             }
             drop(st);
             // hash host into pool
@@ -5339,14 +5287,7 @@ impl PolicyEngine {
                 .sticky_eviction
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            insert_sticky_affinity(
-                &mut st.sticky,
-                &mut eviction,
-                sticky_key,
-                chosen.clone(),
-                access,
-                MAX_STICKY_AFFINITIES,
-            );
+            st.record_sticky_member(sticky_key, chosen.clone(), access, &mut eviction);
             return Ok(chosen);
         }
         Ok(
@@ -5381,7 +5322,7 @@ impl PolicyEngine {
             .members
             .iter()
             .map(|member| {
-                let health = state.health.get(&health_key(&group.name, member));
+                let health = state.member_health(&group.name, member);
                 let use_score = health.map_or(0.0, |health| health.decayed_use_score(now));
                 let checked_at = health.and_then(|health| health.checked_at);
                 (member.clone(), use_score, checked_at)
@@ -5444,10 +5385,7 @@ impl PolicyEngine {
         }
         let should = {
             if let Ok(st) = self.state.try_read() {
-                match st.last_eval.get(&group.name) {
-                    None => true,
-                    Some(t) => t.elapsed() >= group.interval,
-                }
+                st.is_probe_due(&group.name, group.interval)
             } else {
                 false
             }
@@ -5501,30 +5439,14 @@ impl PolicyEngine {
         self.state
             .read()
             .await
-            .last_eval
-            .get(&group.name)
-            .map(|checked| checked.elapsed() >= group.interval)
-            .unwrap_or(true)
+            .is_probe_due(&group.name, group.interval)
     }
 
     pub(in crate::runtime::group) async fn probe_flight_stamp(
         &self,
         group: &str,
     ) -> (u64, u64, u64) {
-        let state = self.state.read().await;
-        (
-            state.network_epoch,
-            state
-                .probe_transport_revisions
-                .get(&policy_identity_key(group))
-                .copied()
-                .unwrap_or(0),
-            state
-                .automatic_probe_transport_revisions
-                .get(&policy_identity_key(group))
-                .copied()
-                .unwrap_or(0),
-        )
+        self.state.read().await.probe_stamp(group)
     }
 
     pub(in crate::runtime::group) async fn run_probes_parallel(
@@ -5740,7 +5662,7 @@ impl PolicyEngine {
         );
         for _ in 0..3 {
             let state = self.state.read().await;
-            if current.network_epoch != state.network_epoch
+            if !state.matches_network_epoch(current.network_epoch)
                 || current.transport_revision != state.probe_route_revision(&current.route)
             {
                 drop(state);
@@ -5771,7 +5693,7 @@ impl PolicyEngine {
                     error: Some(format!("{reason} during group probe")),
                 }),
             );
-            if current.network_epoch != state.network_epoch
+            if !state.matches_network_epoch(current.network_epoch)
                 || current.transport_revision != state.probe_route_revision(&current.route)
             {
                 return result;
@@ -5918,14 +5840,11 @@ impl PolicyEngine {
     ) {
         let owners = self.probe_direct_owner_names(&target.member, &target.route);
         let mut state = self.state.write().await;
-        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        let sample = state.route_probe_health_or_default(&target.route);
         sample.last_probe = Some(snapshot.clone());
         sample.displayed_test.tcp = Some(snapshot.clone());
         for owner in owners {
-            let health = state
-                .health
-                .entry(health_key(&owner, &target.member))
-                .or_default();
+            let health = state.member_health_or_default(&owner, &target.member);
             health.last_probe = Some(snapshot.clone());
             health.displayed_test.tcp = Some(snapshot.clone());
         }
@@ -5968,7 +5887,7 @@ impl PolicyEngine {
         if target.validation_error.is_some() || target.invalidation_reason(&state).is_some() {
             return false;
         }
-        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        let sample = state.route_probe_health_or_default(&target.route);
         if sample
             .last_udp_probe_observed_at
             .is_some_and(|at| at > observed_at)
@@ -5979,10 +5898,7 @@ impl PolicyEngine {
         sample.last_udp_probe_observed_at = Some(observed_at);
         sample.displayed_test.udp = Some(snapshot.clone());
         for owner in owners {
-            let health = state
-                .health
-                .entry(health_key(&owner, &target.member))
-                .or_default();
+            let health = state.member_health_or_default(&owner, &target.member);
             health.last_udp_probe = Some(snapshot.clone());
             health.last_udp_probe_observed_at = Some(observed_at);
             health.displayed_test.udp = Some(snapshot.clone());
@@ -6202,7 +6118,7 @@ impl PolicyEngine {
                 )
             })
             .collect::<Vec<_>>();
-        let sample = state.probe_health.entry(target.route.clone()).or_default();
+        let sample = state.route_probe_health_or_default(&target.route);
         // A completed probe can be delayed before publication by another worker.
         // Keep its health and UI snapshot together, without replacing newer evidence.
         if sample.checked_at.is_some_and(|at| at > observed_at) {
@@ -6215,10 +6131,7 @@ impl PolicyEngine {
         sample.last_probe = Some(snapshot.clone());
         sample.displayed_test.tcp = Some(snapshot.clone());
         for owner in owners {
-            let health = state
-                .health
-                .entry(health_key(&owner, &target.member))
-                .or_default();
+            let health = state.member_health_or_default(&owner, &target.member);
             let smart = self
                 .table
                 .find_group(&owner)
@@ -6287,7 +6200,7 @@ impl PolicyEngine {
         let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
         let previous = self.stable_automatic_probe_choice(group, &st);
-        let h = st.health.entry(health_key(group, member)).or_default();
+        let h = st.member_health_or_default(group, member);
         let smart = self
             .table
             .find_group(group)
@@ -6305,7 +6218,7 @@ impl PolicyEngine {
         let _finalization = self.probe_finalization_gate.write().await;
         let mut st = self.state.write().await;
         let previous = self.stable_automatic_probe_choice(group, &st);
-        let h = st.health.entry(health_key(group, member)).or_default();
+        let h = st.member_health_or_default(group, member);
         let route_changed = h.record_reachability(false, None, Instant::now(), false);
         self.invalidate_changed_automatic_underlying(group, previous, &mut st);
         drop(st);

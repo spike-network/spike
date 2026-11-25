@@ -1309,8 +1309,7 @@ impl EditorTailscaleAuthorizationSession {
             serde_json::to_value(candidate.profile.as_ref())?
                 == serde_json::to_value(&namespace.profile)?
                 && candidate.scripts.source_content_binding() == draft.script_binding
-                && candidate.engine.table().policy_path_content_binding()
-                    == draft.policy_path_binding
+                && candidate.engine.policy_path_content_binding() == draft.policy_path_binding
                 && candidate.ruleset_content_binding == draft.ruleset_binding
                 && candidate.geoip.editor_source_binding() == Some(draft.geoip_binding)
                 && candidate.http_inspect.map_local.editor_content_binding()?
@@ -1483,8 +1482,10 @@ impl EditorTailscaleAuthorizationSession {
             candidate.graph.revision == revision
                 && candidate.graph.profile_path == profile_path
                 && candidate.stores.profile == std::fs::canonicalize(profile_path)?
-                && candidate.graph.engine.runtime_directories()
-                    == control.plane().editor_directories()
+                && candidate
+                    .graph
+                    .engine
+                    .uses_runtime_directories(control.plane().editor_directories())
                 && candidate.graph.engine.editor_storage_lease().is_none()
                 && !candidate.graph.scripts.enabled()
                 && Arc::ptr_eq(

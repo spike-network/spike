@@ -14,7 +14,7 @@ pub(super) fn build_probe_owner_index(
     table: &PolicyTable,
 ) -> HashMap<(String, ProbeRouteIdentity), Vec<String>> {
     let mut owners = HashMap::new();
-    for group in table.groups.values() {
+    for group in table.group_values() {
         let mut seen = HashSet::new();
         let mut expanded = HashSet::new();
         let mut pending = group
@@ -122,11 +122,7 @@ fn contextual_member_health(
         let mut path = visiting.clone();
         path.push(member.to_string());
         table.validate_probe_leaf_underlying(member, &path).ok()?;
-        return state
-            .health
-            .get(&health_key(&owner.name, member))
-            .or_else(|| state.probe_health.get(&route))
-            .cloned();
+        return state.contextual_leaf_health(&owner.name, member, &route);
     }
     let nested = table.find_group(member)?;
     if visiting.len() >= usize::from(MAX_POLICY_CHAIN_HOPS)
@@ -143,9 +139,7 @@ fn contextual_member_health(
     // Keep the nested group's actual choice without altering the child's state.
     let chosen = current_probe_choice(nested, state);
     if let Some(chosen) = &chosen {
-        projection
-            .selected
-            .insert(nested.name.clone(), chosen.clone());
+        projection.set_selection(&nested.name, chosen);
     }
     for candidate in nested.members.iter().chain(nested.default_member.iter()) {
         if chosen.as_ref().is_some_and(|chosen| chosen != candidate) {
@@ -154,9 +148,7 @@ fn contextual_member_health(
         if let Some(health) =
             contextual_member_health(table, state, nested, candidate, visiting, cache)
         {
-            projection
-                .health
-                .insert(health_key(&nested.name, candidate), health);
+            projection.set_member_health(&nested.name, candidate, health);
         }
     }
     visiting.pop();
@@ -181,8 +173,8 @@ pub(super) fn effective_group_probe_health(
     group: &GroupDef,
     state: &GroupRuntimeState,
 ) -> Option<EffectiveGroupProbeHealth> {
-    if let Some(selected) = state.selected.get(&group.name)
-        && let Some(health) = state.health.get(&health_key(&group.name, selected))
+    if let Some(selected) = state.selected_member(&group.name)
+        && let Some(health) = state.member_health(&group.name, selected)
     {
         return Some(EffectiveGroupProbeHealth {
             alive: health.alive,
@@ -195,7 +187,7 @@ pub(super) fn effective_group_probe_health(
     }
     if group.kind != GroupKind::LoadBalance {
         let member = current_probe_choice(group, state)?;
-        let health = state.health.get(&health_key(&group.name, &member))?;
+        let health = state.member_health(&group.name, &member)?;
         return Some(EffectiveGroupProbeHealth {
             alive: health.alive,
             rtt_ms: health.rtt_ms,
@@ -209,7 +201,7 @@ pub(super) fn effective_group_probe_health(
     let available = group
         .members
         .iter()
-        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter_map(|member| state.member_health(&group.name, member))
         .filter(|health| {
             health.checked_at.is_some()
                 && health.alive
@@ -221,7 +213,7 @@ pub(super) fn effective_group_probe_health(
     let checked_at = group
         .members
         .iter()
-        .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+        .filter_map(|member| state.member_health(&group.name, member))
         .filter_map(|health| health.checked_at)
         .max()?;
     let rtts = available
@@ -252,7 +244,7 @@ pub(super) fn effective_group_probe_health(
         group
             .members
             .iter()
-            .filter_map(|member| state.health.get(&health_key(&group.name, member)))
+            .filter_map(|member| state.member_health(&group.name, member))
             .map(|health| &health.displayed_test),
     );
     Some(EffectiveGroupProbeHealth {
@@ -383,8 +375,7 @@ pub(super) fn collect_nested_groups_into(
 pub(super) fn group_has_probe_samples(group: &GroupDef, state: &GroupRuntimeState) -> bool {
     group.members.iter().any(|member| {
         state
-            .health
-            .get(&health_key(&group.name, member))
+            .member_health(&group.name, member)
             .is_some_and(|health| health.checked_at.is_some())
     })
 }
@@ -396,7 +387,7 @@ pub(super) fn probe_based_winner(group: &GroupDef, state: &GroupRuntimeState) ->
     let mut alive_without_rtt: Vec<&str> = Vec::new();
     let mut any_checked = false;
     for member in &group.members {
-        let health = state.health.get(&health_key(&group.name, member));
+        let health = state.member_health(&group.name, member);
         if let Some(snapshot) = health.and_then(|health| health.last_probe.as_ref()) {
             any_checked = true;
             if !snapshot.ok {
@@ -485,16 +476,6 @@ pub(super) fn configured_group_member<'a>(group: &'a GroupDef, member: &str) -> 
         .map(String::as_str)
 }
 
-pub(super) fn restore_group_choice(
-    choices: &mut HashMap<String, String>,
-    group: &GroupDef,
-    saved: Option<&str>,
-) {
-    if let Some(member) = saved.and_then(|member| configured_group_member(group, member)) {
-        choices.insert(group.name.clone(), member.to_string());
-    }
-}
-
 pub(super) fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSource {
     match value {
         "linux-tcp-info" => TcpRetransmissionSource::LinuxTcpInfo,
@@ -508,8 +489,8 @@ pub(super) fn retransmission_source_from_str(value: &str) -> TcpRetransmissionSo
 }
 
 fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<String> {
-    if let Some(selected) = state.selected.get(&group.name) {
-        return Some(selected.clone());
+    if let Some(selected) = state.selected_member(&group.name) {
+        return Some(selected.to_string());
     }
     let view = avoidance_view(group, state);
     let avoiding = matches!(view, Cow::Owned(_));
@@ -525,8 +506,7 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
             .iter()
             .find(|member| {
                 state
-                    .health
-                    .get(&health_key(&group.name, member))
+                    .member_health(&group.name, member)
                     .is_none_or(|health| health.alive)
             })
             .cloned()
@@ -534,34 +514,13 @@ fn current_probe_choice(group: &GroupDef, state: &GroupRuntimeState) -> Option<S
             .or_else(|| group.default_member.clone()),
         GroupKind::UrlTest => url_test_first(group, state).cloned(),
         GroupKind::Smart => state
-            .smart_last_selected
-            .get(&group.name)
+            .smart_last_selected_for(&group.name)
             .filter(|member| !avoiding || !state.is_avoided(member))
-            .cloned()
+            .map(str::to_owned)
             .or_else(|| group.members.first().cloned())
             .or_else(|| group.default_member.clone()),
         GroupKind::LoadBalance => None,
     }
-}
-
-pub(super) fn migrate_group_choice(
-    previous_choices: &HashMap<String, String>,
-    choices: &mut HashMap<String, String>,
-    previous_group: &GroupDef,
-    group: &GroupDef,
-) {
-    let Some(previous_choice) = previous_choices.get(&previous_group.name) else {
-        return;
-    };
-    let Some(choice) = group
-        .members
-        .iter()
-        .chain(group.default_member.iter())
-        .find(|candidate| *candidate == previous_choice)
-    else {
-        return;
-    };
-    choices.insert(group.name.clone(), choice.clone());
 }
 
 pub(super) fn probe_test_url<'a>(leaf: &'a LeafPolicy, global: &'a str) -> &'a str {

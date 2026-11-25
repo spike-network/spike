@@ -244,9 +244,7 @@ pub(crate) mod test_editor {
             !Arc::ptr_eq(&source.engine, &engine),
             "Editor DNS context must not reuse the active policy engine"
         );
-        engine
-            .runtime_directories()
-            .validate_editor_isolation(source.engine.runtime_directories())?;
+        engine.validate_editor_isolation_from(&source.engine)?;
         #[cfg(unix)]
         let storage = engine.editor_storage_lease().cloned();
         #[cfg(unix)]

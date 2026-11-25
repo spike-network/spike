@@ -540,8 +540,8 @@ async fn open_leaf_datagram(
             engine.tailscale_underlying_dial(underlying, chain.clone(), resolvers.probe.clone())
         });
         Some(
-            crate::runtime::outbound::tailscale::session_reused(
-                crate::runtime::outbound::tailscale::SessionRequest {
+            engine
+                .open_tailscale_session(crate::runtime::outbound::tailscale::SessionRequest {
                     scope,
                     config: Arc::clone(config),
                     dial_options: opts,
@@ -551,10 +551,8 @@ async fn open_leaf_datagram(
                     },
                     dynamic_route_sink: engine.tailscale_route_sink(leaf_name, config),
                     host_resolver: resolvers.probe.clone(),
-                },
-                engine.runtime_directories(),
-            )
-            .await?,
+                })
+                .await?,
         )
     } else {
         None
@@ -571,12 +569,9 @@ async fn open_leaf_datagram(
             bail!("external policy `{leaf_name}` cannot use ShadowTLS");
         }
         Some(
-            crate::runtime::outbound::external::process_reused(
-                format!("{:p}:{leaf_name}", Arc::as_ptr(engine)),
-                Arc::clone(config),
-                engine.runtime_directories(),
-            )
-            .await?,
+            engine
+                .open_external_process(leaf_name, Arc::clone(config))
+                .await?,
         )
     } else {
         None

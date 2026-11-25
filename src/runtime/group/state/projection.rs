@@ -17,11 +17,7 @@ impl ProjectionPlan {
     }
 
     pub(super) fn with_budget(table: &PolicyTable, budget: usize) -> Self {
-        let mut names = table
-            .leaves
-            .keys()
-            .chain(table.groups.keys())
-            .collect::<Vec<_>>();
+        let mut names = table.policy_names().collect::<Vec<_>>();
         names.sort_unstable();
         let ids = names
             .iter()

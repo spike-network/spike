@@ -1407,7 +1407,7 @@ fn dispatch_host_cmd(payload: &str, host: &HostBindings) -> String {
             let handle = tokio::runtime::Handle::try_current().ok();
             let mut groups = Map::new();
             let mut decisions = Map::new();
-            for group in engine.table().groups.values() {
+            for group in engine.group_values() {
                 if !matches!(group.kind, crate::runtime::policy::GroupKind::Select) {
                     continue;
                 }

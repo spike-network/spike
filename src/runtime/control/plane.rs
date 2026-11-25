@@ -714,8 +714,8 @@ impl ControlPlane {
             platform_os_version: super::platform::details().os_version.clone(),
             platform_arch: Some(std::env::consts::ARCH.into()),
             device_model: super::platform::details().device_model.clone(),
-            groups: snap.engine.table().groups.len(),
-            leaves: snap.engine.table().leaves.len(),
+            groups: snap.engine.policy_counts().0,
+            leaves: snap.engine.policy_counts().1,
             rules: snap.router.rule_count(),
             geoip_loaded: snap.geoip.loaded(),
             geodata: Some(crate::runtime::ControlGeodataStatus {
@@ -2668,7 +2668,7 @@ impl ControlPlane {
         let base_dir = snap.profile_path.parent().unwrap_or_else(|| Path::new("."));
         let mut providers = list_external_providers(
             &snap.ruleset_resources,
-            &snap.engine.table().refresh_specs(),
+            &snap.engine.refresh_specs(),
             &self.directories.cache_dir,
             base_dir,
             &snap.remote_include_resources,
@@ -3174,7 +3174,7 @@ impl ControlPlane {
         if matches!(reason, SnapshotActivationReason::Profile { .. }) {
             prepared.provider_refresh = ProviderRefreshPlan::from_resources(
                 &prepared.ruleset_resources,
-                &prepared.engine.table().refresh_specs(),
+                &prepared.engine.refresh_specs(),
                 cache_view,
                 &self.directories.cache_dir,
                 (
@@ -3281,8 +3281,8 @@ impl ControlPlane {
                     .await;
             }
             let fallback_policy = snap
-                .router
-                .inherit_outbound_mode(&current.router, snap.engine.table());
+                .engine
+                .inherit_router_outbound_mode(&snap.router, &current.router);
             let selection_warnings =
                 apply_group_selections(&snap.engine, &candidate_stores.selection, Vec::new()).await;
             snap.engine
@@ -3572,7 +3572,6 @@ impl ControlPlane {
         let (group, member) = snap.engine.canonical_selection(group, member)?;
         let override_active = snap
             .engine
-            .table()
             .find_group(&group)
             .is_some_and(|group| group.kind.supports_manual_override());
         let stores = self.current_stores();
@@ -3617,7 +3616,6 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let definition = snap
             .engine
-            .table()
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
         if !definition.kind.supports_manual_selection() {
@@ -3718,7 +3716,7 @@ impl ControlPlane {
 
     pub(super) async fn selected_group_member(&self, group: &str) -> Option<String> {
         let snap = self.state.load_full();
-        let group = snap.engine.table().find_group(group)?;
+        let group = snap.engine.find_group(group)?;
         snap.engine.current_selection(&group.name).await
     }
 
@@ -3747,7 +3745,6 @@ impl ControlPlane {
         let snap = self.state.load_full();
         let definition = snap
             .engine
-            .table()
             .find_group(group)
             .with_context(|| format!("unknown group `{group}`"))?;
         let group = definition.name.clone();
@@ -3801,14 +3798,7 @@ impl ControlPlane {
     pub(crate) async fn test_all_policies_udp_http_api(&self) -> Result<Value> {
         const MAX_CONCURRENT_UDP_TESTS: usize = 10;
         let snap = self.state.load_full();
-        let names = snap
-            .engine
-            .table()
-            .leaves
-            .iter()
-            .filter(|(_, leaf)| leaf.outbound.udp_capable())
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
+        let names = snap.engine.udp_capable_leaf_names();
         let mut results = stream::iter(names)
             .map(|name| {
                 let engine = Arc::clone(&snap.engine);
@@ -4043,7 +4033,7 @@ impl ControlPlane {
         let url = body
             .get("url")
             .and_then(Value::as_str)
-            .unwrap_or(&snap.engine.table().proxy_test_url);
+            .unwrap_or(snap.engine.proxy_test_url());
         match snap
             .engine
             .test_all_policies(url, Some(Arc::clone(&snap.dns)))

@@ -517,7 +517,7 @@ impl DraftControl<'_> {
             "Editor script sources changed; reload the sources"
         );
         ensure!(
-            snapshot.engine.table().policy_path_content_binding() == policy_path_binding,
+            snapshot.engine.policy_path_content_binding() == policy_path_binding,
             "Editor policy sources changed; reload the sources"
         );
         ensure!(

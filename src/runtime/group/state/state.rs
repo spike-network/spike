@@ -1,5 +1,50 @@
 use super::*;
 
+/// How a request changes the set of policies automatic groups avoid.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyAvoidanceAction {
+    Add,
+    Remove,
+    Clear,
+}
+
+fn migrate_state_group_choice(
+    previous_choices: &HashMap<String, String>,
+    choices: &mut HashMap<String, String>,
+    previous_group: &GroupDef,
+    group: &GroupDef,
+) {
+    let Some(previous_choice) = previous_choices.get(&previous_group.name) else {
+        return;
+    };
+    let Some(choice) = group
+        .members
+        .iter()
+        .chain(group.default_member.iter())
+        .find(|candidate| *candidate == previous_choice)
+    else {
+        return;
+    };
+    choices.insert(group.name.clone(), choice.clone());
+}
+
+fn restore_state_group_choice(
+    choices: &mut HashMap<String, String>,
+    group: &GroupDef,
+    saved: Option<&str>,
+) {
+    if let Some(member) = saved.and_then(|member| {
+        group
+            .members
+            .iter()
+            .chain(group.default_member.iter())
+            .find(|candidate| candidate.as_str() == member)
+            .map(String::as_str)
+    }) {
+        choices.insert(group.name.clone(), member.to_string());
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct DisplayedTestResult {
     pub(super) tcp: Option<GroupProbeSnapshot>,
@@ -317,8 +362,8 @@ pub(super) struct GroupRuntimeState {
     /// Concrete probe observations, bounded by configured leaf/underlying pairs.
     pub(super) probe_health: HashMap<ProbeRouteIdentity, MemberHealth>,
     /// Manual transport changes, bounded by configured policy identities.
-    pub(super) probe_transport_revisions: HashMap<String, u64>,
-    pub(super) automatic_probe_transport_revisions: HashMap<String, u64>,
+    probe_transport_revisions: HashMap<String, u64>,
+    automatic_probe_transport_revisions: HashMap<String, u64>,
     /// url-test: last full evaluation
     pub(super) last_eval: HashMap<String, Instant>,
     /// url-test: current winner
@@ -330,7 +375,7 @@ pub(super) struct GroupRuntimeState {
     /// Smart destination keys ordered by feedback time for bounded eviction.
     pub(super) smart_sites_by_age: BTreeSet<(Instant, String)>,
     /// Last expired-record sweep; capacity eviction is enforced on every insert.
-    pub(super) last_smart_site_cleanup: Option<Instant>,
+    last_smart_site_cleanup: Option<Instant>,
     /// Smart-group exploration cursor per group; atomic so dials advance it
     /// under the shared read lock.
     pub(super) smart_cursor: HashMap<String, AtomicU64>,
@@ -338,7 +383,7 @@ pub(super) struct GroupRuntimeState {
     pub(super) smart_last_selected: HashMap<String, String>,
     /// Canonical policy names automatic groups skip while another member is
     /// usable. Runtime-only: cleared on restart, kept across reloads.
-    pub(super) avoided: BTreeSet<String>,
+    avoided: BTreeSet<String>,
     /// Folded names of every policy matching `avoided`, including policies
     /// derived from an avoided base through a group underlying.
     pub(super) avoided_members: HashSet<String>,
@@ -347,6 +392,499 @@ pub(super) struct GroupRuntimeState {
 impl GroupRuntimeState {
     pub(super) fn is_avoided(&self, member: &str) -> bool {
         !self.avoided_members.is_empty() && self.avoided_members.contains(member)
+    }
+
+    pub(super) fn has_avoided_members(&self) -> bool {
+        !self.avoided_members.is_empty()
+    }
+
+    pub(super) fn avoided_policies_list(&self) -> Vec<String> {
+        self.avoided.iter().cloned().collect()
+    }
+
+    pub(super) fn inherited_avoided_policies(&self, table: &PolicyTable) -> BTreeSet<String> {
+        self.avoided
+            .iter()
+            .filter_map(|policy| table.canonical_policy_name(policy))
+            .collect()
+    }
+
+    pub(super) fn compute_avoided_update(
+        &self,
+        action: PolicyAvoidanceAction,
+        names: &[String],
+    ) -> BTreeSet<String> {
+        let mut avoided = self.avoided.clone();
+        match action {
+            PolicyAvoidanceAction::Add => avoided.extend(names.iter().cloned()),
+            PolicyAvoidanceAction::Remove => {
+                for name in names {
+                    avoided.remove(name);
+                }
+            }
+            PolicyAvoidanceAction::Clear => avoided.clear(),
+        }
+        avoided
+    }
+
+    pub(super) fn replace_avoided_policies(
+        &mut self,
+        avoided: BTreeSet<String>,
+        table: &PolicyTable,
+    ) -> Option<HashSet<String>> {
+        if avoided == self.avoided {
+            return None;
+        }
+        let previous_members = std::mem::take(&mut self.avoided_members);
+        self.avoided = avoided;
+        self.rebuild_avoided_members(table);
+        Some(previous_members)
+    }
+
+    pub(super) fn set_inherited_avoided_policies(
+        &mut self,
+        avoided: BTreeSet<String>,
+        table: &PolicyTable,
+    ) {
+        self.avoided = avoided;
+        self.rebuild_avoided_members(table);
+    }
+
+    fn rebuild_avoided_members(&mut self, table: &PolicyTable) {
+        self.avoided_members.clear();
+        if self.avoided.is_empty() {
+            return;
+        }
+        for name in table.policy_names() {
+            let avoided = self.avoided.contains(name)
+                || table
+                    .derived_leaf(name)
+                    .is_some_and(|derived| self.avoided.contains(&derived.base));
+            if avoided {
+                self.avoided_members.insert(name.to_string());
+            }
+        }
+    }
+
+    pub(super) fn matches_network_epoch(&self, epoch: u64) -> bool {
+        self.network_epoch == epoch
+    }
+
+    pub(super) fn probe_stamp(&self, group: &str) -> (u64, u64, u64) {
+        let key = policy_identity_key(group);
+        (
+            self.network_epoch,
+            self.probe_transport_revisions
+                .get(&key)
+                .copied()
+                .unwrap_or(0),
+            self.automatic_probe_transport_revisions
+                .get(&key)
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    pub(super) fn capture_probe_revisions(&self, route: &ProbeRouteIdentity) -> (u64, u64, u64) {
+        (
+            self.network_epoch,
+            self.probe_route_revision(route),
+            self.automatic_probe_route_revision(route),
+        )
+    }
+
+    pub(super) fn bump_probe_transport_revisions(
+        &mut self,
+        changed: &HashSet<String>,
+        manual: bool,
+    ) {
+        let revisions = if manual {
+            &mut self.probe_transport_revisions
+        } else {
+            &mut self.automatic_probe_transport_revisions
+        };
+        for policy in changed {
+            let revision = revisions.entry(policy.clone()).or_default();
+            *revision = revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn selected_member(&self, group: &str) -> Option<&str> {
+        self.selected.get(group).map(String::as_str)
+    }
+
+    pub(super) fn has_selection(&self, group: &str) -> bool {
+        self.selected.contains_key(group)
+    }
+
+    pub(super) fn set_selection(&mut self, group: &str, member: &str) -> bool {
+        let changed = self.selected.get(group).map(String::as_str) != Some(member);
+        if changed {
+            self.selected.insert(group.to_string(), member.to_string());
+        }
+        changed
+    }
+
+    pub(super) fn clear_selection(&mut self, group: &str) -> bool {
+        self.selected.remove(group).is_some()
+    }
+
+    pub(super) fn selected_entries(&self) -> Vec<(String, String)> {
+        self.selected
+            .iter()
+            .map(|(group, member)| (group.clone(), member.clone()))
+            .collect()
+    }
+
+    pub(super) fn selected_identity_map(&self) -> HashMap<String, String> {
+        self.selected
+            .iter()
+            .map(|(group, member)| (policy_identity_key(group), policy_identity_key(member)))
+            .collect()
+    }
+
+    pub(super) fn member_health(&self, group: &str, member: &str) -> Option<&MemberHealth> {
+        self.health.get(&health_key(group, member))
+    }
+
+    pub(super) fn member_health_by_key(&self, key: &str) -> Option<&MemberHealth> {
+        self.health.get(key)
+    }
+
+    pub(super) fn member_health_mut(
+        &mut self,
+        group: &str,
+        member: &str,
+    ) -> Option<&mut MemberHealth> {
+        self.health.get_mut(&health_key(group, member))
+    }
+
+    pub(super) fn member_health_or_default(
+        &mut self,
+        group: &str,
+        member: &str,
+    ) -> &mut MemberHealth {
+        self.health.entry(health_key(group, member)).or_default()
+    }
+
+    pub(super) fn set_member_health(&mut self, group: &str, member: &str, health: MemberHealth) {
+        self.health.insert(health_key(group, member), health);
+    }
+
+    pub(super) fn remove_member_health(&mut self, group: &str, member: &str) {
+        self.health.remove(&health_key(group, member));
+    }
+
+    pub(super) fn contextual_leaf_health(
+        &self,
+        owner: &str,
+        member: &str,
+        route: &ProbeRouteIdentity,
+    ) -> Option<MemberHealth> {
+        self.health
+            .get(&health_key(owner, member))
+            .or_else(|| self.probe_health.get(route))
+            .cloned()
+    }
+
+    pub(super) fn route_has_probe(&self, route: &ProbeRouteIdentity) -> bool {
+        self.probe_health
+            .get(route)
+            .is_some_and(|health| health.last_probe.is_some())
+    }
+
+    pub(super) fn set_route_probe_health(
+        &mut self,
+        route: ProbeRouteIdentity,
+        health: MemberHealth,
+    ) {
+        self.probe_health.insert(route, health);
+    }
+
+    pub(super) fn remove_route_probe_health(&mut self, route: &ProbeRouteIdentity) {
+        self.probe_health.remove(route);
+    }
+
+    pub(super) fn route_probe_health_or_default(
+        &mut self,
+        route: &ProbeRouteIdentity,
+    ) -> &mut MemberHealth {
+        self.probe_health.entry(route.clone()).or_default()
+    }
+
+    pub(super) fn route_probe_entries(
+        &self,
+    ) -> impl Iterator<Item = (&ProbeRouteIdentity, &MemberHealth)> {
+        self.probe_health.iter()
+    }
+
+    pub(super) fn last_eval_at(&self, group: &str) -> Option<Instant> {
+        self.last_eval.get(group).copied()
+    }
+
+    pub(super) fn record_last_eval(&mut self, group: &str, at: Instant) {
+        self.last_eval.insert(group.to_string(), at);
+    }
+
+    pub(super) fn clear_last_eval(&mut self, group: &str) {
+        self.last_eval.remove(group);
+    }
+
+    pub(super) fn is_probe_due(&self, group: &str, interval: Duration) -> bool {
+        self.last_eval
+            .get(group)
+            .is_none_or(|checked| checked.elapsed() >= interval)
+    }
+
+    pub(super) fn url_test_winner_for(&self, group: &str) -> Option<&str> {
+        self.url_test_winner.get(group).map(String::as_str)
+    }
+
+    pub(super) fn set_url_test_winner(&mut self, group: &str, winner: &str) -> bool {
+        let changed = self
+            .url_test_winner
+            .get(group)
+            .is_none_or(|current| current != winner);
+        if changed {
+            self.url_test_winner
+                .insert(group.to_string(), winner.to_string());
+        }
+        changed
+    }
+
+    pub(super) fn smart_last_selected_for(&self, group: &str) -> Option<&str> {
+        self.smart_last_selected.get(group).map(String::as_str)
+    }
+
+    pub(super) fn set_smart_last_selected(&mut self, group: &str, member: &str) -> bool {
+        let changed = self
+            .smart_last_selected
+            .get(group)
+            .is_none_or(|current| current != member);
+        if changed {
+            self.smart_last_selected
+                .insert(group.to_string(), member.to_string());
+        }
+        changed
+    }
+
+    pub(super) fn clear_group_evaluation(&mut self, group: &str) {
+        self.last_eval.remove(group);
+        self.url_test_winner.remove(group);
+        self.smart_last_selected.remove(group);
+    }
+
+    pub(super) fn migrate_group_evaluation(
+        &mut self,
+        previous: &Self,
+        previous_group: &GroupDef,
+        group: &GroupDef,
+    ) {
+        if let Some(last_eval) = previous.last_eval.get(&previous_group.name) {
+            self.last_eval.insert(group.name.clone(), *last_eval);
+        }
+        migrate_state_group_choice(
+            &previous.url_test_winner,
+            &mut self.url_test_winner,
+            previous_group,
+            group,
+        );
+        migrate_state_group_choice(
+            &previous.smart_last_selected,
+            &mut self.smart_last_selected,
+            previous_group,
+            group,
+        );
+    }
+
+    pub(super) fn restore_group_evaluation(
+        &mut self,
+        group: &GroupDef,
+        last_eval: Option<Instant>,
+        url_test_winner: Option<&str>,
+        smart_last_selected: Option<&str>,
+    ) {
+        if let Some(saved) = last_eval {
+            self.last_eval.insert(group.name.clone(), saved);
+        }
+        restore_state_group_choice(&mut self.url_test_winner, group, url_test_winner);
+        restore_state_group_choice(&mut self.smart_last_selected, group, smart_last_selected);
+    }
+
+    pub(super) fn init_smart_cursor(&mut self, group: String, initial: u64) {
+        self.smart_cursor.insert(group, AtomicU64::new(initial));
+    }
+
+    pub(super) fn migrate_smart_cursor(
+        &mut self,
+        previous: &Self,
+        previous_group: &str,
+        group: &str,
+    ) {
+        if let Some(cursor) = previous.smart_cursor.get(previous_group) {
+            self.smart_cursor.insert(
+                group.to_string(),
+                AtomicU64::new(cursor.load(Ordering::Relaxed)),
+            );
+        }
+    }
+
+    pub(super) fn smart_cursor_value(&self, group: &str) -> u64 {
+        self.smart_cursor
+            .get(group)
+            .map(|cursor| cursor.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn advance_smart_cursor(&self, group: &str) {
+        if let Some(cursor) = self.smart_cursor.get(group) {
+            cursor.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn smart_sites_for_group(&self, group: &str) -> Vec<(&str, &SmartSiteRecord)> {
+        let prefix = format!("{group}\0");
+        self.smart_sites
+            .iter()
+            .filter_map(|(key, record)| {
+                let (site, _) = key.strip_prefix(&prefix)?.rsplit_once('\0')?;
+                Some((site, record))
+            })
+            .collect()
+    }
+
+    pub(super) fn sticky_eviction_snapshot(&self) -> (StickyEvictionIndex, u64) {
+        let oldest = self
+            .sticky
+            .iter()
+            .map(|(key, affinity)| {
+                std::cmp::Reverse((affinity.last_access.load(Ordering::Relaxed), key.clone()))
+            })
+            .collect();
+        let clock = self
+            .sticky
+            .values()
+            .map(|affinity| affinity.last_access.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        (StickyEvictionIndex { oldest }, clock)
+    }
+
+    pub(super) fn sticky_member(&self, key: &str) -> Option<&str> {
+        self.sticky
+            .get(key)
+            .map(|affinity| affinity.member.as_str())
+    }
+
+    pub(super) fn touch_sticky_member(
+        &self,
+        key: &str,
+        pool: &[String],
+        clock: &AtomicU64,
+        eviction: &StdMutex<StickyEvictionIndex>,
+    ) -> Option<String> {
+        let affinity = self.sticky.get(key)?;
+        if !pool.iter().any(|candidate| candidate == &affinity.member) {
+            return None;
+        }
+        let access = clock.fetch_add(1, Ordering::Relaxed);
+        affinity.last_access.store(access, Ordering::Relaxed);
+        eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(&self.sticky, key, access, MAX_STICKY_AFFINITIES);
+        Some(affinity.member.clone())
+    }
+
+    pub(super) fn record_sticky_member(
+        &mut self,
+        key: String,
+        member: String,
+        access: u64,
+        eviction: &mut StickyEvictionIndex,
+    ) {
+        insert_sticky_affinity(
+            &mut self.sticky,
+            eviction,
+            key,
+            member,
+            access,
+            MAX_STICKY_AFFINITIES,
+        );
+    }
+
+    pub(super) fn sticky_entries_for_group(&self, group: &str) -> Vec<(&str, &str, u64)> {
+        let prefix = format!("{group}\\0");
+        self.sticky
+            .iter()
+            .filter_map(|(key, affinity)| {
+                let host = key.strip_prefix(&prefix)?;
+                Some((
+                    host,
+                    affinity.member.as_str(),
+                    affinity.last_access.load(Ordering::Relaxed),
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn invalidate_for_network_change(
+        &mut self,
+        automatic_keys: &HashSet<String>,
+        sticky_eviction: &StdMutex<StickyEvictionIndex>,
+    ) {
+        self.network_epoch = self.network_epoch.wrapping_add(1);
+        self.probe_health.clear();
+        self.health.clear();
+        self.last_eval.clear();
+        self.url_test_winner
+            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        self.smart_last_selected
+            .retain(|group, _| !automatic_keys.contains(&policy_identity_key(group)));
+        self.smart_sites.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
+        });
+        self.smart_sites_by_age.retain(|(_, key)| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
+        });
+        self.sticky.clear();
+        sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oldest
+            .clear();
+    }
+
+    pub(super) fn invalidate_for_affected_groups(
+        &mut self,
+        affected: &HashSet<String>,
+        sticky_eviction: &StdMutex<StickyEvictionIndex>,
+    ) {
+        for owner in affected {
+            self.clear_group_evaluation(owner);
+        }
+        let affected = affected
+            .iter()
+            .map(|name| policy_identity_key(name))
+            .collect::<HashSet<_>>();
+        self.smart_sites.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !affected.contains(group))
+        });
+        self.smart_sites_by_age
+            .retain(|(_, key)| self.smart_sites.contains_key(key));
+        self.sticky.retain(|key, _| {
+            key.split_once("\\0")
+                .is_none_or(|(group, _)| !affected.contains(&policy_identity_key(group)))
+        });
+        sticky_eviction
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .oldest
+            .retain(|entry| self.sticky.contains_key(&entry.0.1));
     }
 }
 

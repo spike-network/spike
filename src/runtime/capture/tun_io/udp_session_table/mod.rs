@@ -649,12 +649,7 @@ async fn establish_session(
     }) {
         let wire_host = previous
             .as_ref()
-            .and_then(|state| {
-                snapshot
-                    .engine()
-                    .table()
-                    .find_leaf(&state.identity.leaf_name)
-            })
+            .and_then(|state| snapshot.engine().find_leaf(&state.identity.leaf_name))
             .map_or_else(
                 || host.clone(),
                 |leaf| proxy_target_host(&host, proxy_target.as_ref(), &leaf.outbound),

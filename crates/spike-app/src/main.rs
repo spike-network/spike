@@ -4005,20 +4005,19 @@ fn list_profile_groups(
         eprintln!("error: {error}");
     }
 
-    let mut names: Vec<_> = table.groups.keys().cloned().collect();
-    names.sort();
+    let names = table.sorted_group_names();
     if raw_requested(json) {
         let groups: Vec<_> = names
             .iter()
-            .map(|name| {
-                let group = &table.groups[name];
-                serde_json::json!({
+            .filter_map(|name| {
+                let group = table.find_group(name)?;
+                Some(serde_json::json!({
                     "name": name,
                     "kind": group.kind.as_str(),
                     "members": group.members,
                     "default_member": group.default_member,
                     "policy_path": group.policy_path.as_deref().map(display_policy_path),
-                })
+                }))
             })
             .collect();
         println!(
@@ -4028,13 +4027,15 @@ fn list_profile_groups(
                 "ok": report.errors.is_empty(),
                 "source": file.display().to_string(),
                 "groups": groups,
-                "leaves": table.leaves.len(),
+                "leaves": table.leaf_count(),
                 "policy_path_proxies_added": report.proxies_added,
             }))?
         );
     } else {
         for name in names {
-            let group = &table.groups[&name];
+            let Some(group) = table.find_group(&name) else {
+                continue;
+            };
             let path_note = group
                 .policy_path
                 .as_deref()
@@ -4049,12 +4050,12 @@ fn list_profile_groups(
                 path_note
             );
         }
-        if table.groups.is_empty() {
+        if !table.has_groups() {
             eprintln!("(no proxy groups)");
         }
         eprintln!(
             "leaves={}  policy-path proxies_added={}",
-            table.leaves.len(),
+            table.leaf_count(),
             report.proxies_added
         );
     }

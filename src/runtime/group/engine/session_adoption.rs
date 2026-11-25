@@ -14,18 +14,7 @@ impl PolicyEngine {
         previous: &Arc<PolicyEngine>,
         probe_resolver: &Arc<DnsResolver>,
     ) {
-        let policies = self
-            .table
-            .leaves
-            .iter()
-            .filter(|(_, leaf)| {
-                matches!(
-                    leaf.outbound,
-                    Outbound::WireGuard(_) | Outbound::Tailscale(_)
-                )
-            })
-            .map(|(policy, _)| policy.as_str())
-            .collect::<Vec<_>>();
+        let policies = self.table.tunnel_leaf_names();
         if policies.is_empty() {
             return;
         }
@@ -38,8 +27,8 @@ impl PolicyEngine {
                 continue;
             }
             let (Some(leaf), Some(previous_leaf)) = (
-                self.table.leaves.get(policy),
-                previous.table.leaves.get(policy),
+                self.table.find_leaf(policy),
+                previous.table.find_leaf(policy),
             ) else {
                 continue;
             };
