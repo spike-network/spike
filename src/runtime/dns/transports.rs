@@ -1159,23 +1159,6 @@ pub(crate) async fn dot_connect(
     Ok((peer, tls))
 }
 
-pub(crate) async fn dns_tcp_exchange<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let len = u16::try_from(query.len()).context("DNS TCP query exceeds 65535 bytes")?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(query).await?;
-    stream.flush().await?;
-
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let rlen = u16::from_be_bytes(len_buf) as usize;
-    let mut resp = vec![0u8; rlen];
-    stream.read_exact(&mut resp).await?;
-    Ok(resp)
-}
-
 #[cfg(test)]
 pub(crate) async fn query_dot(
     pool: &DotPool,
@@ -1363,10 +1346,4 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerify {
     }
 }
 
-// --- hijack DNS server ---
-
-/// Owns hijack UDP/TCP abort handles; `abort()` frees binds for reload.
-pub struct HijackServers {
-    pub(in crate::runtime::dns) aborts: Vec<tokio::task::AbortHandle>,
-}
 use super::*;

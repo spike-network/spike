@@ -1,11 +1,18 @@
 //! DNS state carried by an editor operation and its transport workers.
 
-use super::capture::CaptureDnsContext;
+use super::AddressAnswer;
+use super::answer::{query_udp_on_interface, race_first_nonempty, system_dns_servers};
+use super::capture::{CaptureDnsContext, registered_capture_dns};
 use super::endpoint_cache::EndpointCache;
+use anyhow::{Context, Result};
+use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::net::IpAddr;
 use std::rc::Rc;
+#[cfg(not(test))]
+use std::sync::LazyLock;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -13,7 +20,7 @@ use std::time::Duration;
 pub(crate) struct ConnectorDnsContext {
     pub(super) capture: Option<Arc<CaptureDnsContext>>,
     pub(super) interfaces: Arc<EndpointCache>,
-    pub(crate) proxy_resolver: Option<Weak<super::DnsResolver>>,
+    pub(crate) proxy_resolver: Option<Weak<dyn Any + Send + Sync>>,
     pub(crate) children: Arc<crate::runtime::outbound::child_lifecycle::ChildExitTracker>,
     pub(super) tasks: Arc<super::editor_tasks::EditorTasks>,
     storage: Option<crate::runtime::ProxyEditorStorageLease>,
@@ -83,24 +90,76 @@ impl ConnectorDnsContext {
             .or_else(|| BLOCKING.with(|slot| slot.borrow().clone()))
     }
 
-    /// Keep endpoint resolution on the dial's snapshot, including inherited workers.
-    /// A nested bootstrap dial with no resolver must shadow the caller's resolver.
-    pub(crate) async fn scope_proxy_resolver<F: Future>(
-        resolver: Option<Arc<super::DnsResolver>>,
+    pub(super) async fn scope_any_proxy_resolver<F: Future>(
+        resolver: Option<Weak<dyn Any + Send + Sync>>,
         future: F,
     ) -> F::Output {
         let current = Self::current();
         if current.is_none() && resolver.is_none() {
             return future.await;
         }
-        let base = current.unwrap_or_else(|| Self::new(super::active_capture_dns()));
+        let base = current.unwrap_or_else(|| Self::new(registered_capture_dns()));
         let mut context = (*base).clone();
-        context.proxy_resolver = resolver.as_ref().map(Arc::downgrade);
+        context.proxy_resolver = resolver;
         Arc::new(context).scope(future).await
     }
 
     pub(crate) async fn retire_tasks(&self, timeout: Duration) -> anyhow::Result<()> {
         self.tasks.close_and_wait(timeout).await
+    }
+
+    pub(crate) fn close_admission(&self) {
+        self.children.close();
+        self.tasks.close();
+    }
+
+    pub(crate) async fn retire_children(&self, timeout: Duration) -> anyhow::Result<()> {
+        self.children.close_and_wait(timeout).await
+    }
+
+    pub(crate) fn ensure_tasks_open(&self) -> anyhow::Result<()> {
+        self.tasks.ensure_open()
+    }
+
+    pub(crate) fn register_child(
+        &self,
+    ) -> anyhow::Result<crate::runtime::outbound::child_lifecycle::ChildLease> {
+        self.children.register()
+    }
+
+    pub(crate) fn mark_child_cleanup_failed(&self) {
+        self.children.mark_failed();
+    }
+
+    pub(crate) fn verify_child_storage(&self) -> std::io::Result<()> {
+        self.children.verify_storage()
+    }
+
+    pub(crate) fn has_proxy_resolver(&self) -> bool {
+        self.proxy_resolver.is_some()
+    }
+
+    pub(super) fn proxy_resolver_as<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.proxy_resolver
+            .as_ref()?
+            .upgrade()?
+            .downcast::<T>()
+            .ok()
+    }
+
+    pub(super) async fn resolve_interface_endpoint<F>(
+        &self,
+        binding: crate::runtime::outbound::InterfaceBinding,
+        name: &str,
+        want_v6: bool,
+        query: F,
+    ) -> Result<Vec<IpAddr>>
+    where
+        F: Future<Output = Result<AddressAnswer>>,
+    {
+        self.interfaces
+            .resolve(Some(binding), name, want_v6, query)
+            .await
     }
 
     pub(crate) async fn scope<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
@@ -128,6 +187,105 @@ impl ConnectorDnsContext {
             capture.clear_endpoints();
         }
     }
+}
+
+pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
+    if let Some(context) = ConnectorDnsContext::current() {
+        return context.capture.clone();
+    }
+    registered_capture_dns()
+}
+
+/// Resolve one policy endpoint using the configured system DNS servers while
+/// binding every query socket to the policy's selected interface.
+///
+/// This intentionally bypasses the shared resolver cache: answers obtained on
+/// one interface must not be reused by a policy bound to another interface.
+pub(crate) async fn resolve_system_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
+) -> Result<Vec<IpAddr>> {
+    if let Some(context) = active_capture_dns() {
+        return context
+            .with_tfo_override(tfo_override)
+            .system_addresses_on_interface(name, want_v6, binding)
+            .await;
+    }
+    query_system_servers_on_interface(name, want_v6, binding, tfo_override)
+        .await
+        .map(|answer| answer.ips)
+}
+
+/// Interface-bound proxy endpoint answers, keyed by the interface.
+#[cfg(not(test))]
+static INTERFACE_ENDPOINTS: LazyLock<EndpointCache> = LazyLock::new(EndpointCache::default);
+
+#[cfg(not(test))]
+fn interface_endpoints() -> &'static EndpointCache {
+    &INTERFACE_ENDPOINTS
+}
+
+// Unit tests run on separate threads and several of them flush resolvers,
+// which clears this cache; a per-thread instance keeps tests from clearing
+// or observing each other's answers.
+#[cfg(test)]
+fn interface_endpoints() -> &'static EndpointCache {
+    thread_local! {
+        static CACHE: &'static EndpointCache = Box::leak(Box::default());
+    }
+    CACHE.with(|cache| *cache)
+}
+
+/// Like [`resolve_system_on_interface`] for a connector dial: an answer is
+/// reused by later dials on the same interface until its TTL expires.
+pub(crate) async fn endpoint_addresses_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
+) -> Result<Vec<IpAddr>> {
+    if let Some(context) = active_capture_dns() {
+        return context
+            .with_tfo_override(tfo_override)
+            .endpoint_addresses(name, want_v6, Some(binding))
+            .await;
+    }
+    let query = query_system_servers_on_interface(name, want_v6, binding, tfo_override);
+    if let Some(context) = ConnectorDnsContext::current() {
+        return context
+            .resolve_interface_endpoint(binding, name, want_v6, query)
+            .await;
+    }
+    interface_endpoints()
+        .resolve(Some(binding), name, want_v6, query)
+        .await
+}
+
+pub(super) fn clear_interface_endpoints() {
+    interface_endpoints().clear();
+}
+
+async fn query_system_servers_on_interface(
+    name: &str,
+    want_v6: bool,
+    binding: crate::runtime::outbound::InterfaceBinding,
+    tfo_override: Option<bool>,
+) -> Result<AddressAnswer> {
+    let servers = system_dns_servers()?;
+    let (answer, _) = race_first_nonempty(
+        servers
+            .into_iter()
+            .map(|server| query_udp_on_interface(server, name, want_v6, binding, tfo_override)),
+    )
+    .await;
+    answer.with_context(|| {
+        format!(
+            "DNS lookup for {name} on interface `{}` failed",
+            binding.name()
+        )
+    })
 }
 
 /// Capture while still in the parent task, before passing the future to spawn.
@@ -420,5 +578,82 @@ mod tests {
             assert_current(&outer);
         });
         assert!(ConnectorDnsContext::current().is_none());
+    }
+}
+
+#[cfg(test)]
+mod editor_endpoint_tests {
+    use super::*;
+    use crate::runtime::dns::{DnsConfig, DnsResolver};
+
+    #[tokio::test]
+    async fn editor_flush_drops_private_interface_answers_without_clearing_live_cache() {
+        let answer = || async {
+            Ok(AddressAnswer {
+                ips: vec![IpAddr::from([192, 0, 2, 10])],
+                ttl: Some(Duration::from_secs(300)),
+                server: None,
+            })
+        };
+        let name = "editor-cache.example.test";
+        interface_endpoints()
+            .resolve(None, name, false, answer())
+            .await
+            .unwrap();
+        let context = ConnectorDnsContext::new(None);
+        context
+            .interfaces
+            .resolve(None, name, false, answer())
+            .await
+            .unwrap();
+        let resolver = DnsResolver::new(DnsConfig::default());
+        assert!(
+            resolver
+                .retire_proxy_editor_tasks(Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .retire_proxy_editor_children(Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .scope_proxy_editor_connectors(async {})
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .editor_connector_dns
+                .set(Arc::clone(&context))
+                .is_ok()
+        );
+        resolver.clear_endpoint_answers();
+        let missing = || async { Err(anyhow::anyhow!("mock cache miss")) };
+        assert!(
+            context
+                .interfaces
+                .resolve(None, name, false, missing())
+                .await
+                .is_err()
+        );
+        assert!(
+            interface_endpoints()
+                .resolve(None, name, false, missing())
+                .await
+                .is_ok()
+        );
+        resolver
+            .retire_proxy_editor_tasks(Duration::from_secs(1))
+            .await
+            .unwrap();
+        resolver
+            .retire_proxy_editor_children(Duration::from_secs(1))
+            .await
+            .unwrap();
+        interface_endpoints().clear();
     }
 }

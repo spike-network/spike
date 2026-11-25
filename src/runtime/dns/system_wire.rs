@@ -7,7 +7,7 @@
 //! rather than a negative response.
 
 use super::MAX_DNS_MESSAGE_SIZE;
-use super::hijack::parse_dns_question;
+use super::answer::parse_dns_question;
 use anyhow::{Result, ensure};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -299,7 +299,9 @@ unsafe fn wide(value: *const u16) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::dns::hijack::{build_query, validate_dns_response_for_relay};
+    use crate::runtime::dns::answer::{
+        build_query, parse_answers, validate_dns_response_for_relay,
+    };
 
     fn record(section: Section, name: &str, record_type: u16, data: RecordData) -> Record {
         Record {
@@ -340,7 +342,7 @@ mod tests {
         assert_eq!(response[2] & 0x81, 0x80 | (query[2] & 0x01));
         assert_eq!(response[3], 0x80);
         assert_eq!(response[4..12], [0, 1, 0, 2, 0, 0, 0, 1]);
-        let answer = crate::runtime::dns::hijack::parse_answers(&response, TYPE_A).unwrap();
+        let answer = parse_answers(&response, TYPE_A).unwrap();
         assert_eq!(answer.ips, [std::net::IpAddr::from([192, 0, 2, 10])]);
     }
 

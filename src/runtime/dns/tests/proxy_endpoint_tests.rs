@@ -101,7 +101,7 @@ async fn proxy_endpoint_honors_static_order_and_family_without_system_fallback()
     );
     let second = resolver_for("[Host]\nentry.proxy.example.test = 192.0.2.13\n");
     for (resolver, expected) in [(first, "192.0.2.12"), (second, "192.0.2.13")] {
-        let addresses = ConnectorDnsContext::scope_proxy_resolver(
+        let addresses = DnsResolver::scope_proxy_resolver(
             Some(resolver),
             crate::runtime::outbound::resolve_addresses(
                 "entry.proxy.example.test",
@@ -120,7 +120,7 @@ async fn proxy_endpoint_honors_static_order_and_family_without_system_fallback()
         "[Host]\nentry.proxy.example.test = alias.example.test\nalias.example.test = 192.0.2.12\n",
         "[Host]\nentry.proxy.example.test = loop.example.test\nloop.example.test = entry.proxy.example.test\n",
     ] {
-        let error = ConnectorDnsContext::scope_proxy_resolver(
+        let error = DnsResolver::scope_proxy_resolver(
             Some(resolver_for(source)),
             crate::runtime::outbound::resolve_addresses(
                 "entry.proxy.example.test",
@@ -141,7 +141,7 @@ async fn proxy_endpoint_honors_static_order_and_family_without_system_fallback()
 #[tokio::test]
 async fn proxy_endpoint_worker_inherits_snapshot_but_bootstrap_shadows_it() {
     let resolver = resolver_for("[Host]\nentry.proxy.example.test = 192.0.2.15\n");
-    ConnectorDnsContext::scope_proxy_resolver(Some(resolver), async {
+    DnsResolver::scope_proxy_resolver(Some(resolver), async {
         let parent = ConnectorDnsContext::current().unwrap();
         let worker = spawn_connector_task(inherit_connector_dns(async {
             crate::runtime::outbound::resolve_addresses(
@@ -156,7 +156,7 @@ async fn proxy_endpoint_worker_inherits_snapshot_but_bootstrap_shadows_it() {
             worker.await.unwrap(),
             vec!["192.0.2.15:443".parse().unwrap()]
         );
-        ConnectorDnsContext::scope_proxy_resolver(None, async {
+        DnsResolver::scope_proxy_resolver(None, async {
             let bootstrap = ConnectorDnsContext::current().unwrap();
             assert!(bootstrap.proxy_resolver.is_none());
             assert!(Arc::ptr_eq(&bootstrap.tasks, &parent.tasks));
@@ -190,7 +190,7 @@ async fn proxy_endpoint_host_doh_uses_the_existing_wire_exchange() {
     let resolver = resolver_for(&format!(
         "[Host]\n*.proxy.example.test = server:http://{address}/dns-query\n"
     ));
-    let result = ConnectorDnsContext::scope_proxy_resolver(
+    let result = DnsResolver::scope_proxy_resolver(
         Some(resolver),
         crate::runtime::outbound::resolve_addresses(
             "entry.proxy.example.test",
@@ -281,7 +281,7 @@ async fn proxy_endpoint_host_dns_keeps_dns_follow_interface_binding() {
         ..Default::default()
     };
     for _ in 0..2 {
-        let result = ConnectorDnsContext::scope_proxy_resolver(
+        let result = DnsResolver::scope_proxy_resolver(
             Some(resolver.clone()),
             crate::runtime::outbound::resolve_addresses("entry.proxy.example.test", 443, options),
         )
@@ -330,7 +330,7 @@ async fn proxy_endpoint_ip_version_enables_ipv6_when_global_ipv6_is_off() {
         ("entry.proxy.example.test", "[2001:db8::21]:443"),
         ("static.example.test", "[2001:db8::22]:443"),
     ] {
-        let result = ConnectorDnsContext::scope_proxy_resolver(
+        let result = DnsResolver::scope_proxy_resolver(
             Some(resolver.clone()),
             crate::runtime::outbound::resolve_addresses(host, 443, options),
         )
@@ -343,7 +343,7 @@ async fn proxy_endpoint_ip_version_enables_ipv6_when_global_ipv6_is_off() {
         2,
         "One A and one AAAA lookup, then the scoped cache answers"
     );
-    let default = ConnectorDnsContext::scope_proxy_resolver(
+    let default = DnsResolver::scope_proxy_resolver(
         Some(resolver),
         crate::runtime::outbound::resolve_addresses(
             "static.example.test",
@@ -380,7 +380,7 @@ async fn proxy_endpoint_global_doh_is_used_when_no_host_mapping_matches() {
         use_system_resolvers: false,
         ..Default::default()
     });
-    let result = ConnectorDnsContext::scope_proxy_resolver(
+    let result = DnsResolver::scope_proxy_resolver(
         Some(resolver),
         crate::runtime::outbound::resolve_addresses(
             "entry.proxy.example.test",

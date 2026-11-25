@@ -2740,9 +2740,7 @@ async fn dot_fast_open_reads_the_peer_after_tls_establishes_the_socket() {
         .unwrap();
         assert_eq!(peer, address);
         let query = build_query("answer.example.test", 1).unwrap();
-        let response = super::transports::dns_tcp_exchange(&mut stream, &query)
-            .await
-            .unwrap();
+        let response = super::dns_tcp_exchange(&mut stream, &query).await.unwrap();
         assert!(validate_dns_response_for_relay(&query, &response, false).is_ok());
         server.await.unwrap();
     })
@@ -3755,13 +3753,13 @@ fn fake_ip_pool_is_bounded_and_recycles_expired_leases() {
         pool.alloc_at("three.example", FakeIpFamily::Ipv4, now)
             .is_none()
     );
-    assert_eq!(pool.by_name.len(), 2);
+    assert_eq!(pool.active_len(), 2);
 
     let later = now + lease + Duration::from_secs(1);
     let third = pool
         .alloc_at("three.example", FakeIpFamily::Ipv4, later)
         .unwrap();
-    assert_eq!(pool.by_name.len(), 1);
+    assert_eq!(pool.active_len(), 1);
     let third = match third {
         FakeIpAllocation::Existing(ip) | FakeIpAllocation::New(ip) => ip,
     };
@@ -3796,9 +3794,9 @@ fn fake_ip_pool_reallocates_expired_same_name_lease() {
     assert_ne!(first, second);
     assert!(pool.lookup_domain(first, later).is_none());
     assert_eq!(pool.lookup_domain(second, later), Some("same.example.test"));
-    assert_eq!(pool.by_name.len(), 1);
-    assert_eq!(pool.by_ip.len(), 1);
-    assert_eq!(pool.expires.len(), 1);
+    assert_eq!(pool.active_len(), 1);
+    assert_eq!(pool.by_ip_len(), 1);
+    assert_eq!(pool.expires_len(), 1);
 }
 
 #[test]
@@ -3821,7 +3819,7 @@ fn fake_ip_pool_keeps_independent_ipv4_and_ipv6_leases() {
     assert_eq!(ipv6, "fd00:6152::2".parse::<IpAddr>().unwrap());
     assert_eq!(pool.lookup_domain(ipv4, now), Some("dual.example"));
     assert_eq!(pool.lookup_domain(ipv6, now), Some("dual.example"));
-    assert_eq!(pool.by_name.len(), 2);
+    assert_eq!(pool.active_len(), 2);
 }
 
 #[test]
@@ -4767,7 +4765,7 @@ async fn dns_pre_matching_distinguishes_reject_drop_and_no_drop() {
     let sink = build_query("sink.example.test", 1).unwrap();
     let response = answer_query(&resolver, &sink).await.unwrap().unwrap();
     assert_eq!(&response[response.len() - 4..], &[198, 18, 0, 244]);
-    assert!(resolver.fake.read().await.by_name.is_empty());
+    assert_eq!(resolver.fake.read().await.active_len(), 0);
 
     let sink_txt = build_query("sink.example.test", 16).unwrap();
     let response = answer_query(&resolver, &sink_txt).await.unwrap().unwrap();

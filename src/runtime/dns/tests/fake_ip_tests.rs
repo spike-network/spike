@@ -70,7 +70,7 @@ async fn virtual_ip_lookup_is_bidirectional_and_does_not_renew_leases() {
     });
     let addresses = allocate(&dns, "virtual.example.test").await;
     let key = ("virtual.example.test".to_string(), FakeIpFamily::Ipv4);
-    let original_expiry = dns.fake.read().await.expires[&key];
+    let original_expiry = dns.fake.read().await.expiry(&key).unwrap();
 
     let (query, enabled, by_domain) = dns
         .virtual_ip_entries("VIRTUAL.EXAMPLE.TEST.")
@@ -89,13 +89,12 @@ async fn virtual_ip_lookup_is_bidirectional_and_does_not_renew_leases() {
         .unwrap();
     assert_eq!(by_address.len(), 1);
     assert_eq!(by_address[0].domain, "virtual.example.test");
-    assert_eq!(dns.fake.read().await.expires[&key], original_expiry);
+    assert_eq!(dns.fake.read().await.expiry(&key), Some(original_expiry));
 
     dns.fake
         .write()
         .await
-        .expires
-        .insert(key, Instant::now() - Duration::from_secs(1));
+        .set_expiry(key, Instant::now() - Duration::from_secs(1));
     assert!(
         dns.virtual_ip_entries(&addresses[0].to_string())
             .await
@@ -121,7 +120,7 @@ async fn finish_store(store: &Arc<FakeIpStore>) {
 
 async fn finish_resolver(resolver: &DnsResolver) {
     let pool = resolver.fake.read().await;
-    finish_store(pool.store.as_ref().unwrap()).await;
+    finish_store(pool.store().unwrap()).await;
 }
 
 #[tokio::test]
@@ -501,7 +500,7 @@ async fn repeated_flushes_keep_new_names_on_fake_addresses() {
     {
         let mut pool = dns.fake.write().await;
         let mut small = FakeIpPool::with_limits(4, Duration::from_secs(60));
-        small.store = pool.store.take();
+        small.set_store(pool.take_store());
         *pool = small;
     }
     for round in 0..4 {

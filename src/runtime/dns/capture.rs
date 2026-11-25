@@ -315,7 +315,7 @@ impl CaptureDnsContext {
         Ok((address, binding))
     }
 
-    fn explicit_endpoint(&self, address: SocketAddr) -> ResolverEndpoint {
+    pub(super) fn explicit_endpoint(&self, address: SocketAddr) -> ResolverEndpoint {
         ResolverEndpoint {
             address,
             interface: None,
@@ -341,8 +341,7 @@ impl CaptureDnsContext {
             let traffic = spike_transport::UdpTrafficContext::capture();
             let socket = traffic.meter(&socket);
             let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-            let length =
-                super::hijack::udp_send_awaiting_reply(&socket, query, &mut response).await?;
+            let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
             response.truncate(length);
             if validate_dns_response_for_relay(query, &response, true)? {
                 // Unlike reconstructing a SocketAddr from server.ip(), this
@@ -381,7 +380,7 @@ impl CaptureDnsContext {
         parse_answers(&reply, qtype)
     }
 
-    async fn addresses_at(
+    pub(super) async fn addresses_at(
         &self,
         endpoint: &ResolverEndpoint,
         name: &str,
@@ -505,10 +504,7 @@ impl Drop for CaptureDnsRegistration {
     }
 }
 
-pub(crate) fn active_capture_dns() -> Option<Arc<CaptureDnsContext>> {
-    if let Some(context) = super::ConnectorDnsContext::current() {
-        return context.capture.clone();
-    }
+pub(super) fn registered_capture_dns() -> Option<Arc<CaptureDnsContext>> {
     ACTIVE_CAPTURE_DNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -519,246 +515,6 @@ fn interface_index(name: &str) -> Result<u32> {
     crate::runtime::transport::socket::interface_index_by_name(name)
         .map(std::num::NonZeroU32::get)
         .map_err(|error| anyhow::anyhow!("resolver interface is no longer available: {error}"))
-}
-
-impl DnsResolver {
-    /// Endpoint answers kept outside the shared cache follow its flushes and
-    /// network changes.
-    pub(super) fn clear_endpoint_answers(&self) {
-        if let Some(context) = self.editor_connector_dns.get() {
-            context.clear_endpoints();
-            return;
-        }
-        if let Some(context) = &self.cfg.capture_dns {
-            context.endpoints.clear();
-        }
-        clear_interface_endpoints();
-    }
-
-    /// A deferred configured lookup must keep the original scoped DNS view
-    /// instead of consulting /etc/resolv.conf after helper activation.
-    pub(crate) async fn resolve_system_bound(
-        &self,
-        name: &str,
-        ipv6: bool,
-        binding: InterfaceBinding,
-    ) -> Result<Vec<IpAddr>> {
-        self.physical_traffic_context()
-            .scope(self.resolve_system_bound_io(name, ipv6, binding))
-            .await
-    }
-
-    async fn resolve_system_bound_io(
-        &self,
-        name: &str,
-        ipv6: bool,
-        binding: InterfaceBinding,
-    ) -> Result<Vec<IpAddr>> {
-        match &self.cfg.capture_dns {
-            Some(context) => {
-                context
-                    .system_addresses_on_interface(name, ipv6, binding)
-                    .await
-            }
-            None => resolve_system_on_interface(name, ipv6, binding, self.cfg.tfo_override).await,
-        }
-    }
-
-    pub(super) async fn query_plain(
-        &self,
-        server: SocketAddr,
-        name: &str,
-        ipv6: bool,
-    ) -> Result<AddressAnswer> {
-        self.physical_traffic_context()
-            .scope(self.query_plain_io(server, name, ipv6))
-            .await
-    }
-
-    async fn query_plain_io(
-        &self,
-        server: SocketAddr,
-        name: &str,
-        ipv6: bool,
-    ) -> Result<AddressAnswer> {
-        if let Some(binding) = self.cfg.diagnostic_interface {
-            let mut answer =
-                query_udp_on_interface(server, name, ipv6, binding, self.cfg.tfo_override).await?;
-            answer.server = Some(server.to_string());
-            return Ok(answer);
-        }
-        let mut answer = match &self.cfg.capture_dns {
-            Some(context) => {
-                context
-                    .addresses_at(&context.explicit_endpoint(server), name, ipv6)
-                    .await
-            }
-            None => query_udp(server, name, ipv6, self.cfg.tfo_override).await,
-        }?;
-        answer.server = Some(server.to_string());
-        Ok(answer)
-    }
-
-    pub(super) async fn relay_plain(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-        self.physical_traffic_context()
-            .scope(self.relay_plain_io(server, query))
-            .await
-    }
-
-    async fn relay_plain_io(&self, server: SocketAddr, query: &[u8]) -> Result<Vec<u8>> {
-        match &self.cfg.capture_dns {
-            Some(context) => {
-                context
-                    .wire(&context.explicit_endpoint(server), query)
-                    .await
-            }
-            None => udp_exchange_message(server, query, self.cfg.tfo_override).await,
-        }
-    }
-
-    pub(super) async fn system_addresses(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
-        self.physical_traffic_context()
-            .scope(self.system_addresses_io(name, ipv6))
-            .await
-    }
-
-    async fn system_addresses_io(&self, name: &str, ipv6: bool) -> Result<AddressAnswer> {
-        if let Some(binding) = self.cfg.diagnostic_interface {
-            let addresses = self.resolve_system_bound(name, ipv6, binding).await?;
-            return Ok(AddressAnswer {
-                ips: addresses,
-                ttl: None,
-                server: Some("system".to_owned()),
-            });
-        }
-        match &self.cfg.capture_dns {
-            Some(context) => context.system_addresses(name, ipv6).await,
-            None => query_system_addresses(name, ipv6).await,
-        }
-    }
-
-    pub(super) async fn system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
-        self.physical_traffic_context()
-            .scope(self.system_message_io(query))
-            .await
-    }
-
-    async fn system_message_io(&self, query: &[u8]) -> Result<Vec<u8>> {
-        match &self.cfg.capture_dns {
-            Some(context) => context.system_message(query).await,
-            None => system_resolver_message(query).await,
-        }
-    }
-
-    pub(super) async fn force_system_addresses(
-        &self,
-        name: &str,
-        ipv6: bool,
-    ) -> Result<AddressAnswer> {
-        if self.cfg.diagnostic_interface.is_some() {
-            return self.system_addresses(name, ipv6).await;
-        }
-        if self
-            .cfg
-            .capture_dns
-            .as_ref()
-            .is_some_and(|context| !context.permits_native_multicast(name))
-        {
-            bail!("force-syslib for unicast DNS would re-enter the TUN stub; use server:system");
-        }
-        query_system_addresses(name, ipv6).await
-    }
-
-    pub(super) async fn force_system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
-        if self.cfg.capture_dns.is_some() {
-            bail!("force-syslib wire queries are not safe while system DNS points to the TUN stub");
-        }
-        system_resolver_message(query).await
-    }
-
-    pub(super) async fn bootstrap_address_tier(
-        &self,
-        servers: impl IntoIterator<Item = SocketAddr>,
-        host: &str,
-        ipv6: bool,
-    ) -> Option<ResolvedAddresses> {
-        self.physical_traffic_context()
-            .scope(self.bootstrap_address_tier_io(servers, host, ipv6))
-            .await
-    }
-
-    async fn bootstrap_address_tier_io(
-        &self,
-        servers: impl IntoIterator<Item = SocketAddr>,
-        host: &str,
-        ipv6: bool,
-    ) -> Option<ResolvedAddresses> {
-        if self.cfg.diagnostic_interface.is_some() {
-            use futures_util::{StreamExt, stream::FuturesUnordered};
-            let mut attempts = servers
-                .into_iter()
-                .map(|server| async move {
-                    self.query_plain(server, host, ipv6)
-                        .await
-                        .ok()
-                        .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6))
-                })
-                .collect::<FuturesUnordered<_>>();
-            while let Some(result) = attempts.next().await {
-                if result.is_some() {
-                    return result;
-                }
-            }
-            return None;
-        }
-        if self.cfg.capture_dns.is_none() {
-            return query_endpoint_address_tier(servers, host, ipv6, self.cfg.tfo_override).await;
-        }
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        let mut attempts = servers
-            .into_iter()
-            .map(|server| async move {
-                self.query_plain(server, host, ipv6)
-                    .await
-                    .ok()
-                    .and_then(|answer| usable_endpoint_addresses(answer.ips, ipv6))
-            })
-            .collect::<FuturesUnordered<_>>();
-        while let Some(result) = attempts.next().await {
-            if result.is_some() {
-                return result;
-            }
-        }
-        None
-    }
-
-    pub(super) fn validate_capture_addresses(&self, addresses: &ResolvedAddresses) -> Result<()> {
-        if self.cfg.capture_dns.is_some()
-            && addresses
-                .addresses()
-                .is_some_and(|values| values.iter().any(|address| !safe_upstream(*address)))
-        {
-            bail!("DNS endpoint bootstrap resolved into Spike's own virtual network");
-        }
-        Ok(())
-    }
-
-    pub(super) fn capture_direct_options(&self, host: &str) -> Result<DialOptions> {
-        let interface = self.cfg.diagnostic_interface.or(self
-            .cfg
-            .capture_dns
-            .as_ref()
-            .map(|context| context.direct_binding(host.parse().ok()))
-            .transpose()?);
-        Ok(DialOptions {
-            ipv6: self.cfg.ipv6,
-            read_etc_hosts: self.cfg.read_etc_hosts,
-            tfo_override: self.cfg.tfo_override,
-            timeout: QUERY_TIMEOUT,
-            interface,
-            ..Default::default()
-        })
-    }
 }
 
 #[cfg(feature = "bench-internals")]

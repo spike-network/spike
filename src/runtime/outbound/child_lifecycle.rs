@@ -16,7 +16,7 @@ const MAX_EDITOR_CHILDREN: usize = 64;
 pub(crate) struct ChildExitCleanup {
     action: Option<Box<dyn FnOnce() -> std::io::Result<()> + Send + Sync>>,
     unstarted: bool,
-    owner: Option<Arc<ChildExitTracker>>,
+    owner: Option<Arc<crate::runtime::dns::ConnectorDnsContext>>,
 }
 
 impl ChildExitCleanup {
@@ -26,8 +26,7 @@ impl ChildExitCleanup {
         Self {
             action: Some(Box::new(action)),
             unstarted: true,
-            owner: crate::runtime::dns::ConnectorDnsContext::current()
-                .map(|context| Arc::clone(&context.children)),
+            owner: crate::runtime::dns::ConnectorDnsContext::current(),
         }
     }
 
@@ -40,7 +39,7 @@ impl ChildExitCleanup {
         let result = self.execute(action);
         if let Err(error) = result {
             if let Some(owner) = &self.owner {
-                owner.mark_failed();
+                owner.mark_child_cleanup_failed();
             }
             tracing::warn!(%error, "connector child resource cleanup failed");
             false
@@ -51,7 +50,7 @@ impl ChildExitCleanup {
 
     fn execute(&self, action: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
         if let Some(owner) = &self.owner {
-            owner.verify_storage()?;
+            owner.verify_child_storage()?;
         }
         action()
     }
@@ -64,7 +63,7 @@ impl Drop for ChildExitCleanup {
             && let Err(error) = self.execute(action)
         {
             if let Some(owner) = &self.owner {
-                owner.mark_failed();
+                owner.mark_child_cleanup_failed();
             }
             tracing::warn!(%error, "unstarted connector child resource cleanup failed");
         }
@@ -99,7 +98,7 @@ pub(crate) struct ChildExitTracker {
 }
 
 impl ChildExitTracker {
-    fn verify_storage(&self) -> std::io::Result<()> {
+    pub(crate) fn verify_storage(&self) -> std::io::Result<()> {
         if let Some(storage) = &self.storage {
             storage.verify_paths().map_err(std::io::Error::other)?;
         }
@@ -113,7 +112,7 @@ impl ChildExitTracker {
         }
     }
 
-    fn mark_failed(&self) {
+    pub(crate) fn mark_failed(&self) {
         self.exit
             .state
             .lock()
@@ -125,7 +124,7 @@ impl ChildExitTracker {
         self.exit.changed.notify_waiters();
     }
 
-    fn register(self: &Arc<Self>) -> Result<ChildLease> {
+    pub(crate) fn register(self: &Arc<Self>) -> Result<ChildLease> {
         if let Some(storage) = &self.storage {
             storage.verify()?;
         }
@@ -182,7 +181,7 @@ impl ChildExitTracker {
     }
 }
 
-pub(super) struct ChildLease {
+pub(crate) struct ChildLease {
     tracker: Option<Arc<ChildExitTracker>>,
 }
 
@@ -237,7 +236,7 @@ impl ManagedChild {
         let context = crate::runtime::dns::ConnectorDnsContext::current();
         let lease = match context
             .as_ref()
-            .map(|context| context.children.register())
+            .map(|context| context.register_child())
             .transpose()
         {
             Ok(lease) => lease,
@@ -245,7 +244,7 @@ impl ManagedChild {
                 if !finish_child_cleanups(cleanups)
                     && let Some(context) = context
                 {
-                    context.children.mark_failed();
+                    context.mark_child_cleanup_failed();
                 }
                 return Err(error);
             }

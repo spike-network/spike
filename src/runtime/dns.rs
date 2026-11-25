@@ -30,15 +30,20 @@ mod system_snapshot;
 mod system_wire;
 mod transports;
 
-pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration, active_capture_dns};
-pub(crate) use connector_context::{ConnectorDnsContext, inherit as inherit_connector_dns};
+pub(crate) use answer::*;
+pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration};
+use connector_context::clear_interface_endpoints;
+pub(crate) use connector_context::{
+    ConnectorDnsContext, active_capture_dns, endpoint_addresses_on_interface,
+    inherit as inherit_connector_dns, resolve_system_on_interface,
+};
 pub(crate) use editor_tasks::ConnectorExecutor;
 pub(crate) use editor_tasks::spawn as spawn_connector_task;
 #[cfg(any(feature = "scripting", test, feature = "test-support"))]
 pub use editor_tasks::spawn_blocking as spawn_connector_blocking;
 pub use editor_tasks::spawn_in as spawn_connector_task_in;
-pub use hijack::spawn_hijack_servers;
 pub(crate) use hijack::*;
+pub use hijack::{HijackServers, spawn_hijack_servers};
 pub(crate) use transports::*;
 
 #[cfg(feature = "bench-internals")]
@@ -49,7 +54,6 @@ pub use cache::bench as cache_bench;
 pub use capture::bench as endpoint_bench;
 
 pub use crate::runtime::script::dns_script_names;
-pub(crate) use answer::parse_address_response;
 use cache::*;
 #[cfg(test)]
 pub(crate) use config::parse_encrypted_list;

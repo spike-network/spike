@@ -17,17 +17,37 @@ use tower_http::follow_redirect::{
     policy::{Action, Attempt, Policy},
 };
 
+type DirectConnectFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<(
+                    spike_transport::tasks::WorkerContext,
+                    Vec<SocketAddr>,
+                    DialOptions,
+                )>,
+            > + Send,
+    >,
+>;
+
+type DirectConnectFn = Arc<dyn Fn(String, u16) -> DirectConnectFuture + Send + Sync>;
+
 pub(super) struct DirectDohClient {
     request_factory: reqwest::Client,
     transport: Client<DirectConnector, Full<Bytes>>,
 }
 
 impl DirectDohClient {
-    pub(super) fn new(resolver: Weak<DnsResolver>, skip_cert_verify: bool) -> Self {
+    pub(super) fn new<F>(skip_cert_verify: bool, connect: F) -> Self
+    where
+        F: Fn(String, u16) -> DirectConnectFuture + Send + Sync + 'static,
+    {
         let transport = Client::builder(RequestExecutor)
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(90))
-            .build(DirectConnector(resolver));
+            .build(DirectConnector {
+                skip_cert_verify,
+                connect: Arc::new(connect),
+            });
         Self {
             request_factory: dns_http_client(skip_cert_verify),
             transport,
@@ -63,7 +83,10 @@ impl DirectDohClient {
 }
 
 #[derive(Clone)]
-struct DirectConnector(Weak<DnsResolver>);
+struct DirectConnector {
+    skip_cert_verify: bool,
+    connect: DirectConnectFn,
+}
 
 impl Service<Uri> for DirectConnector {
     type Response = TokioIo<HttpConnection>;
@@ -75,43 +98,25 @@ impl Service<Uri> for DirectConnector {
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let resolver = self.0.clone();
+        let skip_cert_verify = self.skip_cert_verify;
+        let connect = Arc::clone(&self.connect);
         Box::pin(async move {
-            let resolver = resolver.upgrade().context("direct DoH resolver retired")?;
-            let traffic = resolver.physical_traffic_context();
+            let scheme = uri.scheme_str().context("DoH URI has no scheme")?;
+            anyhow::ensure!(
+                matches!(scheme, "http" | "https"),
+                "unsupported DoH URI scheme"
+            );
+            let host = uri
+                .host()
+                .context("DoH URI has no host")?
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            let port = uri
+                .port_u16()
+                .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            let (traffic, candidates, options) = connect(host.to_owned(), port).await?;
             traffic
                 .scope(async {
-                    let scheme = uri.scheme_str().context("DoH URI has no scheme")?;
-                    anyhow::ensure!(
-                        matches!(scheme, "http" | "https"),
-                        "unsupported DoH URI scheme"
-                    );
-                    let host = uri
-                        .host()
-                        .context("DoH URI has no host")?
-                        .trim_start_matches('[')
-                        .trim_end_matches(']');
-                    let port = uri
-                        .port_u16()
-                        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-                    let candidates = if resolver.cfg.diagnostic_interface.is_some() {
-                        let resolved = resolver.bootstrap_endpoint_addresses(host, port).await;
-                        resolved
-                            .addresses()
-                            .filter(|addresses| !addresses.is_empty())
-                            .context("DoH endpoint has no addresses on the requested interface")?
-                            .iter()
-                            .map(|address| SocketAddr::new(*address, port))
-                            .collect()
-                    } else {
-                        // The previous direct client used OS resolution, not Host
-                        // mappings or the active encrypted-DNS/policy graph.
-                        tokio::net::lookup_host((host, port))
-                            .await
-                            .context("resolve direct DoH endpoint")?
-                            .collect()
-                    };
-                    let options = resolver.capture_direct_options(host)?;
                     let socket =
                         spike_transport::connect_candidates(host, port, candidates, options)
                             .await?;
@@ -119,7 +124,7 @@ impl Service<Uri> for DirectConnector {
                         spike_transport::TcpTrafficContext::capture().meter_connection(socket),
                     );
                     let (stream, protocol) = if scheme == "https" {
-                        wrap_doh_tls(stream, host, resolver.cfg.skip_cert_verify).await?
+                        wrap_doh_tls(stream, host, skip_cert_verify).await?
                     } else {
                         (stream, DohHttpProtocol::Http1)
                     };

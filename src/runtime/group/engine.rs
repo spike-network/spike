@@ -3570,7 +3570,7 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<HttpDial> {
-        crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+        crate::runtime::dns::DnsResolver::scope_proxy_resolver(
             dial_context.probe_resolver.clone(),
             self.metrics
                 .outbound_traffic_context()
@@ -3709,7 +3709,7 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
-        crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+        crate::runtime::dns::DnsResolver::scope_proxy_resolver(
             dial_context.probe_resolver.clone(),
             self.metrics
                 .outbound_traffic_context()

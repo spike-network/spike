@@ -1,6 +1,8 @@
 use super::direct_http::DirectDohClient;
 use super::*;
 
+mod capture;
+
 /// Frozen runtime networking inputs, without the active graph or its policy
 /// configuration. Absence of helper DNS is also part of this binding.
 pub struct EditorPhysicalNetwork {
@@ -119,7 +121,66 @@ impl FakeIpActivation<'_> {
         if let Some(store) = &self.store {
             store.activate();
         }
-        self.pool.store = self.store.take();
+        self.pool.set_store(self.store.take());
+    }
+}
+
+impl DnsResolver {
+    fn build_direct_doh_client(
+        resolver: Weak<DnsResolver>,
+        skip_cert_verify: bool,
+    ) -> DirectDohClient {
+        DirectDohClient::new(skip_cert_verify, move |host, port| {
+            let resolver = resolver.clone();
+            Box::pin(async move {
+                let resolver = resolver.upgrade().context("direct DoH resolver retired")?;
+                let traffic = resolver.physical_traffic_context();
+                let (candidates, options) = traffic
+                    .scope(async {
+                        let candidates = if resolver.cfg.diagnostic_interface.is_some() {
+                            let resolved = resolver.bootstrap_endpoint_addresses(&host, port).await;
+                            resolved
+                                .addresses()
+                                .filter(|addresses| !addresses.is_empty())
+                                .context(
+                                    "DoH endpoint has no addresses on the requested interface",
+                                )?
+                                .iter()
+                                .map(|address| SocketAddr::new(*address, port))
+                                .collect()
+                        } else {
+                            // The previous direct client used OS resolution, not Host
+                            // mappings or the active encrypted-DNS/policy graph.
+                            tokio::net::lookup_host((host.as_str(), port))
+                                .await
+                                .context("resolve direct DoH endpoint")?
+                                .collect()
+                        };
+                        let options = resolver.capture_direct_options(&host)?;
+                        Ok::<_, anyhow::Error>((candidates, options))
+                    })
+                    .await?;
+                Ok((traffic, candidates, options))
+            })
+        })
+    }
+
+    /// Keep endpoint resolution on the dial's snapshot, including inherited workers.
+    /// A nested bootstrap dial with no resolver must shadow the caller's resolver.
+    pub(crate) async fn scope_proxy_resolver<F: std::future::Future>(
+        resolver: Option<Arc<DnsResolver>>,
+        future: F,
+    ) -> F::Output {
+        let weak = resolver
+            .as_ref()
+            .map(|resolver| Arc::downgrade(resolver) as Weak<dyn std::any::Any + Send + Sync>);
+        ConnectorDnsContext::scope_any_proxy_resolver(weak, future).await
+    }
+
+    pub(crate) fn upgrade_proxy_resolver(
+        context: &ConnectorDnsContext,
+    ) -> Option<Arc<DnsResolver>> {
+        context.proxy_resolver_as::<DnsResolver>()
     }
 }
 
@@ -276,8 +337,7 @@ impl DnsResolver {
             .editor_connector_dns
             .get()
             .context("Closing admission requires an editor DNS context")?;
-        context.children.close();
-        context.tasks.close();
+        context.close_admission();
         Ok(())
     }
 
@@ -298,8 +358,7 @@ impl DnsResolver {
             .outbound
             .as_ref()
             .context("Editor context retirement requires outbound dependencies")?;
-        context.children.close();
-        context.tasks.close();
+        context.close_admission();
         context
             .scope(async {
                 outbound.engine.clear_policy_scoped_sessions();
@@ -307,7 +366,7 @@ impl DnsResolver {
             .await;
         let (tasks, children) = tokio::join!(
             context.retire_tasks(timeout),
-            context.children.close_and_wait(timeout),
+            context.retire_children(timeout),
         );
         match (tasks, children) {
             (Ok(()), Ok(())) => Ok(()),
@@ -337,8 +396,7 @@ impl DnsResolver {
         self.editor_connector_dns
             .get()
             .context("Child retirement requires an editor DNS context")?
-            .children
-            .close_and_wait(timeout)
+            .retire_children(timeout)
             .await
     }
 
@@ -353,7 +411,7 @@ impl DnsResolver {
             .editor_connector_dns
             .get()
             .context("Connector scope requires an editor DNS context")?;
-        context.tasks.ensure_open()?;
+        context.ensure_tasks_open()?;
         #[cfg(unix)]
         if let Some(storage) = self
             .outbound
@@ -508,7 +566,7 @@ impl DnsResolver {
                 Instant::now(),
                 unix_time_seconds(),
             );
-            pool.store = Some(Arc::clone(&fake_store));
+            pool.set_store(Some(Arc::clone(&fake_store)));
             Arc::new(RwLock::new(pool))
         };
         let traffic = outbound
@@ -524,11 +582,10 @@ impl DnsResolver {
         let mut retirement = None;
         if let Some(store) = &self.fake_store
             && pool
-                .store
-                .as_ref()
+                .store()
                 .is_none_or(|current| !Arc::ptr_eq(current, store))
         {
-            if let Some(current) = &pool.store {
+            if let Some(current) = pool.store() {
                 retirement = Some(current.prepare_retirement().await);
             }
             store
@@ -584,7 +641,7 @@ impl DnsResolver {
             inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             inflight_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DISTINCT_UPSTREAM_FLIGHTS)),
             flight_ids: AtomicU64::new(0),
-            http: arc_swap::ArcSwap::from_pointee(DirectDohClient::new(
+            http: arc_swap::ArcSwap::from_pointee(Self::build_direct_doh_client(
                 weak_self.clone(),
                 skip_cert_verify,
             )),
@@ -984,40 +1041,7 @@ impl DnsResolver {
         let query = validate_query_name(query)?;
         let now = Instant::now();
         let pool = self.fake.read().await;
-        let mut entries = Vec::new();
-        if let Ok(address) = query.parse::<IpAddr>() {
-            if let Some(domain) = pool.by_ip.get(&address) {
-                let key = (domain.clone(), FakeIpFamily::from_address(address));
-                if pool.by_name.get(&key) == Some(&address)
-                    && let Some(remaining) = pool
-                        .expires
-                        .get(&key)
-                        .and_then(|expires| expires.checked_duration_since(now))
-                {
-                    entries.push(ControlVirtualIpEntry {
-                        domain: domain.clone(),
-                        address,
-                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
-                    });
-                }
-            }
-        } else {
-            for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
-                let key = (query.clone(), family);
-                if let Some(address) = pool.by_name.get(&key)
-                    && let Some(remaining) = pool
-                        .expires
-                        .get(&key)
-                        .and_then(|expires| expires.checked_duration_since(now))
-                {
-                    entries.push(ControlVirtualIpEntry {
-                        domain: query.clone(),
-                        address: *address,
-                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
-                    });
-                }
-            }
-        }
+        let entries = pool.virtual_ip_entries(&query, now);
         Ok((query, self.cfg.fake_ip_enabled, entries))
     }
 
@@ -1425,7 +1449,7 @@ impl DnsResolver {
         let address = match pool.alloc_at(name, family, now)? {
             FakeIpAllocation::Existing(address) | FakeIpAllocation::New(address) => address,
         };
-        let Some(store) = &pool.store else {
+        let Some(store) = pool.store() else {
             return Some(address);
         };
         // Dropped reservations must leave the projection too, or they would
@@ -1459,7 +1483,7 @@ impl DnsResolver {
         let (store, snapshot) = {
             let pool = self.fake.read().await;
             let snapshot = pool.persisted_snapshot(Instant::now(), unix_time_seconds(), true);
-            (pool.store.clone(), snapshot)
+            (pool.clone_store(), snapshot)
         };
         if let Some(store) = store {
             store
@@ -1470,7 +1494,7 @@ impl DnsResolver {
         let fake_ip_entries_removed = {
             let mut pool = self.fake.write().await;
             let now = Instant::now();
-            if let Some(store) = &pool.store {
+            if let Some(store) = pool.store() {
                 store
                     .replace_deferred(&pool.persisted_snapshot(now, unix_time_seconds(), true))
                     .await
@@ -1511,7 +1535,7 @@ impl DnsResolver {
         self.doq_pool.retain(|_| false);
         self.doh3_pool.retain(|_| false);
         self.outbound_dns_pool.clear();
-        self.http.store(Arc::new(DirectDohClient::new(
+        self.http.store(Arc::new(Self::build_direct_doh_client(
             self.weak_self.clone(),
             self.cfg.skip_cert_verify,
         )));
@@ -1724,7 +1748,7 @@ impl DnsResolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len();
-        let fake_ip_entries = self.fake.read().await.by_name.len();
+        let fake_ip_entries = self.fake.read().await.active_len();
         let real_ip_mappings = self.real.write().await.len(now);
         DnsMetricsSnapshot {
             cache_entries,

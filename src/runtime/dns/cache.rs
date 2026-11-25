@@ -168,17 +168,17 @@ pub mod bench {
 /// Fake-IP pool state (198.18.0.0/15 style).
 pub(super) struct FakeIpPool {
     /// All generations project mutations into the currently active store.
-    pub(super) store: Option<Arc<FakeIpStore>>,
+    store: Option<Arc<FakeIpStore>>,
     next_ipv4: u32,
     next_ipv6: u128,
     capacity: usize,
     lease: Duration,
     /// fake → domain
-    pub(super) by_ip: HashMap<IpAddr, String>,
+    by_ip: HashMap<IpAddr, String>,
     /// (domain, family) → fake
-    pub(super) by_name: HashMap<(String, FakeIpFamily), IpAddr>,
+    by_name: HashMap<(String, FakeIpFamily), IpAddr>,
     /// (domain, family) → lease expiry
-    pub(super) expires: HashMap<(String, FakeIpFamily), Instant>,
+    expires: HashMap<(String, FakeIpFamily), Instant>,
     retired: HashMap<IpAddr, Instant>,
 }
 
@@ -220,6 +220,89 @@ impl FakeIpPool {
             expires: HashMap::new(),
             retired: HashMap::new(),
         }
+    }
+
+    pub(super) fn store(&self) -> Option<&Arc<FakeIpStore>> {
+        self.store.as_ref()
+    }
+
+    pub(super) fn clone_store(&self) -> Option<Arc<FakeIpStore>> {
+        self.store.clone()
+    }
+
+    pub(super) fn set_store(&mut self, store: Option<Arc<FakeIpStore>>) {
+        self.store = store;
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_store(&mut self) -> Option<Arc<FakeIpStore>> {
+        self.store.take()
+    }
+
+    pub(super) fn active_len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn by_ip_len(&self) -> usize {
+        self.by_ip.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expires_len(&self) -> usize {
+        self.expires.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn expiry(&self, key: &(String, FakeIpFamily)) -> Option<Instant> {
+        self.expires.get(key).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_expiry(&mut self, key: (String, FakeIpFamily), at: Instant) {
+        self.expires.insert(key, at);
+    }
+
+    pub(super) fn virtual_ip_entries(
+        &self,
+        query: &str,
+        now: Instant,
+    ) -> Vec<ControlVirtualIpEntry> {
+        let mut entries = Vec::new();
+        if let Ok(address) = query.parse::<IpAddr>() {
+            if let Some(domain) = self.by_ip.get(&address) {
+                let key = (domain.clone(), FakeIpFamily::from_address(address));
+                if self.by_name.get(&key) == Some(&address)
+                    && let Some(remaining) = self
+                        .expires
+                        .get(&key)
+                        .and_then(|expires| expires.checked_duration_since(now))
+                {
+                    entries.push(ControlVirtualIpEntry {
+                        domain: domain.clone(),
+                        address,
+                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+            }
+        } else {
+            for family in [FakeIpFamily::Ipv4, FakeIpFamily::Ipv6] {
+                let key = (query.to_owned(), family);
+                if let Some(address) = self.by_name.get(&key)
+                    && let Some(remaining) = self
+                        .expires
+                        .get(&key)
+                        .and_then(|expires| expires.checked_duration_since(now))
+                {
+                    entries.push(ControlVirtualIpEntry {
+                        domain: query.to_owned(),
+                        address: *address,
+                        expires_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                    });
+                }
+            }
+        }
+        entries
     }
 
     pub(super) fn contains_name(&self, name: &str, family: FakeIpFamily) -> bool {

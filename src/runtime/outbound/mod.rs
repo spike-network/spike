@@ -427,10 +427,9 @@ pub(crate) async fn resolve_addresses(
     }
 
     if let Some(context) = crate::runtime::dns::ConnectorDnsContext::current()
-        && let Some(resolver) = &context.proxy_resolver
+        && context.has_proxy_resolver()
     {
-        let resolver = resolver
-            .upgrade()
+        let resolver = crate::runtime::dns::DnsResolver::upgrade_proxy_resolver(&context)
             .context("proxy DNS snapshot is no longer available")?;
         let addresses = resolver
             .resolve_proxy_endpoint(

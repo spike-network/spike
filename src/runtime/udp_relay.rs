@@ -1054,7 +1054,7 @@ async fn open_leaf_datagram(
     dial_options: DialOptions,
     context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
-    crate::runtime::dns::ConnectorDnsContext::scope_proxy_resolver(
+    crate::runtime::dns::DnsResolver::scope_proxy_resolver(
         context.resolvers.probe.clone(),
         open_leaf_datagram_inner(
             engine,
