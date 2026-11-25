@@ -169,51 +169,7 @@ impl Default for OutboundState {
     }
 }
 
-/// A process's name and executable path, as far as they are known.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProcessIdentity {
-    pub name: Option<String>,
-    pub path: Option<String>,
-}
-
-/// Per-request context for matching.
-#[derive(Debug, Clone, Default)]
-pub struct RequestMeta {
-    pub host: String,
-    pub port: u16,
-    pub ip: Option<IpAddr>,
-    pub src_ip: Option<IpAddr>,
-    pub src_port: Option<u16>,
-    pub in_port: Option<u16>,
-    /// Uppercase protocol tag: TCP, UDP, HTTP, HTTPS, QUIC, …
-    pub protocol: Option<String>,
-    pub user_agent: Option<String>,
-    /// Full URL for absolute-form HTTP (URL-REGEX).
-    pub url: Option<String>,
-    /// TLS SNI observed by an inbound that can inspect the ClientHello.
-    pub tls_sni: Option<String>,
-    /// HTTP Host header or HTTP/2+ `:authority`, without its port.
-    pub http_host: Option<String>,
-    pub process_name: Option<String>,
-    pub process_path: Option<String>,
-    /// Processes the flow's process works for, nearest first: the app
-    /// responsible for it and the processes that launched it. Matched by
-    /// `PROCESS-NAME,…,include-children`.
-    pub process_origins: Vec<ProcessIdentity>,
-    /// Linux cgroup path for locally captured transparent traffic.
-    pub process_cgroup: Option<String>,
-    /// Canonical uppercase colon-separated MAC for a same-L2 gateway client.
-    pub source_mac: Option<String>,
-    /// Stable gateway device name resolved from the effective MAC registry.
-    pub source_device: Option<String>,
-    /// True when DNS lookup was attempted and failed.
-    pub dns_failed: bool,
-    /// Optional Wi-Fi SSID (SUBNET,SSID:…); may come from env SPIKE_SSID.
-    pub network_ssid: Option<String>,
-    /// Optional per-request network snapshot. Normal inbounds use the cached
-    /// host snapshot; tests and future gateway metadata sources can override it.
-    pub network: Option<crate::runtime::network::NetworkSnapshot>,
-}
+pub use crate::runtime::network::RequestMeta;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MatchDetail {

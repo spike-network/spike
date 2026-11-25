@@ -7,7 +7,7 @@
 //! cost. All connections share one set of runtime metrics.
 
 use super::*;
-use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
+use crate::runtime::stats::activity::{ActivityStream, ConnectionActivity};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};

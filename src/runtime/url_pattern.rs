@@ -11,6 +11,36 @@ use regex_syntax::hir::Look;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use std::ops::Deref;
 
+pub fn looks_like_url(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    l.starts_with("http://") || l.starts_with("https://")
+}
+
+pub fn redact_remote_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return "<invalid-url>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    if !matches!(url.path(), "" | "/") {
+        url.set_path("/REDACTED");
+    }
+    if url.query().is_some() {
+        url.set_query(Some("REDACTED"));
+    }
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// Remote resource identity shown to operators and control clients.
+///
+/// Resource sources are configuration data, so retain their complete URL,
+/// including path and query parameters. Credential and endpoint redaction use
+/// `redact_remote_url` separately at their own security boundaries.
+pub fn display_remote_resource(raw: &str) -> String {
+    raw.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct UrlPattern {
     regex: Regex,

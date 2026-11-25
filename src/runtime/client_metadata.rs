@@ -1,8 +1,7 @@
 //! Bounded layer-2 metadata lookup for transparent gateway clients.
 
 use crate::runtime::ControlClientMetadata;
-use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::router::RequestMeta;
+use crate::runtime::network::{GatewayClientScope, RequestMeta};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;

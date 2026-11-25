@@ -16,7 +16,7 @@ mod test_capability;
 use engine::probe_udp_policy_at_port;
 pub use engine::{PolicyAvoidanceAction, PolicyEngine, http_probe_once};
 pub(crate) use test_capability::{
-    PolicyTestKind, UnsupportedPolicyTest, is_unsupported_policy_test, policy_test_capabilities,
+    PolicyTestKind, is_unsupported_policy_test, policy_test_capabilities,
 };
 
 use crate::runtime::dns::DnsResolver;

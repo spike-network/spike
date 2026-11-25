@@ -328,20 +328,7 @@ impl GatewayPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GatewayClientScope {
-    Local,
-    Forwarded,
-}
-
-impl GatewayClientScope {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Forwarded => "forwarded",
-        }
-    }
-}
+pub(crate) use crate::runtime::network::GatewayClientScope;
 
 /// Runtime admission guard layered behind the kernel interface/CIDR plan.
 #[derive(Debug)]

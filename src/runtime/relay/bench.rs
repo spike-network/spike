@@ -1,7 +1,7 @@
 //! Loopback bulk download through the production relay and its buffered baseline.
 use super::{relay, relay_copy};
-use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use crate::runtime::stats::ConnectionLog;
+use crate::runtime::stats::activity::{ActivityStream, ConnectionActivity};
 use anyhow::{Result, ensure};
 use spike_transport::{AnyStream, MeteredStream, PhysicalTrafficCounters, TcpConnection};
 use std::sync::Arc;

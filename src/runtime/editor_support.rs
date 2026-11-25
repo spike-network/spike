@@ -64,7 +64,7 @@ pub mod editor_storage {
 }
 #[cfg(any(test, feature = "test-support"))]
 pub mod engine {
-    pub use crate::runtime::engine::TUN_STOPPED_RECOVERY;
+    pub use crate::runtime::embedded_tun::TUN_STOPPED_RECOVERY;
 }
 pub mod geoip {
     pub use crate::runtime::geoip::read_editor_geoip_binding;

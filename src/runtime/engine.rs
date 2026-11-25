@@ -116,10 +116,6 @@ struct DrainStats {
     forced_by: Option<ShutdownSignal>,
 }
 
-/// Recovery guidance shown when the virtual network interface stops
-/// accepting packets.
-pub const TUN_STOPPED_RECOVERY: &str =
-    "Turn enhanced mode off and on again; if it keeps happening, restart Spike.";
 const INTERACTIVE_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const SHUTDOWN_IDLE_THRESHOLD: Duration = Duration::from_secs(1);
 
@@ -212,6 +208,15 @@ impl Default for RuntimeControl {
             shutdown: CancellationToken::new(),
             force_shutdown: CancellationToken::new(),
         }
+    }
+}
+
+impl crate::runtime::panic_guard::PanicWatchTarget for RuntimeControl {
+    fn on_core_panic(&self, report: &crate::runtime::panic_guard::PanicReport) {
+        if let Some(plane) = self.control_plane() {
+            plane.publish_core_panicked(report);
+        }
+        self.force_shutdown();
     }
 }
 

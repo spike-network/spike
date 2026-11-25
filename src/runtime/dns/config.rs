@@ -454,7 +454,7 @@ fn parse_tcp_dns_endpoint(endpoint: &str) -> Option<EncryptedUpstream> {
 }
 
 pub(super) fn redact_dns_endpoint(endpoint: &str) -> String {
-    crate::runtime::provider::remote_cache::redact_remote_url(endpoint)
+    crate::runtime::url_pattern::redact_remote_url(endpoint)
 }
 
 /// Parse `encrypted-dns-server` / `doh-server` list.
@@ -968,12 +968,11 @@ fn expand_host_set_mappings_inner(
             binding.file.as_deref(),
             &options,
         );
-        let safe_reference =
-            if crate::runtime::provider::remote_cache::looks_like_url(&binding.reference) {
-                crate::runtime::provider::remote_cache::redact_remote_url(&binding.reference)
-            } else {
-                binding.reference.clone()
-            };
+        let safe_reference = if crate::runtime::url_pattern::looks_like_url(&binding.reference) {
+            crate::runtime::url_pattern::redact_remote_url(&binding.reference)
+        } else {
+            binding.reference.clone()
+        };
         let errors = report
             .diagnostics
             .iter()

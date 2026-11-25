@@ -603,7 +603,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                         }
                         ,
                         subject: Some(if remote {
-                            crate::runtime::provider::remote_cache::display_remote_resource(path)
+                            crate::runtime::url_pattern::display_remote_resource(path)
                         } else {
                             path.clone()
                         }),

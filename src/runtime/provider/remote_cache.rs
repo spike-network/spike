@@ -288,10 +288,7 @@ pub fn default_cache_root() -> PathBuf {
     crate::runtime::RuntimeDirectories::default().cache_dir
 }
 
-pub fn looks_like_url(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
-}
+pub use crate::runtime::url_pattern::{display_remote_resource, looks_like_url, redact_remote_url};
 
 pub fn resolve_local(base: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
@@ -300,31 +297,6 @@ pub fn resolve_local(base: &Path, p: &str) -> PathBuf {
     } else {
         base.join(path)
     }
-}
-
-pub fn redact_remote_url(raw: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return "<invalid-url>".to_string();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    if !matches!(url.path(), "" | "/") {
-        url.set_path("/REDACTED");
-    }
-    if url.query().is_some() {
-        url.set_query(Some("REDACTED"));
-    }
-    url.set_fragment(None);
-    url.to_string()
-}
-
-/// Remote resource identity shown to operators and control clients.
-///
-/// Resource sources are configuration data, so retain their complete URL,
-/// including path and query parameters. Credential and endpoint redaction use
-/// `redact_remote_url` separately at their own security boundaries.
-pub fn display_remote_resource(raw: &str) -> String {
-    raw.to_string()
 }
 
 pub(crate) fn discard_cache_file(path: &Path) {

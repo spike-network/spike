@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
+/// Recovery guidance shown when the virtual network interface stops
+/// accepting packets.
+pub const TUN_STOPPED_RECOVERY: &str =
+    "Turn enhanced mode off and on again; if it keeps happening, restart Spike.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddedTunPlan {

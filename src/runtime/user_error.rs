@@ -38,6 +38,64 @@ pub fn user_error(error: &anyhow::Error) -> Option<&UserError> {
         .last()
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderRefreshRequestError {
+    #[error("no remote policy or ruleset providers are configured")]
+    Disabled,
+    #[error("provider not found")]
+    NotFound,
+    #[error(transparent)]
+    Failed(anyhow::Error),
+}
+
+impl ProviderRefreshRequestError {
+    /// Stable control/embedded error codes; display text is for people only.
+    pub fn code(&self) -> Option<&'static str> {
+        match self {
+            Self::Disabled => Some("provider_refresh_disabled"),
+            Self::NotFound => Some("provider_refresh_not_found"),
+            Self::Failed(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown external resource refresh task {id}")]
+pub struct ProviderRefreshTaskNotFound {
+    pub id: u64,
+}
+
+impl ProviderRefreshTaskNotFound {
+    pub const CODE: &str = "provider_refresh_task_not_found";
+}
+
+/// A policy test that does not apply to the selected policy. Test APIs report
+/// it with `supported: false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnsupportedPolicyTest {
+    message: String,
+    reason: &'static ErrorCode,
+}
+
+impl UnsupportedPolicyTest {
+    pub(crate) fn new(message: String, reason: &'static ErrorCode) -> Self {
+        Self { message, reason }
+    }
+
+    /// The catalog entry naming why the test does not apply.
+    pub(crate) fn reason(&self) -> &'static ErrorCode {
+        self.reason
+    }
+}
+
+impl std::fmt::Display for UnsupportedPolicyTest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnsupportedPolicyTest {}
+
 fn chain_detail(error: &(dyn std::error::Error + 'static)) -> Option<ControlErrorDetail> {
     if let Some(user) = error.downcast_ref::<UserError>() {
         return Some(user.detail());
@@ -53,18 +111,17 @@ fn chain_detail(error: &(dyn std::error::Error + 'static)) -> Option<ControlErro
         args: Default::default(),
     };
     if let Some(code) = error
-        .downcast_ref::<crate::runtime::ProviderRefreshRequestError>()
-        .and_then(crate::runtime::ProviderRefreshRequestError::code)
+        .downcast_ref::<ProviderRefreshRequestError>()
+        .and_then(ProviderRefreshRequestError::code)
     {
         return Some(legacy(code));
     }
-    if let Some(missing) = error.downcast_ref::<crate::runtime::ProviderRefreshTaskNotFound>() {
-        let mut detail = legacy(crate::runtime::ProviderRefreshTaskNotFound::CODE);
+    if let Some(missing) = error.downcast_ref::<ProviderRefreshTaskNotFound>() {
+        let mut detail = legacy(ProviderRefreshTaskNotFound::CODE);
         detail.args.insert("id".into(), missing.id.to_string());
         return Some(detail);
     }
-    if let Some(unsupported) = error.downcast_ref::<crate::runtime::group::UnsupportedPolicyTest>()
-    {
+    if let Some(unsupported) = error.downcast_ref::<UnsupportedPolicyTest>() {
         return Some(legacy(unsupported.reason().code));
     }
     error

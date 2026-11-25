@@ -195,9 +195,7 @@ pub use control::doctor::{
 pub use control::socket::{
     ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE, DEFAULT_CONTROL_SOCKET_NAME,
 };
-pub use control::{
-    ControlPlane, DashboardAssets, ProviderRefreshRequestError, ProviderRefreshTaskNotFound,
-};
+pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::{dns_script_names, inspect_host_mapping};
 pub use effective_config::{
@@ -243,7 +241,6 @@ pub use policy::import_keystore_file;
 pub use policy::import_share_links;
 pub use policy::{GroupDef, GroupKind, PolicyPathReport, PolicyTable};
 pub use provider::policy_path::PolicyPathLoadOptions;
-pub use provider::remote_cache::{display_remote_resource, redact_remote_url};
 pub use provider::remote_include::{
     load_profile, load_profile_with_cache, load_profile_with_modules,
 };
@@ -272,3 +269,5 @@ pub use spike_quic::proxy_headers::{
     ProxyHeader, parse_for_editor as parse_proxy_headers,
     serialize_for_editor as serialize_proxy_headers,
 };
+pub use url_pattern::{display_remote_resource, redact_remote_url};
+pub use user_error::{ProviderRefreshRequestError, ProviderRefreshTaskNotFound};

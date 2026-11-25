@@ -274,7 +274,7 @@ impl ModuleCatalog {
         index.modules.retain(|module| module.name != name);
         let installed = InstalledModule {
             name,
-            url: crate::runtime::provider::remote_cache::display_remote_resource(url),
+            url: crate::runtime::url_pattern::display_remote_resource(url),
             file,
             enabled,
             arguments,

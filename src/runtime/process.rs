@@ -16,8 +16,7 @@
 #[cfg(any(windows, test))]
 mod windows;
 
-use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::router::{ProcessIdentity, RequestMeta};
+use crate::runtime::network::{GatewayClientScope, ProcessIdentity, RequestMeta};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use std::net::{IpAddr, SocketAddr};

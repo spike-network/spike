@@ -1,6 +1,6 @@
 //! Closed eligibility list: unknown or transforming adapters stay on buffered copy.
 use crate::runtime::http_inspect::PrefixedStream;
-use crate::runtime::inbound::ActivityStream;
+use crate::runtime::stats::activity::ActivityStream;
 use spike_transport::{AnyStream, MeteredStream, TcpConnection};
 use std::{any::Any, sync::Arc};
 use tokio::net::TcpStream;

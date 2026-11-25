@@ -38,6 +38,7 @@ fn push_connection_event(
         });
 }
 
+pub(crate) mod activity;
 mod interface_traffic;
 mod interface_udp;
 #[cfg(test)]

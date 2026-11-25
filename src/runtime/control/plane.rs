@@ -335,13 +335,13 @@ impl ControlPlane {
             warn!(
                 error = error.as_deref().unwrap_or("unknown"),
                 "virtual network interface stopped accepting packets; enhanced mode was turned off. {}",
-                crate::runtime::engine::TUN_STOPPED_RECOVERY
+                crate::runtime::embedded_tun::TUN_STOPPED_RECOVERY
             );
             self.events.publish(
                 "capture.tun-stopped",
                 serde_json::json!({
                     "error": error,
-                    "recovery": crate::runtime::engine::TUN_STOPPED_RECOVERY,
+                    "recovery": crate::runtime::embedded_tun::TUN_STOPPED_RECOVERY,
                 }),
             );
         }

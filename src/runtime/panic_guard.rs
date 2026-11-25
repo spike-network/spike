@@ -18,7 +18,6 @@
 //! report survives for the next launch; only the in-process recovery needs
 //! `panic = "unwind"`.
 
-use crate::runtime::RuntimeControl;
 use crate::runtime::user_error::{UserError, codes};
 use serde::Serialize;
 use std::backtrace::Backtrace;
@@ -145,17 +144,19 @@ impl Drop for PanicWatch {
     }
 }
 
+/// Target that can react to a process panic when registered via [`watch`].
+pub trait PanicWatchTarget: Clone + Send + Sync + 'static {
+    fn on_core_panic(&self, report: &PanicReport);
+}
+
 /// Fails `control` when the process panics: publishes the `core.panicked`
 /// event if the runtime is ready, then force-shuts it down. The work runs on a
 /// separate thread because the panicking thread may still hold locks the
 /// event log needs.
-pub fn watch(control: &RuntimeControl) -> PanicWatch {
+pub fn watch<C: PanicWatchTarget>(control: &C) -> PanicWatch {
     let control = control.clone();
     watch_with(Arc::new(move |report| {
-        if let Some(plane) = control.control_plane() {
-            plane.publish_core_panicked(report);
-        }
-        control.force_shutdown();
+        control.on_core_panic(report);
     }))
 }
 

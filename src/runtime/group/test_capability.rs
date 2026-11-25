@@ -11,8 +11,8 @@ use crate::runtime::ControlPolicyTestCapabilities;
 use crate::runtime::outbound::Outbound;
 use crate::runtime::outbound::tailscale::TailscaleConfig;
 use crate::runtime::policy::LeafPolicy;
+pub(crate) use crate::runtime::user_error::UnsupportedPolicyTest;
 use crate::runtime::user_error::{ErrorCode, codes};
-use std::fmt;
 use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,29 +33,6 @@ impl PolicyTestKind {
         }
     }
 }
-
-/// A policy test that does not apply to the selected policy. Test APIs report
-/// it with `supported: false`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct UnsupportedPolicyTest {
-    message: String,
-    reason: &'static ErrorCode,
-}
-
-impl UnsupportedPolicyTest {
-    /// The catalog entry naming why the test does not apply.
-    pub(crate) fn reason(&self) -> &'static ErrorCode {
-        self.reason
-    }
-}
-
-impl fmt::Display for UnsupportedPolicyTest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for UnsupportedPolicyTest {}
 
 /// Whether `error` reports a test that does not apply to its policy.
 pub(crate) fn is_unsupported_policy_test(error: &anyhow::Error) -> bool {
@@ -102,14 +79,14 @@ pub(crate) fn unsupported_policy_test(
         (PolicyTestKind::UdpRelay, Some(target)) => format!(" (target {target})"),
         _ => String::new(),
     };
-    Some(UnsupportedPolicyTest {
-        message: format!(
+    Some(UnsupportedPolicyTest::new(
+        format!(
             "{} test is unavailable for `{leaf_name}`{target}: {}",
             kind.label(),
             reason.template
         ),
         reason,
-    })
+    ))
 }
 
 /// Which tests a client may offer for `leaf`.
