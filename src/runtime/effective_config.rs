@@ -865,7 +865,7 @@ pub(crate) fn redact_profile_text(text: &str) -> String {
     let mut general = false;
     text.lines()
         .map(|line| {
-            let trimmed = line.trim();
+            let trimmed = crate::profile::strip_inline_comment(line.trim()).0.trim();
             if let Some(name) = trimmed
                 .strip_prefix('[')
                 .and_then(|rest| rest.strip_suffix(']'))
@@ -891,7 +891,11 @@ fn redact_general_credentials(line: &str) -> Option<String> {
     let prefix = &code[..eq + 1 + value.len() - value.trim_start().len()];
     let value = value.trim_start();
     let masked = match code[..eq].trim().to_ascii_lowercase().as_str() {
-        "http-api" | "external-controller-access" | "http-listen" | "socks5-listen" => value
+        "http-api" | "external-controller-access" => match value.rfind('@') {
+            Some(at) => format!("{REDACTED}{}", &value[at..]),
+            None => value.to_owned(),
+        },
+        "http-listen" | "socks5-listen" => value
             .split(',')
             .map(|entry| match entry.rfind('@') {
                 Some(at) => {
@@ -1287,6 +1291,28 @@ mod tests {
         );
         let expected = include_str!("../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn redact_profile_text_handles_commented_general_header_and_comma_passwords() {
+        let source = "\
+[General] # base
+http-api = mock,part1,pass@127.0.0.1:6171 # repeat mock,part1
+external-controller-access = secret,with,commas@127.0.0.1:6172
+http-listen = mock-user:mock-pass@127.0.0.1:6152, 127.0.0.1:6153
+";
+        let redacted = redact_profile_text(source);
+        assert!(
+            !redacted.contains("mock,part1")
+                && !redacted.contains("pass@")
+                && !redacted.contains("secret,with")
+                && !redacted.contains("mock-user")
+                && !redacted.contains("mock-pass"),
+            "redaction leaked credential:\n{redacted}"
+        );
+        assert!(redacted.contains("http-api = <redacted>@127.0.0.1:6171"));
+        assert!(redacted.contains("external-controller-access = <redacted>@127.0.0.1:6172"));
+        assert!(redacted.contains("http-listen = <redacted>@127.0.0.1:6152, 127.0.0.1:6153"));
     }
 }
 
