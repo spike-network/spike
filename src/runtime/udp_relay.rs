@@ -412,40 +412,18 @@ async fn open_leaf_datagram(
     engine: &Arc<PolicyEngine>,
     leaf_name: &str,
     leaf: LeafPolicy,
-    chain: Vec<String>,
-    idle_timeout: Duration,
-    dial_options: DialOptions,
-    context: OpenDatagramContext,
-) -> Result<PolicyDatagram> {
-    crate::runtime::dns::DnsResolver::scope_proxy_resolver(
-        context.resolvers.probe.clone(),
-        open_leaf_datagram_inner(
-            engine,
-            leaf_name,
-            leaf,
-            chain,
-            idle_timeout,
-            dial_options,
-            context,
-        ),
-    )
-    .await
-}
-
-async fn open_leaf_datagram_inner(
-    engine: &Arc<PolicyEngine>,
-    leaf_name: &str,
-    leaf: LeafPolicy,
     mut chain: Vec<String>,
     idle_timeout: Duration,
     dial_options: DialOptions,
     context: OpenDatagramContext,
 ) -> Result<PolicyDatagram> {
-    let OpenDatagramContext {
-        preferred_source_port,
-        smart,
-        resolvers,
-    } = context;
+    let proxy_resolver = context.resolvers.probe.clone();
+    crate::runtime::dns::DnsResolver::scope_proxy_resolver(proxy_resolver, async move {
+        let OpenDatagramContext {
+            preferred_source_port,
+            smart,
+            resolvers,
+        } = context;
     let suppress_smart_failure = Arc::clone(&resolvers.suppress_smart_failure);
     if !chain.last().is_some_and(|policy| policy == leaf_name) {
         if chain.iter().any(|policy| policy == leaf_name) {
@@ -685,22 +663,38 @@ async fn open_leaf_datagram_inner(
                 if port_hopping.is_some() {
                     bail!("MASQUE port-hopping cannot be combined with underlying-proxy");
                 }
-                PreparedUnderlying::DatagramDial(
-                    DatagramUnderlying {
-                        engine: Arc::clone(engine),
-                        policy: underlying.to_string(),
-                        server: server.clone(),
-                        chain,
-                        idle_timeout,
-                        dial_options,
-                        resolvers: DatagramResolvers {
-                            target: None,
-                            probe: resolvers.probe.clone(),
-                            suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
-                        },
-                    }
-                    .into_dialer(),
-                )
+                let dial_engine = Arc::clone(engine);
+                let dial_policy = underlying.to_string();
+                let dial_server = server.clone();
+                let dial_resolvers = DatagramResolvers {
+                    target: None,
+                    probe: resolvers.probe.clone(),
+                    suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
+                };
+                let open: crate::runtime::outbound::h3_connect::PolicyDatagramDial =
+                    Arc::new(move || {
+                        let engine = Arc::clone(&dial_engine);
+                        let policy = dial_policy.clone();
+                        let server = dial_server.clone();
+                        let chain = chain.clone();
+                        let resolvers = dial_resolvers.clone();
+                        Box::pin(async move {
+                            open_policy_datagram_inner(
+                                &engine,
+                                &policy,
+                                &server,
+                                chain,
+                                idle_timeout,
+                                dial_options,
+                                resolvers,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("datagram underlying-proxy `{policy}` to {server}")
+                            })
+                        })
+                    });
+                PreparedUnderlying::DatagramDial(open)
             }
             Outbound::Socks5 { server, port, .. } => {
                 let control = engine
@@ -751,18 +745,44 @@ async fn open_leaf_datagram_inner(
                 version: 5,
                 ..
             } => {
+                let dial_engine = Arc::clone(engine);
+                let dial_policy = underlying.to_string();
+                let dial_server = server.clone();
+                let dial_chain = chain.clone();
+                let dial_resolvers = DatagramResolvers {
+                    target: None,
+                    probe: resolvers.probe.clone(),
+                    suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
+                };
+                let open: crate::runtime::outbound::h3_connect::PolicyDatagramDial =
+                    Arc::new(move || {
+                        let engine = Arc::clone(&dial_engine);
+                        let policy = dial_policy.clone();
+                        let server = dial_server.clone();
+                        let chain = dial_chain.clone();
+                        let resolvers = dial_resolvers.clone();
+                        Box::pin(async move {
+                            open_policy_datagram_inner(
+                                &engine,
+                                &policy,
+                                &server,
+                                chain,
+                                idle_timeout,
+                                dial_options,
+                                resolvers,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("datagram underlying-proxy `{policy}` to {server}")
+                            })
+                        })
+                    });
                 let datagram = DatagramUnderlying {
                     engine: Arc::clone(engine),
                     policy: underlying.to_string(),
                     server: server.clone(),
-                    chain: chain.clone(),
-                    idle_timeout,
-                    dial_options,
-                    resolvers: DatagramResolvers {
-                        target: None,
-                        probe: resolvers.probe.clone(),
-                        suppress_smart_failure: Arc::clone(&resolvers.suppress_smart_failure),
-                    },
+                    probe_resolver: resolvers.probe.clone(),
+                    open,
                 };
                 PreparedUnderlying::Stream(StreamUnderlying {
                     engine: Arc::clone(engine),
@@ -863,7 +883,9 @@ async fn open_leaf_datagram_inner(
             suppress_failure: Arc::clone(&suppress_smart_failure),
         }));
     }
-    Ok(datagram)
+        Ok(datagram)
+    })
+    .await
 }
 
 // --- framing helpers ---

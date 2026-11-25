@@ -1893,7 +1893,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),
@@ -1987,7 +1987,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),
@@ -2086,7 +2086,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),
@@ -2138,7 +2138,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),
@@ -2196,7 +2196,7 @@ mod tests {
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),
@@ -2695,7 +2695,7 @@ done
             &crate::profile::ParseOptions::default(),
         )
         .unwrap();
-        let fetch_policy = RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::new(crate::runtime::router::Router::from_profile(
                 &profile,
                 PathBuf::from("."),

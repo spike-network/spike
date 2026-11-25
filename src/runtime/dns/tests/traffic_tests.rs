@@ -6,7 +6,7 @@ fn owned_resolver(config: DnsConfig) -> (Arc<DnsResolver>, Arc<RuntimeMetrics>) 
     let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
     let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
     let metrics = engine.runtime_metrics();
-    let resolver = DnsResolver::new_with_outbound(
+    let resolver = crate::runtime::snapshot::new_dns_with_outbound(
         config,
         Arc::new(Router::from_profile(&profile, PathBuf::from("."))),
         engine,

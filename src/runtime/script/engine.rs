@@ -336,21 +336,6 @@ impl crate::runtime::router::RuleScriptEvaluator for ScriptRuntime {
         Box::pin(ScriptRuntime::run_dns(self, script, domain))
     }
 
-    fn attach_for_editor_any(
-        &self,
-        router: &Arc<Router>,
-        engine: &(dyn std::any::Any + Send + Sync),
-        dns: &(dyn std::any::Any + Send + Sync),
-        geoip: Arc<GeoDb>,
-    ) {
-        if let (Some(engine), Some(dns)) = (
-            engine.downcast_ref::<Arc<PolicyEngine>>(),
-            dns.downcast_ref::<Arc<DnsResolver>>(),
-        ) {
-            self.attach_for_editor(router, engine, dns, geoip);
-        }
-    }
-
     #[cfg(test)]
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
@@ -1993,7 +1978,7 @@ mod permit_tests {
                 None
             };
             let source_dns = if let Some(store) = &source_fake_store {
-                DnsResolver::new_persistent_with_outbound(
+                crate::runtime::snapshot::new_persistent_dns_with_outbound(
                     dns_config,
                     Arc::clone(&source_router),
                     Arc::clone(&source),
@@ -2003,7 +1988,7 @@ mod permit_tests {
                 )
                 .await
             } else {
-                DnsResolver::new_with_outbound(
+                crate::runtime::snapshot::new_dns_with_outbound(
                     dns_config,
                     Arc::clone(&source_router),
                     Arc::clone(&source),
@@ -2021,9 +2006,11 @@ mod permit_tests {
                 )
                 .await
                 .unwrap();
-            let (router, dns) = source_dns
-                .fork_proxy_editor_context(Arc::clone(&engine))
-                .unwrap();
+            let (router, dns) = crate::runtime::snapshot::fork_proxy_editor_dns_context(
+                &source_dns,
+                Arc::clone(&engine),
+            )
+            .unwrap();
             let scripts = router
                 .current_script_runtime()
                 .unwrap()

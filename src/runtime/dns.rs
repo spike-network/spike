@@ -64,9 +64,8 @@ pub use config::{DnsConfig, DnsFallbackUpstream, EncryptedUpstream, inspect_host
 pub(crate) use config::{DnsHijackRule, has_wildcard_hijack_binds};
 pub(crate) use dial::{PhysicalTcpStream, resolve_addresses, tcp_connect_with_addresses};
 pub use dial::{ResolvedAddresses, tcp_connect};
-pub use resolver::DnsResolver;
-pub use resolver::EditorPhysicalNetwork;
 pub(crate) use resolver::{DnsOutboundHooks, DnsScriptResult, SessionHostItem};
+pub use resolver::{DnsResolver, EditorPhysicalEngine, EditorPhysicalNetwork};
 pub use transports::LocalProxyTarget;
 
 pub(crate) struct DnsUpstreamProbe {

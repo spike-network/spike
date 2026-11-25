@@ -70,8 +70,13 @@ struct LiveDnsOutbound {
 }
 
 impl crate::runtime::dns::DnsOutboundHooks for LiveDnsOutbound {
+    #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn engine_identity(&self) -> usize {
+        Arc::as_ptr(&self.engine) as usize
     }
 
     fn runtime_metrics(&self) -> Arc<crate::runtime::stats::RuntimeMetrics> {
@@ -180,98 +185,56 @@ impl crate::runtime::dns::DnsOutboundHooks for LiveDnsOutbound {
     }
 }
 
-impl crate::runtime::dns::EditorPhysicalNetwork {
-    pub fn verify_source(
-        &self,
-        dns: &DnsResolver,
-        engine: &Arc<PolicyEngine>,
-    ) -> anyhow::Result<()> {
-        let outbound = dns
-            .outbound_hooks()
-            .and_then(|hooks| hooks.as_any().downcast_ref::<LiveDnsOutbound>())
-            .ok_or_else(|| {
-                anyhow::anyhow!("Editor physical network requires outbound dependencies")
-            })?;
-        anyhow::ensure!(
-            Arc::ptr_eq(engine, &outbound.engine),
-            "Editor physical network requires a coherent runtime graph"
-        );
-        anyhow::ensure!(
-            self.matches_physical_state(dns, engine.dial_options().interface),
-            "Editor physical network changed; retry the test"
-        );
-        Ok(())
-    }
+pub(crate) fn new_dns_with_outbound(
+    cfg: crate::runtime::dns::DnsConfig,
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
+) -> Arc<DnsResolver> {
+    DnsResolver::new_with_hooks(
+        cfg,
+        Some(Arc::new(LiveDnsOutbound {
+            router,
+            engine,
+            geoip,
+        })),
+    )
 }
 
-impl DnsResolver {
-    pub(crate) fn new_with_outbound(
-        cfg: crate::runtime::dns::DnsConfig,
-        router: Arc<Router>,
-        engine: Arc<PolicyEngine>,
-        geoip: Arc<GeoDb>,
-    ) -> Arc<Self> {
-        Self::new_with_hooks(
-            cfg,
-            Some(Arc::new(LiveDnsOutbound {
-                router,
-                engine,
-                geoip,
-            })),
-        )
-    }
+pub(crate) async fn new_persistent_dns_with_outbound(
+    cfg: crate::runtime::dns::DnsConfig,
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
+    fake_store: Arc<FakeIpStore>,
+    previous: Option<&DnsResolver>,
+) -> Arc<DnsResolver> {
+    DnsResolver::new_persistent_with_hooks(
+        cfg,
+        Some(Arc::new(LiveDnsOutbound {
+            router,
+            engine,
+            geoip,
+        })),
+        fake_store,
+        previous,
+    )
+    .await
+}
 
-    pub(crate) async fn new_persistent_with_outbound(
-        cfg: crate::runtime::dns::DnsConfig,
-        router: Arc<Router>,
-        engine: Arc<PolicyEngine>,
-        geoip: Arc<GeoDb>,
-        fake_store: Arc<FakeIpStore>,
-        previous: Option<&Self>,
-    ) -> Arc<Self> {
-        Self::new_persistent_with_hooks(
-            cfg,
-            Some(Arc::new(LiveDnsOutbound {
-                router,
-                engine,
-                geoip,
-            })),
-            fake_store,
-            previous,
-        )
-        .await
-    }
-
-    pub fn capture_editor_physical_network(
-        &self,
-        engine: &Arc<PolicyEngine>,
-    ) -> anyhow::Result<crate::runtime::dns::EditorPhysicalNetwork> {
-        let cfg = self.config();
-        let network = crate::runtime::dns::EditorPhysicalNetwork::from_parts(
-            cfg.network_context.clone(),
-            engine.dial_options().interface,
-            cfg.capture_dns
-                .as_ref()
-                .map(|capture| Arc::new(capture.fork_for_editor())),
-        );
-        network.verify_source(self, engine)?;
-        anyhow::ensure!(
-            network.has_consistent_capture_interface(),
-            "Editor physical interface and helper DNS are inconsistent"
-        );
-        Ok(network)
-    }
+#[cfg(test)]
+pub(crate) mod test_editor {
+    use super::*;
 
     /// Build independent router/DNS state from the loaded runtime. The caller
     /// must supply its isolated draft engine and bind source/network revisions.
     /// Root cancellation, entering connector DNS scopes and complete session
     /// teardown are not established by this constructor.
-    #[doc(hidden)]
-    pub fn fork_proxy_editor_context(
-        &self,
+    pub(crate) fn fork_proxy_editor_dns_context(
+        dns: &DnsResolver,
         engine: Arc<PolicyEngine>,
-    ) -> anyhow::Result<(Arc<Router>, Arc<Self>)> {
-        let source = self
+    ) -> anyhow::Result<(Arc<Router>, Arc<DnsResolver>)> {
+        let source = dns
             .outbound_hooks()
             .and_then(|hooks| hooks.as_any().downcast_ref::<LiveDnsOutbound>())
             .ok_or_else(|| {
@@ -291,12 +254,12 @@ impl DnsResolver {
             storage.verify()?;
         }
         let router = Arc::new(source.router.fork_proxy_editor_context());
-        let mut cfg = self.config().clone();
+        let mut cfg = dns.config().clone();
         cfg.reject_tracker = Arc::new(cfg.reject_tracker.fork_for_editor());
-        self.capture_editor_physical_network(&source.engine)?
+        dns.capture_editor_physical_network(&source.engine)?
             .configure_dns(&mut cfg)?;
         let resolver =
-            Self::new_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
+            new_dns_with_outbound(cfg, Arc::clone(&router), engine, Arc::clone(&source.geoip));
         #[cfg(unix)]
         let context = crate::runtime::dns::ConnectorDnsContext::new_with_storage(
             resolver.config().capture_dns.clone(),
@@ -313,7 +276,11 @@ impl DnsResolver {
                 .outbound_hooks()
                 .and_then(|hooks| hooks.as_any().downcast_ref::<LiveDnsOutbound>())
                 .expect("editor outbound dependencies");
-            scripts.attach_for_editor_any(
+            let scripts = scripts
+                .as_any_arc()
+                .downcast::<crate::runtime::script::ScriptRuntime>()
+                .expect("ScriptRuntime Arc");
+            scripts.attach_for_editor(
                 &router,
                 &outbound.engine,
                 &resolver,
@@ -323,6 +290,9 @@ impl DnsResolver {
         Ok((router, resolver))
     }
 }
+
+#[cfg(test)]
+pub(crate) use test_editor::fork_proxy_editor_dns_context;
 
 struct ActiveRemoteFetchRouter {
     router: Arc<Router>,
@@ -389,22 +359,20 @@ impl crate::runtime::provider::remote_cache::RemoteFetchRouter for ActiveRemoteF
     }
 }
 
-impl crate::runtime::provider::remote_cache::RemoteFetchPolicy {
-    pub(crate) fn active(
-        router: Arc<Router>,
-        engine: Arc<PolicyEngine>,
-        geoip: Arc<GeoDb>,
-    ) -> Self {
-        let metrics = engine.runtime_metrics();
-        Self::with_routing(
-            metrics,
-            Arc::new(ActiveRemoteFetchRouter {
-                router,
-                engine,
-                geoip,
-            }),
-        )
-    }
+pub(crate) fn active_remote_fetch_policy(
+    router: Arc<Router>,
+    engine: Arc<PolicyEngine>,
+    geoip: Arc<GeoDb>,
+) -> crate::runtime::provider::remote_cache::RemoteFetchPolicy {
+    let metrics = engine.runtime_metrics();
+    crate::runtime::provider::remote_cache::RemoteFetchPolicy::with_routing(
+        metrics,
+        Arc::new(ActiveRemoteFetchRouter {
+            router,
+            engine,
+            geoip,
+        }),
+    )
 }
 
 /// Script event queued for background execution with the owning snapshot kept alive.

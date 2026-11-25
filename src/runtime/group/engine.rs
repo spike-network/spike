@@ -103,6 +103,16 @@ pub(crate) trait RuntimePolicyRouter: Send + Sync {
     ) -> Option<std::sync::Weak<dyn crate::runtime::network::DynamicRouteTarget>>;
 }
 
+impl crate::runtime::dns::EditorPhysicalEngine for Arc<PolicyEngine> {
+    fn engine_identity(&self) -> usize {
+        Arc::as_ptr(self) as usize
+    }
+
+    fn physical_interface(&self) -> Option<spike_transport::InterfaceBinding> {
+        self.dial_options().interface
+    }
+}
+
 pub struct PolicyEngine {
     pub(in crate::runtime::group) table: PolicyTable,
     pub(in crate::runtime::group) history: history::HistoryIdentities,
@@ -110,7 +120,7 @@ pub struct PolicyEngine {
     /// Serialize multi-step finalization with health writes and invalidation.
     /// Never held while performing a probe.
     pub(in crate::runtime::group) probe_finalization_gate: RwLock<()>,
-    pub(in crate::runtime::group) probe_flights: StdMutex<HashMap<String, Arc<ProbeFlight>>>,
+    pub(in crate::runtime::group) probe_flights: Arc<StdMutex<HashMap<String, Arc<ProbeFlight>>>>,
     pub(in crate::runtime::group) probe_permits: Arc<tokio::sync::Semaphore>,
     pub(in crate::runtime::group) probe_owners: HashMap<(String, ProbeRouteIdentity), Vec<String>>,
     pub(in crate::runtime::group) probe_projection: ProjectionPlan,
@@ -300,7 +310,7 @@ impl PolicyEngine {
             history,
             state: RwLock::new(initial_state),
             probe_finalization_gate: RwLock::new(()),
-            probe_flights: StdMutex::new(HashMap::new()),
+            probe_flights: Arc::new(StdMutex::new(HashMap::new())),
             probe_permits: Arc::new(tokio::sync::Semaphore::new(GROUP_PROBE_CONCURRENCY)),
             probe_owners,
             probe_projection,
@@ -2712,22 +2722,17 @@ impl PolicyEngine {
             self.table.find_leaf(name).is_some() || self.table.find_group(name).is_some(),
             "unknown policy `{name}`"
         );
-        let configured_target = self
-            .table
-            .find_leaf(name)
-            .and_then(|leaf| leaf.test_udp.as_ref())
-            .or(self.table.proxy_test_udp.as_ref());
+        let configured_target = self.table.configured_udp_test_target(name);
         let probe_host = configured_target
             .map(|target| target.server.to_string())
             .unwrap_or_else(|| "0.0.0.0".into());
         let resolved = self
             .resolve_datagram_leaf_with_resolver(name, &probe_host, resolver.clone())
             .await?;
-        let target = resolved
-            .leaf
-            .test_udp
-            .clone()
-            .or_else(|| self.table.proxy_test_udp.clone())
+        let target = self
+            .table
+            .effective_udp_test_target(&resolved.leaf)
+            .cloned()
             .context("UDP test target is not configured; set proxy-test-udp or leaf test-udp")?;
         if let Some(error) = super::test_capability::unsupported_policy_test(
             &resolved.leaf_name,
@@ -5484,7 +5489,7 @@ impl PolicyEngine {
         let flight = ProbeFlight::new();
         flights.insert(group_key.clone(), Arc::clone(&flight));
         ProbeFlightRole::Leader(ProbeFlightGuard {
-            engine: Arc::clone(self),
+            flights: Arc::clone(&self.probe_flights),
             group_key,
             flight,
             outcome: ProbeFlightOutcome::Interrupted,

@@ -1810,7 +1810,7 @@ impl ControlPlane {
         request: crate::runtime::ScriptSourceReadRequest,
     ) -> Result<crate::runtime::ScriptSourceDocument> {
         let snap = self.current();
-        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+        let policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
@@ -2740,7 +2740,7 @@ impl ControlPlane {
                 return Ok(fetched);
             }
             let snap = self.current();
-            let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            let policy = crate::runtime::snapshot::active_remote_fetch_policy(
                 Arc::clone(&snap.router),
                 Arc::clone(&snap.engine),
                 Arc::clone(&snap.geoip),
@@ -2766,7 +2766,7 @@ impl ControlPlane {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let mut fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+        let mut fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
@@ -5028,7 +5028,7 @@ impl ControlPlane {
             )
         } else {
             let snap = self.current();
-            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            crate::runtime::snapshot::active_remote_fetch_policy(
                 Arc::clone(&snap.router),
                 Arc::clone(&snap.engine),
                 Arc::clone(&snap.geoip),

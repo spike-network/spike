@@ -3,6 +3,13 @@ use super::*;
 
 mod capture;
 
+/// Minimal physical engine identity surface needed to freeze and verify an
+/// editor physical network without coupling DNS to policy execution.
+pub trait EditorPhysicalEngine: Send + Sync {
+    fn engine_identity(&self) -> usize;
+    fn physical_interface(&self) -> Option<spike_transport::InterfaceBinding>;
+}
+
 /// Frozen runtime networking inputs, without the active graph or its policy
 /// configuration. Absence of helper DNS is also part of this binding.
 pub struct EditorPhysicalNetwork {
@@ -12,45 +19,12 @@ pub struct EditorPhysicalNetwork {
 }
 
 impl EditorPhysicalNetwork {
-    pub(crate) fn from_parts(
-        network_context: Option<Arc<crate::profile::SubnetNetwork>>,
-        interface: Option<spike_transport::InterfaceBinding>,
-        capture: Option<Arc<CaptureDnsContext>>,
-    ) -> Self {
-        Self {
-            network_context,
-            interface,
-            capture,
-        }
-    }
-
     pub(crate) fn network_context(&self) -> Option<Arc<crate::profile::SubnetNetwork>> {
         self.network_context.clone()
     }
 
     pub(crate) fn interface(&self) -> Option<spike_transport::InterfaceBinding> {
         self.interface
-    }
-
-    pub(crate) fn has_consistent_capture_interface(&self) -> bool {
-        self.capture
-            .as_ref()
-            .is_none_or(|capture| self.interface == Some(capture.physical_interface()))
-    }
-
-    pub(crate) fn matches_physical_state(
-        &self,
-        dns: &DnsResolver,
-        engine_interface: Option<spike_transport::InterfaceBinding>,
-    ) -> bool {
-        let same_capture = match (&self.capture, &dns.cfg.capture_dns) {
-            (Some(frozen), Some(current)) => frozen.same_physical_path(current),
-            (None, None) => true,
-            _ => false,
-        };
-        self.interface == engine_interface
-            && same_capture
-            && self.network_context == dns.cfg.network_context
     }
 
     pub(crate) fn configure_dns(&self, cfg: &mut DnsConfig) -> Result<()> {
@@ -66,6 +40,33 @@ impl EditorPhysicalNetwork {
                 "Editor physical network has no usable DNS resolver"
             );
         }
+        Ok(())
+    }
+
+    pub fn verify_source(
+        &self,
+        dns: &DnsResolver,
+        engine: &impl EditorPhysicalEngine,
+    ) -> Result<()> {
+        let outbound = dns
+            .outbound
+            .as_ref()
+            .context("Editor physical network requires outbound dependencies")?;
+        anyhow::ensure!(
+            engine.engine_identity() == outbound.engine_identity(),
+            "Editor physical network requires a coherent runtime graph"
+        );
+        let same_capture = match (&self.capture, &dns.cfg.capture_dns) {
+            (Some(frozen), Some(current)) => frozen.same_physical_path(current),
+            (None, None) => true,
+            _ => false,
+        };
+        anyhow::ensure!(
+            self.interface == engine.physical_interface()
+                && same_capture
+                && self.network_context == dns.cfg.network_context,
+            "Editor physical network changed; retry the test"
+        );
         Ok(())
     }
 }
@@ -287,7 +288,9 @@ pub(crate) type BoxDnsFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait DnsOutboundHooks: Send + Sync {
+    #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
+    fn engine_identity(&self) -> usize;
     fn runtime_metrics(&self) -> Arc<crate::runtime::stats::RuntimeMetrics>;
     fn editor_storage_lease(&self) -> Option<&crate::runtime::ProxyEditorStorageLease>;
     fn clear_policy_scoped_sessions(&self);
@@ -366,10 +369,35 @@ pub(crate) enum SessionHostItem {
 }
 
 impl DnsResolver {
+    pub fn capture_editor_physical_network(
+        &self,
+        engine: &impl EditorPhysicalEngine,
+    ) -> Result<EditorPhysicalNetwork> {
+        let network = EditorPhysicalNetwork {
+            network_context: self.cfg.network_context.clone(),
+            interface: engine.physical_interface(),
+            capture: self
+                .cfg
+                .capture_dns
+                .as_ref()
+                .map(|capture| Arc::new(capture.fork_for_editor())),
+        };
+        network.verify_source(self, engine)?;
+        if let Some(capture) = &network.capture {
+            anyhow::ensure!(
+                network.interface == Some(capture.physical_interface()),
+                "Editor physical interface and helper DNS are inconsistent"
+            );
+        }
+        Ok(network)
+    }
+
+    #[cfg(test)]
     pub(crate) fn outbound_hooks(&self) -> Option<&Arc<dyn DnsOutboundHooks>> {
         self.outbound.as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_editor_connector_dns(&self, context: Arc<ConnectorDnsContext>) -> Result<()> {
         self.editor_connector_dns
             .set(context)
@@ -3530,7 +3558,7 @@ mod bootstrap_traffic_tests {
             let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
             let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
             let metrics = engine.runtime_metrics();
-            let resolver = DnsResolver::new_with_outbound(
+            let resolver = crate::runtime::snapshot::new_dns_with_outbound(
                 DnsConfig {
                     servers: vec![server.local_addr().unwrap()],
                     ipv6: false,

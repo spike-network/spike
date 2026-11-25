@@ -401,7 +401,7 @@ async fn outbound_resolver(
     if let Some((group, member)) = selection {
         engine.select_member(group, member).await.unwrap();
     }
-    DnsResolver::new_with_outbound(config, router, engine, GeoDb::empty())
+    crate::runtime::snapshot::new_dns_with_outbound(config, router, engine, GeoDb::empty())
 }
 
 async fn serve_bootstrap_query(socket: UdpSocket, expected: &str) -> String {

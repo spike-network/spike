@@ -435,7 +435,7 @@ impl ProbeFlight {
 }
 
 struct ProbeFlightGuard {
-    engine: Arc<PolicyEngine>,
+    flights: Arc<StdMutex<HashMap<String, Arc<ProbeFlight>>>>,
     group_key: String,
     flight: Arc<ProbeFlight>,
     outcome: ProbeFlightOutcome,
@@ -450,8 +450,7 @@ impl ProbeFlightGuard {
 impl Drop for ProbeFlightGuard {
     fn drop(&mut self) {
         let mut flights = self
-            .engine
-            .probe_flights
+            .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if flights

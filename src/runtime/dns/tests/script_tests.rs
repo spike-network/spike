@@ -107,7 +107,7 @@ impl DnsScriptFixture {
         .unwrap();
         let router = Arc::new(Router::from_profile(&profile, dir.clone()));
         router.attach_scripts(runtime);
-        let resolver = DnsResolver::new_with_outbound(
+        let resolver = crate::runtime::snapshot::new_dns_with_outbound(
             DnsConfig::from_general(&profile, &GeneralSettings::from_profile(&profile)),
             router,
             PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap()),

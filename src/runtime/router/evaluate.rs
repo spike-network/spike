@@ -365,6 +365,10 @@ impl<'a> MatchCtx<'a> {
         self.ip.or(self.meta.ip)
     }
 
+    fn resolved_ip(&self) -> Option<String> {
+        self.ip.map(|ip| ip.to_string())
+    }
+
     fn country_matches(&self, matches: impl FnOnce(Option<&str>) -> bool) -> bool {
         let mut cache = self.geo_country.borrow_mut();
         if cache.is_none() {
@@ -1318,7 +1322,7 @@ impl Router {
             rule_type: rule_type_name(rule).into(),
             rule_value: compiled.value.clone(),
             matched_sub_rules,
-            resolved_ip: ctx.ip.map(|i| i.to_string()),
+            resolved_ip: ctx.resolved_ip(),
             resolved_addresses: resolved_addresses.clone(),
         })
     }
@@ -1339,7 +1343,7 @@ impl Router {
         }
     }
 
-    fn temporary_detail(mut detail: MatchDetail, rules: &TemporaryRuleState) -> MatchDetail {
+    fn temporary_detail<M>(mut detail: MatchDetail, rules: &TemporaryRuleState<M>) -> MatchDetail {
         detail.temporary_rule_id = detail
             .rule_index
             .and_then(|index| rules.entries.get(index).map(|entry| entry.id));

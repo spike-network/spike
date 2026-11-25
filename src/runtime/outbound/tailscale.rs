@@ -2392,8 +2392,8 @@ pub(crate) async fn session_reused(
         host_resolver,
     } = request;
     let bind_host_resolver = |session: &Arc<TailscaleSession>| {
-        if host_resolver.is_some() {
-            session.host_resolver.store(host_resolver.clone());
+        if let Some(resolver) = host_resolver.clone() {
+            session.bind_host_resolver(resolver);
         }
     };
     let binaries = Binaries::resolve()?;
@@ -2438,12 +2438,7 @@ pub(crate) async fn session_reused(
     if pool.len() >= MAX_POOLED_SESSIONS
         && let Some(candidate) = pool
             .iter()
-            .max_by_key(|(_, session)| {
-                (
-                    session.activity.active.load(Ordering::Acquire) == 0,
-                    session.activity.idle_for(),
-                )
-            })
+            .max_by_key(|(_, session)| session.eviction_key())
             .map(|(candidate, _)| candidate.clone())
     {
         pool.remove(&candidate);
@@ -2529,6 +2524,40 @@ pub(crate) struct SessionRebinding {
     router: Option<Weak<dyn crate::runtime::network::DynamicRouteTarget>>,
 }
 
+impl TailscaleSession {
+    fn bind_host_resolver(&self, resolver: Arc<crate::runtime::dns::DnsResolver>) {
+        self.host_resolver.store(Some(resolver));
+    }
+
+    fn eviction_key(&self) -> (bool, Duration) {
+        (
+            self.activity.active.load(Ordering::Acquire) == 0,
+            self.activity.idle_for(),
+        )
+    }
+
+    fn accepts_rebind(&self, transport: &PolicyTransportDials, has_router: bool) -> bool {
+        let transport_matches = self._policy_proxy.as_ref().map_or(
+            transport.derp.is_none() && transport.control.is_none(),
+            |proxy| proxy.accepts(transport),
+        );
+        transport_matches && self._dynamic_route_sink.is_some() == has_router
+    }
+
+    fn rebind(
+        &self,
+        transport: PolicyTransportDials,
+        router: Option<Weak<dyn crate::runtime::network::DynamicRouteTarget>>,
+    ) {
+        if let Some(proxy) = self._policy_proxy.as_ref() {
+            proxy.rebind(transport);
+        }
+        if let (Some(sink), Some(router)) = (self._dynamic_route_sink.as_ref(), router) {
+            sink.retarget(router);
+        }
+    }
+}
+
 impl SessionRebinding {
     /// Pool the session under `scope` too, unless a live session holds it.
     pub(crate) fn alias(&self, scope: String) {
@@ -2548,19 +2577,13 @@ impl SessionRebinding {
 
     /// Apply the replacement snapshot's `[Host]` section to the session's lookups.
     pub(crate) fn bind_host_resolver(&self, resolver: Arc<crate::runtime::dns::DnsResolver>) {
-        self.session.host_resolver.store(Some(resolver));
+        self.session.bind_host_resolver(resolver);
     }
 
     /// Route the session's control and DERP connections, and its MagicDNS
     /// routes, through the replacement engine.
     pub(crate) fn apply(self) {
-        if let Some(proxy) = self.session._policy_proxy.as_ref() {
-            proxy.rebind(self.transport);
-        }
-        if let (Some(sink), Some(router)) = (self.session._dynamic_route_sink.as_ref(), self.router)
-        {
-            sink.retarget(router);
-        }
+        self.session.rebind(self.transport, self.router);
     }
 }
 
@@ -2594,11 +2617,7 @@ pub(crate) fn adopt_session(
         .get(&key(previous_scope))
         .filter(|session| !session.is_closed())
         .cloned()?;
-    let transport_matches = session._policy_proxy.as_ref().map_or(
-        transport.derp.is_none() && transport.control.is_none(),
-        |proxy| proxy.accepts(&transport),
-    );
-    if !transport_matches || session._dynamic_route_sink.is_some() != router.is_some() {
+    if !session.accepts_rebind(&transport, router.is_some()) {
         return None;
     }
     let scope = key(scope);

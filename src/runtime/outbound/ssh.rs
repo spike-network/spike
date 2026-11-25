@@ -786,13 +786,8 @@ mod tests {
     #[tokio::test]
     async fn editor_context_retirement_clears_only_its_pooled_ssh_sessions() {
         use crate::runtime::{
-            ProxyEditorStorage,
-            dns::{DnsConfig, DnsResolver},
-            geoip::GeoDb,
-            group::PolicyEngine,
-            policy::PolicyTable,
-            router::Router,
-            stats::RuntimeMetrics,
+            ProxyEditorStorage, dns::DnsConfig, geoip::GeoDb, group::PolicyEngine,
+            policy::PolicyTable, router::Router, stats::RuntimeMetrics,
         };
         let fixture = crate::runtime::editor_storage::tests::Fixture::new();
         let profile = crate::profile::parse_str(
@@ -806,7 +801,7 @@ mod tests {
             RuntimeMetrics::new(),
             fixture.active.clone(),
         );
-        let source = DnsResolver::new_with_outbound(
+        let source = crate::runtime::snapshot::new_dns_with_outbound(
             DnsConfig {
                 use_system_resolvers: false,
                 read_etc_hosts: false,
@@ -832,9 +827,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let (router, resolver) = source
-            .fork_proxy_editor_context(Arc::clone(&engine))
-            .unwrap();
+        let (router, resolver) =
+            crate::runtime::snapshot::fork_proxy_editor_dns_context(&source, Arc::clone(&engine))
+                .unwrap();
         let draft_scope = format!("{:p}:mock-ssh:DIRECT", &*engine);
         let active_scope = format!("{:p}:mock-ssh:DIRECT", &*active_engine);
         let (draft_stream, draft_peer, draft_io) = observed_pair();

@@ -682,7 +682,7 @@ mod tests {
             PolicyEngine::new(crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap());
         let owner = engine.runtime_metrics();
         let other = crate::runtime::stats::RuntimeMetrics::new();
-        let client = DnsResolver::new_with_outbound(
+        let client = crate::runtime::snapshot::new_dns_with_outbound(
             DnsConfig {
                 encrypted: vec![EncryptedUpstream::Doh {
                     url: format!("http://{address}/dns-query"),

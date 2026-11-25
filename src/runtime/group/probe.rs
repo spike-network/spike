@@ -135,12 +135,8 @@ fn contextual_member_health(
         return None;
     }
     let key = cache.key(&nested.name, visiting);
-    if let Some(health) = key.as_ref().and_then(|key| cache.get(key)) {
+    if let Some(health) = cache.lookup_or_miss(key.as_ref()) {
         return health;
-    }
-    #[cfg(test)]
-    {
-        cache.computed_groups += 1;
     }
     visiting.push(nested.name.clone());
     let mut projection = GroupRuntimeState::default();

@@ -148,6 +148,21 @@ impl<'a> ProbeProjection<'a> {
         })
     }
 
+    pub(super) fn lookup_or_miss(
+        &mut self,
+        key: Option<&ProjectionKey>,
+    ) -> Option<Option<MemberHealth>> {
+        if let Some(hit) = key.and_then(|key| self.cached.get(key)).cloned() {
+            return Some(hit);
+        }
+        #[cfg(test)]
+        {
+            self.computed_groups += 1;
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub(super) fn get(&self, key: &ProjectionKey) -> Option<Option<MemberHealth>> {
         self.cached.get(key).cloned()
     }

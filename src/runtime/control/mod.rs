@@ -1168,7 +1168,7 @@ impl ControlPlane {
             .context("profile URL must use HTTPS or loopback HTTP")?;
         ensure!(directory.is_dir(), "profile folder is unavailable");
         let snap = self.state.load_full();
-        let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+        let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
@@ -1217,7 +1217,7 @@ impl ControlPlane {
             )
             .await?,
         );
-        let mut policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+        let mut policy = crate::runtime::snapshot::active_remote_fetch_policy(
             Arc::clone(&snap.router),
             Arc::clone(&snap.engine),
             Arc::clone(&snap.geoip),
@@ -1264,7 +1264,7 @@ impl ControlPlane {
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
-            let fetch_policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            let fetch_policy = crate::runtime::snapshot::active_remote_fetch_policy(
                 Arc::clone(&snap.router),
                 Arc::clone(&snap.engine),
                 Arc::clone(&snap.geoip),

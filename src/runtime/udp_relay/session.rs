@@ -361,49 +361,21 @@ pub(super) struct DatagramUnderlying {
     pub(super) engine: Arc<PolicyEngine>,
     pub(super) policy: String,
     pub(super) server: String,
-    pub(super) chain: Vec<String>,
-    pub(super) idle_timeout: Duration,
-    pub(super) dial_options: DialOptions,
-    pub(super) resolvers: DatagramResolvers,
+    pub(super) probe_resolver: Option<Arc<DnsResolver>>,
+    pub(super) open: crate::runtime::outbound::h3_connect::PolicyDatagramDial,
 }
 
 impl DatagramUnderlying {
     pub(super) async fn udp_capable(&self) -> Result<bool> {
         let resolved = self
             .engine
-            .resolve_udp_leaf_with_resolver(
-                &self.policy,
-                &self.server,
-                self.resolvers.probe.clone(),
-            )
+            .resolve_udp_leaf_with_resolver(&self.policy, &self.server, self.probe_resolver.clone())
             .await?;
         Ok(resolved.leaf.outbound.udp_capable())
     }
 
     pub(super) async fn dial(&self) -> Result<PolicyDatagram> {
-        open_policy_datagram_inner(
-            &self.engine,
-            &self.policy,
-            &self.server,
-            self.chain.clone(),
-            self.idle_timeout,
-            self.dial_options,
-            self.resolvers.clone(),
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "datagram underlying-proxy `{}` to {}",
-                self.policy, self.server
-            )
-        })
-    }
-
-    pub(super) fn into_dialer(self) -> crate::runtime::outbound::h3_connect::PolicyDatagramDial {
-        Arc::new(move || {
-            let underlying = self.clone();
-            Box::pin(async move { underlying.dial().await })
-        })
+        (self.open)().await
     }
 }
 

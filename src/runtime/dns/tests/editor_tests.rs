@@ -53,7 +53,7 @@ async fn editor_dns_wire_traffic_never_uses_the_active_engines_counters() {
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
         let fixture = EditorDnsFixture::new(&profile);
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let source = DnsResolver::new_with_outbound(
+        let source = crate::runtime::snapshot::new_dns_with_outbound(
             DnsConfig {
                 servers: vec![server.local_addr().unwrap()],
                 ipv6: false,
@@ -65,9 +65,11 @@ async fn editor_dns_wire_traffic_never_uses_the_active_engines_counters() {
             fixture.active.clone(),
             GeoDb::empty(),
         );
-        let (_, editor) = source
-            .fork_proxy_editor_context(fixture.editor.clone())
-            .unwrap();
+        let (_, editor) = crate::runtime::snapshot::fork_proxy_editor_dns_context(
+            &source,
+            fixture.editor.clone(),
+        )
+        .unwrap();
         let peer = tokio::spawn(async move {
             let mut buffer = [0; 512];
             let (length, source) = server.recv_from(&mut buffer).await.unwrap();
@@ -119,7 +121,7 @@ async fn editor_physical_network_freezes_helper_view_and_rejects_incoherent_inpu
     let helper = Arc::new(CaptureDnsContext::from_test_snapshot(
         "resolver #1\n nameserver[0] : 192.0.2.53\n\nDNS configuration (for scoped queries)\nresolver #1\n nameserver[0] : 192.0.2.53\n if_index : 1 (en0)\n",
     ));
-    let source = DnsResolver::new_with_outbound(
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig {
             capture_dns: Some(Arc::clone(&helper)),
             ..Default::default()
@@ -167,7 +169,7 @@ async fn editor_physical_network_freezes_helper_view_and_rejects_incoherent_inpu
             .unwrap();
         changed.verify_source(&source, &fixture.active).unwrap();
     }
-    let without_helper = DnsResolver::new_with_outbound(
+    let without_helper = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig::default(),
         Arc::new(Router::from_profile(&profile, fixture.root.clone())),
         Arc::clone(&fixture.active),
@@ -206,7 +208,7 @@ async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_
         RuntimeMetrics::new(),
         fixture.active.clone(),
     );
-    let source = DnsResolver::new_with_outbound(
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig {
             use_system_resolvers: false,
             read_etc_hosts: false,
@@ -238,9 +240,9 @@ async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_
         )
         .await
         .unwrap();
-    let (router, dns) = source
-        .fork_proxy_editor_context(Arc::clone(&engine))
-        .unwrap();
+    let (router, dns) =
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(&source, Arc::clone(&engine))
+            .unwrap();
     for timeout in [Duration::ZERO, Duration::from_secs(31)] {
         assert!(dns.retire_proxy_editor_context(timeout).await.is_err());
     }
@@ -343,15 +345,15 @@ async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes(
         )
         .await
         .unwrap();
-    let source = DnsResolver::new_with_outbound(
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig::default(),
         Arc::new(Router::from_profile(&profile, fixture.parent.clone())),
         active,
         GeoDb::empty(),
     );
-    let (router, resolver) = source
-        .fork_proxy_editor_context(Arc::clone(&engine))
-        .unwrap();
+    let (router, resolver) =
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(&source, Arc::clone(&engine))
+            .unwrap();
     let moved = cache.with_file_name("held-cache");
     std::fs::rename(&cache, &moved).unwrap();
     crate::runtime::directories::ensure_private_directory(&cache).unwrap();
@@ -364,8 +366,7 @@ async fn editor_storage_follows_forked_engine_dns_and_blocking_worker_lifetimes(
     );
     assert!(!executed);
     assert!(
-        source
-            .fork_proxy_editor_context(Arc::clone(&engine))
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(&source, Arc::clone(&engine))
             .is_err()
     );
     std::fs::remove_dir(&cache).unwrap();
@@ -419,7 +420,7 @@ async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fak
         &fixture.active.runtime_directories().state_dir,
     )
     .await;
-    let source = DnsResolver::new_persistent_with_outbound(
+    let source = crate::runtime::snapshot::new_persistent_dns_with_outbound(
         cfg,
         router,
         Arc::clone(&fixture.active),
@@ -462,9 +463,11 @@ async fn editor_dns_fork_retains_effective_hosts_but_not_cache_or_persistent_fak
         .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
         .await
         .unwrap();
-    let (_, fork) = source
-        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
-        .unwrap();
+    let (_, fork) = crate::runtime::snapshot::fork_proxy_editor_dns_context(
+        &source,
+        Arc::clone(&fixture.editor),
+    )
+    .unwrap();
     assert_ne!(
         source.cache_token().resolver_id,
         fork.cache_token().resolver_id
@@ -524,7 +527,7 @@ async fn editor_dns_fork_uses_its_own_router_for_dedicated_upstream_connections(
     router.set_outbound_mode(crate::runtime::router::OutboundMode::Direct, None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let source = DnsResolver::new_with_outbound(
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig {
             encrypted: vec![EncryptedUpstream::Tcp {
                 host: "127.0.0.1".into(),
@@ -540,9 +543,11 @@ async fn editor_dns_fork_uses_its_own_router_for_dedicated_upstream_connections(
         Arc::clone(&fixture.active),
         GeoDb::empty(),
     );
-    let (fork_router, fork) = source
-        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
-        .unwrap();
+    let (fork_router, fork) = crate::runtime::snapshot::fork_proxy_editor_dns_context(
+        &source,
+        Arc::clone(&fixture.editor),
+    )
+    .unwrap();
     router.set_outbound_mode(crate::runtime::router::OutboundMode::Rule, None);
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -618,8 +623,12 @@ async fn editor_dns_fork_keeps_loaded_host_scripts_and_private_store_writes() {
     let mut cfg = DnsConfig::from_general(&profile, &GeneralSettings::from_profile(&profile));
     cfg.use_system_resolvers = false;
     cfg.servers.clear();
-    let source =
-        DnsResolver::new_with_outbound(cfg, router, Arc::clone(&fixture.active), GeoDb::empty());
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
+        cfg,
+        router,
+        Arc::clone(&fixture.active),
+        GeoDb::empty(),
+    );
     assert_eq!(
         source.resolve("script.example.test").await,
         vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
@@ -631,9 +640,11 @@ async fn editor_dns_fork_keeps_loaded_host_scripts_and_private_store_writes() {
         .join("script-store.json");
     let disk = std::fs::read(&store_path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let (_, fork) = source
-        .fork_proxy_editor_context(Arc::clone(&fixture.editor))
-        .unwrap();
+    let (_, fork) = crate::runtime::snapshot::fork_proxy_editor_dns_context(
+        &source,
+        Arc::clone(&fixture.editor),
+    )
+    .unwrap();
     assert_eq!(
         fork.resolve("script.example.test").await,
         vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
@@ -661,20 +672,24 @@ fn editor_dns_fork_rejects_missing_context_and_active_or_shared_storage_engines(
     let fixture = EditorDnsFixture::new(&profile);
     let missing = DnsResolver::new(DnsConfig::default());
     assert!(
-        missing
-            .fork_proxy_editor_context(Arc::clone(&fixture.editor))
-            .is_err()
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(
+            &missing,
+            Arc::clone(&fixture.editor)
+        )
+        .is_err()
     );
-    let source = DnsResolver::new_with_outbound(
+    let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig::default(),
         Arc::new(Router::from_profile(&profile, fixture.root.clone())),
         Arc::clone(&fixture.active),
         GeoDb::empty(),
     );
     assert!(
-        source
-            .fork_proxy_editor_context(Arc::clone(&fixture.active))
-            .is_err()
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(
+            &source,
+            Arc::clone(&fixture.active)
+        )
+        .is_err()
     );
     let shared_storage = PolicyEngine::with_runtime_context(
         PolicyTable::from_profile(&profile).unwrap(),
@@ -682,5 +697,7 @@ fn editor_dns_fork_rejects_missing_context_and_active_or_shared_storage_engines(
         RuntimeMetrics::new(),
         fixture.active.runtime_directories().clone(),
     );
-    assert!(source.fork_proxy_editor_context(shared_storage).is_err());
+    assert!(
+        crate::runtime::snapshot::fork_proxy_editor_dns_context(&source, shared_storage).is_err()
+    );
 }

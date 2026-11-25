@@ -238,21 +238,6 @@ impl crate::runtime::router::RuleScriptEvaluator for ScriptRuntime {
         Box::pin(ScriptRuntime::run_dns(self, script, domain))
     }
 
-    fn attach_for_editor_any(
-        &self,
-        router: &Arc<Router>,
-        engine: &(dyn std::any::Any + Send + Sync),
-        dns: &(dyn std::any::Any + Send + Sync),
-        geoip: Arc<GeoDb>,
-    ) {
-        if let (Some(engine), Some(dns)) = (
-            engine.downcast_ref::<Arc<PolicyEngine>>(),
-            dns.downcast_ref::<Arc<DnsResolver>>(),
-        ) {
-            self.attach_for_editor(router, engine, dns, geoip);
-        }
-    }
-
     #[cfg(test)]
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self

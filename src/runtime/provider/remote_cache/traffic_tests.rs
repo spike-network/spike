@@ -62,7 +62,7 @@ fn active_policy(empty_group: bool) -> (RemoteFetchPolicy, Arc<RuntimeMetrics>) 
         },
     );
     let metrics = engine.runtime_metrics();
-    let policy = RemoteFetchPolicy::active(
+    let policy = crate::runtime::snapshot::active_remote_fetch_policy(
         Arc::new(crate::runtime::router::Router::from_profile(
             &profile,
             PathBuf::from("."),

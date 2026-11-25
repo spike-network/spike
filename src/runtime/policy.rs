@@ -1927,6 +1927,22 @@ pub fn import_share_links(text: &str) -> Vec<crate::profile::ShareLinkImport> {
 }
 
 impl PolicyTable {
+    pub(crate) fn effective_udp_test_target<'a>(
+        &'a self,
+        leaf: &'a LeafPolicy,
+    ) -> Option<&'a crate::runtime::general::UdpProbeTarget> {
+        leaf.test_udp.as_ref().or(self.proxy_test_udp.as_ref())
+    }
+
+    pub(crate) fn configured_udp_test_target(
+        &self,
+        name: &str,
+    ) -> Option<&crate::runtime::general::UdpProbeTarget> {
+        self.find_leaf(name)
+            .and_then(|leaf| leaf.test_udp.as_ref())
+            .or(self.proxy_test_udp.as_ref())
+    }
+
     pub(crate) fn refresh_specs(
         &self,
     ) -> Vec<crate::runtime::provider::refresh::PolicyGroupRefreshSpec> {

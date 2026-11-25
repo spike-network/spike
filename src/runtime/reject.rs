@@ -109,6 +109,7 @@ pub(crate) struct RejectTracker {
 }
 
 impl RejectTracker {
+    #[cfg(test)]
     pub(crate) fn fork_for_editor(&self) -> Self {
         Self {
             requests: Mutex::new(

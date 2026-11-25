@@ -338,12 +338,11 @@ fn leaf_fingerprint(
         underlying: _,
         test_url,
         test_timeout,
-        test_udp,
+        test_udp: _,
     } = leaf;
     let options = leaf.physical_dial_options(base);
-    let udp = test_udp
-        .as_ref()
-        .or(table.proxy_test_udp.as_ref())
+    let udp = table
+        .effective_udp_test_target(leaf)
         .map(|target| json!([target.hostname, target.server]));
     let block_quic = match block_quic {
         outbound::BlockQuicMode::Auto => "auto",

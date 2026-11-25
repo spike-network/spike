@@ -3,7 +3,7 @@
 use super::{RuntimeSnapshot, RuntimeStores, SelectionWarning};
 use crate::profile::ParseOptions;
 use crate::runtime::capture::gateway::{GatewayRuntimeConfig, GatewayRuntimePolicy};
-use crate::runtime::dns::{DnsConfig, DnsResolver, HijackServers};
+use crate::runtime::dns::{DnsConfig, HijackServers};
 use crate::runtime::general::GeneralSettings;
 use crate::runtime::geoip::{self, GeoDb};
 use crate::runtime::group::PolicyEngine;
@@ -435,7 +435,7 @@ async fn load_snapshot_inner(
             ))
         },
         |snapshot| {
-            crate::runtime::provider::remote_cache::RemoteFetchPolicy::active(
+            super::active_remote_fetch_policy(
                 Arc::clone(&snapshot.router),
                 Arc::clone(&snapshot.engine),
                 Arc::clone(&snapshot.geoip),
@@ -795,7 +795,7 @@ async fn load_snapshot_inner(
         plan.configure_dns(&mut dns_cfg, &general)?;
     }
     let dns = if options.activate_runtime_state || runtime_publication {
-        DnsResolver::new_persistent_with_outbound(
+        super::new_persistent_dns_with_outbound(
             dns_cfg,
             Arc::clone(&router),
             Arc::clone(&engine),
@@ -805,7 +805,7 @@ async fn load_snapshot_inner(
         )
         .await
     } else {
-        DnsResolver::new_with_outbound(
+        super::new_dns_with_outbound(
             dns_cfg,
             Arc::clone(&router),
             Arc::clone(&engine),
@@ -2519,7 +2519,7 @@ mod tests {
             crate::runtime::stats::RuntimeMetrics::new(),
             source.clone(),
         );
-        let active_dns = DnsResolver::new_with_outbound(
+        let active_dns = crate::runtime::snapshot::new_dns_with_outbound(
             DnsConfig {
                 capture_dns: Some(Arc::clone(&helper)),
                 ..Default::default()

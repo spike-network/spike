@@ -55,7 +55,7 @@ impl RuntimeSnapshot {
         )?);
         engine.attach_datagram_opener(crate::runtime::udp_relay::datagram_opener());
         engine.attach_runtime_router(super::policy_router(&router, &self.geoip));
-        let dns = DnsResolver::new_persistent_with_outbound(
+        let dns = super::new_persistent_dns_with_outbound(
             cfg,
             Arc::clone(&router),
             Arc::clone(&engine),

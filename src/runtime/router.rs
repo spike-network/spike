@@ -179,13 +179,6 @@ pub(crate) trait RuleScriptEvaluator: std::fmt::Debug + std::any::Any + Send + S
         script: &'a str,
         domain: &'a str,
     ) -> BoxScriptFuture<'a, Result<Option<DnsScriptResult>>>;
-    fn attach_for_editor_any(
-        &self,
-        router: &Arc<Router>,
-        engine: &(dyn std::any::Any + Send + Sync),
-        dns: &(dyn std::any::Any + Send + Sync),
-        geoip: Arc<crate::runtime::geoip::GeoDb>,
-    );
     #[cfg(test)]
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
@@ -201,7 +194,7 @@ pub struct Router {
         Arc<RwLock<Option<std::sync::Weak<dyn crate::runtime::control_hooks::ControlHooks>>>>,
     outbound: Arc<RwLock<OutboundState>>,
     dynamic_routes: Arc<RwLock<BTreeMap<String, OwnedDynamicPolicyRoutes>>>,
-    temporary_rules: Arc<ArcSwap<TemporaryRuleState>>,
+    temporary_rules: Arc<ArcSwap<TemporaryRuleState<Arc<Router>>>>,
     metered: Arc<arc_swap::ArcSwapOption<crate::runtime::metered::MeteredMode>>,
 }
 
@@ -211,13 +204,27 @@ pub struct TemporaryRuleEntry {
     pub rule: String,
 }
 
-#[derive(Debug, Default)]
-struct TemporaryRuleState {
+#[derive(Debug)]
+struct TemporaryRuleState<M> {
     entries: Vec<TemporaryRuleEntry>,
     next_id: u64,
     generation: u64,
-    matcher: Option<Arc<Router>>,
+    matcher: Option<M>,
     hits: BTreeMap<u64, Arc<AtomicU64>>,
+}
+
+type TemporaryMatcher = (Arc<Router>, Arc<TemporaryRuleState<Arc<Router>>>);
+
+impl<M> Default for TemporaryRuleState<M> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 0,
+            generation: 0,
+            matcher: None,
+            hits: BTreeMap::new(),
+        }
+    }
 }
 
 pub(crate) use crate::runtime::network::DynamicPolicyRoutes;
@@ -782,7 +789,7 @@ impl Router {
         self.temporary_rules.load().next_id
     }
 
-    fn temporary_matcher(&self) -> Option<(Arc<Router>, Arc<TemporaryRuleState>)> {
+    fn temporary_matcher(&self) -> Option<TemporaryMatcher> {
         let state = self.temporary_rules.load_full();
         let matcher = state.matcher.as_ref().cloned()?;
         Some((matcher, state))

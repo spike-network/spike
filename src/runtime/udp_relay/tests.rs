@@ -56,7 +56,9 @@ fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
         },
     )
     .unwrap();
-    PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+    engine.attach_datagram_opener(crate::runtime::udp_relay::datagram_opener());
+    engine
 }
 
 fn addr(a: u8, port: u16) -> SocketAddr {
