@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn caught_signal(signal: libc::c_int) {
-    SIGNAL.store(signal, Ordering::Relaxed);
+    let _ = SIGNAL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 /// Installs the recording handler for the worker process.

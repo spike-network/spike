@@ -37,6 +37,9 @@ struct Intent {
 }
 
 pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String> {
+    if !proof::valid_section(section) {
+        return Err("Invalid subscription section".into());
+    }
     let paths = session.host.paths;
     let input = session.freeze(&[])?;
     let name =
