@@ -82,7 +82,19 @@ struct RunningSpike {
 }
 
 impl RunningSpike {
+    /// The ports are reserved and released before Spike binds them, so a
+    /// parallel test can take one first. Spike then exits, and the start is
+    /// retried on fresh ports.
     fn start() -> Self {
+        for _ in 0..3 {
+            if let Some(runtime) = Self::try_start() {
+                return runtime;
+            }
+        }
+        panic!("Spike exited before its listeners started on three port pairs");
+    }
+
+    fn try_start() -> Option<Self> {
         let listeners: Vec<_> = (0..2)
             .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();
@@ -135,15 +147,19 @@ impl RunningSpike {
             base_url: format!("http://{api_address}"),
         };
         for _ in 0..200 {
-            if TcpStream::connect(api_address).is_ok() {
-                return runtime;
+            // The control API opens before the proxy listener, and Spike
+            // exits when the proxy port is taken.
+            let ready = TcpStream::connect(api_address).is_ok()
+                && TcpStream::connect(mixed_address).is_ok();
+            if runtime.child.try_wait().unwrap().is_some() {
+                return None;
             }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
+            if ready {
+                return Some(runtime);
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Spike control API on {api_address} did not become ready");
+        panic!("Spike listeners on {mixed_address} and {api_address} did not become ready");
     }
 
     fn open_tunnel(&self, target: SocketAddr) -> TcpStream {
