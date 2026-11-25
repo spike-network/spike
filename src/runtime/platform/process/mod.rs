@@ -254,10 +254,8 @@ impl ProcessMetadataResolver {
         scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>,
         timeout: Duration,
     ) -> Self {
-        let mut queue = LookupQueue::new(scan);
-        queue.timeout = timeout;
         Self {
-            queue: Arc::new(queue),
+            queue: Arc::new(LookupQueue::with_timeout(scan, timeout)),
         }
     }
 }
@@ -285,11 +283,15 @@ struct WaitingLookup {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl LookupQueue {
     fn new(scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>) -> Self {
+        Self::with_timeout(scan, PROCESS_LOOKUP_TIMEOUT)
+    }
+
+    fn with_timeout(scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>, timeout: Duration) -> Self {
         Self {
             waiting: std::sync::Mutex::default(),
             scanners: Arc::new(Semaphore::new(PROCESS_LOOKUP_CONCURRENCY)),
             scan,
-            timeout: PROCESS_LOOKUP_TIMEOUT,
+            timeout,
         }
     }
 

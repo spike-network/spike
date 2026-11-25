@@ -110,6 +110,35 @@ impl PinnedDirectory {
             require_private: true,
         })
     }
+
+    fn remove_all(self) -> std::io::Result<()> {
+        self.handle.remove_open_dir_all()
+    }
+
+    fn remove_all_cloned(&self) -> std::io::Result<()> {
+        self.handle.try_clone()?.remove_open_dir_all()
+    }
+
+    fn open_private_tailscale_identity(&self, identity: &str) -> Result<Dir> {
+        use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _};
+        let open_child = |parent: &Dir, name: &str| -> Result<Dir> {
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).directory();
+            let file = parent
+                .open_with(name, &options)
+                .context("Open private identity directory")?;
+            let metadata = file.stat()?;
+            ensure!(
+                metadata.is_dir()
+                    && metadata.mode() & 0o077 == 0
+                    && metadata.uid() == private_fs::current_owner(),
+                "Identity directory is not private"
+            );
+            Ok(Dir::from_std_file(file.into_std()))
+        };
+        let tailscale = open_child(&self.handle, "tailscale")?;
+        open_child(&tailscale, identity)
+    }
 }
 
 #[cfg(unix)]
@@ -248,8 +277,7 @@ impl ProxyEditorStorage {
                 // Construction started no users; only the held root may be removed.
                 parent.verify(false)?;
                 root.verify(false)?;
-                root.handle
-                    .remove_open_dir_all()
+                root.remove_all()
                     .context("Remove uninitialized editor storage")?;
                 return Err(error);
             }
@@ -308,9 +336,7 @@ impl ProxyEditorStorage {
         storage.children.clear();
         storage
             .root
-            .handle
-            .try_clone()?
-            .remove_open_dir_all()
+            .remove_all_cloned()
             .context("Remove owned editor storage")?;
         self.storage.take();
         Ok(())
@@ -319,7 +345,6 @@ impl ProxyEditorStorage {
 
 impl ProxyEditorStorageLease {
     pub(crate) fn open_tailscale_identity(&self, identity: &str) -> Result<Dir> {
-        use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _};
         self.verify()?;
         ensure!(
             identity.len() == 32 && identity.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -331,23 +356,7 @@ impl ProxyEditorStorageLease {
             .iter()
             .find(|child| child.path == self.0.directories.state_dir)
             .context("Private state directory is unavailable")?;
-        let open_child = |parent: &Dir, name: &str| -> Result<Dir> {
-            let mut options = cap_std::fs::OpenOptions::new();
-            options.read(true).directory();
-            let file = parent
-                .open_with(name, &options)
-                .context("Open private identity directory")?;
-            let metadata = file.stat()?;
-            ensure!(
-                metadata.is_dir()
-                    && metadata.mode() & 0o077 == 0
-                    && metadata.uid() == private_fs::current_owner(),
-                "Identity directory is not private"
-            );
-            Ok(Dir::from_std_file(file.into_std()))
-        };
-        let tailscale = open_child(&state.handle, "tailscale")?;
-        let directory = open_child(&tailscale, identity)?;
+        let directory = state.open_private_tailscale_identity(identity)?;
         self.verify()?;
         Ok(directory)
     }

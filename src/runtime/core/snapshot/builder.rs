@@ -903,13 +903,12 @@ async fn load_snapshot_inner(
                 .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Rule)
         })
         .context("validate routing script references")?;
-    dns.config()
-        .validate_script_references(|name| {
-            scripts
-                .find(name)
-                .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Dns)
-        })
-        .context("validate DNS script references")?;
+    dns.validate_script_references(|name| {
+        scripts
+            .find(name)
+            .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Dns)
+    })
+    .context("validate DNS script references")?;
     let scripts = if options.editor_source_directories.is_some() {
         scripts.fork_for_editor()
     } else {

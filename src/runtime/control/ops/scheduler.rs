@@ -1,7 +1,5 @@
 use super::ControlPlane;
-use crate::runtime::provider::refresh::{
-    RULESET_REFRESH_INTERVAL, retry_backoff, scheduled_delay, scheduled_delay_after_success,
-};
+use crate::runtime::provider::refresh::{scheduled_delay, scheduled_delay_after_success};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
@@ -128,8 +126,7 @@ impl ControlPlane {
             };
             refresh_succeeded = false;
             let consecutive_failures = self.provider_refresh_state.record_failure();
-            let interval = plan.interval.unwrap_or(RULESET_REFRESH_INTERVAL);
-            let backoff = retry_backoff(interval, consecutive_failures);
+            let backoff = plan.retry_backoff(consecutive_failures);
             retry_delay = Some(backoff);
             self.events.publish(
                 "provider.refresh-round-failed",

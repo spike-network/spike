@@ -30,14 +30,13 @@ pub fn spawn_hijack_servers(
     transparent_port: Option<u16>,
 ) -> HijackServers {
     let mut aborts = Vec::new();
-    for bind in &resolver.cfg.hijack_binds {
-        let bind = *bind;
+    resolver.for_each_hijack_bind(|bind| {
         let transparent = transparent_port == Some(bind.port());
         let (udp, tcp, local) = match bind_hijack_pair(bind, transparent) {
             Ok(sockets) => sockets,
             Err(error) => {
                 warn!(%bind, %error, "dns hijack listener exited");
-                continue;
+                return;
             }
         };
         info!(configured = %bind, %local, transparent, "dns hijack listening (UDP/TCP)");
@@ -50,7 +49,7 @@ pub fn spawn_hijack_servers(
         aborts.push(handle.abort_handle());
         // Detach join handle: lifetime owned by AbortHandle + runtime
         drop(handle);
-    }
+    });
     HijackServers { aborts }
 }
 
@@ -659,7 +658,7 @@ pub(crate) async fn answer_query_for_client(
     if let Some(policy_name) = resolver.pre_matching_policy(&question.name, client) {
         let policy = crate::runtime::reject::RejectPolicy::from_name(&policy_name)
             .expect("validated pre-matching policy must belong to the REJECT family");
-        match resolver.cfg.reject_tracker.decide(policy, &question.name) {
+        match resolver.decide_pre_matching_reject(policy, &question.name) {
             crate::runtime::reject::RejectDecision::Drop => return Ok(None),
             crate::runtime::reject::RejectDecision::Respond(
                 crate::runtime::reject::RejectPolicy::NoDrop,
@@ -684,7 +683,7 @@ pub(crate) async fn answer_query_for_client(
             SYNTHETIC_NEGATIVE_TTL,
         )?));
     }
-    if question.qtype == 65 && !resolver.cfg.allow_svcb {
+    if question.qtype == 65 && resolver.rejects_svcb() {
         return Ok(Some(dns_error_response(req, &question, 4)?));
     }
     if !matches!(question.qtype, 1 | 28) {

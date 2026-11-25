@@ -302,6 +302,10 @@ impl PoolKey {
             },
         }
     }
+
+    fn has_transport_scope_prefix(&self, prefix: &str) -> bool {
+        self.transport_scope.starts_with(prefix)
+    }
 }
 
 struct PooledSession {
@@ -458,7 +462,7 @@ fn sync_pool_metrics(map: &HashMap<PoolKey, Vec<PooledSession>>) {
 
 pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
     let mut map = session_pool().lock().unwrap();
-    map.retain(|key, _| !key.transport_scope.starts_with(prefix));
+    map.retain(|key, _| !key.has_transport_scope_prefix(prefix));
     sync_pool_metrics(&map);
 }
 

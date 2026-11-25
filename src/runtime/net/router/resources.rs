@@ -278,7 +278,7 @@ async fn load_inner(
                 .contains(source)
                 .then(|| "External ruleset could not be loaded or expanded.".to_owned());
             if error.is_some() || !remote_cache::looks_like_url(source) {
-                generation.provider_loads().record("ruleset", source, error);
+                generation.record_provider_load("ruleset", source, error);
             }
         }
     }

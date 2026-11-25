@@ -1,6 +1,9 @@
 use super::*;
 use crate::runtime::observability::events::{RuntimeEventLayer, RuntimeEventLog};
-use std::{path::PathBuf, sync::atomic::AtomicU64};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tracing_subscriber::prelude::*;
 
 struct Temp(PathBuf);
@@ -109,6 +112,8 @@ fn retention_skips_failed_timestamps_and_removals_and_keeps_logging() {
         "mock",
         "still writing",
         &BTreeMap::new(),
+        0,
+        false,
     );
     let new_log = root
         .0
@@ -145,7 +150,15 @@ fn filename_and_lines_use_local_time_microseconds_and_published_values() {
         ("host".into(), Value::String("example.test".into())),
         ("port".into(), Value::from(443)),
     ]);
-    sink.write_at(now(), "info", "mock-target", "mock message", &fields);
+    sink.write_at(
+        now(),
+        "info",
+        "mock-target",
+        "mock message",
+        &fields,
+        0,
+        false,
+    );
     let path = root
         .0
         .join(format!("Spike-{}.log", now().strftime("%Y-%m-%d-%H%M%S")));
@@ -170,12 +183,17 @@ fn cap_tracks_verbose_and_marker_is_written_once_then_permanently_stops() {
         },
     )
     .unwrap();
-    sink.verbose.store(true, Ordering::Relaxed);
-    sink.write_at(now(), "debug", "mock", "kept", &BTreeMap::new());
-    sink.verbose.store(false, Ordering::Relaxed);
-    sink.write_at(now(), "info", "mock", "exceeds", &BTreeMap::new());
-    sink.verbose.store(true, Ordering::Relaxed);
-    sink.write_at(now(), "debug", "mock", "never written", &BTreeMap::new());
+    sink.write_at(now(), "debug", "mock", "kept", &BTreeMap::new(), 0, true);
+    sink.write_at(now(), "info", "mock", "exceeds", &BTreeMap::new(), 0, false);
+    sink.write_at(
+        now(),
+        "debug",
+        "mock",
+        "never written",
+        &BTreeMap::new(),
+        0,
+        true,
+    );
     let text = root.text();
     assert!(text.contains("kept"));
     assert!(!text.contains("exceeds") && !text.contains("never written"));
@@ -267,8 +285,24 @@ fn write_error_closes_the_sink_without_logging_or_retrying() {
     fs::write(&path, "mock").unwrap();
     let mut sink = RuntimeLogFile::disabled(Caps::default());
     sink.state = Mutex::new(Some((File::open(&path).unwrap(), 4)));
-    sink.write_at(now(), "info", "mock", "cannot write", &BTreeMap::new());
+    sink.write_at(
+        now(),
+        "info",
+        "mock",
+        "cannot write",
+        &BTreeMap::new(),
+        0,
+        false,
+    );
     assert!(sink.state.lock().unwrap().is_none());
-    sink.write_at(now(), "info", "mock", "still disabled", &BTreeMap::new());
+    sink.write_at(
+        now(),
+        "info",
+        "mock",
+        "still disabled",
+        &BTreeMap::new(),
+        0,
+        false,
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), "mock");
 }

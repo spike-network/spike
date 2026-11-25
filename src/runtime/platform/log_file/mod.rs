@@ -7,10 +7,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
     path::Path,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -32,11 +29,17 @@ impl Default for Caps {
 }
 
 #[derive(Default)]
+struct LogLimits {
+    verbose: bool,
+    /// Profile override in bytes; zero keeps the built-in caps.
+    size_limit: u64,
+}
+
+#[derive(Default)]
 pub(crate) struct RuntimeLogFiles {
     sink: ArcSwapOption<RuntimeLogFile>,
     initialized: OnceLock<()>,
-    /// Profile override in bytes; zero keeps the built-in caps.
-    size_limit: AtomicU64,
+    limits: Mutex<LogLimits>,
 }
 
 impl RuntimeLogFiles {
@@ -61,8 +64,6 @@ impl RuntimeLogFiles {
                     }
                     Err(_) => RuntimeLogFile::disabled(caps),
                 };
-                sink.size_limit
-                    .store(self.size_limit.load(Ordering::Relaxed), Ordering::Relaxed);
                 self.sink.store(Some(Arc::new(sink)));
             });
         }
@@ -71,18 +72,19 @@ impl RuntimeLogFiles {
     }
 
     pub(crate) fn set_verbose(&self, verbose: bool) {
-        if let Some(sink) = self.sink.load_full() {
-            sink.verbose.store(verbose, Ordering::Relaxed);
-        }
+        self.limits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .verbose = verbose;
     }
 
     /// Override both caps with `megabytes`, or restore the built-in caps.
     pub(crate) fn set_size_limit(&self, megabytes: Option<u64>) {
         let bytes = megabytes.map_or(0, |mb| mb.saturating_mul(1024 * 1024));
-        self.size_limit.store(bytes, Ordering::Relaxed);
-        if let Some(sink) = self.sink.load_full() {
-            sink.size_limit.store(bytes, Ordering::Relaxed);
-        }
+        self.limits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .size_limit = bytes;
     }
 
     pub(crate) fn write(
@@ -93,25 +95,36 @@ impl RuntimeLogFiles {
         fields: &BTreeMap<String, Value>,
     ) {
         if let Some(sink) = self.sink.load_full() {
-            sink.write_at(ZonedDateTime::now(), level, target, message, fields);
+            let (size_limit, verbose) = {
+                let limits = self
+                    .limits
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                (limits.size_limit, limits.verbose)
+            };
+            sink.write_at(
+                ZonedDateTime::now(),
+                level,
+                target,
+                message,
+                fields,
+                size_limit,
+                verbose,
+            );
         }
     }
 }
 
 struct RuntimeLogFile {
     state: Mutex<Option<(File, u64)>>,
-    verbose: AtomicBool,
     caps: Caps,
-    size_limit: AtomicU64,
 }
 
 impl RuntimeLogFile {
     fn disabled(caps: Caps) -> Self {
         Self {
             state: Mutex::new(None),
-            verbose: AtomicBool::new(false),
             caps,
-            size_limit: AtomicU64::new(0),
         }
     }
 
@@ -146,6 +159,7 @@ impl RuntimeLogFile {
         Ok((sink, deleted))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_at(
         &self,
         now: ZonedDateTime,
@@ -153,6 +167,8 @@ impl RuntimeLogFile {
         target: &str,
         message: &str,
         fields: &BTreeMap<String, Value>,
+        size_limit: u64,
+        verbose: bool,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let Some((file, bytes)) = state.as_mut() else {
@@ -170,10 +186,9 @@ impl RuntimeLogFile {
             line.push_str(&format!(" {key}={value}"));
         }
         line.push('\n');
-        let limit = self.size_limit.load(Ordering::Relaxed);
-        let cap = if limit > 0 {
-            limit
-        } else if self.verbose.load(Ordering::Relaxed) {
+        let cap = if size_limit > 0 {
+            size_limit
+        } else if verbose {
             self.caps.verbose
         } else {
             self.caps.normal

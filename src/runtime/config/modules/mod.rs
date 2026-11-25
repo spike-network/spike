@@ -532,8 +532,42 @@ pub(crate) fn module_details(
 }
 
 impl ModuleCatalogStage {
+    #[cfg(test)]
     pub(crate) fn catalog(&self) -> &ModuleCatalog {
         &self.candidate
+    }
+
+    pub(crate) fn staged_root(&self) -> &Path {
+        self.candidate.root()
+    }
+
+    pub(crate) fn install(&self, name: &str, url: &str, body: &[u8]) -> Result<InstalledModule> {
+        self.candidate.install(name, url, body)
+    }
+
+    pub(crate) fn uninstall(&self, name: &str) -> Result<()> {
+        self.candidate.uninstall(name)
+    }
+
+    pub(crate) fn set_enabled(&self, name: &str, enabled: bool) -> Result<InstalledModule> {
+        self.candidate.set_enabled(name, enabled)
+    }
+
+    pub(crate) fn set_arguments(
+        &self,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<InstalledModule> {
+        self.candidate.set_arguments(name, arguments)
+    }
+
+    pub(crate) fn set_local_instance(
+        &self,
+        path: &Path,
+        enabled: Option<bool>,
+        arguments: Option<BTreeMap<String, String>>,
+    ) -> Result<()> {
+        self.candidate.set_local_instance(path, enabled, arguments)
     }
 
     pub(crate) fn commit(self) -> Result<ModuleCatalogCommit> {

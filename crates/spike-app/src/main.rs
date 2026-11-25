@@ -3758,17 +3758,8 @@ fn print_doctor_report(report: &DoctorReport) {
         report.summary.skipped
     );
     for check in &report.checks {
-        println!(
-            "[{}] {}: {}",
-            check.status.as_str().to_ascii_uppercase(),
-            check.id,
-            check.summary
-        );
-        for detail in &check.details {
-            println!("  detail: {detail}");
-        }
-        for remediation in &check.remediation {
-            println!("  fix: {remediation}");
+        for line in check.format_cli_lines() {
+            println!("{line}");
         }
     }
 }

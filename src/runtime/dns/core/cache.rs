@@ -222,14 +222,99 @@ impl FakeIpPool {
         }
     }
 
+    pub(super) fn activate_store(&mut self, store: Option<Arc<FakeIpStore>>) {
+        if let Some(store) = &store {
+            store.activate();
+        }
+        self.store = store;
+    }
+
+    pub(super) fn restore_from_store(
+        &mut self,
+        leases: Vec<PersistedFakeIpLease>,
+        now: Instant,
+        now_unix: u64,
+        store: Arc<FakeIpStore>,
+    ) {
+        self.restore(leases, now, now_unix);
+        self.store = Some(store);
+    }
+
+    pub(super) async fn prepare_store_switch(
+        &self,
+        next: &Arc<FakeIpStore>,
+        now: Instant,
+        now_unix: u64,
+    ) -> Result<Option<spike_state::FakeIpStoreRetirement>> {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, next))
+        {
+            return Ok(None);
+        }
+        let retirement = match &self.store {
+            Some(current) => Some(current.prepare_retirement().await),
+            None => None,
+        };
+        next.replace(&self.persisted_snapshot(now, now_unix, false))
+            .await?;
+        Ok(retirement)
+    }
+
+    pub(super) async fn persist_allocation(
+        &self,
+        name: &str,
+        family: FakeIpFamily,
+        address: IpAddr,
+        retired_before: usize,
+        now: Instant,
+        now_unix: u64,
+    ) -> Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if self.retired.len() < retired_before {
+            store
+                .replace_deferred(&self.persisted_snapshot(now, now_unix, false))
+                .await
+        } else if let Some(lease) = self.persisted_lease(name, family, address, now, now_unix) {
+            store.upsert_deferred(lease).await
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn flush_projection(
+        &self,
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<(Arc<FakeIpStore>, Vec<PersistedFakeIpLease>)> {
+        self.store
+            .clone()
+            .map(|store| (store, self.persisted_snapshot(now, now_unix, true)))
+    }
+
+    pub(super) async fn persist_flush_and_retire(
+        &mut self,
+        now: Instant,
+        now_unix: u64,
+    ) -> Result<usize> {
+        if let Some(store) = &self.store {
+            store
+                .replace_deferred(&self.persisted_snapshot(now, now_unix, true))
+                .await
+                .context("clear persisted fake-IP state")?;
+        }
+        Ok(self.retire_all(now))
+    }
+
+    #[cfg(test)]
     pub(super) fn store(&self) -> Option<&Arc<FakeIpStore>> {
         self.store.as_ref()
     }
 
-    pub(super) fn clone_store(&self) -> Option<Arc<FakeIpStore>> {
-        self.store.clone()
-    }
-
+    #[cfg(test)]
     pub(super) fn set_store(&mut self, store: Option<Arc<FakeIpStore>>) {
         self.store = store;
     }

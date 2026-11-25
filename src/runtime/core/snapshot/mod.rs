@@ -597,7 +597,7 @@ impl RuntimeSnapshot {
     ) -> Vec<crate::runtime::provider::refresh::ProviderLoadOutcome> {
         self.cache_generation
             .as_ref()
-            .map(|generation| generation.provider_loads().take())
+            .map(|generation| generation.take_provider_loads())
             .unwrap_or_default()
     }
 

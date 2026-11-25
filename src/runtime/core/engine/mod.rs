@@ -781,7 +781,7 @@ async fn run_with_shutdown_source(
         leaves,
         rules = snap.router.rule_count(),
         geoip = snap.geoip.loaded(),
-        dns_servers = snap.dns.config().servers.len(),
+        dns_servers = snap.dns.configured_server_count(),
         "runtime snapshot ready"
     );
     opts.tun = opts

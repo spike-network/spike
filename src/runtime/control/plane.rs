@@ -732,13 +732,7 @@ impl ControlPlane {
                     &geoip::asn_db_path(&self.directories.cache_dir),
                 ),
             }),
-            dns_servers: snap
-                .dns
-                .config()
-                .servers
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            dns_servers: snap.dns.configured_server_strings(),
             listeners: self.listeners(),
             gateway: self.gateway_status(&snap),
             provider_refresh: Some(self.provider_refresh_status()),
@@ -3079,7 +3073,7 @@ impl ControlPlane {
             Err(error) => {
                 self.record_provider_load_outcomes(
                     &current,
-                    cache_generation.provider_loads().take(),
+                    cache_generation.take_provider_loads(),
                     true,
                 );
                 return Err(error);
@@ -3127,7 +3121,7 @@ impl ControlPlane {
             {
                 self.record_provider_load_outcomes(
                     &previous,
-                    generation.provider_loads().take(),
+                    generation.take_provider_loads(),
                     true,
                 );
             }
@@ -4957,7 +4951,7 @@ impl ControlPlane {
         mutate: F,
     ) -> Result<Value>
     where
-        F: FnOnce(&crate::runtime::modules::ModuleCatalog) -> Result<()>,
+        F: FnOnce(&crate::runtime::modules::ModuleCatalogStage) -> Result<()>,
     {
         let _reload_guard = self.reload_lock.lock().await;
         if let Some(expected) = expected_profile {
@@ -4968,9 +4962,9 @@ impl ControlPlane {
         }
         let catalog = self.module_catalog()?;
         let stage = catalog.stage()?;
-        mutate(stage.catalog())?;
+        mutate(&stage)?;
         let profile_path = self.active_profile_path();
-        self.validate_profile_candidate_locked(&profile_path, Some(stage.catalog().root()))
+        self.validate_profile_candidate_locked(&profile_path, Some(stage.staged_root()))
             .await?;
         let commit = stage.commit()?;
         let reload = match self.reload_snapshot_locked(false, false, false).await {
@@ -5052,13 +5046,7 @@ impl ControlPlane {
                 crate::profile::SubnetNetworkType::Cellular => "cellular".into(),
             });
         }
-        let dns_servers = snap
-            .dns
-            .config()
-            .servers
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
+        let dns_servers = snap.dns.configured_server_strings();
         let mut warnings = Vec::new();
         if network.interfaces.is_empty() {
             warnings.push("no active default-route interface was detected".into());

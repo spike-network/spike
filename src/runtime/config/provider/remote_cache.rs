@@ -101,7 +101,7 @@ async fn resource_load_tracking_ignores_cached_reads_and_records_failures_withou
     .await
     .unwrap();
     assert_eq!(text, "mock cached");
-    assert!(generation.provider_loads().take().is_empty());
+    assert!(generation.take_provider_loads().is_empty());
     let options = RemoteCacheOptions {
         cache_only: false,
         ..options
@@ -120,11 +120,11 @@ async fn resource_load_tracking_ignores_cached_reads_and_records_failures_withou
         .await
         .is_err()
     );
-    let outcomes = generation.provider_loads().take();
+    let outcomes = generation.take_provider_loads();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].source, invalid);
     assert!(outcomes[0].error.is_some());
-    assert!(generation.provider_loads().take().is_empty());
+    assert!(generation.take_provider_loads().is_empty());
     drop(policy);
     drop(generation);
     std::fs::remove_dir_all(root).unwrap();
@@ -381,7 +381,7 @@ pub async fn load_text_with_policy(
     .await;
     if let Some(generation) = &fetch_policy.cache_generation {
         if !looks_like_url(path_or_url) {
-            generation.provider_loads().record(
+            generation.record_provider_load(
                 resource_kind,
                 path_or_url,
                 result
@@ -390,7 +390,7 @@ pub async fn load_text_with_policy(
                     .map(|error: &anyhow::Error| format!("{error:#}")),
             );
         } else if result.is_err() {
-            generation.provider_loads().fail_if_recorded(
+            generation.fail_provider_load_if_recorded(
                 resource_kind,
                 path_or_url,
                 "External resource text could not be loaded.",
@@ -455,9 +455,7 @@ async fn fetch_url_cached(
         && let Err(error) = &result
         && let Some(generation) = &fetch_policy.cache_generation
     {
-        generation
-            .provider_loads()
-            .record(resource_kind, url, Some(format!("{error:#}")));
+        generation.record_provider_load(resource_kind, url, Some(format!("{error:#}")));
     }
     result
 }
@@ -577,18 +575,14 @@ async fn fetch_url_cached_inner(
     match shared {
         SharedRemoteFetch::Success(bytes) => {
             if let Some(generation) = &fetch_policy.cache_generation {
-                generation.provider_loads().record(resource_kind, url, None);
+                generation.record_provider_load(resource_kind, url, None);
             }
             let bytes = bytes.as_ref().clone();
             Ok((bytes, cache_path))
         }
         SharedRemoteFetch::Failure(fetch_error) => {
             if let Some(generation) = &fetch_policy.cache_generation {
-                generation.provider_loads().record(
-                    resource_kind,
-                    url,
-                    Some(fetch_error.to_string()),
-                );
+                generation.record_provider_load(resource_kind, url, Some(fetch_error.to_string()));
             }
             let fetch_error = anyhow::anyhow!(fetch_error.to_string());
             if !opts.allow_stale_on_error {
@@ -745,7 +739,7 @@ pub(crate) async fn fetch_bytes_with_policy(
     }
     .await;
     if let Some(generation) = &fetch_policy.cache_generation {
-        generation.provider_loads().record(
+        generation.record_provider_load(
             resource_kind,
             raw_url,
             result

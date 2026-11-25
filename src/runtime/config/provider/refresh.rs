@@ -217,6 +217,17 @@ impl ProviderRefreshPlan {
             self.interval = Some(interval);
         }
     }
+
+    pub(crate) fn interval_seconds(&self) -> Option<u64> {
+        self.interval.map(|duration| duration.as_secs())
+    }
+
+    pub(crate) fn retry_backoff(&self, consecutive_failures: u32) -> Duration {
+        retry_backoff(
+            self.interval.unwrap_or(RULESET_REFRESH_INTERVAL),
+            consecutive_failures,
+        )
+    }
 }
 
 /// Auto-updating databases with their source and the time left until due.
@@ -347,7 +358,7 @@ impl ProviderRefreshState {
             ruleset_providers: state.plan.ruleset_providers,
             include_providers: state.plan.include_providers,
             script_providers: state.plan.script_providers,
-            interval_seconds: state.plan.interval.map(|duration| duration.as_secs()),
+            interval_seconds: state.plan.interval_seconds(),
             next_attempt_unix: state.next_attempt_unix,
             refreshing: state.refreshing,
             backoff_seconds: state.backoff_seconds,

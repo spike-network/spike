@@ -505,7 +505,7 @@ async fn download_db(
     .context("geoip cache writer task failed")
     .and_then(|result| result);
     if let Some(generation) = &fetch_policy.cache_generation {
-        generation.provider_loads().record(
+        generation.record_provider_load(
             "geoip",
             url,
             database.as_ref().err().map(|error| format!("{error:#}")),
@@ -540,7 +540,7 @@ pub(crate) async fn fetch_database_contents(
     .context("geodata decoder task failed")
     .and_then(|result| result);
     if let Some(generation) = &fetch_policy.cache_generation {
-        generation.provider_loads().record(
+        generation.record_provider_load(
             "geoip",
             url,
             result.as_ref().err().map(|error| format!("{error:#}")),

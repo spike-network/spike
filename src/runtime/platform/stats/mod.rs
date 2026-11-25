@@ -783,6 +783,14 @@ impl RuntimeMetrics {
         }
     }
 
+    fn observe_first_remote_byte(&self, elapsed: Duration) {
+        self.first_remote_byte.observe(elapsed);
+    }
+
+    async fn flush_traffic_history_file(&self) {
+        self.traffic_history.flush().await;
+    }
+
     pub fn interface_traffic_snapshot(&self) -> InterfaceTrafficSnapshot {
         self.interface_traffic.snapshot()
     }
@@ -1015,7 +1023,7 @@ pub(crate) async fn run_traffic_rate_sampler(metrics: Arc<RuntimeMetrics>) {
         metrics.sample_traffic_rate(Instant::now(), unix_time_millis());
         ticks = ticks.wrapping_add(1);
         if ticks >= 30 {
-            metrics.traffic_history.flush().await;
+            metrics.flush_traffic_history_file().await;
             ticks = 0;
         }
     }
@@ -1113,8 +1121,7 @@ impl ConnectionActivityMarker {
                 .is_ok()
         {
             self.runtime_metrics
-                .first_remote_byte
-                .observe(self.started.elapsed());
+                .observe_first_remote_byte(self.started.elapsed());
         }
     }
 

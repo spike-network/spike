@@ -2818,12 +2818,10 @@ mod tests {
         let generation = CacheGeneration::begin(&fixture.directories.cache_dir)
             .await
             .unwrap();
-        generation
-            .provider_loads()
-            .record("ruleset", &provider.source, None);
+        generation.record_provider_load("ruleset", &provider.source, None);
         plane.record_provider_load_outcomes(
             &plane.current(),
-            generation.provider_loads().take(),
+            generation.take_provider_loads(),
             true,
         );
         assert_eq!(
@@ -2845,7 +2843,7 @@ mod tests {
             .finish(&provider.id, Some("Mock later failure".into()));
         plane.record_provider_load_outcomes(
             &plane.current(),
-            generation.provider_loads().take(),
+            generation.take_provider_loads(),
             false,
         );
         assert_eq!(

@@ -129,10 +129,7 @@ impl FakeIpActivation<'_> {
         if let Some(retirement) = self.retirement.take() {
             retirement.commit();
         }
-        if let Some(store) = &self.store {
-            store.activate();
-        }
-        self.pool.set_store(self.store.take());
+        self.pool.activate_store(self.store.take());
     }
 }
 
@@ -567,12 +564,12 @@ impl DnsResolver {
             Arc::clone(&previous.fake)
         } else {
             let mut pool = FakeIpPool::new();
-            pool.restore(
+            pool.restore_from_store(
                 fake_store.snapshot().await,
                 Instant::now(),
                 unix_time_seconds(),
+                Arc::clone(&fake_store),
             );
-            pool.set_store(Some(Arc::clone(&fake_store)));
             Arc::new(RwLock::new(pool))
         };
         let traffic = outbound.as_ref().map(|outbound| outbound.runtime_metrics());
@@ -583,19 +580,13 @@ impl DnsResolver {
     /// the infallible snapshot commit. Dropping the guard leaves the old owner.
     pub(crate) async fn prepare_fake_ip_activation(&self) -> Result<FakeIpActivation<'_>> {
         let pool = self.fake.write().await;
-        let mut retirement = None;
-        if let Some(store) = &self.fake_store
-            && pool
-                .store()
-                .is_none_or(|current| !Arc::ptr_eq(current, store))
-        {
-            if let Some(current) = pool.store() {
-                retirement = Some(current.prepare_retirement().await);
+        let retirement = match &self.fake_store {
+            Some(store) => {
+                pool.prepare_store_switch(store, Instant::now(), unix_time_seconds())
+                    .await?
             }
-            store
-                .replace(&pool.persisted_snapshot(Instant::now(), unix_time_seconds(), false))
-                .await?;
-        }
+            None => None,
+        };
         Ok(FakeIpActivation {
             pool,
             store: self.fake_store.clone(),
@@ -671,6 +662,36 @@ impl DnsResolver {
 
     pub fn config(&self) -> &DnsConfig {
         &self.cfg
+    }
+
+    pub fn configured_server_strings(&self) -> Vec<String> {
+        self.cfg.servers.iter().map(ToString::to_string).collect()
+    }
+
+    pub(crate) fn configured_server_count(&self) -> usize {
+        self.cfg.servers.len()
+    }
+
+    pub(crate) fn validate_script_references(&self, exists: impl Fn(&str) -> bool) -> Result<()> {
+        self.cfg.validate_script_references(exists)
+    }
+
+    pub(super) fn for_each_hijack_bind(&self, mut visit: impl FnMut(SocketAddr)) {
+        for bind in &self.cfg.hijack_binds {
+            visit(*bind);
+        }
+    }
+
+    pub(super) fn decide_pre_matching_reject(
+        &self,
+        policy: crate::runtime::reject::RejectPolicy,
+        name: &str,
+    ) -> crate::runtime::reject::RejectDecision {
+        self.cfg.reject_tracker.decide(policy, name)
+    }
+
+    pub(super) fn rejects_svcb(&self) -> bool {
+        !self.cfg.allow_svcb
     }
 
     pub(super) fn physical_traffic_context(&self) -> spike_transport::tasks::WorkerContext {
@@ -1449,21 +1470,12 @@ impl DnsResolver {
         let address = match pool.alloc_at(name, family, now)? {
             FakeIpAllocation::Existing(address) | FakeIpAllocation::New(address) => address,
         };
-        let Some(store) = pool.store() else {
-            return Some(address);
-        };
         // Dropped reservations must leave the projection too, or they would
         // keep counting against its size limit.
-        let result = if pool.retired_reservations() < retired {
-            store
-                .replace_deferred(&pool.persisted_snapshot(now, now_unix, false))
-                .await
-        } else if let Some(lease) = pool.persisted_lease(name, family, address, now, now_unix) {
-            store.upsert_deferred(lease).await
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
+        if let Err(error) = pool
+            .persist_allocation(name, family, address, retired, now, now_unix)
+            .await
+        {
             warn!(error = %error, "persist fake-IP state failed; keeping in-memory mapping");
         }
         Some(address)
@@ -1480,12 +1492,11 @@ impl DnsResolver {
         self.clear_endpoint_answers();
         // Persist first without the pool lock so lookups and allocations are
         // not stalled behind disk I/O; a failed write leaves leases live.
-        let (store, snapshot) = {
+        let projection = {
             let pool = self.fake.read().await;
-            let snapshot = pool.persisted_snapshot(Instant::now(), unix_time_seconds(), true);
-            (pool.clone_store(), snapshot)
+            pool.flush_projection(Instant::now(), unix_time_seconds())
         };
-        if let Some(store) = store {
+        if let Some((store, snapshot)) = projection {
             store
                 .persist(&snapshot)
                 .await
@@ -1493,14 +1504,8 @@ impl DnsResolver {
         }
         let fake_ip_entries_removed = {
             let mut pool = self.fake.write().await;
-            let now = Instant::now();
-            if let Some(store) = pool.store() {
-                store
-                    .replace_deferred(&pool.persisted_snapshot(now, unix_time_seconds(), true))
-                    .await
-                    .context("clear persisted fake-IP state")?;
-            }
-            pool.retire_all(now)
+            pool.persist_flush_and_retire(Instant::now(), unix_time_seconds())
+                .await?
         };
         let real_ip_mappings_removed = self.real.write().await.clear();
         Ok(DnsFlushResult {

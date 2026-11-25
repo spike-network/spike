@@ -273,6 +273,18 @@ impl CacheGeneration {
     pub fn provider_loads(&self) -> &ProviderLoadOutcomes {
         &self.provider_loads
     }
+
+    pub fn record_provider_load(&self, kind: &str, source: &str, error: Option<String>) {
+        self.provider_loads.record(kind, source, error);
+    }
+
+    pub(crate) fn fail_provider_load_if_recorded(&self, kind: &str, source: &str, error: &str) {
+        self.provider_loads.fail_if_recorded(kind, source, error);
+    }
+
+    pub fn take_provider_loads(&self) -> Vec<ProviderLoadOutcome> {
+        self.provider_loads.take()
+    }
     pub async fn begin(root: &Path) -> Result<Self> {
         let root = root.to_path_buf();
         let lock_root = root.clone();

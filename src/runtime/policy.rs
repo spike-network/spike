@@ -1084,7 +1084,7 @@ impl PolicyTable {
                 .await;
                 if let Ok((text, _)) = &result && policy_list_is_malformed(text)
                     && let Some(generation) = &fetch_policy.cache_generation {
-                    generation.provider_loads().record("policy-path", &path,
+                    generation.record_provider_load("policy-path", &path,
                         Some("Provider returned a malformed policy list.".into()));
                 }
                 if let Some(progress) = progress {

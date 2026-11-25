@@ -92,6 +92,29 @@ impl DoctorCheck {
         self.remediation.extend(remediation);
         self
     }
+
+    fn has_required_remediation(&self) -> bool {
+        !matches!(self.status, DoctorStatus::Warning | DoctorStatus::Fail)
+            || !self.remediation.is_empty()
+    }
+
+    /// Format this check as human-readable lines for CLI output.
+    pub fn format_cli_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(1 + self.details.len() + self.remediation.len());
+        lines.push(format!(
+            "[{}] {}: {}",
+            self.status.as_str().to_ascii_uppercase(),
+            self.id,
+            self.summary
+        ));
+        for detail in &self.details {
+            lines.push(format!("  detail: {detail}"));
+        }
+        for remediation in &self.remediation {
+            lines.push(format!("  fix: {remediation}"));
+        }
+        lines
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -165,10 +188,7 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
         &mut checks,
     );
 
-    debug_assert!(checks.iter().all(|check| {
-        !matches!(check.status, DoctorStatus::Warning | DoctorStatus::Fail)
-            || !check.remediation.is_empty()
-    }));
+    debug_assert!(checks.iter().all(DoctorCheck::has_required_remediation));
     let summary = summarize(&checks);
     DoctorReport {
         schema_version: DOCTOR_SCHEMA_VERSION,
