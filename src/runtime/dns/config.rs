@@ -226,14 +226,12 @@ impl DnsConfig {
 
     pub(crate) fn validate_script_references(
         &self,
-        scripts: &crate::runtime::script::ScriptRuntime,
+        mut has_dns_script: impl FnMut(&str) -> bool,
     ) -> Result<()> {
         for (index, mapping) in self.host_mappings.iter().enumerate() {
             if let HostMappingAction::Script(name) = &mapping.action {
                 anyhow::ensure!(
-                    scripts.find(name).is_some_and(|script| {
-                        script.kind == crate::runtime::script::ScriptKind::Dns
-                    }),
+                    has_dns_script(name),
                     "host mapping {} references an unavailable DNS script",
                     index + 1
                 );

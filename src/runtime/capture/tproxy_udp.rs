@@ -1,13 +1,13 @@
 //! Bounded IPv4/IPv6 UDP sessions accepted through Linux TPROXY sockets.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::tproxy::{TproxyUdpReplyPool, recv_tproxy_udp};
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,
 };
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
-use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -29,9 +29,9 @@ pub(crate) struct TproxyUdpRuntime {
 }
 
 impl TproxyUdpRuntime {
-    pub(crate) fn start(
+    pub(crate) fn start<S: CaptureSnapshot>(
         socket: UdpSocket,
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        state: Arc<ArcSwap<S>>,
         conn_log: Arc<ConnectionLog>,
         semaphore: Arc<Semaphore>,
         idle_timeout: Duration,
@@ -73,9 +73,9 @@ impl TproxyUdpRuntime {
     }
 }
 
-async fn run_manager(
+async fn run_manager<S: CaptureSnapshot>(
     socket: UdpSocket,
-    state: Arc<ArcSwap<RuntimeSnapshot>>,
+    state: Arc<ArcSwap<S>>,
     conn_log: Arc<ConnectionLog>,
     semaphore: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -121,7 +121,7 @@ async fn run_manager(
                 #[cfg(target_os = "linux")]
                 traffic.received_on_index(datagram.ingress_interface, datagram.payload.len());
                 let snapshot = state.load_full();
-                let Some(gateway) = snapshot.gateway.as_ref() else {
+                let Some(gateway) = snapshot.gateway() else {
                     tracing::error!(
                         source = %datagram.source,
                         destination = %datagram.destination,
@@ -137,8 +137,8 @@ async fn run_manager(
                     Ok(scope) => scope,
                     Err(_) => continue,
                 };
-                if snapshot.dns.should_hijack(datagram.destination)
-                    || snapshot.engine.table().is_tunnel_self_dns(datagram.destination)
+                if snapshot.dns().should_hijack(datagram.destination)
+                    || snapshot.engine().table().is_tunnel_self_dns(datagram.destination)
                 {
                     let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
                         Ok(permit) => permit,
@@ -151,7 +151,7 @@ async fn run_manager(
                             continue;
                         }
                     };
-                    let resolver = Arc::clone(&snapshot.dns);
+                    let resolver = Arc::clone(snapshot.dns());
                     let reply_pool = Arc::clone(&dns_reply_pool);
                     #[cfg(target_os = "linux")]
                     let traffic = traffic.clone();
@@ -193,6 +193,7 @@ async fn run_manager(
                     source: datagram.source,
                     destination: datagram.destination,
                 };
+                let snapshot: Arc<dyn CaptureSnapshot> = snapshot;
                 if let Err(error) = sessions.handle_datagram(flow, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &conn_log, semaphore: &semaphore, idle_timeout, client_scope }) {
                     tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
                 }

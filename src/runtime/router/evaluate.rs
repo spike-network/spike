@@ -307,7 +307,7 @@ fn constant_script_body(body: &str) -> Option<bool> {
 }
 
 fn script_match(
-    runtime: Option<&crate::runtime::script::ScriptRuntime>,
+    runtime: Option<&dyn super::RuleScriptEvaluator>,
     scripts: &HashMap<String, String>,
     name: &str,
     meta: &RequestMeta,
@@ -357,7 +357,7 @@ pub(super) struct MatchCtx<'a> {
     network: Option<&'a crate::profile::SubnetNetwork>,
     geoip: Option<&'a GeoDb>,
     scripts: &'a HashMap<String, String>,
-    script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
+    script_runtime: Option<Arc<dyn super::RuleScriptEvaluator>>,
     ip: Option<IpAddr>,
     /// Normalized (lowercased, bracket-stripped) `meta.host`, computed once.
     host: &'a str,
@@ -375,7 +375,7 @@ impl<'a> MatchCtx<'a> {
         meta: &'a RequestMeta,
         geoip: Option<&'a GeoDb>,
         scripts: &'a HashMap<String, String>,
-        script_runtime: Option<Arc<crate::runtime::script::ScriptRuntime>>,
+        script_runtime: Option<Arc<dyn super::RuleScriptEvaluator>>,
         ip: Option<IpAddr>,
         host: &'a str,
         network: Option<&'a crate::profile::SubnetNetwork>,

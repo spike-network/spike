@@ -900,10 +900,18 @@ async fn load_snapshot_inner(
     }
     .context("load [Script]")?;
     router
-        .validate_script_references(&scripts)
+        .validate_script_references(|name| {
+            scripts
+                .find(name)
+                .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Rule)
+        })
         .context("validate routing script references")?;
     dns.config()
-        .validate_script_references(&scripts)
+        .validate_script_references(|name| {
+            scripts
+                .find(name)
+                .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Dns)
+        })
         .context("validate DNS script references")?;
     let scripts = if options.editor_source_directories.is_some() {
         scripts.fork_for_editor()
@@ -911,7 +919,9 @@ async fn load_snapshot_inner(
         scripts
     };
     let provider_refresh = provider_refresh.with_scripts(scripts.definitions(), cache_root);
-    router.attach_scripts(Arc::clone(&scripts));
+    router.attach_scripts(
+        Arc::clone(&scripts) as Arc<dyn crate::runtime::router::RuleScriptEvaluator>
+    );
     if sealed_sources {
         scripts.attach_for_editor(&router, &engine, &dns, Arc::clone(&geoip));
     } else {

@@ -28,7 +28,7 @@ pub struct ListenerSettings<'a> {
 pub async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
-    snap: &crate::runtime::snapshot::RuntimeSnapshot,
+    snap: &impl super::InboundSnapshot,
     conn_log: Arc<ConnectionLog>,
     listener: ListenerSettings<'_>,
     process: ProcessMetadata,
@@ -46,7 +46,7 @@ pub async fn handle_connection(
         .tcp_traffic_context()
         .meter(client);
     let client = ActivityStream::new(client, activity.clone());
-    let general = Arc::clone(&snap.general);
+    let general = Arc::clone(snap.general());
     let proxy_auth = proxy_auth.or_else(|| {
         (listener_kind == "wifi-http")
             .then(|| general.wifi_access_http_auth.clone())
@@ -54,15 +54,15 @@ pub async fn handle_connection(
             .map(|(username, password)| ProxyAuth::new(username, password))
     });
     let ctx = InboundCtx {
-        router: Arc::clone(&snap.router),
+        router: Arc::clone(snap.router()),
         general,
-        dns: Arc::clone(&snap.dns),
-        geoip: Arc::clone(&snap.geoip),
+        dns: Arc::clone(snap.dns()),
+        geoip: Arc::clone(snap.geoip()),
         proxy_auth,
         in_port,
         activity: activity.clone(),
         udp_session_idle_timeout,
-        http_inspect: Arc::clone(&snap.http_inspect),
+        http_inspect: Arc::clone(snap.http_inspect()),
         http_capture: conn_log.http_capture(),
         process,
     };
@@ -71,7 +71,7 @@ pub async fn handle_connection(
             client,
             peer,
             ctx,
-            Arc::clone(&snap.engine),
+            Arc::clone(snap.engine()),
             Arc::clone(&conn_log),
             listener_kind,
         ),

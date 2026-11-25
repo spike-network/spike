@@ -21,16 +21,16 @@ pub(crate) async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
     config: PortForwardingConfig,
-    snap: &crate::runtime::snapshot::RuntimeSnapshot,
+    snap: &impl super::InboundSnapshot,
     conn_log: Arc<ConnectionLog>,
     tcp_idle_timeout: Duration,
     process: ProcessMetadata,
 ) -> Result<()> {
-    let router = Arc::clone(&snap.router);
-    let engine = Arc::clone(&snap.engine);
-    let general = Arc::clone(&snap.general);
-    let dns = Arc::clone(&snap.dns);
-    let geoip = Arc::clone(&snap.geoip);
+    let router = Arc::clone(snap.router());
+    let engine = Arc::clone(snap.engine());
+    let general = Arc::clone(snap.general());
+    let dns = Arc::clone(snap.dns());
+    let geoip = Arc::clone(snap.geoip());
     let client = conn_log
         .runtime_metrics()
         .tcp_traffic_context()

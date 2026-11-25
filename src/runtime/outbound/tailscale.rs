@@ -2189,59 +2189,75 @@ async fn session_runtime_status(
     let Some(session) = session else {
         return report;
     };
-    report.active_connections = session.activity.active.load(Ordering::Acquire);
-    report.split_dns_routes = session
-        .split_dns
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    report.unreachable_dns_servers = session
-        .dns_reachability
-        .unreachable()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    match session.process_state() {
-        TailscaleProcessState::Idle => return report,
-        TailscaleProcessState::Failed(error) => {
-            report.state = "failed".into();
-            report.error = Some(bounded_status_text(&error));
-            return report;
-        }
-        TailscaleProcessState::Running => report.state = "starting".into(),
-    }
-
-    let cache_key = RuntimeStatusCacheKey {
-        session: Arc::as_ptr(&session) as usize,
-        scope: scope.to_string(),
-        config_digest: config.config_digest,
-    };
-    if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
-        return status;
-    }
-    let query_lock = runtime_status_query_lock(&cache_key);
-    let _query_guard = query_lock.lock().await;
-    report.active_connections = session.activity.active.load(Ordering::Acquire);
-    if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
-        return status;
-    }
-
-    match query_daemon_status(
-        &session.binaries,
-        &session.runtime_socket.path,
-        timeout,
-        "runtime status",
-    )
-    .await
-    {
-        Ok(status) => populate_runtime_status(&mut report, &status),
-        Err(error) => {
-            report.state = "failed".into();
-            report.error = Some(bounded_status_text(&format!("{error:#}")));
-        }
-    }
-    cache_runtime_status(cache_key, &report);
+    session
+        .populate_runtime_status_report(&mut report, scope, config.config_digest, timeout)
+        .await;
     report
+}
+
+impl TailscaleSession {
+    async fn populate_runtime_status_report(
+        self: &Arc<Self>,
+        report: &mut TailscaleRuntimeStatus,
+        scope: &str,
+        config_digest: [u8; 32],
+        timeout: Duration,
+    ) {
+        report.active_connections = self.activity.active.load(Ordering::Acquire);
+        report.split_dns_routes = self
+            .split_dns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        report.unreachable_dns_servers = self
+            .dns_reachability
+            .unreachable()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        match self.process_state() {
+            TailscaleProcessState::Idle => return,
+            TailscaleProcessState::Failed(error) => {
+                report.state = "failed".into();
+                report.error = Some(bounded_status_text(&error));
+                return;
+            }
+            TailscaleProcessState::Running => report.state = "starting".into(),
+        }
+
+        let cache_key = RuntimeStatusCacheKey {
+            session: Arc::as_ptr(self) as usize,
+            scope: scope.to_string(),
+            config_digest,
+        };
+        if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
+            *report = status;
+            return;
+        }
+        let query_lock = runtime_status_query_lock(&cache_key);
+        let _query_guard = query_lock.lock().await;
+        report.active_connections = self.activity.active.load(Ordering::Acquire);
+        if let Some(status) = cached_runtime_status(&cache_key, report.active_connections) {
+            *report = status;
+            return;
+        }
+
+        match query_daemon_status(
+            &self.binaries,
+            &self.runtime_socket.path,
+            timeout,
+            "runtime status",
+        )
+        .await
+        {
+            Ok(status) => populate_runtime_status(report, &status),
+            Err(error) => {
+                report.state = "failed".into();
+                report.error = Some(bounded_status_text(&format!("{error:#}")));
+            }
+        }
+        cache_runtime_status(cache_key, report);
+    }
 }
 
 fn populate_runtime_status(report: &mut TailscaleRuntimeStatus, value: &serde_json::Value) {

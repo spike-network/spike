@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::profile::IpRewriteRules;
+use crate::runtime::capture::CaptureSnapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
 use crate::runtime::capture::tun_packet::{
@@ -15,7 +16,6 @@ use crate::runtime::capture::tun_packet::{
 #[cfg(any(all(test, unix), feature = "bench-internals"))]
 use crate::runtime::capture::tun_packet::{encode_ipv4_udp_reply, encode_ipv6_udp_reply};
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
-use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::RuntimeMetrics;
 use crate::runtime::{TunDevice, TunDeviceConfig};
 use anyhow::{Context, Result, bail};
@@ -777,10 +777,10 @@ pub(crate) struct TunTcpRuntime {
 }
 
 impl TunTcpRuntime {
-    pub(crate) fn start(
+    pub(crate) fn start<S: CaptureSnapshot>(
         device: TunDevice,
         semaphore: Arc<Semaphore>,
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        state: Arc<ArcSwap<S>>,
         readiness_guard: RuntimeComponentGuard,
         metrics: Arc<RuntimeMetrics>,
         #[cfg(target_os = "macos")] physical: Option<crate::runtime::outbound::InterfaceBinding>,
@@ -793,7 +793,8 @@ impl TunTcpRuntime {
                 .context("put TUN queue in nonblocking mode")?;
             let config = device.config().clone();
             #[cfg(target_os = "macos")]
-            metrics.peer_host.set_physical(physical);
+            crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics)
+                .set_physical(physical);
             let shared = Arc::new(SharedStack::new(&config)?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
             let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
@@ -808,10 +809,12 @@ impl TunTcpRuntime {
                 config.ipv6_address.is_some(),
             )?);
             #[cfg(target_os = "macos")]
-            let host_tun = metrics.peer_host.register(
-                config.name.clone(),
-                TunPacketSink::new(packet_tx.clone(), config.mtu as usize),
-            );
+            let host_tun =
+                crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics)
+                    .register(
+                        config.name.clone(),
+                        TunPacketSink::new(packet_tx.clone(), config.mtu as usize),
+                    );
             let task = tokio::spawn(async move {
                 let _readiness_guard = readiness_guard;
                 #[cfg(target_os = "macos")]
@@ -823,8 +826,8 @@ impl TunTcpRuntime {
                     move || {
                         let snapshot = state.load();
                         TunIngressPolicy {
-                            udp_priority: snapshot.general.udp_priority,
-                            ip_rewrite: Arc::clone(&snapshot.ip_rewrite),
+                            udp_priority: snapshot.general().udp_priority,
+                            ip_rewrite: Arc::clone(snapshot.ip_rewrite()),
                         }
                     },
                     DriverChannels {
@@ -914,10 +917,10 @@ struct PendingIcmpEcho {
 
 impl TunIcmpRuntime {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn start(
+    fn start<S: CaptureSnapshot>(
         incoming: mpsc::Receiver<TunIcmpPacket>,
         outbound: mpsc::Sender<Vec<u8>>,
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        state: Arc<ArcSwap<S>>,
         mtu: usize,
         ipv6_enabled: bool,
     ) -> Result<Self> {
@@ -933,10 +936,10 @@ impl TunIcmpRuntime {
     }
 
     #[cfg(windows)]
-    fn start(
+    fn start<S: CaptureSnapshot>(
         incoming: mpsc::Receiver<TunIcmpPacket>,
         outbound: mpsc::Sender<Vec<u8>>,
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        state: Arc<ArcSwap<S>>,
         mtu: usize,
         ipv6_enabled: bool,
     ) -> Result<Self> {
@@ -952,10 +955,10 @@ impl TunIcmpRuntime {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    fn start(
+    fn start<S: CaptureSnapshot>(
         _incoming: mpsc::Receiver<TunIcmpPacket>,
         _outbound: mpsc::Sender<Vec<u8>>,
-        _state: Arc<ArcSwap<RuntimeSnapshot>>,
+        _state: Arc<ArcSwap<S>>,
         _mtu: usize,
         _ipv6_enabled: bool,
     ) -> Result<Self> {
@@ -1005,10 +1008,10 @@ fn open_icmp_socket(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn run_icmp_forwarder(
+async fn run_icmp_forwarder<S: CaptureSnapshot>(
     mut incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
-    state: Arc<ArcSwap<RuntimeSnapshot>>,
+    state: Arc<ArcSwap<S>>,
     mtu: usize,
     ipv4_socket: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     ipv6_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
@@ -1029,7 +1032,7 @@ async fn run_icmp_forwarder(
         tokio::select! {
             packet = incoming.recv() => {
                 let Some(packet) = packet else { break };
-                if !state.load().general.icmp_forwarding {
+                if !state.load().general().icmp_forwarding {
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because forwarding is disabled");
                     continue;
                 }
@@ -1072,7 +1075,7 @@ async fn run_icmp_forwarder(
                     IpAddr::V4(_) => &ipv4_socket,
                     IpAddr::V6(_) => ipv6_socket.as_ref().expect("IPv6 packets require an IPv6 ping socket"),
                 };
-                let interface = state.load().engine.dial_options().interface;
+                let interface = state.load().engine().dial_options().interface;
                 if let Err(error) = bind_icmp_socket(socket, destination, interface) {
                     pending.remove(&(destination, forwarded_sequence));
                     tracing::debug!(%destination, error = %error, "failed to bind TUN ICMP echo request to its physical path");
@@ -3083,7 +3086,9 @@ impl TunPacketIngress<'_> {
             packet
         };
         #[cfg(target_os = "macos")]
-        if metrics.peer_host.reply(&packet, Instant::now()) {
+        if crate::runtime::capture::peer_host::HostPassthrough::for_metrics(metrics)
+            .reply(&packet, Instant::now())
+        {
             shared.lock()?.device.recycle(packet);
             return Ok(());
         }
@@ -3590,7 +3595,8 @@ mod tests {
         let host: std::net::IpAddr = "198.51.100.1".parse().unwrap();
         let metrics = RuntimeMetrics::new();
         let (host_sink, mut injected) = TunPacketSink::for_test(1500);
-        let _registration = metrics.peer_host.register("mock-tun".into(), host_sink);
+        let peer_host = crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics);
+        let _registration = peer_host.register("mock-tun".into(), host_sink);
         let (replies, mut returned) = TunPacketSink::for_test(1420);
         let request = encode_ipv4_udp_reply(
             TunUdpFlow {
@@ -3603,12 +3609,7 @@ mod tests {
         )
         .unwrap()
         .remove(0);
-        assert!(metrics.peer_host.forward_with_host_for_test(
-            &request,
-            &[tunnel],
-            &replies,
-            Some(host)
-        ));
+        assert!(peer_host.forward_with_host_for_test(&request, &[tunnel], &replies, Some(host)));
         assert_eq!(
             parse_ipv4_udp_packet(&injected.try_recv().unwrap())
                 .unwrap()

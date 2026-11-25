@@ -708,7 +708,7 @@ fn traffic_total_shard() -> usize {
 #[derive(Debug, Default)]
 pub struct RuntimeMetrics {
     #[cfg(target_os = "macos")]
-    pub(crate) peer_host: Arc<crate::runtime::capture::peer_host::HostPassthrough>,
+    peer_host: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     interface_traffic: Arc<interface_traffic::InterfaceTraffic>,
     ip_rewrite_reflect: AtomicU64,
     ip_rewrite_reject: AtomicU64,
@@ -733,6 +733,19 @@ pub struct RuntimeMetrics {
 }
 
 impl RuntimeMetrics {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn peer_host_or_init<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        let erased = self
+            .peer_host
+            .get_or_init(|| init() as Arc<dyn std::any::Any + Send + Sync>);
+        Arc::clone(erased)
+            .downcast::<T>()
+            .expect("peer_host slot initialized with a single type")
+    }
+
     pub(crate) fn meter_udp_socket<'a>(
         &'a self,
         socket: &'a tokio::net::UdpSocket,
@@ -824,10 +837,10 @@ impl RuntimeMetrics {
 
     pub(crate) fn observe_smart_tcp_retransmission(
         &self,
-        source: crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSource,
-        sample: Option<crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSample>,
+        source: crate::runtime::transport::tcp_retransmission::TcpRetransmissionSource,
+        sample: Option<crate::runtime::transport::tcp_retransmission::TcpRetransmissionSample>,
     ) {
-        use crate::runtime::outbound::tcp_retransmission::TcpRetransmissionSource;
+        use crate::runtime::transport::tcp_retransmission::TcpRetransmissionSource;
 
         match source {
             TcpRetransmissionSource::LinuxTcpInfo

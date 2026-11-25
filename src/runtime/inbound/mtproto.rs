@@ -1308,16 +1308,16 @@ pub async fn handle_connection(
     client: TcpStream,
     peer: SocketAddr,
     runtime: Arc<MtprotoRuntime>,
-    snap: &crate::runtime::snapshot::RuntimeSnapshot,
+    snap: &impl super::InboundSnapshot,
     conn_log: Arc<ConnectionLog>,
     tcp_idle_timeout: Duration,
     process: crate::runtime::process::ProcessMetadata,
 ) -> Result<()> {
-    let router = Arc::clone(&snap.router);
-    let engine = Arc::clone(&snap.engine);
-    let general = Arc::clone(&snap.general);
-    let dns = Arc::clone(&snap.dns);
-    let geoip = Arc::clone(&snap.geoip);
+    let router = Arc::clone(snap.router());
+    let engine = Arc::clone(snap.engine());
+    let general = Arc::clone(snap.general());
+    let dns = Arc::clone(snap.dns());
+    let geoip = Arc::clone(snap.geoip());
     let _ = client.set_nodelay(true);
     let mut client = conn_log
         .runtime_metrics()

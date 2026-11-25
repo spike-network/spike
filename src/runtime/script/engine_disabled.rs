@@ -165,6 +165,100 @@ impl ScriptRuntime {
     }
 }
 
+impl crate::runtime::router::RuleScriptEvaluator for ScriptRuntime {
+    fn evaluate_rule_blocking(&self, name: &str, meta: &RequestMeta) -> Option<bool> {
+        ScriptRuntime::evaluate_rule_blocking(self, name, meta)
+    }
+
+    fn fork_for_editor(&self) -> Arc<dyn crate::runtime::router::RuleScriptEvaluator> {
+        ScriptRuntime::fork_for_editor(self)
+    }
+
+    fn rewrite_enabled(&self) -> bool {
+        ScriptRuntime::rewrite_enabled(self)
+    }
+
+    fn match_http_script(
+        &self,
+        is_response: bool,
+        url: &str,
+    ) -> Option<crate::runtime::router::MatchedHttpScript> {
+        let kind = if is_response {
+            ScriptKind::HttpResponse
+        } else {
+            ScriptKind::HttpRequest
+        };
+        self.first_matching(kind, url)
+            .map(|script| crate::runtime::router::MatchedHttpScript {
+                name: script.name.clone(),
+                requires_body: script.requires_body,
+                max_size: script.max_size,
+            })
+    }
+
+    fn run_http_request<'a>(
+        &'a self,
+        url: &'a str,
+        method: &'a str,
+        headers: &'a [(String, String)],
+        body: Option<&'a [u8]>,
+    ) -> crate::runtime::router::BoxScriptFuture<
+        'a,
+        Result<Option<crate::runtime::router::HttpScriptRequestResult>>,
+    > {
+        Box::pin(ScriptRuntime::run_http_request(
+            self, url, method, headers, body,
+        ))
+    }
+
+    fn run_http_response<'a>(
+        &'a self,
+        url: &'a str,
+        status: u16,
+        headers: &'a [(String, String)],
+        body: Option<&'a [u8]>,
+        trailers: &'a [(String, String)],
+    ) -> crate::runtime::router::BoxScriptFuture<
+        'a,
+        Result<Option<crate::runtime::router::HttpScriptResponseResult>>,
+    > {
+        Box::pin(ScriptRuntime::run_http_response(
+            self, url, status, headers, body, trailers,
+        ))
+    }
+
+    fn run_dns<'a>(
+        &'a self,
+        script: &'a str,
+        domain: &'a str,
+    ) -> crate::runtime::router::BoxScriptFuture<
+        'a,
+        Result<Option<crate::runtime::router::DnsScriptResult>>,
+    > {
+        Box::pin(ScriptRuntime::run_dns(self, script, domain))
+    }
+
+    fn attach_for_editor_any(
+        &self,
+        router: &Arc<Router>,
+        engine: &(dyn std::any::Any + Send + Sync),
+        dns: &(dyn std::any::Any + Send + Sync),
+        geoip: Arc<GeoDb>,
+    ) {
+        if let (Some(engine), Some(dns)) = (
+            engine.downcast_ref::<Arc<PolicyEngine>>(),
+            dns.downcast_ref::<Arc<DnsResolver>>(),
+        ) {
+            self.attach_for_editor(router, engine, dns, geoip);
+        }
+    }
+
+    #[cfg(test)]
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+}
+
 static SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_request_id() -> String {

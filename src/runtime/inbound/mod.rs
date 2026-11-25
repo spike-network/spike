@@ -27,6 +27,42 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Minimal snapshot surface consumed by inbound connection handlers.
+pub trait InboundSnapshot {
+    fn general(&self) -> &Arc<GeneralSettings>;
+    fn router(&self) -> &Arc<Router>;
+    fn engine(&self) -> &Arc<PolicyEngine>;
+    fn dns(&self) -> &Arc<DnsResolver>;
+    fn geoip(&self) -> &Arc<GeoDb>;
+    fn http_inspect(&self) -> &Arc<crate::runtime::http_inspect::HttpInspectConfig>;
+}
+
+impl<T: InboundSnapshot> InboundSnapshot for Arc<T> {
+    fn general(&self) -> &Arc<GeneralSettings> {
+        (**self).general()
+    }
+
+    fn router(&self) -> &Arc<Router> {
+        (**self).router()
+    }
+
+    fn engine(&self) -> &Arc<PolicyEngine> {
+        (**self).engine()
+    }
+
+    fn dns(&self) -> &Arc<DnsResolver> {
+        (**self).dns()
+    }
+
+    fn geoip(&self) -> &Arc<GeoDb> {
+        (**self).geoip()
+    }
+
+    fn http_inspect(&self) -> &Arc<crate::runtime::http_inspect::HttpInspectConfig> {
+        (**self).http_inspect()
+    }
+}
+
 /// Resolve policy with full request context.
 pub struct ResolvedPolicy {
     pub evaluation_duration: Option<Duration>,

@@ -475,7 +475,7 @@ impl DnsResolver {
                 .outbound
                 .as_ref()
                 .expect("editor outbound dependencies");
-            scripts.attach_for_editor(
+            scripts.attach_for_editor_any(
                 &router,
                 &outbound.engine,
                 &resolver,

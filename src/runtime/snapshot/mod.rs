@@ -27,6 +27,14 @@ use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, Selecti
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Script event queued for background execution with the owning snapshot kept alive.
+pub struct ScriptEvent {
+    pub name: &'static str,
+    pub data: serde_json::Value,
+    // Keep the committed revision's dependencies alive until its event finishes.
+    pub snapshot: Arc<RuntimeSnapshot>,
+}
+
 /// Immutable snapshot swapped on reload.
 pub struct RuntimeSnapshot {
     pub(crate) remote_include_resources:
@@ -66,6 +74,82 @@ pub struct RuntimeSnapshot {
     pub scripts: Arc<crate::runtime::script::ScriptRuntime>,
     pub panels: crate::runtime::panel::Panels,
     reload_facts: std::sync::OnceLock<facts::ReloadFacts>,
+}
+
+impl crate::runtime::inbound::InboundSnapshot for RuntimeSnapshot {
+    fn general(&self) -> &Arc<GeneralSettings> {
+        &self.general
+    }
+
+    fn router(&self) -> &Arc<Router> {
+        &self.router
+    }
+
+    fn engine(&self) -> &Arc<PolicyEngine> {
+        &self.engine
+    }
+
+    fn dns(&self) -> &Arc<DnsResolver> {
+        &self.dns
+    }
+
+    fn geoip(&self) -> &Arc<GeoDb> {
+        &self.geoip
+    }
+
+    fn http_inspect(&self) -> &Arc<crate::runtime::http_inspect::HttpInspectConfig> {
+        &self.http_inspect
+    }
+}
+
+impl crate::runtime::capture::CaptureSnapshot for RuntimeSnapshot {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn general(&self) -> &Arc<GeneralSettings> {
+        &self.general
+    }
+
+    fn ip_rewrite(&self) -> &Arc<crate::profile::IpRewriteRules> {
+        &self.ip_rewrite
+    }
+
+    fn router(&self) -> &Arc<Router> {
+        &self.router
+    }
+
+    fn engine(&self) -> &Arc<PolicyEngine> {
+        &self.engine
+    }
+
+    fn dns(&self) -> &Arc<DnsResolver> {
+        &self.dns
+    }
+
+    fn geoip(&self) -> &Arc<GeoDb> {
+        &self.geoip
+    }
+
+    fn http_inspect(&self) -> &Arc<crate::runtime::http_inspect::HttpInspectConfig> {
+        &self.http_inspect
+    }
+
+    fn gateway(&self) -> Option<&Arc<GatewayRuntimePolicy>> {
+        self.gateway.as_ref()
+    }
+
+    fn devices(&self) -> &Arc<crate::runtime::device::DeviceRegistry> {
+        &self.devices
+    }
+
+    fn process_metadata(&self) -> &Arc<crate::runtime::process::ProcessMetadataResolver> {
+        &self.process_metadata
+    }
+
+    fn client_metadata(&self) -> &Arc<crate::runtime::client_metadata::ClientMetadataResolver> {
+        &self.client_metadata
+    }
 }
 
 #[derive(Debug)]

@@ -45,52 +45,12 @@ pub use source_editor::{
 };
 pub(crate) use store::ScriptStore;
 
-pub struct ScriptEvent {
-    pub name: &'static str,
-    pub data: Value,
-    // Keep the committed revision's dependencies alive until its event finishes.
-    pub snapshot: Arc<crate::runtime::snapshot::RuntimeSnapshot>,
-}
-
 #[cfg(feature = "scripting")]
 pub(super) const MAX_BINARY_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
-pub(crate) struct HttpScriptRequestResult {
-    pub url: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
-    pub abort: bool,
-    pub response: Option<MockHttpResponse>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct HttpScriptResponseResult {
-    pub status: Option<u16>,
-    pub headers: Option<Vec<(String, String)>>,
-    pub body: Option<Vec<u8>>,
-    /// Replacement trailer section; only `requires-body` scripts see and set
-    /// trailers.
-    pub trailers: Option<Vec<(String, String)>>,
-    pub abort: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct MockHttpResponse {
-    pub status: u16,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    /// Trailer section sent after the body to HTTP/2 clients, for example
-    /// `grpc-status` and `grpc-message`.
-    pub trailers: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct DnsScriptResult {
-    pub addresses: Option<Vec<std::net::IpAddr>>,
-    pub servers: Option<Vec<String>>,
-    pub ttl: Option<Duration>,
-}
+pub(crate) use crate::runtime::router::{
+    DnsScriptResult, HttpScriptRequestResult, HttpScriptResponseResult, MockHttpResponse,
+};
 
 impl ScriptRuntime {
     pub(crate) async fn load(

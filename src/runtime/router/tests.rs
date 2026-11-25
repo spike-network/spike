@@ -310,7 +310,12 @@ async fn editor_router_fork_uses_independent_scripts_for_temporary_rules() {
         )
         .unwrap();
     let fork = source.fork_proxy_editor_context();
-    let fork_runtime = fork.current_script_runtime().unwrap();
+    let fork_runtime = fork
+        .current_script_runtime()
+        .unwrap()
+        .as_any_arc()
+        .downcast::<ScriptRuntime>()
+        .unwrap();
     assert!(!Arc::ptr_eq(&runtime, &fork_runtime));
     let request = RequestMeta {
         host: "scripts.example.test".into(),

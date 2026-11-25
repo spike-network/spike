@@ -28,6 +28,25 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Minimal snapshot surface consumed by transparent capture drivers.
+pub(crate) trait CaptureSnapshot: Send + Sync + 'static {
+    fn revision(&self) -> u64;
+    fn general(&self) -> &std::sync::Arc<crate::runtime::general::GeneralSettings>;
+    fn ip_rewrite(&self) -> &std::sync::Arc<crate::profile::IpRewriteRules>;
+    fn router(&self) -> &std::sync::Arc<crate::runtime::router::Router>;
+    fn engine(&self) -> &std::sync::Arc<crate::runtime::group::PolicyEngine>;
+    fn dns(&self) -> &std::sync::Arc<crate::runtime::dns::DnsResolver>;
+    fn geoip(&self) -> &std::sync::Arc<crate::runtime::geoip::GeoDb>;
+    fn http_inspect(&self) -> &std::sync::Arc<crate::runtime::http_inspect::HttpInspectConfig>;
+    fn gateway(&self) -> Option<&std::sync::Arc<gateway::GatewayRuntimePolicy>>;
+    fn devices(&self) -> &std::sync::Arc<crate::runtime::device::DeviceRegistry>;
+    fn process_metadata(&self)
+    -> &std::sync::Arc<crate::runtime::process::ProcessMetadataResolver>;
+    fn client_metadata(
+        &self,
+    ) -> &std::sync::Arc<crate::runtime::client_metadata::ClientMetadataResolver>;
+}
+
 /// Version of the machine-readable capture-plan contract.
 pub const CAPTURE_PLAN_SCHEMA_VERSION: u32 = 1;
 

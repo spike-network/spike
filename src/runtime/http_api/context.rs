@@ -99,7 +99,13 @@ pub(crate) fn group_probe_results(
                 .as_deref()
                 .and_then(crate::runtime::user_error::status_message_code),
             error: result.error,
-            tested_at_unix_ms: Some(crate::runtime::group_test_tasks::unix_time_ms()),
+            tested_at_unix_ms: Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+                    }),
+            ),
             udp_ok: result.udp.as_ref().map(|udp| udp.ok),
             udp_latency_ms: result.udp.as_ref().and_then(|udp| udp.latency_ms),
             udp_error_code: result

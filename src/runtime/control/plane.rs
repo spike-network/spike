@@ -350,7 +350,10 @@ impl ControlPlane {
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         #[cfg(target_os = "macos")]
-        self.conn_log.runtime_metrics().peer_host.invalidate();
+        crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
+            &self.conn_log.runtime_metrics(),
+        )
+        .invalidate();
         let _editor_network_change = self.editor_network.begin_change();
         #[cfg(any(target_os = "macos", windows))]
         let capture_refresh = match self.refresh_capture_network().await {
@@ -362,7 +365,10 @@ impl ControlPlane {
         };
         // Discard a background read that raced with the physical outlet refresh.
         #[cfg(target_os = "macos")]
-        self.conn_log.runtime_metrics().peer_host.invalidate();
+        crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
+            &self.conn_log.runtime_metrics(),
+        )
+        .invalidate();
         let rebound = {
             let _reload_guard = self.reload_lock.lock().await;
             if self.host_network_provided.load(Ordering::Acquire) {
@@ -455,10 +461,10 @@ impl ControlPlane {
         )
         .context("configure TUN outbound interface binding")?;
         #[cfg(target_os = "macos")]
-        self.conn_log
-            .runtime_metrics()
-            .peer_host
-            .set_physical(Some(next_binding));
+        crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
+            &self.conn_log.runtime_metrics(),
+        )
+        .set_physical(Some(next_binding));
 
         let _reload_guard = self.reload_lock.lock().await;
         let _device_guard = self.device_lock.lock().await;
@@ -1679,7 +1685,7 @@ impl ControlPlane {
         }
         if self
             .script_event_sender
-            .try_send(crate::runtime::script::ScriptEvent {
+            .try_send(crate::runtime::snapshot::ScriptEvent {
                 name,
                 data,
                 snapshot,
@@ -1696,7 +1702,7 @@ impl ControlPlane {
     test_support_fn! {
         pub(crate) fn take_script_events(
             &self,
-        ) -> tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent> {
+        ) -> tokio::sync::mpsc::Receiver<crate::runtime::snapshot::ScriptEvent> {
             self.script_event_receiver
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())

@@ -7,8 +7,8 @@
 //! adapter's routes and it never re-enters the tunnel.
 
 use super::{TunIcmpPacket, send_icmp_echo_reply};
+use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::outbound::InterfaceBinding;
-use crate::runtime::snapshot::RuntimeSnapshot;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -31,10 +31,10 @@ const ECHO_TIMEOUT_MS: u32 = 4_000;
 /// times out.
 const MAX_ECHOES_IN_FLIGHT: usize = 64;
 
-pub(super) async fn run(
+pub(super) async fn run<S: CaptureSnapshot>(
     mut incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
-    state: Arc<ArcSwap<RuntimeSnapshot>>,
+    state: Arc<ArcSwap<S>>,
     mtu: usize,
     ipv6_enabled: bool,
 ) -> Result<()> {
@@ -49,7 +49,7 @@ pub(super) async fn run(
             packet = incoming.recv() => {
                 let Some(packet) = packet else { break };
                 let snapshot = state.load();
-                if !snapshot.general.icmp_forwarding {
+                if !snapshot.general().icmp_forwarding {
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because forwarding is disabled");
                     continue;
                 }
@@ -61,7 +61,7 @@ pub(super) async fn run(
                 }
                 // Without an outlet the request would follow the default
                 // route back into the tunnel.
-                let Some(interface) = snapshot.engine.dial_options().interface else {
+                let Some(interface) = snapshot.engine().dial_options().interface else {
                     tracing::debug!(destination = %packet.destination(), "dropping TUN ICMP echo request without a physical outlet");
                     continue;
                 };

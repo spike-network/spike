@@ -1,13 +1,13 @@
 //! Bounded dual-stack UDP sessions captured by the Linux TUN driver.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::tun_tcp::TunUdpIo;
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,
 };
 use crate::runtime::observability::readiness::RuntimeComponentGuard;
-use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -28,9 +28,9 @@ pub(crate) struct TunUdpRuntime {
 }
 
 impl TunUdpRuntime {
-    pub(crate) fn start(
+    pub(crate) fn start<S: CaptureSnapshot>(
         io: TunUdpIo,
-        state: Arc<ArcSwap<RuntimeSnapshot>>,
+        state: Arc<ArcSwap<S>>,
         conn_log: Arc<ConnectionLog>,
         semaphore: Arc<Semaphore>,
         idle_timeout: Duration,
@@ -70,9 +70,9 @@ impl TunUdpRuntime {
     }
 }
 
-async fn run_manager(
+async fn run_manager<S: CaptureSnapshot>(
     io: TunUdpIo,
-    state: Arc<ArcSwap<RuntimeSnapshot>>,
+    state: Arc<ArcSwap<S>>,
     conn_log: Arc<ConnectionLog>,
     semaphore: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -109,7 +109,7 @@ async fn run_manager(
                     break Err(anyhow::anyhow!("TUN UDP ingress stopped unexpectedly"));
                 };
                 let snapshot = state.load_full();
-                let Some(gateway) = snapshot.gateway.as_ref() else {
+                let Some(gateway) = snapshot.gateway() else {
                     tracing::error!(
                         source = %datagram.flow.source,
                         destination = %datagram.flow.destination,
@@ -125,9 +125,9 @@ async fn run_manager(
                     Ok(scope) => scope,
                     Err(_) => continue,
                 };
-                if snapshot.dns.should_hijack(datagram.flow.destination)
+                if snapshot.dns().should_hijack(datagram.flow.destination)
                     || snapshot
-                        .engine
+                        .engine()
                         .table()
                         .is_tunnel_self_dns(datagram.flow.destination)
                 {
@@ -142,7 +142,7 @@ async fn run_manager(
                             continue;
                         }
                     };
-                    let resolver = Arc::clone(&snapshot.dns);
+                    let resolver = Arc::clone(snapshot.dns());
                     let sink = packet_sink.clone();
                     sessions.spawn_auxiliary(async move {
                         let _permit = permit;
@@ -169,6 +169,7 @@ async fn run_manager(
                     source: datagram.flow.source,
                     destination: datagram.flow.destination,
                 };
+                let snapshot: Arc<dyn CaptureSnapshot> = snapshot;
                 if let Err(error) = sessions.handle_datagram(flow, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &conn_log, semaphore: &semaphore, idle_timeout, client_scope }) {
                     tracing::debug!(error = %error, "dropping TUN UDP datagram");
                 }

@@ -112,13 +112,96 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+#[derive(Debug, Clone)]
+pub(crate) struct HttpScriptRequestResult {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub abort: bool,
+    pub response: Option<MockHttpResponse>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HttpScriptResponseResult {
+    pub status: Option<u16>,
+    pub headers: Option<Vec<(String, String)>>,
+    pub body: Option<Vec<u8>>,
+    /// Replacement trailer section; only `requires-body` scripts see and set
+    /// trailers.
+    pub trailers: Option<Vec<(String, String)>>,
+    pub abort: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MockHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Trailer section sent after the body to HTTP/2 clients, for example
+    /// `grpc-status` and `grpc-message`.
+    pub trailers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DnsScriptResult {
+    pub addresses: Option<Vec<std::net::IpAddr>>,
+    pub servers: Option<Vec<String>>,
+    pub ttl: Option<Duration>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MatchedHttpScript {
+    pub name: String,
+    pub requires_body: bool,
+    pub max_size: usize,
+}
+
+pub(crate) type BoxScriptFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+pub(crate) trait RuleScriptEvaluator: std::fmt::Debug + std::any::Any + Send + Sync {
+    fn evaluate_rule_blocking(&self, name: &str, meta: &RequestMeta) -> Option<bool>;
+    fn fork_for_editor(&self) -> Arc<dyn RuleScriptEvaluator>;
+    fn rewrite_enabled(&self) -> bool;
+    fn match_http_script(&self, is_response: bool, url: &str) -> Option<MatchedHttpScript>;
+    fn run_http_request<'a>(
+        &'a self,
+        url: &'a str,
+        method: &'a str,
+        headers: &'a [(String, String)],
+        body: Option<&'a [u8]>,
+    ) -> BoxScriptFuture<'a, Result<Option<HttpScriptRequestResult>>>;
+    fn run_http_response<'a>(
+        &'a self,
+        url: &'a str,
+        status: u16,
+        headers: &'a [(String, String)],
+        body: Option<&'a [u8]>,
+        trailers: &'a [(String, String)],
+    ) -> BoxScriptFuture<'a, Result<Option<HttpScriptResponseResult>>>;
+    fn run_dns<'a>(
+        &'a self,
+        script: &'a str,
+        domain: &'a str,
+    ) -> BoxScriptFuture<'a, Result<Option<DnsScriptResult>>>;
+    fn attach_for_editor_any(
+        &self,
+        router: &Arc<Router>,
+        engine: &(dyn std::any::Any + Send + Sync),
+        dns: &(dyn std::any::Any + Send + Sync),
+        geoip: Arc<crate::runtime::geoip::GeoDb>,
+    );
+    #[cfg(test)]
+    fn as_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
+}
+
 /// Compiled matcher with mutable state kept separate from the rule table.
 #[derive(Debug, Clone)]
 pub struct Router {
     network_context: Option<Arc<crate::profile::SubnetNetwork>>,
     compiled: CompiledRules,
     rule_hits: Arc<Vec<AtomicU64>>,
-    script_runtime: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
+    script_runtime: Arc<RwLock<Option<Arc<dyn RuleScriptEvaluator>>>>,
     notification_plane:
         Arc<RwLock<Option<std::sync::Weak<dyn crate::runtime::control_hooks::ControlHooks>>>>,
     outbound: Arc<RwLock<OutboundState>>,
@@ -216,15 +299,12 @@ impl Router {
 
     pub(crate) fn validate_script_references(
         &self,
-        scripts: &crate::runtime::script::ScriptRuntime,
+        mut has_rule_script: impl FnMut(&str) -> bool,
     ) -> Result<()> {
         use crate::runtime::user_error::codes;
         for (index, rule) in self.compiled.rules.iter().enumerate() {
             for name in compiled::rule_script_names(&rule.matcher) {
-                if !scripts
-                    .find(name)
-                    .is_some_and(|script| script.kind == crate::runtime::script::ScriptKind::Rule)
-                {
+                if !has_rule_script(name) {
                     return Err(self
                         .rule_error(index, &codes::PROFILE_RULE_SCRIPT_UNAVAILABLE)
                         .arg("script", name)
@@ -377,7 +457,7 @@ impl Router {
 
     fn fork_with_editor_scripts(
         &self,
-        scripts: Arc<RwLock<Option<Arc<crate::runtime::script::ScriptRuntime>>>>,
+        scripts: Arc<RwLock<Option<Arc<dyn RuleScriptEvaluator>>>>,
     ) -> Self {
         let mut fork = Self::from_compiled(self.compiled.clone());
         fork.network_context = self.network_context.clone();
@@ -817,7 +897,7 @@ impl Router {
         })
     }
 
-    pub(crate) fn attach_scripts(&self, runtime: Arc<crate::runtime::script::ScriptRuntime>) {
+    pub(crate) fn attach_scripts(&self, runtime: Arc<dyn RuleScriptEvaluator>) {
         *self
             .script_runtime
             .write()
@@ -831,7 +911,7 @@ impl Router {
     pub(crate) fn fork_for_network(
         &self,
         network: Arc<crate::profile::SubnetNetwork>,
-        scripts: Arc<crate::runtime::script::ScriptRuntime>,
+        scripts: Arc<dyn RuleScriptEvaluator>,
         profile: &Profile,
     ) -> Result<Self> {
         let mut fork = Self::from_compiled(self.compiled.clone());
@@ -875,9 +955,7 @@ impl Router {
             })
     }
 
-    pub(crate) fn current_script_runtime(
-        &self,
-    ) -> Option<Arc<crate::runtime::script::ScriptRuntime>> {
+    pub(crate) fn current_script_runtime(&self) -> Option<Arc<dyn RuleScriptEvaluator>> {
         self.script_runtime
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

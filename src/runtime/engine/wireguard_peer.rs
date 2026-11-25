@@ -73,12 +73,10 @@ impl PeerInboundHandler for WireGuardPeerHandler {
         local: &[IpAddr],
         replies: &TunPacketSink,
     ) -> bool {
-        self.conn_log.runtime_metrics().peer_host.forward(
-            packet,
-            local,
-            replies,
-            self.udp_idle_timeout,
+        crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
+            &self.conn_log.runtime_metrics(),
         )
+        .forward(packet, local, replies, self.udp_idle_timeout)
     }
 
     fn attach(&self, io: PeerInboundIo) {
@@ -198,7 +196,7 @@ impl PeerServer {
                     } else if let Err(error) = sessions.handle_datagram(TransparentUdpFlow {
                             source: flow.source,
                             destination: flow.destination,
-                        }, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &self.conn_log, semaphore: &self.semaphore, idle_timeout: self.udp_idle_timeout, client_scope: GatewayClientScope::Forwarded }) {
+                        }, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot: snapshot as Arc<dyn crate::runtime::capture::CaptureSnapshot>, conn_log: &self.conn_log, semaphore: &self.semaphore, idle_timeout: self.udp_idle_timeout, client_scope: GatewayClientScope::Forwarded }) {
                         debug!(error = %error, "dropping WireGuard peer UDP datagram");
                     }
                 }

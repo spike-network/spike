@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::runtime::capture::gateway::GatewayClientScope;
-use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+use crate::runtime::snapshot::{RuntimeSnapshot, RuntimeStores, load_snapshot};
 use std::path::PathBuf;
 
 /// Route the flow's session was established on.
@@ -144,7 +144,7 @@ impl EstablishedFlowFixture {
                     self.flow,
                     payload,
                     crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                        snapshot: Arc::clone(&self.snapshot),
+                        snapshot: Arc::clone(&self.snapshot) as Arc<dyn CaptureSnapshot>,
                         conn_log: &self.conn_log,
                         semaphore: &self.semaphore,
                         idle_timeout: Duration::from_secs(60),

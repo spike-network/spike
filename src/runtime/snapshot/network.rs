@@ -50,7 +50,7 @@ impl RuntimeSnapshot {
         let scripts = self.scripts.fork_for_network(revision);
         let router = Arc::new(self.router.fork_for_network(
             Arc::clone(&network),
-            Arc::clone(&scripts),
+            Arc::clone(&scripts) as Arc<dyn crate::runtime::router::RuleScriptEvaluator>,
             &self.profile,
         )?);
         engine.attach_runtime_router(&router, &self.geoip);

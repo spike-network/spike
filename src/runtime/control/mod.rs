@@ -953,9 +953,9 @@ test_support_fields! {
         editor_network: editor_network::EditorNetworkTracker,
         last_network_change: StdMutex<Option<(u64, String)>>,
         script_control_plane: StdMutex<Option<Weak<ControlPlane>>>,
-        script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::script::ScriptEvent>,
+        script_event_sender: tokio::sync::mpsc::Sender<crate::runtime::snapshot::ScriptEvent>,
         script_event_receiver:
-            StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::script::ScriptEvent>>>,
+            StdMutex<Option<tokio::sync::mpsc::Receiver<crate::runtime::snapshot::ScriptEvent>>>,
         managed_notify: tokio::sync::Notify,
         stop_requested: AtomicBool,
         stop_token: tokio_util::sync::CancellationToken,

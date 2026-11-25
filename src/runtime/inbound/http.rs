@@ -14,7 +14,7 @@ use crate::runtime::inbound::{
 use crate::runtime::outbound::ResolvedAddresses;
 use crate::runtime::reject::{RejectDecision, RejectPolicy};
 use crate::runtime::relay::{RelayObservers, relay, relay_observing};
-use crate::runtime::script::ScriptKind;
+use crate::runtime::router::{MatchedHttpScript, MockHttpResponse};
 use crate::runtime::stats::{ConnectionLog, format_error_chain};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -1228,9 +1228,8 @@ where
             continue;
         }
         apply_response_rewrites(ctx, request_url.unwrap_or(""), &mut response)?;
-        let response_script = ctx.and_then(|ctx| {
-            matching_http_script(ctx, ScriptKind::HttpResponse, request_url.unwrap_or(""))
-        });
+        let response_script =
+            ctx.and_then(|ctx| matching_http_script(ctx, true, request_url.unwrap_or("")));
         let response_script_needs_body = response_script
             .as_ref()
             .is_some_and(|script| script.requires_body);
@@ -2603,7 +2602,7 @@ async fn capture_mock_response(
     url: &str,
     headers: &ParsedRequestHeaders,
     request_body: Option<&[u8]>,
-    response: &crate::runtime::script::MockHttpResponse,
+    response: &MockHttpResponse,
 ) {
     let mut response_headers = response
         .headers
@@ -2708,7 +2707,7 @@ async fn capture_synthetic_response(
     Some(id)
 }
 
-fn mock_http_bytes(mapped: &crate::runtime::script::MockHttpResponse) -> Vec<u8> {
+fn mock_http_bytes(mapped: &MockHttpResponse) -> Vec<u8> {
     let mut response = format!("HTTP/1.1 {} \r\n", mapped.status);
     let mut has_length = false;
     for (name, value) in &mapped.headers {
@@ -2845,13 +2844,12 @@ fn can_buffer_request_body(headers: &ParsedRequestHeaders) -> bool {
 
 fn matching_http_script(
     ctx: &InboundCtx,
-    kind: ScriptKind,
+    is_response: bool,
     url: &str,
-) -> Option<crate::runtime::script::ScriptDefinition> {
+) -> Option<MatchedHttpScript> {
     ctx.router
         .current_script_runtime()?
-        .first_matching(kind, url)
-        .cloned()
+        .match_http_script(is_response, url)
 }
 
 /// Buffers a request body for Body Rewrite and `requires-body` scripts.
@@ -2869,7 +2867,7 @@ async fn take_rewritten_request_body<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let script = matching_http_script(ctx, ScriptKind::HttpRequest, url);
+    let script = matching_http_script(ctx, false, url);
     let script = script.as_ref().filter(|script| script.requires_body);
     let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Request, url);
     if script.is_none() && !rewrite_wants {
@@ -3028,7 +3026,7 @@ where
     if response.body == ResponseBodyKind::None {
         return Ok(None);
     }
-    let script = matching_http_script(ctx, ScriptKind::HttpResponse, url);
+    let script = matching_http_script(ctx, true, url);
     let script_wants = script.as_ref().is_some_and(|script| script.requires_body);
     let rewrite_wants = ctx.http_inspect.body.wants(BodyDirection::Response, url);
     if !script_wants && !rewrite_wants {
@@ -3134,7 +3132,7 @@ async fn apply_request_script(
     target: &mut String,
     headers: &mut ParsedRequestHeaders,
     body: &mut Option<Vec<u8>>,
-) -> Result<Option<crate::runtime::script::MockHttpResponse>> {
+) -> Result<Option<MockHttpResponse>> {
     let Some(runtime) = ctx.router.current_script_runtime() else {
         return Ok(None);
     };
@@ -3519,7 +3517,7 @@ async fn handle_h2_stream(
         }
         return Err(error);
     }
-    let script = matching_http_script(ctx, ScriptKind::HttpRequest, &request_url);
+    let script = matching_http_script(ctx, false, &request_url);
     let rewrite_wants = ctx
         .http_inspect
         .body
@@ -3831,7 +3829,7 @@ async fn forward_mitm_h2_origin_response_inner(
     apply_response_rewrites(Some(ctx), request_url, &mut response)?;
     let encoded = has_non_identity_content_encoding(&response.fields);
     let content_length = header_content_length(&parts.headers);
-    let response_script = matching_http_script(ctx, ScriptKind::HttpResponse, request_url);
+    let response_script = matching_http_script(ctx, true, request_url);
     let script_wants = has_body
         && response_script
             .as_ref()

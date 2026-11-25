@@ -1,12 +1,12 @@
 //! Shared cleanup helpers for the Linux transparent UDP session tables.
 
+use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::tproxy::TproxyUdpReplySocket;
 use crate::runtime::capture::tun_packet::{TunPacketSink, TunUdpFlow};
 use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::http_inspect::{QuicHello, QuicHelloAssembler};
 use crate::runtime::inbound::{group_for_policy, proxy_target_host};
 use crate::runtime::router::{RequestMeta, classify_udp_protocol};
-use crate::runtime::snapshot::RuntimeSnapshot;
 use crate::runtime::stats::ConnectionLog;
 use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionPacket,
@@ -282,9 +282,9 @@ impl TransparentUdpSessionTable {
         if let Some(session) = self.sessions.get(&flow) {
             let route = &session.route;
             let fresh = snapshot
-                .engine
+                .engine()
                 .policy_generation_by_key(&route.identity.policy)
-                .is_some_and(|generation| route.is_fresh(snapshot.revision, generation));
+                .is_some_and(|generation| route.is_fresh(snapshot.revision(), generation));
             let host = route.host.clone();
             // Only a refresh needs its own copy of the route. Copying it for
             // every packet would allocate each identity string and group
@@ -543,7 +543,7 @@ where
 /// Shared state a captured datagram is routed against. The connection log
 /// and semaphore stay borrowed so established flows clone nothing per packet.
 pub(crate) struct UdpDatagramContext<'a> {
-    pub(crate) snapshot: Arc<RuntimeSnapshot>,
+    pub(crate) snapshot: Arc<dyn CaptureSnapshot>,
     pub(crate) conn_log: &'a Arc<ConnectionLog>,
     pub(crate) semaphore: &'a Arc<Semaphore>,
     pub(crate) idle_timeout: Duration,
@@ -552,7 +552,7 @@ pub(crate) struct UdpDatagramContext<'a> {
 
 /// The owned form of [`UdpDatagramContext`] an establish task carries.
 struct EstablishContext {
-    snapshot: Arc<RuntimeSnapshot>,
+    snapshot: Arc<dyn CaptureSnapshot>,
     conn_log: Arc<ConnectionLog>,
     semaphore: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -590,28 +590,27 @@ async fn establish_session(
     let source = flow.source;
     let destination = flow.destination;
     let dns_target = snapshot
-        .dns
+        .dns()
         .transparent_target(source.ip(), destination.ip())
         .await;
     let host = dns_target.host.clone();
     let gateway_interfaces = snapshot
-        .gateway
-        .as_ref()
+        .gateway()
         .map(|gateway| gateway.plan().interfaces.as_slice())
         .unwrap_or_default();
     let (process, mut client_metadata) = tokio::join!(
-        snapshot.process_metadata.resolve_for_routing(
-            snapshot.router.observes_process(),
+        snapshot.process_metadata().resolve_for_routing(
+            snapshot.router().observes_process(),
             crate::runtime::process::TransportProtocol::Udp,
             source,
             destination,
             client_scope,
         ),
         snapshot
-            .client_metadata
+            .client_metadata()
             .resolve(source.ip(), client_scope, gateway_interfaces),
     );
-    snapshot.devices.enrich(&mut client_metadata);
+    snapshot.devices().enrich(&mut client_metadata);
     let mut meta = RequestMeta {
         host: host.clone(),
         port: destination.port(),
@@ -619,16 +618,16 @@ async fn establish_session(
         src_ip: Some(source.ip()),
         src_port: Some(source.port()),
         protocol: Some(protocol.into()),
-        network_ssid: snapshot.router.network_ssid(),
+        network_ssid: snapshot.router().network_ssid(),
         ..Default::default()
     };
     process.apply_to_request(&mut meta);
     client_metadata.apply_to_request(&mut meta);
     let route = crate::runtime::inbound::resolve_policy_meta_with_metadata(
-        &snapshot.general,
-        &snapshot.router,
-        &snapshot.dns,
-        &snapshot.geoip,
+        snapshot.general(),
+        snapshot.router(),
+        snapshot.dns(),
+        snapshot.geoip(),
         meta,
         process.recorded(),
         Some(client_metadata.control()),
@@ -637,20 +636,25 @@ async fn establish_session(
     let proxy_target = route.proxy_target;
     if let Some(policy) = crate::runtime::reject::RejectPolicy::from_name(&route.policy) {
         capture
-            .respond_to_reject(&snapshot.general, flow, &first_payload, &host, policy)
+            .respond_to_reject(snapshot.general(), flow, &first_payload, &host, policy)
             .await?;
         return Ok(EstablishOutcome::Blocked);
     }
     let root_generation = snapshot
-        .engine
+        .engine()
         .policy_generation(&route.policy)
         .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
     if previous.as_ref().is_some_and(|previous| {
-        previous.leaf_is_current(snapshot.revision, &route.policy, root_generation)
+        previous.leaf_is_current(snapshot.revision(), &route.policy, root_generation)
     }) {
         let wire_host = previous
             .as_ref()
-            .and_then(|state| snapshot.engine.table().find_leaf(&state.identity.leaf_name))
+            .and_then(|state| {
+                snapshot
+                    .engine()
+                    .table()
+                    .find_leaf(&state.identity.leaf_name)
+            })
             .map_or_else(
                 || host.clone(),
                 |leaf| proxy_target_host(&host, proxy_target.as_ref(), &leaf.outbound),
@@ -660,37 +664,37 @@ async fn establish_session(
             host: wire_host,
         });
     }
-    let group = group_for_policy(&snapshot.engine, &route.policy);
+    let group = group_for_policy(snapshot.engine(), &route.policy);
     let previous_choices = previous
         .as_ref()
         .filter(|state| {
-            state.identity.revision == snapshot.revision && state.identity.policy == route.policy
+            state.identity.revision == snapshot.revision() && state.identity.policy == route.policy
         })
         .map(|state| state.group_choices.clone());
     let resolved = if let Some(choices) = previous_choices {
         snapshot
-            .engine
+            .engine()
             .revalidate_datagram_leaf(&route.policy, &host, &choices)
             .await?
     } else {
         snapshot
-            .engine
+            .engine()
             .resolve_datagram_leaf_with_resolver(
                 &route.policy,
                 &host,
-                Some(Arc::clone(&snapshot.dns)),
+                Some(Arc::clone(snapshot.dns())),
             )
             .await?
     };
     if let crate::runtime::outbound::Outbound::Reject(policy) = &resolved.leaf.outbound {
         capture
-            .respond_to_reject(&snapshot.general, flow, &first_payload, &host, *policy)
+            .respond_to_reject(snapshot.general(), flow, &first_payload, &host, *policy)
             .await?;
         return Ok(EstablishOutcome::Blocked);
     }
     match resolved
         .leaf
-        .transparent_udp_quic_action(snapshot.general.block_quic, protocol)
+        .transparent_udp_quic_action(snapshot.general().block_quic, protocol)
     {
         crate::runtime::general::QuicAction::Allow => {}
         crate::runtime::general::QuicAction::Block => {
@@ -723,7 +727,7 @@ async fn establish_session(
         }
     }
     if protocol.eq_ignore_ascii_case("QUIC")
-        && snapshot.http_inspect.should_drop_quic(
+        && snapshot.http_inspect().should_drop_quic(
             source.ip(),
             &host,
             destination.port(),
@@ -739,7 +743,7 @@ async fn establish_session(
         return Ok(EstablishOutcome::Blocked);
     }
     let leaf_generation = snapshot
-        .engine
+        .engine()
         .policy_generation(&resolved.leaf_name)
         .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
     let wire_host = proxy_target_host(&host, proxy_target.as_ref(), &resolved.leaf.outbound);
@@ -749,7 +753,7 @@ async fn establish_session(
         .map(|_| host.to_ascii_lowercase());
     let session_route = TransparentUdpRouteState {
         identity: TransparentUdpRouteIdentity {
-            revision: snapshot.revision,
+            revision: snapshot.revision(),
             policy: policy_identity_key(&route.policy),
             leaf_name: resolved.leaf_name.clone(),
             leaf_generation,
@@ -789,8 +793,8 @@ async fn establish_session(
                 .then_some(flow.source.port()),
             dns: crate::runtime::inbound::connection_dns_decision(&host, &route.resolved_addresses),
             pre_matching: route.pre_matching_reject,
-            engine: Arc::clone(&snapshot.engine),
-            resolver: Arc::clone(&snapshot.dns),
+            engine: Arc::clone(snapshot.engine()),
+            resolver: Arc::clone(snapshot.dns()),
             policy: route.policy,
             group,
             rule: route.rule,
@@ -804,7 +808,7 @@ async fn establish_session(
         },
         conn_log,
         idle_timeout,
-        snapshot.engine.dial_options(),
+        snapshot.engine().dial_options(),
         Some(permit),
     )
     .await
@@ -1052,7 +1056,7 @@ mod tests {
         struct ScriptedRuntime {
             root: std::path::PathBuf,
             stores: RuntimeStores,
-            snapshot: Arc<RuntimeSnapshot>,
+            snapshot: Arc<crate::runtime::snapshot::RuntimeSnapshot>,
         }
 
         impl ScriptedRuntime {
@@ -1161,7 +1165,7 @@ mod tests {
                             flow,
                             payload,
                             crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                                snapshot: Arc::clone(&runtime.snapshot),
+                                snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
                                 conn_log: &conn_log,
                                 semaphore: &semaphore,
                                 idle_timeout: Duration::from_secs(30),
@@ -1234,7 +1238,7 @@ mod tests {
                         flow,
                         payload,
                         crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                            snapshot: Arc::clone(&runtime.snapshot),
+                            snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
                             conn_log: &conn_log,
                             semaphore: &semaphore,
                             idle_timeout: Duration::from_secs(30),
@@ -1276,7 +1280,7 @@ mod tests {
                         flow,
                         payload.clone(),
                         crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                            snapshot: Arc::clone(&runtime.snapshot),
+                            snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
                             conn_log: &conn_log,
                             semaphore: &semaphore,
                             idle_timeout: Duration::from_secs(30),
@@ -1380,7 +1384,7 @@ mod tests {
                         flow,
                         payload.to_vec(),
                         crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                            snapshot: Arc::clone(snapshot),
+                            snapshot: Arc::clone(snapshot) as Arc<dyn CaptureSnapshot>,
                             conn_log: &conn_log,
                             semaphore: &semaphore,
                             idle_timeout: Duration::from_secs(30),

@@ -2501,58 +2501,67 @@ pub(crate) fn runtime_status(
     let Some(session) = session else {
         return report;
     };
-
-    report.active_tcp = session.active_tcp.load(Ordering::Acquire);
-    report.active_udp = session.active_udp.load(Ordering::Acquire);
-    let healthy = session.is_healthy();
-    let runtime = session
-        .runtime
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    report.error = runtime.error.clone();
-    report.peers = config
-        .peers
-        .iter()
-        .zip(&runtime.peers)
-        .map(|(peer, status)| {
-            let last_handshake_age_ms = status
-                .last_handshake
-                .map(|handshake| handshake.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
-            let handshake_state = if status.last_handshake.is_some() {
-                "ready"
-            } else if status.handshake_started.is_some() {
-                "initiating"
-            } else if healthy {
-                "waiting"
-            } else {
-                "failed"
-            };
-            WireGuardPeerStatus {
-                endpoint: configured_peer_endpoint(peer),
-                transport: status.transport.clone(),
-                transport_endpoint: status.transport_endpoint.clone(),
-                allowed_ip_routes: peer.allowed_ips.len(),
-                handshake_state: handshake_state.into(),
-                last_handshake_age_ms,
-                error: status.error.clone(),
-            }
-        })
-        .collect();
-    let ready = runtime
-        .peers
-        .iter()
-        .any(|peer| peer.last_handshake.is_some());
-    drop(runtime);
-    report.state = if healthy {
-        if ready { "ready" } else { "starting" }
-    } else {
-        if report.error.is_none() {
-            report.error = Some("WireGuard session tasks stopped".into());
-        }
-        "failed"
-    }
-    .into();
+    session.populate_runtime_status(&mut report, config);
     report
+}
+
+impl WireGuardSession {
+    fn populate_runtime_status(
+        &self,
+        report: &mut WireGuardRuntimeStatus,
+        config: &WireGuardConfig,
+    ) {
+        report.active_tcp = self.active_tcp.load(Ordering::Acquire);
+        report.active_udp = self.active_udp.load(Ordering::Acquire);
+        let healthy = self.is_healthy();
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        report.error = runtime.error.clone();
+        report.peers = config
+            .peers
+            .iter()
+            .zip(&runtime.peers)
+            .map(|(peer, status)| {
+                let last_handshake_age_ms = status.last_handshake.map(|handshake| {
+                    handshake.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+                });
+                let handshake_state = if status.last_handshake.is_some() {
+                    "ready"
+                } else if status.handshake_started.is_some() {
+                    "initiating"
+                } else if healthy {
+                    "waiting"
+                } else {
+                    "failed"
+                };
+                WireGuardPeerStatus {
+                    endpoint: configured_peer_endpoint(peer),
+                    transport: status.transport.clone(),
+                    transport_endpoint: status.transport_endpoint.clone(),
+                    allowed_ip_routes: peer.allowed_ips.len(),
+                    handshake_state: handshake_state.into(),
+                    last_handshake_age_ms,
+                    error: status.error.clone(),
+                }
+            })
+            .collect();
+        let ready = runtime
+            .peers
+            .iter()
+            .any(|peer| peer.last_handshake.is_some());
+        drop(runtime);
+        report.state = if healthy {
+            if ready { "ready" } else { "starting" }
+        } else {
+            if report.error.is_none() {
+                report.error = Some("WireGuard session tasks stopped".into());
+            }
+            "failed"
+        }
+        .into();
+    }
 }
 
 fn store_session(key: PoolKey, session: Arc<WireGuardSession>) {

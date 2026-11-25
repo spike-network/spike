@@ -254,6 +254,11 @@ impl Drop for Registration {
 
 impl HostPassthrough {
     #[cfg(target_os = "macos")]
+    pub(crate) fn for_metrics(metrics: &crate::runtime::stats::RuntimeMetrics) -> Arc<Self> {
+        metrics.peer_host_or_init(|| Arc::new(Self::default()))
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn set_physical(
         &self,
         physical: Option<crate::runtime::outbound::InterfaceBinding>,
