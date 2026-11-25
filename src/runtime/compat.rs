@@ -1807,7 +1807,10 @@ fn proxy_parameter_classification(
                     | "trust-tunnel"
                     | "tuic-v5"
                     | "ssh"
-            ) {
+            ) || (proxy_type == "tuic"
+                && proxy_param_nonempty(proxy, "uuid")
+                && !proxy_param_nonempty(proxy, "token"))
+            {
                 registered
             } else {
                 classified(
@@ -3816,6 +3819,32 @@ mod anytls_cdn_contract_tests {
             "anytls",
             "CDN AnyTLS",
             CapabilityStatus::Active,
+        );
+    }
+
+    #[test]
+    fn inferred_tuic_v5_marks_password_as_active_while_v4_remains_parse_only() {
+        let profile = parse_str(
+            "[Proxy]\n\
+             InferredV5 = tuic, 192.0.2.1, 443, uuid=00000000-0000-4000-8000-000000000001, password=mock-pass\n\
+             V4 = tuic, 192.0.2.2, 443, token=mock-token, password=mock-pass\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let findings = capability_registry(&profile);
+        tests::assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "password",
+            "InferredV5",
+            CapabilityStatus::Active,
+        );
+        tests::assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "password",
+            "V4",
+            CapabilityStatus::ParseOnly,
         );
     }
 }
