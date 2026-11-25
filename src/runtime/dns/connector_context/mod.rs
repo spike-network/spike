@@ -18,7 +18,7 @@ use std::sync::LazyLock;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-pub(crate) trait DeferredHostResolver: Send + Sync {
+pub trait DeferredHostResolver: Send + Sync {
     fn resolve<'a>(
         &'a self,
         host: &'a str,

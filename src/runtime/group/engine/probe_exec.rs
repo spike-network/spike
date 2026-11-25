@@ -557,17 +557,17 @@ impl PolicyEngine {
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
         resume_probe().await;
-        let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
-            self,
-            policy,
-            leaf,
-            vec![policy.to_string()],
-            probe_timeout,
-            self.dial_options(),
-            resolver,
-        )
-        .await
-        .with_context(|| format!("open UDP probe policy `{policy}`"))?;
+        let datagram = self
+            .open_leaf_probe_datagram(
+                policy,
+                leaf,
+                vec![policy.to_string()],
+                probe_timeout,
+                self.dial_options(),
+                resolver,
+            )
+            .await
+            .with_context(|| format!("open UDP probe policy `{policy}`"))?;
         measure_udp_dns_probe(datagram, policy, target, server_port).await
     }
 
@@ -580,20 +580,20 @@ impl PolicyEngine {
         resolver: Option<Arc<DnsResolver>>,
     ) -> Result<u64> {
         resume_probe().await;
-        let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
-            self,
-            &policy.member,
-            policy.leaf.clone(),
-            policy
-                .paths
-                .first()
-                .cloned()
-                .context("probe target has no membership path")?,
-            probe_timeout,
-            self.dial_options(),
-            resolver,
-        )
-        .await;
+        let datagram = self
+            .open_leaf_probe_datagram(
+                &policy.member,
+                policy.leaf.clone(),
+                policy
+                    .paths
+                    .first()
+                    .cloned()
+                    .context("probe target has no membership path")?,
+                probe_timeout,
+                self.dial_options(),
+                resolver,
+            )
+            .await;
         let policy = &policy.member;
         let datagram = datagram.with_context(|| format!("open UDP probe policy `{policy}`"))?;
         measure_udp_dns_probe(datagram, policy, target, server_port).await

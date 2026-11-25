@@ -3,6 +3,7 @@ mod mixed;
 pub(crate) mod mtproto;
 pub(crate) mod port_forwarding;
 mod socks5;
+pub(crate) mod socks5_udp;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use http::BufferedStream;
@@ -449,8 +450,11 @@ mod tests {
     use crate::runtime::stats::ConnectionLog;
     use std::io::Cursor;
     use std::path::PathBuf;
+    use std::pin::Pin;
     use std::sync::Mutex as StdMutex;
+    use std::task::Context as TaskContext;
     use std::task::Poll;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]

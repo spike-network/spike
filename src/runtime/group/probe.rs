@@ -692,7 +692,7 @@ pub(super) async fn measure_probe_rounds(
 }
 
 pub(super) async fn measure_udp_dns_probe(
-    mut datagram: crate::runtime::udp_relay::PolicyDatagram,
+    mut datagram: crate::runtime::transport::PolicyDatagram,
     policy: &str,
     target: &crate::runtime::general::UdpProbeTarget,
     server_port: u16,

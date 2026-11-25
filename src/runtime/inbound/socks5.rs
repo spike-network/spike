@@ -273,7 +273,7 @@ where
             let local = udp.local_addr()?;
             socks_reply_addr(&mut client, 0x00, local).await?;
             info!(%peer, %local, "SOCKS5 UDP ASSOCIATE");
-            crate::runtime::udp_relay::run_socks5_udp_associate(
+            super::socks5_udp::run_socks5_udp_associate(
                 client,
                 peer,
                 requested_udp_port,

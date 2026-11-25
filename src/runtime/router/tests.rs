@@ -298,7 +298,9 @@ async fn editor_router_fork_uses_independent_scripts_for_temporary_rules() {
         ScriptStore::open(&root).unwrap(),
         1,
     ));
-    source.attach_scripts(Arc::clone(&runtime));
+    source.attach_scripts(
+        Arc::clone(&runtime) as Arc<dyn crate::runtime::router::RuleScriptEvaluator>
+    );
     source
         .replace_temporary_rules(
             vec![TemporaryRuleEntry {
@@ -2018,7 +2020,7 @@ async fn route_compatibility_scan_is_bounded() {
     assert_eq!(detail.policy, "DIRECT");
     assert_eq!(
         detail.resolved_addresses.addresses().unwrap().len(),
-        crate::runtime::outbound::MAX_TCP_DIAL_CANDIDATES
+        crate::runtime::transport::socket::MAX_TCP_DIAL_CANDIDATES
     );
 }
 
@@ -2552,7 +2554,7 @@ fn include_children_matches_the_processes_a_flow_works_for() {
         port: 443,
         process_name: Some("Mock Networking".into()),
         process_path: Some("/System/Library/Mock/Mock Networking".into()),
-        process_origins: vec![crate::runtime::router::ProcessIdentity {
+        process_origins: vec![crate::runtime::network::ProcessIdentity {
             name: Some("MockBrowser".into()),
             path: Some("/Applications/MockBrowser.app/Contents/MacOS/MockBrowser".into()),
         }],

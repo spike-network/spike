@@ -861,24 +861,6 @@ impl crate::runtime::network::DynamicRouteTarget for Router {
     }
 }
 
-impl crate::runtime::group::RuntimePolicyRouter for Router {
-    fn match_policy_with_resolved(
-        &self,
-        meta: &RequestMeta,
-        geoip: Option<&crate::runtime::geoip::GeoDb>,
-        resolved: crate::runtime::outbound::ResolvedAddresses,
-    ) -> (String, crate::runtime::outbound::ResolvedAddresses) {
-        let detail = self.match_meta_with_resolved_addresses(meta, geoip, resolved);
-        (detail.policy, detail.resolved_addresses)
-    }
-
-    fn as_dynamic_route_target(
-        self: Arc<Self>,
-    ) -> Arc<dyn crate::runtime::network::DynamicRouteTarget> {
-        self
-    }
-}
-
 impl Router {
     fn dynamic_policy(&self, host: &str, ip: Option<IpAddr>) -> Option<String> {
         let routes = self

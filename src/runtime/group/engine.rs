@@ -58,19 +58,49 @@ pub enum PolicyAvoidanceAction {
     Clear,
 }
 
-pub(crate) trait RuntimePolicyRouter:
-    crate::runtime::network::DynamicRouteTarget + Send + Sync
-{
+pub(crate) type BoxPolicyDatagramFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<crate::runtime::transport::PolicyDatagram>>
+            + Send
+            + 'a,
+    >,
+>;
+
+pub(crate) struct PolicyDatagramOpenParams {
+    pub(crate) chain: Vec<String>,
+    pub(crate) idle_timeout: Duration,
+    pub(crate) dial_options: outbound::DialOptions,
+    pub(crate) probe_resolver: Option<Arc<DnsResolver>>,
+}
+
+pub(crate) trait PolicyDatagramOpener: Send + Sync {
+    fn open_policy_datagram<'a>(
+        &'a self,
+        engine: &'a Arc<PolicyEngine>,
+        policy: &'a str,
+        target_host: &'a str,
+        params: PolicyDatagramOpenParams,
+    ) -> BoxPolicyDatagramFuture<'a>;
+
+    fn open_leaf_probe_datagram<'a>(
+        &'a self,
+        engine: &'a Arc<PolicyEngine>,
+        leaf_name: &'a str,
+        leaf: LeafPolicy,
+        params: PolicyDatagramOpenParams,
+    ) -> BoxPolicyDatagramFuture<'a>;
+}
+
+pub(crate) trait RuntimePolicyRouter: Send + Sync {
     fn match_policy_with_resolved(
         &self,
         meta: &crate::runtime::network::RequestMeta,
-        geoip: Option<&crate::runtime::geoip::GeoDb>,
         resolved: ResolvedAddresses,
-    ) -> (String, ResolvedAddresses);
+    ) -> Option<(String, ResolvedAddresses)>;
 
-    fn as_dynamic_route_target(
-        self: Arc<Self>,
-    ) -> Arc<dyn crate::runtime::network::DynamicRouteTarget>;
+    fn dynamic_route_target(
+        &self,
+    ) -> Option<std::sync::Weak<dyn crate::runtime::network::DynamicRouteTarget>>;
 }
 
 pub struct PolicyEngine {
@@ -108,9 +138,8 @@ pub struct PolicyEngine {
     pub(in crate::runtime::group) metrics: Arc<RuntimeMetrics>,
     /// Optional live connection table used by explicit active-route retests.
     pub(in crate::runtime::group) connection_log: StdMutex<Option<Arc<ConnectionLog>>>,
-    pub(in crate::runtime::group) runtime_router:
-        StdMutex<Option<std::sync::Weak<dyn RuntimePolicyRouter>>>,
-    runtime_geoip: StdMutex<Option<std::sync::Weak<crate::runtime::geoip::GeoDb>>>,
+    pub(in crate::runtime::group) runtime_router: StdMutex<Option<Arc<dyn RuntimePolicyRouter>>>,
+    datagram_opener: StdMutex<Option<Arc<dyn PolicyDatagramOpener>>>,
     /// Routes connections that WireGuard peers open through this node.
     peer_inbound: tokio::sync::watch::Sender<
         Option<Arc<dyn crate::runtime::outbound::wireguard::PeerInboundHandler>>,
@@ -296,7 +325,7 @@ impl PolicyEngine {
             metrics,
             connection_log: StdMutex::new(None),
             runtime_router: StdMutex::new(None),
-            runtime_geoip: StdMutex::new(None),
+            datagram_opener: StdMutex::new(None),
             peer_inbound: tokio::sync::watch::Sender::new(None),
             retired: tokio_util::sync::CancellationToken::new(),
             adopted_sessions: StdMutex::new(Vec::new()),
@@ -967,18 +996,74 @@ impl PolicyEngine {
         }
     }
 
-    pub(crate) fn attach_runtime_router<R: RuntimePolicyRouter + 'static>(
-        &self,
-        router: &Arc<R>,
-        geoip: &Arc<crate::runtime::geoip::GeoDb>,
-    ) {
-        let weak: std::sync::Weak<dyn RuntimePolicyRouter> =
-            Arc::downgrade(&(Arc::clone(router) as Arc<dyn RuntimePolicyRouter>));
-        if let Ok(mut slot) = self.runtime_router.lock() {
-            *slot = Some(weak);
+    pub(crate) fn attach_datagram_opener(&self, opener: Arc<dyn PolicyDatagramOpener>) {
+        if let Ok(mut slot) = self.datagram_opener.lock() {
+            *slot = Some(opener);
         }
-        if let Ok(mut slot) = self.runtime_geoip.lock() {
-            *slot = Some(Arc::downgrade(geoip));
+    }
+
+    fn datagram_opener(&self) -> Result<Arc<dyn PolicyDatagramOpener>> {
+        if let Ok(slot) = self.datagram_opener.lock()
+            && let Some(opener) = slot.as_ref()
+        {
+            return Ok(Arc::clone(opener));
+        }
+        anyhow::bail!("UDP datagram opener is not attached to policy engine")
+    }
+
+    pub(in crate::runtime::group) async fn open_policy_datagram(
+        self: &Arc<Self>,
+        policy: &str,
+        target_host: &str,
+        chain: Vec<String>,
+        idle_timeout: Duration,
+        dial_options: outbound::DialOptions,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<crate::runtime::transport::PolicyDatagram> {
+        let opener = self.datagram_opener()?;
+        opener
+            .open_policy_datagram(
+                self,
+                policy,
+                target_host,
+                PolicyDatagramOpenParams {
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                    probe_resolver,
+                },
+            )
+            .await
+    }
+
+    pub(in crate::runtime::group) async fn open_leaf_probe_datagram(
+        self: &Arc<Self>,
+        leaf_name: &str,
+        leaf: LeafPolicy,
+        chain: Vec<String>,
+        idle_timeout: Duration,
+        dial_options: outbound::DialOptions,
+        probe_resolver: Option<Arc<DnsResolver>>,
+    ) -> Result<crate::runtime::transport::PolicyDatagram> {
+        let opener = self.datagram_opener()?;
+        opener
+            .open_leaf_probe_datagram(
+                self,
+                leaf_name,
+                leaf,
+                PolicyDatagramOpenParams {
+                    chain,
+                    idle_timeout,
+                    dial_options,
+                    probe_resolver,
+                },
+            )
+            .await
+    }
+
+    pub(crate) fn attach_runtime_router(&self, router: Arc<dyn RuntimePolicyRouter>) {
+        if let Ok(mut slot) = self.runtime_router.lock() {
+            *slot = Some(router);
         }
     }
 
@@ -992,28 +1077,16 @@ impl PolicyEngine {
             return None;
         }
         let router = self.runtime_router_handle()?;
-        let geoip = self
-            .runtime_geoip
-            .lock()
-            .ok()
-            .and_then(|geoip| geoip.clone())?;
         let engine = Arc::downgrade(self);
         let entry_policy = policy.to_string();
         Some(Arc::new(move |host: String, port: u16| {
             let engine = engine.clone();
-            let router = router.clone();
-            let geoip = geoip.clone();
+            let router = Arc::clone(&router);
             let entry_policy = entry_policy.clone();
             Box::pin(async move {
                 let engine = engine
                     .upgrade()
                     .context("Tailscale policy engine stopped")?;
-                let router = router
-                    .upgrade()
-                    .context("Tailscale runtime router stopped")?;
-                let geoip = geoip
-                    .upgrade()
-                    .context("Tailscale GeoIP database stopped")?;
                 let addresses =
                     crate::runtime::outbound::resolve_addresses(&host, port, engine.dial_options())
                         .await?;
@@ -1025,8 +1098,9 @@ impl PolicyEngine {
                     protocol: Some("TCP".into()),
                     ..Default::default()
                 };
-                let (matched_policy, resolved_addresses) =
-                    router.match_policy_with_resolved(&meta, Some(&geoip), resolved);
+                let (matched_policy, resolved_addresses) = router
+                    .match_policy_with_resolved(&meta, resolved)
+                    .context("Tailscale runtime router stopped")?;
                 engine
                     .dial_inner(
                         &matched_policy,
@@ -1087,7 +1161,7 @@ impl PolicyEngine {
 
     pub(in crate::runtime::group) fn runtime_router_handle(
         &self,
-    ) -> Option<std::sync::Weak<dyn RuntimePolicyRouter>> {
+    ) -> Option<Arc<dyn RuntimePolicyRouter>> {
         self.runtime_router
             .lock()
             .ok()
@@ -1097,8 +1171,7 @@ impl PolicyEngine {
     pub(in crate::runtime::group) fn runtime_dynamic_route_target(
         &self,
     ) -> Option<std::sync::Weak<dyn crate::runtime::network::DynamicRouteTarget>> {
-        let router = self.runtime_router_handle()?.upgrade()?;
-        Some(Arc::downgrade(&router.as_dynamic_route_target()))
+        self.runtime_router_handle()?.dynamic_route_target()
     }
 
     pub(crate) fn tailscale_route_sink(
@@ -1549,23 +1622,23 @@ impl PolicyEngine {
                 if let Some(underlying) = underlying {
                     let mut transports = Vec::with_capacity(config.peers().len());
                     for peer in config.peers() {
-                        let datagram = crate::runtime::udp_relay::open_policy_datagram(
-                            self,
-                            underlying,
-                            peer.endpoint_host(),
-                            chain.clone(),
-                            crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                            dial_options,
-                            probe_resolver.clone(),
-                        )
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                        let datagram = self
+                            .open_policy_datagram(
+                                underlying,
                                 peer.endpoint_host(),
-                                peer.endpoint_port()
+                                chain.clone(),
+                                crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                                dial_options,
+                                probe_resolver.clone(),
                             )
-                        })?;
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                    peer.endpoint_host(),
+                                    peer.endpoint_port()
+                                )
+                            })?;
                         transports.push(
                             crate::runtime::outbound::wireguard::PeerTransport::Policy(datagram),
                         );
@@ -2589,16 +2662,16 @@ impl PolicyEngine {
         let outcome = timeout(
             probe_timeout.saturating_mul(5).min(Duration::from_secs(15)),
             ProbeAdmission::new(&self.probe_permits).run(async {
-                let datagram = crate::runtime::udp_relay::open_leaf_probe_datagram(
-                    self,
-                    &leaf_name,
-                    resolved.leaf,
-                    vec![leaf_name.clone()],
-                    probe_timeout,
-                    self.dial_options(),
-                    resolver,
-                )
-                .await?;
+                let datagram = self
+                    .open_leaf_probe_datagram(
+                        &leaf_name,
+                        resolved.leaf,
+                        vec![leaf_name.clone()],
+                        probe_timeout,
+                        self.dial_options(),
+                        resolver,
+                    )
+                    .await?;
                 Ok::<_, anyhow::Error>(
                     probe_nat_behavior(datagram, server, server_port, probe_timeout).await,
                 )
@@ -3776,17 +3849,19 @@ impl PolicyEngine {
                     proxy = %server,
                     "dial QUIC via datagram underlying-proxy"
                 );
-                let datagram = crate::runtime::udp_relay::open_policy_datagram(
-                    self,
-                    underlying,
-                    server,
-                    chain.clone(),
-                    crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                    leaf_dial_opts,
-                    dial_context.probe_resolver.clone(),
-                )
-                .await
-                .with_context(|| format!("datagram underlying-proxy `{underlying}` to {server}"))?;
+                let datagram = self
+                    .open_policy_datagram(
+                        underlying,
+                        server,
+                        chain.clone(),
+                        crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                        leaf_dial_opts,
+                        dial_context.probe_resolver.clone(),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("datagram underlying-proxy `{underlying}` to {server}")
+                    })?;
                 let reuse_scope = self.reusable_transport_scope(policy, Some(underlying.as_str()));
                 return finish_outbound_route(
                     outbound::dial_with_datagram(
@@ -5993,23 +6068,23 @@ impl PolicyEngine {
                 if let Some(underlying) = underlying.as_deref() {
                     let mut transports = Vec::with_capacity(config.peers().len());
                     for peer in config.peers() {
-                        let datagram = crate::runtime::udp_relay::open_policy_datagram(
-                            self,
-                            underlying,
-                            peer.endpoint_host(),
-                            chain.clone(),
-                            crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                            leaf.physical_dial_options(self.dial_options()),
-                            probe_resolver.clone(),
-                        )
-                        .await
-                        .with_context(|| {
-                            format!(
-                                "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                        let datagram = self
+                            .open_policy_datagram(
+                                underlying,
                                 peer.endpoint_host(),
-                                peer.endpoint_port()
+                                chain.clone(),
+                                crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                                leaf.physical_dial_options(self.dial_options()),
+                                probe_resolver.clone(),
                             )
-                        })?;
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "WireGuard underlying-proxy `{underlying}` to {}:{}",
+                                    peer.endpoint_host(),
+                                    peer.endpoint_port()
+                                )
+                            })?;
                         transports.push(
                             crate::runtime::outbound::wireguard::PeerTransport::Policy(datagram),
                         );

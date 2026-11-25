@@ -759,7 +759,8 @@ async fn load_snapshot_inner(
         !general.disable_geoip_db_auto_update,
     )
     .with_remote_includes(&loaded.remote_resources, cache_root);
-    engine.attach_runtime_router(&router, &geoip);
+    engine.attach_datagram_opener(crate::runtime::udp_relay::datagram_opener());
+    engine.attach_runtime_router(super::policy_router(&router, &geoip));
 
     let dns_cfg = DnsConfig::from_general_with_network(
         &profile,

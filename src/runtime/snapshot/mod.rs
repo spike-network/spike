@@ -27,6 +27,42 @@ use crate::runtime::state::{DeviceStore, FakeIpStore, GroupRuntimeStore, Selecti
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+struct SnapshotPolicyRouter {
+    router: std::sync::Weak<Router>,
+    geoip: std::sync::Weak<GeoDb>,
+}
+
+impl crate::runtime::group::RuntimePolicyRouter for SnapshotPolicyRouter {
+    fn match_policy_with_resolved(
+        &self,
+        meta: &crate::runtime::network::RequestMeta,
+        resolved: crate::runtime::dns::ResolvedAddresses,
+    ) -> Option<(String, crate::runtime::dns::ResolvedAddresses)> {
+        let router = self.router.upgrade()?;
+        let geoip = self.geoip.upgrade()?;
+        let detail = router.match_meta_with_resolved_addresses(meta, Some(&geoip), resolved);
+        Some((detail.policy, detail.resolved_addresses))
+    }
+
+    fn dynamic_route_target(
+        &self,
+    ) -> Option<std::sync::Weak<dyn crate::runtime::network::DynamicRouteTarget>> {
+        let router = self.router.upgrade()?;
+        let target: Arc<dyn crate::runtime::network::DynamicRouteTarget> = router;
+        Some(Arc::downgrade(&target))
+    }
+}
+
+pub(crate) fn policy_router(
+    router: &Arc<Router>,
+    geoip: &Arc<GeoDb>,
+) -> Arc<dyn crate::runtime::group::RuntimePolicyRouter> {
+    Arc::new(SnapshotPolicyRouter {
+        router: Arc::downgrade(router),
+        geoip: Arc::downgrade(geoip),
+    })
+}
+
 struct LiveDnsOutbound {
     router: Arc<Router>,
     engine: Arc<PolicyEngine>,

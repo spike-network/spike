@@ -20,6 +20,9 @@ pub struct ConnectionActivity {
     pending_upload_bytes: Arc<std::sync::atomic::AtomicU64>,
     pending_modified: Arc<std::sync::atomic::AtomicBool>,
     connection_id: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pub(crate) epoch: Instant,
+    #[cfg(not(test))]
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
     last_sent_us: Arc<std::sync::atomic::AtomicU64>,
@@ -33,6 +36,9 @@ const MARK_THROTTLE_US: u64 = 100_000;
 /// watch used purely as a wakeup.
 pub struct IdleSignal {
     receiver: watch::Receiver<Instant>,
+    #[cfg(test)]
+    pub(crate) epoch: Instant,
+    #[cfg(not(test))]
     epoch: Instant,
     last_activity_us: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -117,7 +123,17 @@ impl ConnectionActivity {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_elapsed_us(&self, elapsed_us: u64) {
+        self.record_elapsed_us_inner(elapsed_us);
+    }
+
+    #[cfg(not(test))]
     fn record_elapsed_us(&self, elapsed_us: u64) {
+        self.record_elapsed_us_inner(elapsed_us);
+    }
+
+    fn record_elapsed_us_inner(&self, elapsed_us: u64) {
         use std::sync::atomic::Ordering;
         // Client and remote halves mark the same connection concurrently. A
         // delayed older call must not overwrite a newer activity timestamp.

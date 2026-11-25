@@ -1478,7 +1478,11 @@ fn base64_encode(input: &str) -> String {
 #[cfg(test)]
 mod parse_tests {
     use super::*;
-    use crate::runtime::transport::socket::interleave_address_families;
+    use crate::runtime::dns::DnsResolver;
+    use crate::runtime::transport::socket::{MAX_TCP_DIAL_CANDIDATES, interleave_address_families};
+    use std::net::SocketAddr;
+
+    const MAX_RESOLVED_ADDRESSES: usize = MAX_TCP_DIAL_CANDIDATES * 2;
 
     #[tokio::test]
     async fn socks5_connect_reports_the_server_rejection_reason() {

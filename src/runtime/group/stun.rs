@@ -26,7 +26,7 @@ struct StunResponse {
 }
 
 pub(super) async fn probe_nat_behavior(
-    mut datagram: crate::runtime::udp_relay::PolicyDatagram,
+    mut datagram: crate::runtime::transport::PolicyDatagram,
     host: &str,
     port: u16,
     deadline: Duration,
@@ -109,7 +109,7 @@ pub(super) async fn probe_nat_behavior(
 }
 
 async fn binding_request(
-    datagram: &mut crate::runtime::udp_relay::PolicyDatagram,
+    datagram: &mut crate::runtime::transport::PolicyDatagram,
     host: &str,
     port: u16,
     change: u32,

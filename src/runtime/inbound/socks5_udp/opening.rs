@@ -3,7 +3,7 @@
 use super::*;
 
 /// Packets one opening session holds until its transport is ready.
-pub(super) const OPENING_QUEUE_MAX: usize = 16;
+pub(crate) const OPENING_QUEUE_MAX: usize = 16;
 /// Bound on one transport open, so a stuck handshake cannot keep its queue
 /// and session slot for the life of the association.
 const OPENING_MAX_AGE: Duration = Duration::from_secs(30);
@@ -15,7 +15,7 @@ type OpenedUdpSession = (SessionKey, Result<UdpSessionHandle>);
 /// sessions meanwhile. Packets for an opening session wait here, bounded, and
 /// are sent in order once it is ready.
 #[derive(Default)]
-pub(super) struct OpeningUdpSessions {
+pub(crate) struct OpeningUdpSessions {
     queued: HashMap<SessionKey, OpeningUdpSession>,
     tasks: JoinSet<OpenedUdpSession>,
 }
@@ -26,19 +26,19 @@ struct OpeningUdpSession {
 }
 
 impl OpeningUdpSessions {
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.queued.len()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
 
-    pub(super) fn contains(&self, key: &SessionKey) -> bool {
+    pub(crate) fn contains(&self, key: &SessionKey) -> bool {
         self.queued.contains_key(key)
     }
 
-    pub(super) fn queue(&mut self, key: &SessionKey, packet: UdpSessionPacket) -> Result<()> {
+    pub(crate) fn queue(&mut self, key: &SessionKey, packet: UdpSessionPacket) -> Result<()> {
         let opening = self
             .queued
             .get_mut(key)
@@ -50,7 +50,7 @@ impl OpeningUdpSessions {
         Ok(())
     }
 
-    pub(super) fn spawn<F>(&mut self, key: SessionKey, first: UdpSessionPacket, open: F)
+    pub(crate) fn spawn<F>(&mut self, key: SessionKey, first: UdpSessionPacket, open: F)
     where
         F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
     {
@@ -78,7 +78,7 @@ impl OpeningUdpSessions {
     }
 
     /// The next finished open. Pending forever while nothing is opening.
-    pub(super) async fn join_next(&mut self) -> Result<OpenedUdpSession, tokio::task::JoinError> {
+    pub(crate) async fn join_next(&mut self) -> Result<OpenedUdpSession, tokio::task::JoinError> {
         match self.tasks.join_next().await {
             Some(joined) => joined,
             None => std::future::pending().await,
@@ -88,7 +88,7 @@ impl OpeningUdpSessions {
     /// Installs a finished open and sends its queued packets. A transport no
     /// cached route refers to any more, because the route changed while it
     /// was opening, is dropped as the retirement sweeps would have done.
-    pub(super) fn complete(
+    pub(crate) fn complete(
         &mut self,
         joined: Result<OpenedUdpSession, tokio::task::JoinError>,
         route_cache: &HashMap<(String, u16), CachedUdpRoute>,

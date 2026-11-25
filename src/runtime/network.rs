@@ -28,6 +28,57 @@ pub(crate) trait DynamicRouteTarget: std::fmt::Debug + Send + Sync {
     fn clear_dynamic_policy_routes(&self, policy: &str, owner: u64);
 }
 
+/// Classify a UDP flow from its first application datagram. Unknown and
+/// ambiguous payloads stay UDP; callers keep the result for the flow lifetime.
+pub(crate) fn classify_udp_protocol(payload: &[u8], destination_port: u16) -> &'static str {
+    if is_stun_message(payload) {
+        "STUN"
+    } else if is_quic_packet(payload, destination_port) {
+        "QUIC"
+    } else {
+        "UDP"
+    }
+}
+
+fn is_stun_message(payload: &[u8]) -> bool {
+    if payload.len() < 20 || payload[0] & 0b1100_0000 != 0 {
+        return false;
+    }
+    let declared = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
+    declared.is_multiple_of(4)
+        && declared.checked_add(20) == Some(payload.len())
+        && payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
+}
+
+fn is_quic_packet(payload: &[u8], destination_port: u16) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    if first & 0x40 == 0 {
+        return false;
+    }
+    if first & 0x80 != 0 {
+        if payload.len() < 7 {
+            return false;
+        }
+        let version = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+        let dcid_len = usize::from(payload[5]);
+        let scid_len_offset = match 6usize.checked_add(dcid_len) {
+            Some(offset) if offset < payload.len() => offset,
+            _ => return false,
+        };
+        let scid_len = usize::from(payload[scid_len_offset]);
+        version != 0
+            && scid_len_offset
+                .checked_add(1 + scid_len)
+                .is_some_and(|header_len| header_len <= payload.len())
+    } else {
+        // A short header has no self-describing connection-ID length. Limit
+        // heuristic classification to the standard HTTPS/HTTP3 port.
+        destination_port == 443 && payload.len() >= 2
+    }
+}
+
 const CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Advanced across host sleep and wake so transports opened before the sleep

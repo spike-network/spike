@@ -3521,6 +3521,7 @@ mod bootstrap_traffic_tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::policy::PolicyTable;
+    use crate::runtime::{PolicyEngine, geoip::GeoDb, router::Router};
 
     #[tokio::test]
     async fn graph_free_bootstrap_keeps_its_owner_without_adopting_host_rules() {

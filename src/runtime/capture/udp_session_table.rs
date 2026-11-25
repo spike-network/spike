@@ -1111,7 +1111,8 @@ mod tests {
                         destination: "192.0.2.1:9".parse().unwrap(),
                     },
                     EstablishContext {
-                        snapshot: Arc::clone(&self.snapshot),
+                        snapshot: Arc::clone(&self.snapshot)
+                            as Arc<dyn crate::runtime::capture::CaptureSnapshot>,
                         conn_log: Arc::clone(conn_log),
                         semaphore: Arc::new(Semaphore::new(1)),
                         idle_timeout: Duration::from_secs(30),

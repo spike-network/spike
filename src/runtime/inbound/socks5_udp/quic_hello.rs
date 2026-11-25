@@ -1,10 +1,9 @@
 //! Holds a SOCKS5 association's QUIC ClientHello while it arrives in several
 //! Initial packets, so the MITM QUIC drop decision sees its SNI.
 
-use super::parse_socks5_udp;
 use crate::runtime::http_inspect::{HttpInspectConfig, QuicHello, QuicHelloAssembler};
-use crate::runtime::router::classify_udp_protocol;
-use crate::runtime::udp_relay::is_quic_initial;
+use crate::runtime::network::classify_udp_protocol;
+use crate::runtime::udp_relay::{is_quic_initial, parse_socks5_udp};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};

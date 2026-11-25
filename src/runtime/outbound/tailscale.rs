@@ -4414,14 +4414,17 @@ mod tests {
         };
         let previous = router();
         let current = router();
-        let sink = DynamicRouteSink::new(Arc::downgrade(&previous), "Tailnet");
+        let previous_target: Arc<dyn crate::runtime::network::DynamicRouteTarget> =
+            previous.clone();
+        let sink = DynamicRouteSink::new(Arc::downgrade(&previous_target), "Tailnet");
         assert!(sink.replace(DynamicPolicyRoutes {
             domain_suffixes: vec!["tailnet.example.test".into()],
             addresses: vec!["100.64.0.9".parse().unwrap()],
         }));
         assert_eq!(current.match_policy(&peer), "REJECT");
 
-        sink.retarget(Arc::downgrade(&current));
+        let current_target: Arc<dyn crate::runtime::network::DynamicRouteTarget> = current.clone();
+        sink.retarget(Arc::downgrade(&current_target));
         assert_eq!(current.match_policy(&peer), "Tailnet");
         assert_eq!(previous.match_policy(&peer), "Tailnet");
         drop(sink);

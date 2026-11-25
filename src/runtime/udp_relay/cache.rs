@@ -1,45 +1,5 @@
 use super::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct SessionKey {
-    pub(super) client: SocketAddr,
-    pub(super) protocol: &'static str,
-    pub(super) transport: Arc<UdpTransportIdentity>,
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub(super) struct UdpTransportIdentity {
-    pub(super) policy_key: String,
-    pub(super) leaf_name: String,
-    pub(super) leaf_generation: u64,
-    pub(super) smart_group: Option<String>,
-    pub(super) smart_target_host: Option<String>,
-}
-
-/// Cached rule match and concrete leaf for one `(dest_host, dest_port)`.
-#[derive(Clone)]
-pub(super) struct CachedUdpRoute {
-    pub(super) policy: String,
-    pub(super) policy_key: String,
-    pub(super) rule: String,
-    pub(super) rule_value: Option<String>,
-    pub(super) matched_sub_rules: Vec<String>,
-    pub(super) group: String,
-    pub(super) leaf_name: String,
-    pub(super) leaf: LeafPolicy,
-    pub(super) smart_group: Option<String>,
-    pub(super) smart_target_host: Option<String>,
-    pub(super) proxy_target: Option<crate::runtime::dns::LocalProxyTarget>,
-    pub(super) group_choices: Vec<UdpGroupChoice>,
-    pub(super) dns: crate::runtime::ControlConnectionDnsDecision,
-    pub(super) pre_matching: bool,
-    pub(super) root_generation: u64,
-    pub(super) leaf_generation: u64,
-    pub(super) protocol: &'static str,
-    pub(super) resolved_at: Instant,
-    pub(super) transport_identity: Arc<UdpTransportIdentity>,
-}
-
 pub(super) struct CachedDirectAddresses {
     addresses: Arc<[SocketAddr]>,
     resolved_at: Instant,

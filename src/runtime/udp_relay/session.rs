@@ -51,7 +51,7 @@ pub(super) struct UdpSessionOutcome {
     pub(super) error: Option<String>,
 }
 
-pub(super) struct ReapingUdpSession {
+pub(crate) struct ReapingUdpSession {
     task: JoinHandle<()>,
     tracking: Option<UdpSessionTracking>,
     intentional: bool,
@@ -100,12 +100,12 @@ impl UdpSessionHandle {
         let _ = self.begin_abort().spawn_reaper().await;
     }
 
-    pub(super) fn begin_abort(mut self) -> ReapingUdpSession {
+    pub(crate) fn begin_abort(mut self) -> ReapingUdpSession {
         self.take_reaping(true, true)
             .expect("live UDP session handle must own its task")
     }
 
-    pub(super) fn begin_reap(mut self) -> ReapingUdpSession {
+    pub(crate) fn begin_reap(mut self) -> ReapingUdpSession {
         self.take_reaping(false, false)
             .expect("closed UDP session handle must own its task")
     }
@@ -163,7 +163,7 @@ impl ReapingUdpSession {
         finish_udp_session_tracking(self.tracking, self.intentional, task_result).await;
     }
 
-    pub(super) fn spawn_reaper(self) -> JoinHandle<()> {
+    pub(crate) fn spawn_reaper(self) -> JoinHandle<()> {
         tokio::spawn(self.finish())
     }
 }

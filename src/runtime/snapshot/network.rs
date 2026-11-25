@@ -53,7 +53,8 @@ impl RuntimeSnapshot {
             Arc::clone(&scripts) as Arc<dyn crate::runtime::router::RuleScriptEvaluator>,
             &self.profile,
         )?);
-        engine.attach_runtime_router(&router, &self.geoip);
+        engine.attach_datagram_opener(crate::runtime::udp_relay::datagram_opener());
+        engine.attach_runtime_router(super::policy_router(&router, &self.geoip));
         let dns = DnsResolver::new_persistent_with_outbound(
             cfg,
             Arc::clone(&router),

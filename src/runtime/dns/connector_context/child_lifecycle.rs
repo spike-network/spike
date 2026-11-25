@@ -152,7 +152,17 @@ impl ChildExitTracker {
             .closed = true;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
+        self.close_and_wait_inner(timeout).await
+    }
+
+    #[cfg(not(test))]
     pub(super) async fn close_and_wait(&self, timeout: Duration) -> Result<()> {
+        self.close_and_wait_inner(timeout).await
+    }
+
+    async fn close_and_wait_inner(&self, timeout: Duration) -> Result<()> {
         ensure!(
             !timeout.is_zero() && timeout <= Duration::from_secs(30),
             "Child retirement timeout must be greater than zero and at most 30 seconds"

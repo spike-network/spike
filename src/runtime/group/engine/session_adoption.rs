@@ -190,16 +190,16 @@ impl PolicyEngine {
                             let Some(endpoint) = config.peers().get(peer) else {
                                 continue;
                             };
-                            match crate::runtime::udp_relay::open_policy_datagram(
-                                &engine,
-                                &underlying,
-                                endpoint.endpoint_host(),
-                                Vec::new(),
-                                crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                                dial_options,
-                                Some(Arc::clone(&probe_resolver)),
-                            )
-                            .await
+                            match engine
+                                .open_policy_datagram(
+                                    &underlying,
+                                    endpoint.endpoint_host(),
+                                    Vec::new(),
+                                    crate::runtime::limits::DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                                    dial_options,
+                                    Some(Arc::clone(&probe_resolver)),
+                                )
+                                .await
                             {
                                 Ok(datagram) => {
                                     if engine.is_retired() {

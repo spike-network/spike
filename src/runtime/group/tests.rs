@@ -394,7 +394,9 @@ fn engine_from_profile(source: &str) -> Arc<PolicyEngine> {
         },
     )
     .unwrap();
-    PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap())
+    let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+    engine.attach_datagram_opener(crate::runtime::udp_relay::datagram_opener());
+    engine
 }
 
 #[test]
@@ -4683,7 +4685,7 @@ FINAL,Tailnet
     let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
     let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
     let geoip = crate::runtime::geoip::GeoDb::empty();
-    engine.attach_runtime_router(&router, &geoip);
+    engine.attach_runtime_router(crate::runtime::snapshot::policy_router(&router, &geoip));
 
     let Outbound::Tailscale(config) = &engine.table().find_leaf("Tailnet").unwrap().outbound else {
         panic!("expected Tailscale leaf");
@@ -4770,7 +4772,7 @@ FINAL,REJECT
     let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
     let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
     let geoip = crate::runtime::geoip::GeoDb::empty();
-    engine.attach_runtime_router(&router, &geoip);
+    engine.attach_runtime_router(crate::runtime::snapshot::policy_router(&router, &geoip));
 
     let accept = listener.accept();
     let Outbound::Tailscale(config) = &engine.table().find_leaf("Tailnet").unwrap().outbound else {
@@ -4806,7 +4808,7 @@ FINAL,DIRECT
     let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
     let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
     let geoip = crate::runtime::geoip::GeoDb::empty();
-    engine.attach_runtime_router(&router, &geoip);
+    engine.attach_runtime_router(crate::runtime::snapshot::policy_router(&router, &geoip));
 
     let Outbound::Tailscale(bound_cfg) = &engine.table().find_leaf("Tailnet").unwrap().outbound
     else {

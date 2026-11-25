@@ -1978,7 +1978,9 @@ mod permit_tests {
             let source_events = RuntimeEventLog::new(64);
             source_scripts.deps.lock().unwrap().events = Some(Arc::clone(&source_events));
             let source_router = Arc::new(Router::from_profile(&profile, fixture.parent.clone()));
-            source_router.attach_scripts(Arc::clone(&source_scripts));
+            source_router
+                .attach_scripts(Arc::clone(&source_scripts)
+                    as Arc<dyn crate::runtime::router::RuleScriptEvaluator>);
             let source_fake_store = if persistent_fake_ip {
                 Some(
                     crate::runtime::state::FakeIpStore::open(
