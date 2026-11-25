@@ -27,7 +27,7 @@ pub(crate) fn read(paths: &Paths, target: &Path) -> io::Result<()> {
     match read_regular(&archive) {
         Ok(file) => unpack(file, staging.path())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            for name in REQUIRED.into_iter().chain([EFFECTIVE]) {
+            for name in REQUIRED.into_iter().chain([EFFECTIVE, MODULE]) {
                 match read_regular(&paths.state.join(name)) {
                     Ok(mut file) => copy_member(&mut file, &staging.path().join(name))?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -168,8 +168,9 @@ pub(crate) fn load_baseline(paths: &Paths, target: &Path) -> io::Result<()> {
     if target.join(MODULE).exists() || !effective.is_file() {
         return Ok(());
     }
-    let mut text = String::new();
-    read_regular(&effective)?.read_to_string(&mut text)?;
+    let mut raw = Vec::new();
+    read_regular(&effective)?.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
     if text.lines().any(|line| {
         line.split_once('=')
             .is_some_and(|(name, _)| name.trim() == "Spike-LAN-Client-Policies")

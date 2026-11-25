@@ -92,6 +92,8 @@ pub(crate) fn activate(paths: &Paths, profile: Option<&Path>, module: &Path) -> 
             return Err(io::ErrorKind::InvalidData.into());
         }
         publish_file(&lock_dir.join(".pending-module"), &current_module, &*bytes)?;
+    } else if incoming.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
     } else {
         unlink(&current_module)?;
     }
@@ -134,8 +136,9 @@ fn publish_file(stage: &Path, target: &Path, mut source: impl Read) -> io::Resul
 fn collect(store: &Path, effective: &Path, incoming: Option<&str>) -> io::Result<()> {
     let current = match read_regular(effective) {
         Ok(mut file) => {
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw)?;
+            let text = String::from_utf8_lossy(&raw);
             let version = text
                 .lines()
                 .find_map(|line| line.strip_prefix("# spike-client-policy-store-version: "));

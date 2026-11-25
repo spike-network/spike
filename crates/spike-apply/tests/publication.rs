@@ -219,3 +219,47 @@ fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
         assert_eq!(fs::read_dir(directory).unwrap().count(), expected_count);
     }
 }
+
+#[test]
+fn client_policy_activation_tolerates_non_utf8_effective_profile() {
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::new();
+    fixture.script(
+        "mock-binary",
+        r#"printf '%s\n' '{"ok":true,"features":{"client_policy_read_lease":1}}'"#,
+    );
+    let etc = fixture.path("etc");
+    fs::create_dir(&etc).unwrap();
+    // Previous effective.conf contains non-UTF-8 bytes in a comment.
+    fs::write(
+        etc.join("effective.conf"),
+        b"# \xff\xfe mock\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+
+    let module = fixture.path("mock.sgmodule");
+    let profile = fixture.path("mock.conf");
+    let digest = hex::encode(Sha256::digest(b"# mock-module\n"));
+    fs::write(&module, b"# mock-module\n").unwrap();
+    let mut profile_bytes = format!(
+        "# spike-client-policy-store-version: 1\n# spike-client-policy-sha256: {digest}\n# "
+    )
+    .into_bytes();
+    profile_bytes.extend_from_slice(b"\xff\xfe non-utf8\n[Module]\n");
+    profile_bytes.extend_from_slice(
+        format!(
+            "Spike-LAN-Client-Policies-{digest} = .spike-client-policies-v1/{digest}.sgmodule\n"
+        )
+        .as_bytes(),
+    );
+    fs::write(&profile, &profile_bytes).unwrap();
+
+    let output = fixture.command(&[
+        "client-policy-activate",
+        profile.to_str().unwrap(),
+        module.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(fs::read(etc.join("effective.conf")).unwrap(), profile_bytes);
+}
