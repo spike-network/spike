@@ -596,7 +596,7 @@ async fn establish_session(
     let host = dns_target.host.clone();
     let gateway_interfaces = snapshot
         .gateway()
-        .map(|gateway| gateway.plan().interfaces.as_slice())
+        .map(|gateway| gateway.interfaces())
         .unwrap_or_default();
     let (process, mut client_metadata) = tokio::join!(
         snapshot.process_metadata().resolve_for_routing(

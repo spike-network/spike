@@ -491,10 +491,11 @@ impl ControlPlane {
         };
         #[cfg(target_os = "macos")]
         if let Some(routes) = &self.transparent.routes {
+            let plan = gateway.effective_plan();
             routes
                 .lock()
                 .map_err(|_| anyhow::anyhow!("TUN route manager lock is poisoned"))?
-                .rebind(&current.profile, gateway.plan(), &next_name)
+                .rebind(&current.profile, &plan, &next_name)
                 .context("rebind macOS TUN route plan")?;
         }
         #[cfg(windows)]
@@ -786,7 +787,7 @@ impl ControlPlane {
             })
             .collect();
         if let Some(mtproto) = snap.mtproto.as_ref()
-            && let Ok(address) = mtproto.config.listen_addr()
+            && let Ok(address) = mtproto.listen_addr()
         {
             listeners.push(crate::runtime::ControlListener {
                 kind: "mtproto".into(),
@@ -3196,7 +3197,7 @@ impl ControlPlane {
                 .as_ref()
                 .context("TUN route reload lost its gateway policy")?;
             let profile = Arc::clone(&snap.profile);
-            let gateway = gateway.plan().clone();
+            let gateway = gateway.effective_plan();
             run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
                 manager.reconcile(&profile, &gateway)
             })
@@ -3210,7 +3211,7 @@ impl ControlPlane {
                 .as_ref()
                 .context("Linux TPROXY reload lost its gateway policy")?;
             let profile = Arc::clone(&snap.profile);
-            let gateway = gateway.plan().clone();
+            let gateway = gateway.effective_plan();
             let result =
                 run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
                     manager.reconcile(&profile, &gateway)
@@ -3437,7 +3438,7 @@ impl ControlPlane {
         };
         if tproxy_applied && let Some(tproxy) = &self.transparent.tproxy {
             let profile = Arc::clone(&current.profile);
-            let gateway = gateway.plan().clone();
+            let gateway = gateway.effective_plan();
             let result =
                 run_blocking_manager(Arc::clone(tproxy), "Linux TPROXY manager", move |manager| {
                     manager.reconcile(&profile, &gateway)
@@ -3450,7 +3451,7 @@ impl ControlPlane {
         }
         if routes_applied && let Some(routes) = &self.transparent.routes {
             let profile = Arc::clone(&current.profile);
-            let gateway = gateway.plan().clone();
+            let gateway = gateway.effective_plan();
             let result =
                 run_blocking_manager(Arc::clone(routes), "TUN route manager", move |manager| {
                     manager.reconcile(&profile, &gateway)

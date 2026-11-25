@@ -1645,13 +1645,13 @@ impl StackState {
         } = self;
         for _ in 0..MAX_STACK_POLLS_PER_TURN {
             // A segment may be answered at once, so it needs transmit room.
-            if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+            if !device.tx_has_room() {
                 break;
             }
             let Some((flow, packet)) = ingress.pop_front() else {
                 break;
             };
-            device.rx.push_back(packet);
+            device.push_rx(packet);
             match flows.get_mut(&flow) {
                 Some(record) => {
                     interface.poll_ingress_single(now, device, &mut record.sockets);
@@ -1661,7 +1661,7 @@ impl StackState {
                     interface.poll_ingress_single(now, device, unmatched);
                 }
             }
-            debug_assert!(device.rx.is_empty());
+            debug_assert!(device.rx_is_empty());
         }
     }
 
@@ -1699,7 +1699,7 @@ impl StackState {
                 wide_receive_bytes,
                 ..
             } = self;
-            if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+            if !device.tx_has_room() {
                 break;
             }
             let Some(flow) = ready.pop_front() else {
@@ -1723,7 +1723,7 @@ impl StackState {
                 record.abort_after_egress = true;
             }
             let drained = loop {
-                if device.tx.len() >= MAX_DEVICE_PACKET_QUEUE {
+                if !device.tx_has_room() {
                     break false;
                 }
                 if matches!(
@@ -1809,6 +1809,85 @@ impl StackState {
                 Duration::from_millis(millis.clamp(1, 1_000))
             })
     }
+
+    fn poll_turn(&mut self, shared: &Arc<SharedStack>) -> (Vec<TunAcceptedConnection>, Duration) {
+        let now = self.now();
+        self.interface.poll_maintenance(now);
+        self.poll_ingress(now);
+        self.expire_timers(now);
+        let accepted = self.poll_egress(shared, now);
+        (accepted, self.poll_delay(now))
+    }
+
+    fn handle_ip_rewrite_packet(&mut self, packet: Vec<u8>, metrics: &RuntimeMetrics) {
+        if packet.is_empty() {
+            self.device.recycle(packet);
+        } else if !self.device.try_push_tx_or_recycle(packet) {
+            metrics.record_ip_rewrite_response_drop();
+        }
+    }
+
+    fn recycle_packet(&self, packet: Vec<u8>) {
+        self.device.recycle(packet);
+    }
+
+    fn has_flow(&self, flow: &FlowKey) -> bool {
+        self.flows.contains_key(flow)
+    }
+
+    fn enqueue_ingress(&mut self, flow: FlowKey, packet: Vec<u8>) {
+        if self.ingress.len() < MAX_DEVICE_PACKET_QUEUE {
+            self.ingress.push_back((flow, packet));
+        }
+    }
+
+    fn prepare_driver_turn(
+        &mut self,
+        written_buffer: &mut Option<Vec<u8>>,
+        ingress_buffer: &mut Vec<u8>,
+        udp_priority: bool,
+        pending_udp_outbound: &mut Option<Vec<u8>>,
+        pending_fifo_outbound: &mut Option<Vec<u8>>,
+    ) -> (bool, bool) {
+        if let Some(buffer) = written_buffer.take() {
+            self.device.recycle(buffer);
+        }
+        if ingress_buffer.capacity() == 0 {
+            *ingress_buffer = self.device.take_buffer();
+        }
+        if !udp_priority && pending_udp_outbound.is_some() && self.device.tx_has_room() {
+            self.device
+                .push_tx(pending_udp_outbound.take().expect("pending packet checked"));
+        }
+        if pending_fifo_outbound.is_none() {
+            *pending_fifo_outbound = self.device.pop_tx();
+        }
+        (
+            self.ingress.len() < MAX_DEVICE_PACKET_QUEUE,
+            self.device.tx_has_room(),
+        )
+    }
+
+    fn advance_write_batch(
+        &mut self,
+        written_buffer: &mut Option<Vec<u8>>,
+        pending_fifo_outbound: &mut Option<Vec<u8>>,
+    ) {
+        if let Some(buffer) = written_buffer.take() {
+            self.device.recycle(buffer);
+        }
+        if pending_fifo_outbound.is_none() {
+            *pending_fifo_outbound = self.device.pop_tx();
+        }
+    }
+
+    fn push_outbound_packet(&mut self, packet: Vec<u8>) {
+        self.device.push_tx(packet);
+    }
+
+    fn next_ingress_buffer_if_ready(&self) -> Option<Vec<u8>> {
+        (self.ingress.len() < MAX_DEVICE_PACKET_QUEUE).then(|| self.device.take_buffer())
+    }
 }
 
 struct SharedStack {
@@ -1828,6 +1907,14 @@ impl SharedStack {
         self.state
             .lock()
             .map_err(|_| io::Error::other("TUN TCP stack lock poisoned"))
+    }
+
+    fn notify_one(&self) {
+        self.notify.notify_one();
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
     }
 }
 
@@ -1877,7 +1964,7 @@ impl AsyncRead for TunTcpStream {
                     // The freed window may need advertising.
                     record.schedule(self.flow, ready);
                     drop(state);
-                    self.shared.notify.notify_one();
+                    self.shared.notify_one();
                     Poll::Ready(Ok(()))
                 }
                 Err(error) => Poll::Ready(Err(io::Error::other(error))),
@@ -1923,7 +2010,7 @@ impl AsyncWrite for TunTcpStream {
             let result = socket.send_slice(buffer).map_err(io::Error::other);
             record.schedule(self.flow, ready);
             drop(state);
-            self.shared.notify.notify_one();
+            self.shared.notify_one();
             Poll::Ready(result)
         } else if socket.may_send() {
             socket.register_send_waker(cx.waker());
@@ -1937,7 +2024,7 @@ impl AsyncWrite for TunTcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.shared.notify.notify_one();
+        self.shared.notify_one();
         Poll::Ready(Ok(()))
     }
 
@@ -1958,7 +2045,7 @@ impl AsyncWrite for TunTcpStream {
         }
         drop(state);
         self.write_shutdown = true;
-        self.shared.notify.notify_one();
+        self.shared.notify_one();
         Poll::Ready(Ok(()))
     }
 }
@@ -1989,7 +2076,7 @@ impl Drop for TunTcpStream {
         record.abort_after_egress = !linger;
         record.schedule(self.flow, ready);
         drop(state);
-        self.shared.notify.notify_one();
+        self.shared.notify_one();
     }
 }
 
@@ -2024,6 +2111,36 @@ impl QueueDevice {
 
     fn recycle(&self, buffer: Vec<u8>) {
         recycle_packet_buffer(&self.pool, buffer, self.mtu);
+    }
+
+    fn tx_has_room(&self) -> bool {
+        self.tx.len() < MAX_DEVICE_PACKET_QUEUE
+    }
+
+    fn push_tx(&mut self, packet: Vec<u8>) {
+        self.tx.push_back(packet);
+    }
+
+    fn try_push_tx_or_recycle(&mut self, packet: Vec<u8>) -> bool {
+        if self.tx.len() < MAX_DEVICE_PACKET_QUEUE {
+            self.tx.push_back(packet);
+            true
+        } else {
+            self.recycle(packet);
+            false
+        }
+    }
+
+    fn pop_tx(&mut self) -> Option<Vec<u8>> {
+        self.tx.pop_front()
+    }
+
+    fn push_rx(&mut self, packet: Vec<u8>) {
+        self.rx.push_back(packet);
+    }
+
+    fn rx_is_empty(&self) -> bool {
+        self.rx.is_empty()
     }
 }
 
@@ -2357,12 +2474,7 @@ fn parse_ipv6_tcp_packet(
 /// with pending work, not the number of open flows.
 fn poll_stack(shared: &Arc<SharedStack>) -> Result<(Vec<TunAcceptedConnection>, Duration)> {
     let mut state = shared.lock()?;
-    let now = state.now();
-    state.interface.poll_maintenance(now);
-    state.poll_ingress(now);
-    state.expire_timers(now);
-    let accepted = state.poll_egress(shared, now);
-    Ok((accepted, state.poll_delay(now)))
+    Ok(state.poll_turn(shared))
 }
 
 #[cfg(feature = "bench-internals")]
@@ -2878,21 +2990,13 @@ impl TunPacketIngress<'_> {
         match super::ip_rewrite::apply(&mut packet, ip_rewrite, mtu) {
             Ok(Some(action)) => {
                 metrics.record_ip_rewrite(action);
-                let mut state = shared.lock()?;
-                if packet.is_empty() {
-                    state.device.recycle(packet);
-                } else if state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE {
-                    state.device.tx.push_back(packet);
-                } else {
-                    metrics.record_ip_rewrite_response_drop();
-                    state.device.recycle(packet);
-                }
+                shared.lock()?.handle_ip_rewrite_packet(packet, metrics);
                 return Ok(());
             }
             Ok(None) => {}
             Err(reason) => {
                 tracing::debug!(reason, "dropping malformed TUN IP rewrite packet");
-                shared.lock()?.device.recycle(packet);
+                shared.lock()?.recycle_packet(packet);
                 return Ok(());
             }
         }
@@ -2921,7 +3025,7 @@ impl TunPacketIngress<'_> {
         if crate::runtime::capture::peer_host::HostPassthrough::for_metrics(metrics)
             .reply(&packet, Instant::now())
         {
-            shared.lock()?.device.recycle(packet);
+            shared.lock()?.recycle_packet(packet);
             return Ok(());
         }
         let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
@@ -2991,7 +3095,7 @@ impl TunPacketIngress<'_> {
             }
         };
         let mut state = shared.lock()?;
-        if parsed.initial_syn && !state.flows.contains_key(&parsed.flow) {
+        if parsed.initial_syn && !state.has_flow(&parsed.flow) {
             if !accepting {
                 return Ok(());
             }
@@ -3016,9 +3120,7 @@ impl TunPacketIngress<'_> {
                 return Ok(());
             }
         }
-        if state.ingress.len() < MAX_DEVICE_PACKET_QUEUE {
-            state.ingress.push_back((parsed.flow, packet));
-        }
+        state.enqueue_ingress(parsed.flow, packet);
         Ok(())
     }
 }
@@ -3209,31 +3311,13 @@ async fn run_tun_driver(
                 Err(mpsc::error::TryRecvError::Disconnected) => udp_outbound_open = false,
             }
         }
-        let (can_read, can_enqueue_udp_reply) = {
-            let mut state = shared.lock()?;
-            if let Some(buffer) = written_buffer.take() {
-                state.device.recycle(buffer);
-            }
-            if ingress_buffer.capacity() == 0 {
-                ingress_buffer = state.device.take_buffer();
-            }
-            if !udp_priority
-                && pending_udp_outbound.is_some()
-                && state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE
-            {
-                state
-                    .device
-                    .tx
-                    .push_back(pending_udp_outbound.take().expect("pending packet checked"));
-            }
-            if pending_fifo_outbound.is_none() {
-                pending_fifo_outbound = state.device.tx.pop_front();
-            }
-            (
-                state.ingress.len() < MAX_DEVICE_PACKET_QUEUE,
-                state.device.tx.len() < MAX_DEVICE_PACKET_QUEUE,
-            )
-        };
+        let (can_read, can_enqueue_udp_reply) = shared.lock()?.prepare_driver_turn(
+            &mut written_buffer,
+            &mut ingress_buffer,
+            udp_priority,
+            &mut pending_udp_outbound,
+            &mut pending_fifo_outbound,
+        );
         let egress_class = egress_scheduler.select(
             pending_udp_outbound.is_some(),
             pending_fifo_outbound.is_some(),
@@ -3263,7 +3347,7 @@ async fn run_tun_driver(
                     Some(DriverCommand::StopAccepting(acknowledge)) => {
                         accepting = false;
                         shared.lock()?.abort_unaccepted();
-                        shared.notify.notify_one();
+                        shared.notify_one();
                         let _ = acknowledge.send(());
                     }
                     Some(DriverCommand::Shutdown) | None => break,
@@ -3277,15 +3361,9 @@ async fn run_tun_driver(
                 for index in 0..TUN_WRITE_BATCH {
                     if index > 0 {
                         tokio::task::consume_budget().await;
-                        {
-                            let mut state = shared.lock()?;
-                            if let Some(buffer) = written_buffer.take() {
-                                state.device.recycle(buffer);
-                            }
-                            if pending_fifo_outbound.is_none() {
-                                pending_fifo_outbound = state.device.tx.pop_front();
-                            }
-                        }
+                        shared
+                            .lock()?
+                            .advance_write_batch(&mut written_buffer, &mut pending_fifo_outbound);
                         if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
                             pending_udp_outbound = udp_outbound.try_recv().ok();
                         }
@@ -3346,7 +3424,7 @@ async fn run_tun_driver(
             packet = udp_outbound.recv(), if udp_outbound_open && pending_udp_outbound.is_none() && (udp_priority || can_enqueue_udp_reply) => {
                 match packet {
                     Some(packet) if udp_priority => pending_udp_outbound = Some(packet),
-                    Some(packet) => shared.lock()?.device.tx.push_back(packet),
+                    Some(packet) => shared.lock()?.push_outbound_packet(packet),
                     None => udp_outbound_open = false,
                 }
             }
@@ -3358,11 +3436,10 @@ async fn run_tun_driver(
                 for frame in 0..TUN_READ_BATCH {
                     if frame > 0 {
                         tokio::task::consume_budget().await;
-                        let state = shared.lock()?;
-                        if state.ingress.len() >= MAX_DEVICE_PACKET_QUEUE {
+                        let Some(buffer) = shared.lock()?.next_ingress_buffer_if_ready() else {
                             break;
-                        }
-                        ingress_buffer = state.device.take_buffer();
+                        };
+                        ingress_buffer = buffer;
                     }
                     match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
                         Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
@@ -3400,7 +3477,7 @@ async fn run_tun_driver(
                     }
                 }
             }
-            _ = shared.notify.notified() => {}
+            _ = shared.notified() => {}
             _ = &mut driver_sleep => {}
         }
     }

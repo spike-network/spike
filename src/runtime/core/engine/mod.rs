@@ -769,13 +769,7 @@ async fn run_with_shutdown_source(
         "runtime directories ready"
     );
     if let Some(gateway) = snap.gateway.as_ref() {
-        info!(
-            forwarding = gateway.plan().forwarding_enabled,
-            interfaces = %gateway.plan().interfaces.join(","),
-            client_restriction = gateway.plan().client_restriction.as_str(),
-            client_cidrs = %gateway.plan().client_cidrs.join(","),
-            "transparent gateway policy active"
-        );
+        gateway.log_active_policy();
     }
     snapshot::log_selection_warnings(&snap);
     snap.general
@@ -799,13 +793,14 @@ async fn run_with_shutdown_source(
     let tproxy_plan = opts
         .tproxy
         .map(|config| {
+            let gateway_plan = gateway
+                .context("Linux TPROXY startup lost its gateway policy")?
+                .effective_plan();
             compile_runtime_tproxy_plan(
                 &snap.profile,
                 &opts.profile,
                 config,
-                gateway
-                    .context("Linux TPROXY startup lost its gateway policy")?
-                    .plan(),
+                &gateway_plan,
                 current_effective_uid(),
             )
         })
@@ -964,12 +959,12 @@ async fn run_with_shutdown_source(
             &state.load().profile,
             tun,
             config,
-            state
+            &state
                 .load()
                 .gateway
                 .as_ref()
                 .context("TUN auto-route lost its gateway policy")?
-                .plan(),
+                .effective_plan(),
             capture_outbound_interface_name.as_deref(),
         )?))),
         (Some(_), None) => anyhow::bail!("TUN auto-route requires --tun"),
@@ -983,12 +978,12 @@ async fn run_with_shutdown_source(
                 &opts.directories.state_dir,
                 &state.load().profile,
                 config,
-                state
+                &state
                     .load()
                     .gateway
                     .as_ref()
                     .context("Linux TPROXY manager lost its gateway policy")?
-                    .plan(),
+                    .effective_plan(),
             )?)))
         }
         Some(config) => {
@@ -1232,7 +1227,7 @@ async fn run_with_shutdown_source(
         .load()
         .mtproto
         .as_ref()
-        .map(|m| m.config.listen_addr())
+        .map(|m| m.listen_addr())
         .transpose()?;
 
     if addrs.is_empty()

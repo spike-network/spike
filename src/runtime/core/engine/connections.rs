@@ -497,7 +497,7 @@ where
     );
     let admitted = TransparentClient {
         scope: client_scope,
-        interfaces: gateway.plan().interfaces.clone(),
+        interfaces: gateway.interfaces().to_vec(),
     };
     handle_scoped_transparent_tcp(client, source, destination, snap, conn_log, admitted, path).await
 }

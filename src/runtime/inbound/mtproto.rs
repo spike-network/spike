@@ -537,6 +537,14 @@ impl MtprotoRuntime {
         runtime
     }
 
+    pub fn listen_addr(&self) -> Result<SocketAddr> {
+        self.config.listen_addr()
+    }
+
+    fn accept_handshake(&self, buf: &[u8; HANDSHAKE_LEN]) -> Option<ClientHandshake> {
+        accept_client_handshake(buf, &self.config.secret)
+    }
+
     /// Pick first eligible endpoint after failure marks (Surge §5.6–§5.8).
     pub fn select_endpoint(&self, signed_dc: i16) -> Option<SelectedEndpoint> {
         let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
@@ -1330,7 +1338,8 @@ pub async fn handle_connection(
         .context("MTProto handshake timeout")?
         .context("MTProto handshake read")?;
 
-    let hs = accept_client_handshake(&hs_buf, &runtime.config.secret)
+    let hs = runtime
+        .accept_handshake(&hs_buf)
         .context("MTProto secret/auth failed")?;
     let signed_dc = hs.dc_idx;
     let proto = hs.proto;

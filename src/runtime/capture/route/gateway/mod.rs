@@ -565,8 +565,18 @@ impl GatewayRuntimePolicy {
         })
     }
 
-    pub(crate) fn plan(&self) -> &GatewayPlan {
-        &self.plan
+    pub(crate) fn interfaces(&self) -> &[String] {
+        &self.plan.interfaces
+    }
+
+    pub(crate) fn log_active_policy(&self) {
+        tracing::info!(
+            forwarding = self.plan.forwarding_enabled,
+            interfaces = %self.plan.interfaces.join(","),
+            client_restriction = self.plan.client_restriction.as_str(),
+            client_cidrs = %self.plan.client_cidrs.join(","),
+            "transparent gateway policy active"
+        );
     }
 
     pub(crate) fn effective_plan(&self) -> GatewayPlan {

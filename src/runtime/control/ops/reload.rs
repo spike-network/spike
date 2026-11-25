@@ -60,13 +60,13 @@ impl SnapshotActivationPlan {
             current_mtproto_listen: current
                 .mtproto
                 .as_ref()
-                .map(|runtime| runtime.config.listen_addr())
+                .map(|runtime| runtime.listen_addr())
                 .transpose()
                 .context("current MTProto listen address")?,
             candidate_mtproto_listen: candidate
                 .mtproto
                 .as_ref()
-                .map(|runtime| runtime.config.listen_addr())
+                .map(|runtime| runtime.listen_addr())
                 .transpose()
                 .context("candidate MTProto listen address")?,
             candidate_startup: config.candidate_startup(&candidate.profile)?,
