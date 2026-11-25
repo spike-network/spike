@@ -189,7 +189,8 @@ impl Registration {
         handoff: &PreviousSelectionHandoff,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        permit.verify(self)?;
+        permit.verify_journal()?;
+        self.verify_checkpoint(&permit.registration)?;
         handoff.verify_owner(&self.lifetime)?;
         check()?;
         if !self
@@ -215,7 +216,8 @@ impl Registration {
         for anchor in self.anchors.iter().rev() {
             anchor.sync()?;
         }
-        permit.verify(self)?;
+        permit.verify_journal()?;
+        self.verify_checkpoint(&permit.registration)?;
         handoff.verify_owner(&self.lifetime)?;
         check()
     }

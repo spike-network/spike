@@ -25,10 +25,7 @@ pub struct SelectionExchangePermit {
 }
 
 impl SelectionExchangePermit {
-    pub(in crate::runtime) fn verify(
-        &self,
-        registration: &registration::Registration,
-    ) -> Result<()> {
+    pub(in crate::runtime) fn verify_journal(&self) -> Result<()> {
         let _owner = self
             .owner
             .upgrade()
@@ -39,8 +36,7 @@ impl SelectionExchangePermit {
             self.inode,
             &self.bytes,
             self.bytes.len(),
-        )?;
-        registration.verify_checkpoint(&self.registration)
+        )
     }
 }
 

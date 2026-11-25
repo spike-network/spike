@@ -14,17 +14,16 @@ const MAX_IDENTITY_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) struct IdentityScope(pub(super) [u8; 32]);
 
 impl IdentityScope {
-    pub(super) fn new(owner: &Path, config: &TailscaleConfig) -> Result<Self> {
+    pub(super) fn new(owner: &Path, section_name: &str, control_url: &str) -> Result<Self> {
         let owner = owner
             .canonicalize()
             .map_err(|_| anyhow::anyhow!("Identity configuration is unavailable"))?;
-        Self::canonical(&owner, config)
+        Self::canonical(&owner, section_name, control_url)
     }
 
     /// Scope of an owner path that is already canonical, which need not exist.
-    pub(super) fn canonical(owner: &Path, config: &TailscaleConfig) -> Result<Self> {
-        let realm = config
-            .control_url
+    pub(super) fn canonical(owner: &Path, section_name: &str, control_url: &str) -> Result<Self> {
+        let realm = control_url
             .parse::<http::Uri>()
             .map_err(|_| anyhow::anyhow!("Identity control realm is invalid"))?;
         ensure!(
@@ -45,7 +44,7 @@ impl IdentityScope {
         digest.update(b"spike-tailscale-editor-identity-v1\0");
         for value in [
             owner.as_os_str().as_encoded_bytes(),
-            config.section_name.as_bytes(),
+            section_name.as_bytes(),
             realm.as_bytes(),
         ] {
             digest.update((value.len() as u64).to_le_bytes());
@@ -93,7 +92,7 @@ impl AuthorizedIdentity {
         let directory = super::hex_prefix(&config.identity_digest, 32);
         let fingerprint = inspect(&storage, &directory)?;
         Ok(Self {
-            scope: IdentityScope::new(owner, config)?,
+            scope: IdentityScope::new(owner, &config.section_name, &config.control_url)?,
             directory,
             storage,
             fingerprint,
@@ -102,7 +101,7 @@ impl AuthorizedIdentity {
 
     pub(crate) fn verify(&self, owner: &Path, config: &TailscaleConfig) -> Result<()> {
         ensure!(
-            self.scope == IdentityScope::new(owner, config)?,
+            self.scope == IdentityScope::new(owner, &config.section_name, &config.control_url)?,
             "Draft identity scope changed"
         );
         let fingerprint = inspect(&self.storage, &self.directory)?;
@@ -226,22 +225,29 @@ mod tests {
             "mock-tunnel",
             "https://control.example.test/service?tenant=mock-a",
         );
-        let scope = IdentityScope::new(&owner, &baseline).unwrap();
+        let scope =
+            IdentityScope::new(&owner, &baseline.section_name, &baseline.control_url).unwrap();
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
-        assert!(scope == IdentityScope::new(&alias, &baseline).unwrap());
         assert!(
             scope
-                == IdentityScope::new(
-                    &owner,
-                    &config(
-                        "mock-tunnel",
-                        "https://CONTROL.example.test:443/service?tenant=mock-a"
-                    )
-                )
-                .unwrap()
+                == IdentityScope::new(&alias, &baseline.section_name, &baseline.control_url)
+                    .unwrap()
         );
-        assert!(scope != IdentityScope::new(&other, &baseline).unwrap());
+        let normalized = config(
+            "mock-tunnel",
+            "https://CONTROL.example.test:443/service?tenant=mock-a",
+        );
+        assert!(
+            scope
+                == IdentityScope::new(&owner, &normalized.section_name, &normalized.control_url)
+                    .unwrap()
+        );
+        assert!(
+            scope
+                != IdentityScope::new(&other, &baseline.section_name, &baseline.control_url)
+                    .unwrap()
+        );
         for (name, realm) in [
             (
                 "other-tunnel",
@@ -272,7 +278,12 @@ mod tests {
                 "https://control.example.test/other/../service?tenant=mock-a",
             ),
         ] {
-            assert!(scope != IdentityScope::new(&owner, &config(name, realm)).unwrap());
+            let candidate = config(name, realm);
+            assert!(
+                scope
+                    != IdentityScope::new(&owner, &candidate.section_name, &candidate.control_url)
+                        .unwrap()
+            );
         }
     }
 

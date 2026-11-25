@@ -47,7 +47,9 @@ impl PreparedIdentityBinding {
     }
 
     pub(crate) fn matches_scope(&self, owner: &Path, config: &TailscaleConfig) -> Result<bool> {
-        Ok(hex::encode(identity::IdentityScope::new(owner, config)?.0) == self.guard.scope)
+        Ok(hex::encode(
+            identity::IdentityScope::new(owner, &config.section_name, &config.control_url)?.0,
+        ) == self.guard.scope)
     }
 
     pub fn bind(
@@ -123,9 +125,14 @@ pub(crate) mod tests {
             second.registered_identity.as_ref().unwrap()
         ));
         let old_directory = first.state_directory(&fixture.active).unwrap();
-        let late_identity = registry::resolve(&owner, &config, &fixture.active.state_dir)
-            .unwrap()
-            .unwrap();
+        let late_identity = registry::resolve(
+            &owner,
+            &config.section_name,
+            &config.control_url,
+            &fixture.active.state_dir,
+        )
+        .unwrap()
+        .unwrap();
         let other_root = fixture.parent.join("other-state");
         crate::runtime::directories::ensure_private_directory(&other_root).unwrap();
         registry::tests::install_fixture(&owner, &config, &other_root, &"2".repeat(32));
@@ -444,7 +451,15 @@ pub(crate) mod tests {
                 "mock-tailnet",
             )
             .unwrap();
-            assert!(registry::resolve(&owner, &config, &fixture.active.state_dir).is_err());
+            assert!(
+                registry::resolve(
+                    &owner,
+                    &config.section_name,
+                    &config.control_url,
+                    &fixture.active.state_dir,
+                )
+                .is_err()
+            );
             let prepared = registration
                 .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
                 .unwrap();
@@ -516,13 +531,26 @@ pub(crate) mod tests {
             } else {
                 assert!(!record.exists());
             }
-            assert!(registry::resolve(&owner, &config, &fixture.active.state_dir).is_err());
+            assert!(
+                registry::resolve(
+                    &owner,
+                    &config.section_name,
+                    &config.control_url,
+                    &fixture.active.state_dir,
+                )
+                .is_err()
+            );
             registration.discard().unwrap();
             registration.discard().unwrap();
             assert_eq!(
-                registry::resolve(&owner, &config, &fixture.active.state_dir)
-                    .unwrap()
-                    .is_some(),
+                registry::resolve(
+                    &owner,
+                    &config.section_name,
+                    &config.control_url,
+                    &fixture.active.state_dir,
+                )
+                .unwrap()
+                .is_some(),
                 previous
             );
             assert!(!new_dir.exists());
@@ -954,7 +982,7 @@ impl Registration {
         );
         self.verify()?;
         let guard = self.guard()?;
-        let scope = identity::IdentityScope::new(owner, config)?;
+        let scope = identity::IdentityScope::new(owner, &config.section_name, &config.control_url)?;
         ensure!(
             hex::encode(scope.0) == guard.scope,
             "Prepared identity scope changed"
@@ -967,8 +995,14 @@ impl Registration {
             Some(identity) => Arc::clone(identity),
             None => {
                 let identity = Arc::new(
-                    registry::resolve_prepared(owner, config, state_root, &guard)?
-                        .ok_or_else(|| anyhow!("Prepared identity registry missing"))?,
+                    registry::resolve_prepared(
+                        owner,
+                        &config.section_name,
+                        &config.control_url,
+                        state_root,
+                        &guard,
+                    )?
+                    .ok_or_else(|| anyhow!("Prepared identity registry missing"))?,
                 );
                 *prepared = Some(Arc::clone(&identity));
                 identity

@@ -30,7 +30,10 @@ pub fn scope_name(owner: &Path, config: &TailscaleConfig) -> Result<String> {
         }
         Err(_) => return Err(anyhow!("Identity configuration is unavailable")),
     };
-    Ok(hex_prefix(&IdentityScope::canonical(&owner, config)?.0, 64))
+    Ok(hex_prefix(
+        &IdentityScope::canonical(&owner, &config.section_name, &config.control_url)?.0,
+        64,
+    ))
 }
 
 /// Whether any registry record or registered identity exists.
@@ -498,7 +501,11 @@ mod tests {
             unsafe { libc::flock(daemon.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
-        let binding = Arc::new(resolve(&live, &config, state).unwrap().unwrap());
+        let binding = Arc::new(
+            resolve(&live, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .unwrap(),
+        );
         binding.track().unwrap();
 
         let referenced = BTreeSet::from([scope.clone()]);
@@ -523,8 +530,16 @@ mod tests {
         assert!(kept_record.exists() && kept_identity.exists() && running.exists());
         assert!(!leftover.exists());
         assert!(binding.state_directory(state).is_ok());
-        assert!(resolve(&kept, &config, state).unwrap().is_some());
-        assert!(resolve(&removed, &config, state).unwrap().is_none());
+        assert!(
+            resolve(&kept, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve(&removed, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .is_none()
+        );
         let remaining = inspect_unused(state, &referenced).unwrap();
         assert_eq!((remaining.identities, remaining.records), (0, 0));
         drop(binding);
@@ -583,11 +598,17 @@ mod tests {
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(scope_name(&new, &config).unwrap(), to);
         assert_eq!(scope_name(&old, &config).unwrap(), from);
-        assert!(resolve(&new, &config, state).unwrap().is_none());
+        assert!(
+            resolve(&new, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .is_none()
+        );
 
         assert_eq!(link(state, &[(from.clone(), to.clone())]).unwrap(), 1);
         assert_eq!(link(state, &[(from.clone(), to.clone())]).unwrap(), 0);
-        let renamed = resolve(&new, &config, state).unwrap().unwrap();
+        let renamed = resolve(&new, &config.section_name, &config.control_url, state)
+            .unwrap()
+            .unwrap();
         assert_eq!(renamed.state_directory(state).unwrap(), identity);
         let alias = registry(&fixture).join(format!("{to}.json"));
         let mode = std::fs::metadata(&alias).unwrap().permissions().mode();
@@ -595,7 +616,11 @@ mod tests {
 
         // The previous runtime still selects the old record.
         std::fs::rename(&new, &old).unwrap();
-        let previous = Arc::new(resolve(&old, &config, state).unwrap().unwrap());
+        let previous = Arc::new(
+            resolve(&old, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .unwrap(),
+        );
         previous.track().unwrap();
         std::fs::rename(&old, &new).unwrap();
         assert_eq!(unlink(state, &[(to.clone(), from.clone())]).unwrap(), 0);
@@ -635,7 +660,11 @@ mod tests {
                 .join(format!("{unrelated}.json"))
                 .exists()
         );
-        assert!(resolve(&old, &config, state).unwrap().is_some());
+        assert!(
+            resolve(&old, &config.section_name, &config.control_url, state)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

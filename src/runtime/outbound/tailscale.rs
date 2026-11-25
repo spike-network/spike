@@ -327,7 +327,8 @@ impl TailscaleConfig {
         );
         if config.interactive_login
             && config.auth_key.is_none()
-            && let Some(identity) = registry::resolve(owner, &config, state_root)?
+            && let Some(identity) =
+                registry::resolve(owner, &config.section_name, &config.control_url, state_root)?
         {
             config.attach_registered_identity(Arc::new(identity))?;
         }

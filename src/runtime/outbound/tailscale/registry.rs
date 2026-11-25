@@ -1,6 +1,6 @@
 //! Read-only, owner-bound selection of published official identities.
 
-use super::{TailscaleConfig, hex_prefix, identity::IdentityScope};
+use super::{hex_prefix, identity::IdentityScope};
 use crate::runtime::private_fs::{self, Inspect as _, InspectAt as _, PrivateOpen as _, Stat};
 use anyhow::{Result, anyhow, ensure};
 use cap_std::fs::Dir;
@@ -601,24 +601,27 @@ impl RegisteredIdentity {
 
 pub(super) fn resolve(
     owner: &Path,
-    config: &TailscaleConfig,
+    section_name: &str,
+    control_url: &str,
     state_root: &Path,
 ) -> Result<Option<RegisteredIdentity>> {
-    resolve_binding(owner, config, state_root, None)
+    resolve_binding(owner, section_name, control_url, state_root, None)
 }
 
 pub(super) fn resolve_prepared(
     owner: &Path,
-    config: &TailscaleConfig,
+    section_name: &str,
+    control_url: &str,
     state_root: &Path,
     guard: &RegistrationGuard,
 ) -> Result<Option<RegisteredIdentity>> {
-    resolve_binding(owner, config, state_root, Some(guard))
+    resolve_binding(owner, section_name, control_url, state_root, Some(guard))
 }
 
 fn resolve_binding(
     owner: &Path,
-    config: &TailscaleConfig,
+    section_name: &str,
+    control_url: &str,
     state_root: &Path,
     candidate: Option<&RegistrationGuard>,
 ) -> Result<Option<RegisteredIdentity>> {
@@ -641,7 +644,7 @@ fn resolve_binding(
     let Some(registry) = tail.child("registry-v1")? else {
         return Ok(None);
     };
-    let scope = IdentityScope::new(owner, config)?;
+    let scope = IdentityScope::new(owner, section_name, control_url)?;
     let scope_name = hex_prefix(&scope.0, 64);
     if candidate.is_none() {
         ensure!(
@@ -701,6 +704,7 @@ fn resolve_binding(
 
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod fixtures {
+    use super::super::TailscaleConfig;
     use super::*;
     use crate::runtime::directories::ensure_private_directory;
     use std::os::unix::fs::PermissionsExt;
@@ -731,7 +735,12 @@ pub mod fixtures {
         id: &str,
     ) -> (PathBuf, PathBuf) {
         assert!(valid_hex(id, 32));
-        let scope = hex_prefix(&IdentityScope::new(owner, config).unwrap().0, 64);
+        let scope = hex_prefix(
+            &IdentityScope::new(owner, &config.section_name, &config.control_url)
+                .unwrap()
+                .0,
+            64,
+        );
         let tail = state_root.join("tailscale");
         let registry = tail.join("registry-v1");
         let identity = tail.join("registered-v1").join(id);
@@ -752,6 +761,7 @@ pub mod fixtures {
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    use super::super::TailscaleConfig;
     use super::*;
     use crate::runtime::directories::ensure_private_directory;
     use crate::runtime::editor_storage::tests::Fixture;
@@ -787,9 +797,14 @@ pub(crate) mod tests {
             &fixture.active.state_dir,
             "11111111111111111111111111111111",
         );
-        let identity = resolve(&owner, &config, &fixture.active.state_dir)
-            .unwrap()
-            .unwrap();
+        let identity = resolve(
+            &owner,
+            &config.section_name,
+            &config.control_url,
+            &fixture.active.state_dir,
+        )
+        .unwrap()
+        .unwrap();
         let writer = identity.acquire_writer().unwrap();
         let mut command = tokio::process::Command::new("/bin/sleep");
         command.arg("30").kill_on_drop(true);
@@ -821,9 +836,14 @@ pub(crate) mod tests {
             &fixture.active.state_dir,
             "11111111111111111111111111111111",
         );
-        let identity = resolve(&owner, &config, &fixture.active.state_dir)
-            .unwrap()
-            .unwrap();
+        let identity = resolve(
+            &owner,
+            &config.section_name,
+            &config.control_url,
+            &fixture.active.state_dir,
+        )
+        .unwrap()
+        .unwrap();
         let writer = identity.acquire_writer().unwrap();
         let mut child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
@@ -949,41 +969,79 @@ pub(crate) mod tests {
         let alias = fixture.parent.join("Alias.conf");
         symlink(&owner, &alias).unwrap();
         assert!(
-            resolve(&alias, &config, &fixture.active.state_dir)
-                .unwrap()
-                .is_some()
+            resolve(
+                &alias,
+                &config.section_name,
+                &config.control_url,
+                &fixture.active.state_dir,
+            )
+            .unwrap()
+            .is_some()
         );
         let equivalent = self::config("https://CONTROL.example.test:443/service?tenant=mock-a");
         assert!(
-            resolve(&owner, &equivalent, &fixture.active.state_dir)
-                .unwrap()
-                .is_some()
+            resolve(
+                &owner,
+                &equivalent.section_name,
+                &equivalent.control_url,
+                &fixture.active.state_dir,
+            )
+            .unwrap()
+            .is_some()
         );
         let other_owner = self::owner(&fixture, "Other.conf");
         assert!(
-            resolve(&other_owner, &config, &fixture.active.state_dir)
-                .unwrap()
-                .is_none()
+            resolve(
+                &other_owner,
+                &config.section_name,
+                &config.control_url,
+                &fixture.active.state_dir,
+            )
+            .unwrap()
+            .is_none()
         );
         let other_realm = self::config("https://control.example.test/service?tenant=mock-b");
         assert!(
-            resolve(&owner, &other_realm, &fixture.active.state_dir)
-                .unwrap()
-                .is_none()
+            resolve(
+                &owner,
+                &other_realm.section_name,
+                &other_realm.control_url,
+                &fixture.active.state_dir,
+            )
+            .unwrap()
+            .is_none()
         );
         let mut other_section = (*config).clone();
         other_section.section_name = "other-tailnet".into();
         assert!(
-            resolve(&owner, &other_section, &fixture.active.state_dir)
-                .unwrap()
-                .is_none()
+            resolve(
+                &owner,
+                &other_section.section_name,
+                &other_section.control_url,
+                &fixture.active.state_dir,
+            )
+            .unwrap()
+            .is_none()
         );
-        let copied_name = hex_prefix(&IdentityScope::new(&other_owner, &config).unwrap().0, 64);
+        let copied_name = hex_prefix(
+            &IdentityScope::new(&other_owner, &config.section_name, &config.control_url)
+                .unwrap()
+                .0,
+            64,
+        );
         private_write(
             &record.parent().unwrap().join(format!("{copied_name}.json")),
             &std::fs::read(&record).unwrap(),
         );
-        assert!(resolve(&other_owner, &config, &fixture.active.state_dir).is_err());
+        assert!(
+            resolve(
+                &other_owner,
+                &config.section_name,
+                &config.control_url,
+                &fixture.active.state_dir,
+            )
+            .is_err()
+        );
     }
 
     #[test]
