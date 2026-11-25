@@ -1,0 +1,1060 @@
+//! Separate local editing and remote seed graphs for managed conversion.
+
+use super::checkpoint_storage::{VERSION as CHECKPOINT_VERSION, write_record};
+use super::*;
+use crate::runtime::provider::cache_generation::CacheGeneration;
+
+/// Bound text preparation only. This does not authorize file/cache publication.
+/// Serialized preparations contain private source text and still require phase verification.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedManagedProfileGraphPreparation {
+    target: PathBuf,
+    seed: CachedProfileSectionGraphPreparation,
+    independent: Option<CachedProfileSectionGraphPreparation>,
+    source: String,
+    upstream_seed: String,
+    seed_documents: Vec<profile::PlannedLinkedSectionDocument>,
+    candidate_digest: String,
+    candidate_conditions: String,
+    has_synchronized_sections: bool,
+}
+
+impl CachedManagedProfileGraphPreparation {
+    #[cfg(any(unix, windows))]
+    pub(super) fn cache_directory(&self) -> &Path {
+        &self.seed.cache_dir
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(super) fn original_cache_generation(&self) -> &Path {
+        &self.seed.cache_generation
+    }
+
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn creations(&self) -> &[profile::PlannedLinkedSectionDocument] {
+        self.independent
+            .as_ref()
+            .map_or(&[], |plan| plan.graph.new_documents.as_slice())
+    }
+
+    pub fn upstream_seed(&self) -> &str {
+        &self.upstream_seed
+    }
+
+    /// Paths are virtual remote URLs, not native filesystem destinations.
+    pub fn seed_documents(&self) -> &[profile::PlannedLinkedSectionDocument] {
+        &self.seed_documents
+    }
+}
+
+/// Prepare independent physical copies and a separate upstream seed graph.
+/// The existing managed save/cache APIs do not publish this preparation yet.
+pub async fn prepare_cached_managed_profile_graph(
+    request: &CachedManagedLinkedCopyRequest,
+    target: &Path,
+) -> Result<CachedManagedProfileGraphPreparation> {
+    ensure!(
+        request.path.is_absolute()
+            && request.sections.len() <= 128
+            && request.editable_sections.len() <= 128,
+        "Managed graph requires bounded sections and an absolute path"
+    );
+    let checked = preview::validate_cached_document(
+        &request.path,
+        &request.cache_dir,
+        request.installed_dir.as_deref(),
+        Some(&request.expected_binding),
+    )
+    .await?;
+    ensure!(
+        checked["valid"] == true,
+        "Original configuration is invalid"
+    );
+    let cached = preview::load_cached_sources(
+        &request.path,
+        &request.cache_dir,
+        request.installed_dir.as_deref(),
+        Some(&request.expected_binding),
+    )
+    .await?;
+    let folder = cached
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    ensure!(
+        target.is_absolute()
+            && target
+                .parent()
+                .and_then(|parent| parent.canonicalize().ok())
+                .as_deref()
+                == Some(folder)
+            && target
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("conf")),
+        "Managed graph requires a new configuration in the original folder"
+    );
+    let target = folder.join(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow!("Managed graph name is unavailable"))?,
+    );
+    ensure!(
+        target != cached.root,
+        "Managed graph cannot replace the original"
+    );
+    let (_, sources) = include_source_documents(&cached)?;
+    let original = &sources
+        .iter()
+        .find(|document| document.path == cached.root)
+        .ok_or_else(|| anyhow!("Original configuration source is missing"))?
+        .original;
+    let physical = profile::parse_str(
+        original,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let managed = profile::ManagedConfig::from_profile(&physical)
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+    // Validate selections before constructing either graph.
+    profile::linked_managed_profile_graph_copy(
+        original,
+        &request.sections,
+        &request.editable_sections,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let sections: Vec<_> = physical
+        .sections
+        .iter()
+        .filter(|block| {
+            block
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, profile::Entry::Include { .. }))
+        })
+        .map(|block| LinkedProfileSection {
+            name: block.name.clone(),
+            arg: block.arg.clone(),
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let seed = prepare_cached_profile_sections_graph_kind(
+        &request.path,
+        &request.cache_dir,
+        request.installed_dir.as_deref(),
+        &sections,
+        Some(&request.expected_binding),
+        true,
+    )
+    .await?;
+    let independent_sections: Vec<_> = sections
+        .into_iter()
+        .filter(|section| !request.sections.contains(section))
+        .collect();
+    let independent = if independent_sections.is_empty() {
+        None
+    } else {
+        Some(
+            prepare_cached_profile_sections_graph_kind(
+                &request.path,
+                &request.cache_dir,
+                request.installed_dir.as_deref(),
+                &independent_sections,
+                Some(&request.expected_binding),
+                true,
+            )
+            .await?,
+        )
+    };
+    let source = profile::linked_managed_profile_graph_copy(
+        independent
+            .as_ref()
+            .map_or(original.as_str(), |plan| plan.graph.root.source.as_str()),
+        &request.sections,
+        &request.editable_sections,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let upstream_seed =
+        profile::local_profile_copy(&seed.graph.root.source).map_err(anyhow::Error::msg)?;
+    let upstream = profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+    let seed_documents = seed
+        .graph
+        .new_documents
+        .iter()
+        .map(|document| {
+            let name = document
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| anyhow!("Managed seed filename is unavailable"))?;
+            Ok(profile::PlannedLinkedSectionDocument {
+                origin: document.origin.clone(),
+                path: profile::resolve_remote_include_url(Some(&upstream), name)
+                    .map_err(|_| anyhow!("Managed seed reference cannot be represented"))?
+                    .into(),
+                source: document.source.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let local_bytes = independent.as_ref().map_or(0, |plan| {
+        plan.graph
+            .new_documents
+            .iter()
+            .map(|document| document.source.len())
+            .sum::<usize>()
+    });
+    let seed_bytes = seed_documents
+        .iter()
+        .map(|document| document.source.len())
+        .sum::<usize>();
+    ensure!(
+        source
+            .len()
+            .saturating_add(upstream_seed.len())
+            .saturating_add(local_bytes)
+            .saturating_add(seed_bytes)
+            <= 32 * 1024 * 1024,
+        "Managed graph exceeds the aggregate size limit"
+    );
+    let mut prepared = CachedManagedProfileGraphPreparation {
+        target,
+        seed,
+        independent,
+        source,
+        upstream_seed,
+        seed_documents,
+        candidate_digest: String::new(),
+        candidate_conditions: String::new(),
+        has_synchronized_sections: !request.sections.is_empty(),
+    };
+    let candidate = check_candidate(&cached, &prepared).await?;
+    prepared.candidate_digest = profile_digest(&candidate)?;
+    prepared.candidate_conditions = include_conditions_digest(&candidate)?;
+    verify_cached_managed_profile_graph(&prepared).await?;
+    Ok(prepared)
+}
+
+/// Private seed stage. Drop discards it unless a guarded commit succeeds.
+pub struct PreparedManagedProfileGraphSeed<'a> {
+    plan: &'a CachedManagedProfileGraphPreparation,
+    generation: CacheGeneration,
+    upstream: String,
+}
+
+/// Seed a missing managed upstream and its conditional include documents in
+/// one private generation. Existing upstream cache and independent copies
+/// need no seed and return None. This is not a cache or runtime handoff.
+pub async fn prepare_cached_managed_profile_graph_seed(
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<Option<PreparedManagedProfileGraphSeed<'_>>> {
+    prepare_graph_seed_for_phase(
+        plan,
+        crate::profile_source_edit::ProfileSourceEditPhase::Original,
+    )
+    .await
+}
+
+/// Finalize cache state after the native transaction has created every file.
+/// The writer lease stays inside this call; the caller retains file ownership
+/// and must use the returned receipt for handoff or cleanup verification.
+pub async fn commit_cached_managed_profile_graph(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
+) -> Result<ManagedLinkedCacheReceipt> {
+    let stage = prepare_graph_seed_for_phase(
+        plan,
+        crate::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+    )
+    .await?;
+    match stage {
+        Some(stage) => stage.commit(receipts).await,
+        None => verify_cached_managed_profile_graph_existing_cache(plan, receipts).await,
+    }
+}
+
+/// Persist the expected cache handoff before the commit point. The record must
+/// be resolved against the live generation, not treated as proof of success.
+#[cfg(any(unix, windows))]
+#[doc(hidden)]
+pub async fn commit_cached_managed_profile_graph_with_checkpoint(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
+    checkpoint: &Path,
+) -> Result<ManagedLinkedCacheReceipt> {
+    let stage = prepare_graph_seed_for_phase(
+        plan,
+        crate::profile_source_edit::ProfileSourceEditPhase::Published(receipts),
+    )
+    .await?;
+    match stage {
+        Some(stage) => stage.commit_with_checkpoint(receipts, checkpoint).await,
+        None => {
+            let receipt =
+                verify_cached_managed_profile_graph_existing_cache(plan, receipts).await?;
+            write_cache_commit_intent(
+                checkpoint,
+                plan,
+                receipts,
+                plan.original_cache_generation(),
+                &receipt,
+            )?;
+            Ok(receipt)
+        }
+    }
+}
+
+async fn prepare_graph_seed_for_phase<'a>(
+    plan: &'a CachedManagedProfileGraphPreparation,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<Option<PreparedManagedProfileGraphSeed<'a>>> {
+    verify_cached_managed_profile_graph_phase(plan, phase).await?;
+    if !plan.has_synchronized_sections {
+        return Ok(None);
+    }
+    let physical = profile::parse_str(
+        &plan.seed.graph.root.original,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let managed = profile::ManagedConfig::from_profile(&physical)
+        .map_err(|_| anyhow!("Original managed configuration is invalid"))?
+        .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+    let upstream = profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+    let target = remote_cache::cache_file(&plan.seed.cache_generation, "include", &upstream);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "Managed upstream cache is not a regular file"
+            );
+            return Ok(None);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let generation = CacheGeneration::begin(&plan.seed.cache_dir).await?;
+    ensure!(
+        generation.source_directory() == plan.seed.cache_generation,
+        "Managed cache generation changed"
+    );
+    let modified = std::fs::metadata(&plan.seed.root_fingerprint.path)?.modified()?;
+    for document in &plan.seed_documents {
+        super::managed_cache::write_include_seed(
+            generation.directory(),
+            &document.path.to_string_lossy(),
+            &document.source,
+            modified,
+        )?;
+    }
+    super::managed_cache::write_include_seed(
+        generation.directory(),
+        &upstream,
+        &plan.upstream_seed,
+        modified,
+    )?;
+    let prepared = PreparedManagedProfileGraphSeed {
+        plan,
+        generation,
+        upstream,
+    };
+    prepared.verify()?;
+    Ok(Some(prepared))
+}
+
+impl PreparedManagedProfileGraphSeed<'_> {
+    /// Publish cache state only after jointly checking all created files and
+    /// the actual staged namespace. The caller still owns file cleanup and
+    /// runtime activation; this receipt is not an activation receipt.
+    pub async fn commit(
+        self,
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        self.commit_inner(receipts, |_, _| Ok(())).await
+    }
+
+    #[cfg(any(unix, windows))]
+    async fn commit_with_checkpoint(
+        self,
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
+        checkpoint: &Path,
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        let plan = self.plan;
+        self.commit_inner(receipts, |receipt, generation| {
+            write_cache_commit_intent(checkpoint, plan, receipts, generation, receipt)
+        })
+        .await
+    }
+
+    async fn commit_inner(
+        self,
+        receipts: &[crate::profile_source_edit::PublishedProfileSource],
+        before_publish: impl FnOnce(&ManagedLinkedCacheReceipt, &Path) -> Result<()>,
+    ) -> Result<ManagedLinkedCacheReceipt> {
+        use crate::profile_source_edit::ProfileSourceEditPhase;
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        let origin = &self.plan.seed;
+        let directory = self.generation.directory();
+        let original = preview::validate_cached_document(
+            &origin.requested_path,
+            directory,
+            origin.installed_dir.as_deref(),
+            None,
+        )
+        .await?;
+        ensure!(original["valid"] == true, "Managed original is invalid");
+        let loaded_original = preview::load_cached_sources(
+            &origin.requested_path,
+            directory,
+            origin.installed_dir.as_deref(),
+            original["binding"].as_str(),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded_original.loaded.profile)? == origin.preview.original_digest
+                && include_conditions_digest(&loaded_original.loaded.profile)?
+                    == origin.preview.original_conditions,
+            "Managed original namespace changed"
+        );
+        let candidate = preview::validate_cached_document(
+            self.plan.target(),
+            directory,
+            origin.installed_dir.as_deref(),
+            None,
+        )
+        .await?;
+        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+        let loaded = preview::load_cached_sources(
+            self.plan.target(),
+            directory,
+            origin.installed_dir.as_deref(),
+            candidate["binding"].as_str(),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded.loaded.profile)? == self.plan.candidate_digest
+                && include_conditions_digest(&loaded.loaded.profile)?
+                    == self.plan.candidate_conditions,
+            "Managed candidate namespace changed"
+        );
+        let mut options =
+            preview::resource_expand_options(&loaded, origin.installed_dir.as_deref(), &[]).await?;
+        options.retain_local_texts = true;
+        let mut resources = BTreeSet::new();
+        ensure!(
+            rule_digest(
+                &loaded.loaded.profile,
+                self.plan.target(),
+                &mut options,
+                &mut resources
+            )? == origin.preview.expanded_rule_digest,
+            "Managed candidate rule resources changed"
+        );
+        let mut inputs = preview::input_fingerprints(
+            &loaded.loaded.profile,
+            &loaded.root,
+            &loaded.lease.root,
+            origin.installed_dir.as_deref(),
+        )?;
+        inputs.extend(preview::input_fingerprints(
+            &loaded_original.loaded.profile,
+            &loaded_original.root,
+            &loaded_original.lease.root,
+            origin.installed_dir.as_deref(),
+        )?);
+        let paths = inputs
+            .into_keys()
+            .map(|path| dependency_path(&path, directory))
+            .collect();
+        let staged_inputs = dependency_fingerprints(&paths)?;
+        let original_binding = original["binding"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Original binding is missing"))?
+            .to_owned();
+        let candidate_binding = candidate["binding"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Candidate binding is missing"))?
+            .to_owned();
+        self.generation.prepare_commit()?;
+        let receipt = ManagedLinkedCacheReceipt::new(original_binding, candidate_binding, true);
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        ensure!(
+            dependency_fingerprints(&paths)? == staged_inputs,
+            "Managed staged inputs changed"
+        );
+        before_publish(&receipt, directory)?;
+        self.verify()?;
+        verify_created(self.plan, &ProfileSourceEditPhase::Published(receipts))?;
+        ensure!(
+            dependency_fingerprints(&paths)? == staged_inputs,
+            "Managed staged inputs changed"
+        );
+        self.generation.commit()?;
+        Ok(receipt)
+    }
+
+    /// Recheck source ownership and the complete private seed, without loading
+    /// the old cache through its reader lock while holding the writer lock.
+    pub fn verify(&self) -> Result<()> {
+        self.generation.verify_source()?;
+        let origin = &self.plan.seed;
+        verify_original_sources(self.plan)?;
+        let dependencies = &origin.preview.dependencies;
+        for (path, expected) in dependencies {
+            if let Ok(relative) = path.strip_prefix(&origin.cache_generation) {
+                let copied = self.generation.directory().join(relative);
+                if expected.is_some() {
+                    ensure!(
+                        spike_profile_files::read::read_file(path)?
+                            == spike_profile_files::read::read_file(&copied)?,
+                        "Copied managed graph cache changed"
+                    );
+                } else {
+                    ensure!(
+                        !copied.try_exists()?,
+                        "Missing managed graph cache input appeared"
+                    );
+                }
+            }
+        }
+        let old_target =
+            remote_cache::cache_file(&origin.cache_generation, "include", &self.upstream);
+        ensure!(
+            std::fs::symlink_metadata(old_target)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "Managed upstream cache appeared during preparation"
+        );
+        for (url, source) in
+            std::iter::once((self.upstream.as_str(), self.plan.upstream_seed.as_str())).chain(
+                self.plan.seed_documents.iter().map(|document| {
+                    (
+                        document.path.to_str().unwrap_or_default(),
+                        document.source.as_str(),
+                    )
+                }),
+            )
+        {
+            let target = remote_cache::cache_file(self.generation.directory(), "include", url);
+            ensure!(
+                std::fs::symlink_metadata(&target)?.is_file()
+                    && spike_profile_files::read::read_file(&target)? == source.as_bytes(),
+                "Managed graph seed changed"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Bind already-created files when no cache seed is needed. Synchronized
+/// sections use the actual existing upstream, not the preparation's seed.
+/// This neither publishes cache state nor activates a runtime.
+pub async fn verify_cached_managed_profile_graph_existing_cache(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipts: &[crate::profile_source_edit::PublishedProfileSource],
+) -> Result<ManagedLinkedCacheReceipt> {
+    use crate::profile_source_edit::ProfileSourceEditPhase;
+    verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Published(receipts))
+        .await?;
+    let origin = &plan.seed;
+    let reader = CacheRead::open(&origin.cache_dir).await?;
+    ensure!(
+        reader.root == origin.cache_generation,
+        "Managed cache generation changed"
+    );
+    if plan.has_synchronized_sections {
+        let physical = profile::parse_str(
+            &origin.graph.root.original,
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
+        let managed = profile::ManagedConfig::from_profile(&physical)
+            .map_err(|_| anyhow!("Original managed configuration is invalid"))?
+            .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+        let upstream = profile::resolve_remote_include_url(None, &managed.url)
+            .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+        ensure!(
+            std::fs::symlink_metadata(remote_cache::cache_file(
+                &reader.root,
+                "include",
+                &upstream
+            ))?
+            .is_file(),
+            "Managed upstream cache is not a regular file"
+        );
+    }
+    let original = preview::validate_cached_document(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(&origin.binding),
+    )
+    .await?;
+    ensure!(original["valid"] == true, "Managed original is invalid");
+    let candidate = preview::validate_cached_document(
+        plan.target(),
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        None,
+    )
+    .await?;
+    ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+    let candidate_binding = candidate["binding"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Candidate binding is missing"))?
+        .to_owned();
+    if !plan.has_synchronized_sections {
+        let loaded = preview::load_cached_sources(
+            plan.target(),
+            &origin.cache_dir,
+            origin.installed_dir.as_deref(),
+            Some(&candidate_binding),
+        )
+        .await?;
+        ensure!(
+            profile_digest(&loaded.loaded.profile)? == plan.candidate_digest
+                && include_conditions_digest(&loaded.loaded.profile)? == plan.candidate_conditions,
+            "Managed independent candidate namespace changed"
+        );
+    }
+    verify_cached_managed_profile_graph_phase(plan, ProfileSourceEditPhase::Published(receipts))
+        .await?;
+    preview::validate_cached_document(
+        plan.target(),
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(&candidate_binding),
+    )
+    .await?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == reader.root,
+        "Managed cache generation changed"
+    );
+    Ok(ManagedLinkedCacheReceipt::new(
+        origin.binding.clone(),
+        candidate_binding,
+        false,
+    ))
+}
+
+/// Check the live cache bindings after handoff or caller-owned file cleanup.
+/// Restoration leaves committed seed caches intact; it does not roll back the
+/// cache pointer, delete files, or certify a runtime revision.
+pub async fn verify_cached_managed_profile_graph_cache_handoff(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipt: &ManagedLinkedCacheReceipt,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    use crate::profile_source_edit::ProfileSourceEditPhase;
+    ensure!(
+        !matches!(phase, ProfileSourceEditPhase::Original),
+        "Managed cache handoff requires a published or restored phase"
+    );
+    verify_created(plan, &phase)?;
+    let generation = verify_handoff_original(plan, receipt).await?;
+    let origin = &plan.seed;
+    if matches!(phase, ProfileSourceEditPhase::Published(_)) {
+        let candidate = preview::validate_cached_document(
+            plan.target(),
+            &origin.cache_dir,
+            origin.installed_dir.as_deref(),
+            Some(receipt.candidate_binding()),
+        )
+        .await?;
+        ensure!(candidate["valid"] == true, "Managed candidate is invalid");
+    }
+    verify_original_sources(plan)?;
+    verify_created(plan, &phase)?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == generation,
+        "Managed cache changed during handoff verification"
+    );
+    Ok(())
+}
+
+async fn verify_handoff_original(
+    plan: &CachedManagedProfileGraphPreparation,
+    receipt: &ManagedLinkedCacheReceipt,
+) -> Result<PathBuf> {
+    verify_original_sources(plan)?;
+    let origin = &plan.seed;
+    let original = preview::validate_cached_document(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(receipt.original_binding()),
+    )
+    .await?;
+    ensure!(original["valid"] == true, "Managed original is invalid");
+    let loaded = preview::load_cached_sources(
+        &origin.requested_path,
+        &origin.cache_dir,
+        origin.installed_dir.as_deref(),
+        Some(receipt.original_binding()),
+    )
+    .await?;
+    ensure!(
+        profile_digest(&loaded.loaded.profile)? == origin.preview.original_digest
+            && include_conditions_digest(&loaded.loaded.profile)?
+                == origin.preview.original_conditions,
+        "Managed original namespace changed after cache handoff"
+    );
+    verify_original_sources(plan)?;
+    ensure!(
+        CacheRead::open(&origin.cache_dir).await?.root == loaded.lease.root,
+        "Managed cache changed during handoff verification"
+    );
+    Ok(loaded.lease.root.clone())
+}
+
+/// Revalidate a rollback's recorded identities. Removed files stay absent;
+/// remaining files must still match, and unrecorded destinations are not adopted.
+#[cfg(any(unix, windows))]
+#[doc(hidden)]
+pub async fn verify_cached_managed_profile_graph_rollback(
+    plan: &CachedManagedProfileGraphPreparation,
+    recorded: &[crate::profile_source_edit::PublishedProfileSource],
+    receipt: Option<&ManagedLinkedCacheReceipt>,
+) -> Result<()> {
+    verify_rollback_files(plan, recorded)?;
+    if let Some(receipt) = receipt {
+        verify_handoff_original(plan, receipt).await?;
+    } else {
+        verify_bound_graph_candidate(plan).await?;
+    }
+    verify_rollback_files(plan, recorded)
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn verify_rollback_files(
+    plan: &CachedManagedProfileGraphPreparation,
+    recorded: &[crate::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    let paths: BTreeSet<_> = recorded.iter().map(|file| file.path.as_path()).collect();
+    ensure!(
+        paths.len() == recorded.len(),
+        "Rollback identities are duplicated"
+    );
+    let planned: BTreeSet<_> = std::iter::once(plan.target())
+        .chain(
+            plan.creations()
+                .iter()
+                .map(|document| document.path.as_path()),
+        )
+        .collect();
+    ensure!(
+        paths.is_subset(&planned),
+        "Rollback contains an unknown destination"
+    );
+    let mut remaining = Vec::new();
+    for file in recorded {
+        match std::fs::symlink_metadata(&file.path) {
+            Ok(_) => remaining.push(crate::profile_source_edit::PublishedProfileSource {
+                path: file.path.clone(),
+                identity: file.identity,
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    verify_creation_subset(plan, &remaining)
+}
+
+/// Physical cleanup only: absence does not certify the original namespace or cache binding.
+#[cfg(any(unix, windows))]
+#[doc(hidden)]
+pub fn verify_cached_managed_profile_graph_rollback_complete(
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<()> {
+    verify_created(
+        plan,
+        &crate::profile_source_edit::ProfileSourceEditPhase::Restored(&[]),
+    )
+}
+
+fn verify_original_sources(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
+    let origin = &plan.seed;
+    ensure!(
+        origin.requested_path.canonicalize()? == origin.root_fingerprint.path
+            && crate::file::management::fingerprint(&origin.root_fingerprint.path, None)?
+                == origin.root_fingerprint,
+        "Managed graph original changed"
+    );
+    let dependencies = &origin.preview.dependencies;
+    ensure!(
+        dependency_fingerprints(&dependencies.keys().cloned().collect())? == *dependencies,
+        "Managed graph dependencies changed"
+    );
+    Ok(())
+}
+
+async fn check_candidate(
+    cached: &preview::CachedSources,
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<Profile> {
+    let mut local = HashMap::new();
+    let mut remote = HashMap::new();
+    for document in &plan.seed.sources {
+        if remote_cache::looks_like_url(&document.path.to_string_lossy()) {
+            remote.insert(
+                document.path.to_string_lossy().into_owned(),
+                profile::RemoteIncludeDocument {
+                    source: document.path.clone(),
+                    text: document.original.clone(),
+                },
+            );
+        } else {
+            local.insert(document.path.canonicalize()?, document.original.clone());
+        }
+    }
+    ensure!(
+        local
+            .insert(plan.target.clone(), plan.source.clone())
+            .is_none(),
+        "Managed graph target conflicts with an original source"
+    );
+    for document in plan.creations() {
+        ensure!(
+            local
+                .insert(document.path.clone(), document.source.clone())
+                .is_none(),
+            "Managed graph paths conflict"
+        );
+    }
+    let physical = profile::parse_str(
+        &plan.seed.graph.root.original,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let managed = profile::ManagedConfig::from_profile(&physical)
+        .ok()
+        .flatten()
+        .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
+    let upstream = profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow!("Managed upstream cannot be represented"))?;
+    remote.insert(
+        upstream.clone(),
+        profile::RemoteIncludeDocument {
+            source: upstream.into(),
+            text: plan.upstream_seed.clone(),
+        },
+    );
+    for document in &plan.seed_documents {
+        ensure!(
+            remote
+                .insert(
+                    document.path.to_string_lossy().into_owned(),
+                    profile::RemoteIncludeDocument {
+                        source: document.path.clone(),
+                        text: document.source.clone(),
+                    }
+                )
+                .is_none(),
+            "Managed seed paths conflict"
+        );
+    }
+    let parsed =
+        profile::parse_planned_profile(&plan.target, &ParseOptions::default(), local, remote)
+            .map_err(|_| anyhow!("Managed graph candidate is invalid"))?;
+    ensure!(
+        include_conditions_digest(&parsed)? == plan.seed.preview.original_conditions,
+        "Managed graph include conditions changed"
+    );
+    let candidate = remote_include::apply_loaded_modules(
+        parsed,
+        &plan.target,
+        &ParseOptions::default(),
+        plan.seed.installed_dir.as_deref(),
+        None,
+    )
+    .map_err(|_| anyhow!("Managed graph module namespace is unavailable"))?;
+    check_document_errors(&cached.loaded.profile, &candidate)?;
+    let mut options =
+        preview::resource_expand_options(cached, plan.seed.installed_dir.as_deref(), &[]).await?;
+    options.local_texts_only = true;
+    let mut resources = BTreeSet::new();
+    ensure!(
+        rule_digest(&candidate, &plan.target, &mut options, &mut resources)?
+            == plan.seed.preview.expanded_rule_digest,
+        "Managed graph would change expanded rule resources"
+    );
+    Ok(candidate)
+}
+
+/// Revalidate bound inputs and both candidate graphs; this is not publication.
+pub async fn verify_cached_managed_profile_graph(
+    plan: &CachedManagedProfileGraphPreparation,
+) -> Result<()> {
+    verify_cached_managed_profile_graph_phase(
+        plan,
+        crate::profile_source_edit::ProfileSourceEditPhase::Original,
+    )
+    .await
+}
+
+/// Verify native files and the private seeded candidate. This does not publish
+/// cache state or certify the candidate's actual cache/runtime binding.
+pub async fn verify_cached_managed_profile_graph_phase(
+    plan: &CachedManagedProfileGraphPreparation,
+    phase: crate::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    verify_created(plan, &phase)?;
+    verify_bound_graph_candidate(plan).await?;
+    verify_created(plan, &phase)?;
+    Ok(())
+}
+
+/// Check the exact recorded subset during creation. Unrecorded destinations
+/// must still be absent; this is not cache handoff or deletion authority.
+#[doc(hidden)]
+pub async fn verify_cached_managed_profile_graph_creation(
+    plan: &CachedManagedProfileGraphPreparation,
+    created: &[crate::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    verify_creation_subset(plan, created)?;
+    verify_bound_graph_candidate(plan).await?;
+    verify_creation_subset(plan, created)?;
+    Ok(())
+}
+
+async fn verify_bound_graph_candidate(plan: &CachedManagedProfileGraphPreparation) -> Result<()> {
+    verify_cached_profile_section_graph(&plan.seed).await?;
+    if let Some(independent) = &plan.independent {
+        let cached = load_section_graph_sources(independent).await?;
+        ensure!(
+            check_section_graph_candidate(
+                &cached,
+                &independent.sources,
+                &independent.graph,
+                independent.installed_dir.as_deref()
+            )
+            .await?
+                == independent.preview,
+            "Managed independent graph changed"
+        );
+    }
+    let cached = load_section_graph_sources(&plan.seed).await?;
+    let candidate = check_candidate(&cached, plan).await?;
+    ensure!(
+        profile_digest(&candidate)? == plan.candidate_digest
+            && include_conditions_digest(&candidate)? == plan.candidate_conditions,
+        "Managed graph candidate changed"
+    );
+    load_section_graph_sources(&plan.seed).await?;
+    Ok(())
+}
+
+fn verify_creation_subset(
+    plan: &CachedManagedProfileGraphPreparation,
+    created: &[crate::profile_source_edit::PublishedProfileSource],
+) -> Result<()> {
+    use crate::profile_source_edit::ProfileSourceEditPhase;
+    let paths: BTreeSet<_> = created.iter().map(|file| file.path.as_path()).collect();
+    ensure!(
+        paths.len() == created.len(),
+        "Created graph identities are duplicated"
+    );
+    let files = std::iter::once((plan.target.as_path(), plan.source.as_str())).chain(
+        plan.creations()
+            .iter()
+            .map(|document| (document.path.as_path(), document.source.as_str())),
+    );
+    let (present, absent): (Vec<_>, Vec<_>) = files.partition(|(path, _)| paths.contains(path));
+    ensure!(
+        present.len() == created.len(),
+        "Created graph identities contain an unknown destination"
+    );
+    let folder = plan
+        .seed
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    super::graph_copy::verify_created_files(
+        folder,
+        &present,
+        &ProfileSourceEditPhase::Published(created),
+    )?;
+    super::graph_copy::verify_created_files(folder, &absent, &ProfileSourceEditPhase::Original)
+}
+
+fn verify_created(
+    plan: &CachedManagedProfileGraphPreparation,
+    phase: &crate::profile_source_edit::ProfileSourceEditPhase<'_>,
+) -> Result<()> {
+    let folder = plan
+        .seed
+        .graph
+        .root
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let files: Vec<_> = std::iter::once((plan.target.as_path(), plan.source.as_str()))
+        .chain(
+            plan.creations()
+                .iter()
+                .map(|document| (document.path.as_path(), document.source.as_str())),
+        )
+        .collect();
+    super::graph_copy::verify_created_files(folder, &files, phase)
+}
+
+/// Written by the cache commit and read back as `CacheCommitRecord` by
+/// `load_managed_graph_cache_commit_checkpoint`.
+#[derive(Serialize)]
+struct CacheCommitRecordRef<'a> {
+    version: u32,
+    plan: &'a CachedManagedProfileGraphPreparation,
+    files: &'a [crate::profile_source_edit::PublishedProfileSource],
+    expected_cache_generation: &'a Path,
+    expected_receipt: &'a ManagedLinkedCacheReceipt,
+}
+
+// Called only after the cache writer has verified its private successor and
+// complete file publication, while it still holds the writer lease.
+fn write_cache_commit_intent(
+    path: &Path,
+    plan: &CachedManagedProfileGraphPreparation,
+    files: &[crate::profile_source_edit::PublishedProfileSource],
+    expected_cache_generation: &Path,
+    expected_receipt: &ManagedLinkedCacheReceipt,
+) -> Result<()> {
+    write_record(
+        path,
+        &CacheCommitRecordRef {
+            version: CHECKPOINT_VERSION,
+            plan,
+            files,
+            expected_cache_generation,
+            expected_receipt,
+        },
+    )
+}
+
+#[cfg(test)]
+mod seed_tests;
