@@ -885,6 +885,7 @@ impl PolicyTable {
     /// Whether `address` is this node's own address inside a WireGuard tunnel
     /// of this profile or a running Tailscale session.
     pub(crate) fn is_tunnel_self_address(&self, address: std::net::IpAddr) -> bool {
+        let address = address.to_canonical();
         self.leaves.values().any(|leaf| match &leaf.outbound {
             Outbound::WireGuard(config) => config.is_self_address(address),
             _ => false,

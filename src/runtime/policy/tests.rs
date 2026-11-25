@@ -2,6 +2,26 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 
 #[test]
+fn is_tunnel_self_address_canonicalizes_ipv4_mapped_ipv6() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+WG = wireguard, section-name=wg-self
+[WireGuard wg-self]
+private-key = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+self-ip = 192.0.2.2
+peer = (public-key = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)
+"#,
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let table = PolicyTable::from_profile(&profile).unwrap();
+    assert!(table.is_tunnel_self_address("192.0.2.2".parse().unwrap()));
+    assert!(table.is_tunnel_self_address("::ffff:192.0.2.2".parse().unwrap()));
+    assert!(!table.is_tunnel_self_address("::ffff:192.0.2.3".parse().unwrap()));
+}
+
+#[test]
 fn vless_reality_requires_complete_authentication_and_preserves_plain_tls() {
     let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
     let plain = "vless, proxy.example.test, 443, username=mock-user, sni=cover.example.test";
