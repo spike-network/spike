@@ -35,6 +35,20 @@ impl FilePlan for EditorProxyKeystoreEditPlan {
     }
 }
 
+impl FilePlan for crate::unlink::transaction::CopyReplacementFilePlan<'_> {
+    fn documents(&self) -> &[crate::profile::PolicyFileEdit] {
+        self.documents()
+    }
+
+    fn fingerprints(&self) -> &[crate::file::management::ProfileFileFingerprint] {
+        self.fingerprints()
+    }
+
+    fn source_targets(&self) -> &[crate::profile_source_edit::ProfileSourceTarget] {
+        self.source_targets()
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

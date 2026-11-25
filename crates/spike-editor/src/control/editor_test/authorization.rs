@@ -2415,16 +2415,14 @@ impl EditorTailscaleAuthorizationSession {
             // can fail or be cancelled. This owner always remains discardable.
             self.draft = Some(draft);
             let draft = self.draft.as_ref().expect("owned prepared draft");
-            draft
-                .inputs
-                .sources
-                .validate_tailscale_authorization_source(
-                    &request.source_path,
-                    &request.definition,
-                    &draft.snapshot.profile,
-                    draft.copy_graph.as_deref(),
-                )
-                .await?;
+            crate::named_tunnel::sources::validate_tailscale_authorization_source(
+                &draft.inputs.sources,
+                &request.source_path,
+                &request.definition,
+                &draft.snapshot.profile,
+                draft.copy_graph.as_deref(),
+            )
+            .await?;
             self.login = Some(
                 draft
                     .snapshot

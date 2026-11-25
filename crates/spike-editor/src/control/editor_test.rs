@@ -314,15 +314,18 @@ impl EditorControl {
             .and_then(|draft| draft.copy_graph.clone());
         let dependency_namespace = if let Some(draft) = dependencies.named_tunnel {
             Some(
-                inputs
-                    .sources
-                    .named_tunnel_draft_namespace(definition, draft, dependencies.keystore.as_ref())
-                    .await
-                    .map_err(|_| {
-                        anyhow::anyhow!(
-                            "Editor dependency draft is unavailable or invalid; reopen the editor"
-                        )
-                    })?,
+                crate::named_tunnel::sources::named_tunnel_draft_namespace(
+                    &inputs.sources,
+                    definition,
+                    draft,
+                    dependencies.keystore.as_ref(),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "Editor dependency draft is unavailable or invalid; reopen the editor"
+                    )
+                })?,
             )
         } else if let Some(draft) = dependencies.keystore {
             Some(
@@ -11094,20 +11097,18 @@ mod tests {
                 .await
                 .unwrap();
             let storage = draft_storage(&fixture);
-            inputs
-                .sources
-                .named_tunnel_draft_namespace(
-                    &prepared.definition,
-                    EditorNamedTunnelDraft {
-                        draft: serde_json::from_slice(&serde_json::to_vec(&draft).unwrap())
-                            .unwrap(),
-                        original_name: None,
-                        copy_graph: Some(graph.clone()),
-                    },
-                    keystore.as_ref(),
-                )
-                .await
-                .unwrap();
+            crate::named_tunnel::sources::named_tunnel_draft_namespace(
+                &inputs.sources,
+                &prepared.definition,
+                EditorNamedTunnelDraft {
+                    draft: serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap(),
+                    original_name: None,
+                    copy_graph: Some(graph.clone()),
+                },
+                keystore.as_ref(),
+            )
+            .await
+            .unwrap();
             let configuration = EditorControl::new(&plane)
                 .build_editor_draft_configuration_with_dependency_drafts(
                     inputs,

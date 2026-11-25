@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct PreparedNamedTunnelCopySave {
     origin: Arc<CachedNamedTunnelCopyGraphSources>,
     proxy_path: PathBuf,
-    plan: crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan,
+    plan: crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan,
     fingerprints: Vec<ProfileFileFingerprint>,
     targets: Vec<ProfileSourceTarget>,
     dependencies: BTreeMap<PathBuf, Option<String>>,
@@ -42,22 +42,22 @@ pub(crate) struct CopyJournalBinding {
 
 #[derive(Serialize)]
 pub(crate) struct CopyReplacementFilePlan<'a> {
-    edit: &'a crate::named_tunnel::editor::NamedTunnelProxyEditPlan,
+    edit: &'a crate::file::named_tunnel_editor::NamedTunnelProxyEditPlan,
     candidate_sha256: &'a str,
     fingerprints: &'a [ProfileFileFingerprint],
     source_targets: &'a [ProfileSourceTarget],
 }
 
-impl crate::tailscale::publication::files::FilePlan for CopyReplacementFilePlan<'_> {
-    fn documents(&self) -> &[profile::PolicyFileEdit] {
+impl CopyReplacementFilePlan<'_> {
+    pub(crate) fn documents(&self) -> &[profile::PolicyFileEdit] {
         &self.edit.documents
     }
 
-    fn fingerprints(&self) -> &[ProfileFileFingerprint] {
+    pub(crate) fn fingerprints(&self) -> &[ProfileFileFingerprint] {
         self.fingerprints
     }
 
-    fn source_targets(&self) -> &[ProfileSourceTarget] {
+    pub(crate) fn source_targets(&self) -> &[ProfileSourceTarget] {
         self.source_targets
     }
 }
@@ -66,7 +66,7 @@ impl CachedNamedTunnelCopyGraphSources {
     /// Freeze the final candidate before entering a multi-file transaction.
     pub async fn prepare_node_save(
         self: Arc<Self>,
-        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
     ) -> Result<PreparedNamedTunnelCopySave> {
         let proxy_path = draft.proxy_path.canonicalize()?;
         let (plan, candidate) = self.validate_node_draft_candidate(draft).await?;
@@ -76,7 +76,7 @@ impl CachedNamedTunnelCopyGraphSources {
 
     pub async fn prepare_node_keystore_save(
         self: Arc<Self>,
-        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
         keystore: &preview::EditorKeystoreDraft,
         acknowledge_shared_references: bool,
     ) -> Result<PreparedNamedTunnelCopySave> {
@@ -98,7 +98,7 @@ impl CachedNamedTunnelCopyGraphSources {
     async fn prepare_save_plan(
         self: Arc<Self>,
         proxy_path: PathBuf,
-        plan: crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan,
+        plan: crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan,
         candidate: remote_include::ProfileWithDocuments,
         shared_references: Vec<profile::KeystoreReferenceChange>,
     ) -> Result<PreparedNamedTunnelCopySave> {
@@ -383,7 +383,7 @@ impl PreparedNamedTunnelCopySave {
         &self.fingerprints
     }
 
-    pub fn plan(&self) -> &crate::named_tunnel::editor::NamedTunnelProxyGraphEditPlan {
+    pub fn plan(&self) -> &crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan {
         &self.plan
     }
 
@@ -573,4 +573,755 @@ impl PreparedNamedTunnelCopySave {
         );
         Ok(())
     }
+}
+
+/// Immutable original-source binding for a named tunnel copy graph. This is
+/// not a candidate validation result or permission to publish files.
+#[doc(hidden)]
+pub struct CachedNamedTunnelCopyGraphSources {
+    requested_path: PathBuf,
+    cache_dir: PathBuf,
+    installed_dir: Option<PathBuf>,
+    binding: String,
+    cache_generation: PathBuf,
+    section: LinkedProfileSection,
+    new_name: String,
+    sources: Vec<PolicyFileEdit>,
+    module_documents: BTreeSet<PathBuf>,
+    graph: profile::LinkedSectionGraphPlan,
+}
+
+/// Private editor projection of an immutable, not-yet-published copy source.
+#[derive(Serialize)]
+pub struct NamedTunnelCopyEditorSource {
+    pub path: PathBuf,
+    pub origin: PathBuf,
+    pub module: bool,
+    pub local_declarations: usize,
+}
+
+impl CachedNamedTunnelCopyGraphSources {
+    pub fn graph(&self) -> &profile::LinkedSectionGraphPlan {
+        &self.graph
+    }
+
+    #[cfg(test)]
+    pub(super) fn module_documents(&self) -> &BTreeSet<PathBuf> {
+        &self.module_documents
+    }
+
+    pub fn source_documents(&self) -> &[PolicyFileEdit] {
+        &self.sources
+    }
+
+    pub fn namespace_binding(&self) -> &str {
+        &self.binding
+    }
+
+    pub fn editor_sources(&self) -> Result<Vec<NamedTunnelCopyEditorSource>> {
+        std::iter::once((
+            &self.graph.root.path,
+            &self.graph.root.path,
+            &self.graph.root.source,
+        ))
+        .chain(
+            self.graph
+                .new_documents
+                .iter()
+                .map(|document| (&document.path, &document.origin, &document.source)),
+        )
+        .map(|(path, origin, source)| {
+            let physical = profile::parse_str(
+                source,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| anyhow!("Copied tunnel editor source is invalid"))?;
+            let local_declarations = physical
+                .sections_named(&self.section.name)
+                .filter(|block| block.arg.as_deref() == Some(&self.new_name))
+                .flat_map(|block| &block.entries)
+                .filter(|entry| matches!(entry, profile::Entry::KeyValue { .. }))
+                .count();
+            Ok(NamedTunnelCopyEditorSource {
+                path: path.clone(),
+                origin: origin.clone(),
+                module: self.module_documents.contains(path),
+                local_declarations,
+            })
+        })
+        .collect()
+    }
+
+    /// Join a bound node draft to this original graph. Only copied tunnel
+    /// declarations may change; candidate validation and publication are separate.
+    pub async fn plan_node_draft(
+        &self,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan> {
+        ensure!(
+            draft.profile_path.canonicalize()? == self.graph.root.path
+                && draft.installed_dir == self.installed_dir,
+            "Copied node draft belongs to a different configuration environment"
+        );
+        self.verify_sources().await?;
+        let snapshot = preview::read_cached_named_tunnel_proxy_sources(
+            &draft.profile_path,
+            &draft.proxy_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            draft.mutation.definition(),
+            Some(&self.binding),
+        )
+        .await?;
+        ensure!(
+            snapshot.sources.binding == draft.expected_binding,
+            "Configuration sources changed; reopen the editor"
+        );
+        ensure!(
+            snapshot.sources.section == self.section.name && snapshot.sources.name == self.new_name,
+            "Copied node draft does not reference the prepared tunnel"
+        );
+        let original_name = self
+            .section
+            .arg
+            .as_deref()
+            .ok_or_else(|| anyhow!("Copy origin section is unavailable"))?;
+        crate::file::named_tunnel_sources::validate_copy_origin(
+            &draft,
+            &snapshot.sources,
+            original_name,
+        )?;
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        crate::file::named_tunnel_sources::validate_copy_namespace(
+            &snapshot.sources,
+            &cached.loaded.profile,
+            original_name,
+        )?;
+        ensure!(
+            snapshot
+                .sources
+                .tunnel_sources
+                .iter()
+                .any(|source| source.path == self.graph.root.path && !source.read_only),
+            "Copy destination is read-only"
+        );
+        for source in &draft.tunnel_sources {
+            ensure!(
+                source.path == self.graph.root.path
+                    || self
+                        .graph
+                        .new_documents
+                        .iter()
+                        .any(|document| document.path == source.path),
+                "Tunnel changes must target the prepared copy"
+            );
+        }
+        let graph = profile::LinkedSectionGraphPlan {
+            root: self.graph.root.clone(),
+            new_documents: self
+                .graph
+                .new_documents
+                .iter()
+                .map(|document| profile::PlannedLinkedSectionDocument {
+                    origin: document.origin.clone(),
+                    path: document.path.clone(),
+                    source: document.source.clone(),
+                })
+                .collect(),
+        };
+        let mut plan =
+            crate::file::named_tunnel_editor::plan_copied_named_tunnel_graph_edit_with_modules(
+                crate::file::named_tunnel_editor::NamedTunnelProxyDraft {
+                    documents: snapshot.sources.documents,
+                    proxy_path: snapshot.sources.proxy_path,
+                    mutation: draft.mutation,
+                    tunnel_sources: draft.tunnel_sources,
+                },
+                graph,
+                &self.module_documents,
+            )?;
+        let modules: Vec<_> = self
+            .graph
+            .new_documents
+            .iter()
+            .filter(|document| {
+                document
+                    .path
+                    .extension()
+                    .is_some_and(|extension| extension == "sgmodule")
+            })
+            .collect();
+        if !modules.is_empty() {
+            let root = plan
+                .edit
+                .documents
+                .iter_mut()
+                .find(|document| document.path == self.graph.root.path)
+                .ok_or_else(|| anyhow!("Copied node root is unavailable"))?;
+            if !root.source.ends_with('\n') {
+                root.source.push('\n');
+            }
+            root.source.push_str("[Module]\n");
+            for module in modules {
+                let filename = module
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| anyhow!("Copied module filename is unavailable"))?;
+                let name = module
+                    .path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .ok_or_else(|| anyhow!("Copied module name is unavailable"))?;
+                root.source.push_str(&format!("{name} = {filename}\n"));
+            }
+        }
+        ensure!(
+            plan.edit
+                .documents
+                .iter()
+                .all(|document| document.source.len() <= 8 * 1024 * 1024)
+                && plan
+                    .new_documents
+                    .iter()
+                    .all(|document| document.source.len() <= 8 * 1024 * 1024)
+                && plan
+                    .edit
+                    .documents
+                    .iter()
+                    .map(|document| document.source.len())
+                    .chain(
+                        plan.new_documents
+                            .iter()
+                            .map(|document| document.source.len())
+                    )
+                    .sum::<usize>()
+                    <= 32 * 1024 * 1024,
+            "Copied node candidate exceeds the document size limits"
+        );
+        self.verify_sources().await?;
+        Ok(plan)
+    }
+
+    /// Expand a newly planned draft and apply its original and copied module
+    /// layers without creating files or activating runtime state.
+    pub async fn validate_node_draft(
+        &self,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan> {
+        Ok(self.validate_node_draft_candidate(draft).await?.0)
+    }
+
+    /// Compose the retained copy graph and bound Keystore edits before any writes.
+    pub async fn plan_node_keystore_draft(
+        &self,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+        keystore: &preview::EditorKeystoreDraft,
+    ) -> Result<NamedTunnelCopyKeystoreDraftPlan> {
+        ensure!(
+            serde_json::to_vec(&draft)?
+                .len()
+                .saturating_add(serde_json::to_vec(keystore)?.len())
+                <= 4 * 1024 * 1024,
+            "Editor save draft exceeds the input limit"
+        );
+        let proxy_path = draft.proxy_path.canonicalize()?;
+        let node_name = match &draft.mutation {
+            crate::file::named_tunnel_editor::ProxyDraftMutation::Duplicate { name, .. } => {
+                name.clone()
+            }
+            _ => return Err(anyhow!("Independent copy requires a duplicated node")),
+        };
+        let check_fields = !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
+        let mut plan = self.plan_node_draft(draft).await?;
+        let sources = preview::EditorTestSources::load(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        let candidate = sources
+            .keystore_graph_draft_candidate(
+                Some(keystore),
+                &plan.edit.documents,
+                &plan.new_documents,
+            )
+            .await?;
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        check_document_errors(&cached.loaded.profile, &candidate.namespace.profile)?;
+        if check_fields {
+            crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_fields(
+                &candidate.namespace.profile,
+                &self.new_name,
+                false,
+            )?;
+        }
+        let node_document = candidate
+            .documents
+            .iter()
+            .find(|document| document.path == proxy_path)
+            .ok_or_else(|| anyhow!("Copied node candidate is missing"))?;
+        let node_line = profile::proxy_profile_entries(&node_document.source)
+            .map_err(|_| anyhow!("Copied node candidate is invalid"))?
+            .into_iter()
+            .find(|entry| entry.name == node_name)
+            .ok_or_else(|| anyhow!("Copied node candidate row is missing"))?
+            .line;
+        let shared_references = profile::keystore_reference_changes(
+            &cached.loaded.profile,
+            &candidate.namespace.profile,
+        )
+        .map_err(|_| anyhow!("Keystore references cannot be completely inspected"))?
+        .into_iter()
+        .filter(|reference| {
+            !(reference.section == "Proxy"
+                && reference.owner_name == node_name
+                && reference.line == node_line
+                && reference
+                    .file
+                    .as_ref()
+                    .and_then(|path| path.canonicalize().ok())
+                    .as_ref()
+                    == Some(&proxy_path))
+        })
+        .collect();
+        plan.edit.documents = candidate.documents;
+        plan.new_documents = candidate.new_documents;
+        self.verify_sources().await?;
+        Ok(NamedTunnelCopyKeystoreDraftPlan {
+            plan,
+            shared_references,
+            candidate: candidate.namespace,
+        })
+    }
+
+    async fn validate_node_draft_candidate(
+        &self,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+    ) -> Result<(
+        crate::file::named_tunnel_editor::NamedTunnelProxyGraphEditPlan,
+        remote_include::ProfileWithDocuments,
+    )> {
+        let edits_module_context =
+            !self.module_documents.is_empty() && !draft.tunnel_sources.is_empty();
+        let plan = self.plan_node_draft(draft).await?;
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        let mut local = HashMap::new();
+        let mut remote = HashMap::new();
+        for source in &self.sources {
+            if remote_cache::looks_like_url(&source.path.to_string_lossy()) {
+                remote.insert(
+                    source.path.to_string_lossy().into_owned(),
+                    profile::RemoteIncludeDocument {
+                        source: source.path.clone(),
+                        text: source.original.clone(),
+                    },
+                );
+            } else {
+                let path = source.path.canonicalize()?;
+                let previous = local.insert(path, source.original.clone());
+                ensure!(
+                    previous.is_none_or(|previous| previous == source.original),
+                    "Copied tunnel source aliases changed"
+                );
+            }
+        }
+        for document in &plan.edit.documents {
+            let current = local
+                .get_mut(&document.path)
+                .ok_or_else(|| anyhow!("Copied node source is outside the bound namespace"))?;
+            ensure!(
+                *current == document.original,
+                "Copied node original source changed"
+            );
+            *current = document.source.clone();
+        }
+        let mut module_sources = BTreeMap::new();
+        for document in &plan.new_documents {
+            ensure!(
+                local
+                    .insert(document.path.clone(), document.source.clone())
+                    .is_none(),
+                "Copied tunnel candidate paths conflict"
+            );
+            module_sources.insert(document.path.clone(), document.source.clone());
+        }
+        let parsed = profile::parse_planned_profile(
+            &self.graph.root.path,
+            &ParseOptions::default(),
+            local,
+            remote,
+        )
+        .map_err(|_| anyhow!("Copied node candidate is invalid"))?;
+        let candidate = remote_include::apply_planned_modules(
+            parsed,
+            &self.graph.root.path,
+            &ParseOptions::default(),
+            self.installed_dir.as_deref(),
+            &module_sources,
+        )
+        .map_err(|_| anyhow!("Copied node module candidate is invalid"))?;
+        check_document_errors(&cached.loaded.profile, &candidate)?;
+        if edits_module_context {
+            crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_fields(
+                &candidate,
+                &self.new_name,
+                false,
+            )?;
+        }
+        self.verify_sources().await?;
+        Ok((
+            plan,
+            remote_include::ProfileWithDocuments {
+                profile: candidate,
+                remote_documents: cached.loaded.remote_documents,
+                remote_resources: cached.loaded.remote_resources,
+            },
+        ))
+    }
+
+    pub(crate) async fn editor_draft_namespace(
+        &self,
+        path: &Path,
+        binding: &str,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&preview::EditorKeystoreDraft>,
+    ) -> Result<remote_include::ProfileWithDocuments> {
+        ensure!(
+            self.binding == binding
+                && self.requested_path.canonicalize()? == path.canonicalize()?,
+            "Editor copy graph does not match the test source"
+        );
+        if let Some(keystore) = keystore {
+            Ok(self
+                .plan_node_keystore_draft(draft, keystore)
+                .await?
+                .candidate)
+        } else {
+            Ok(self.validate_node_draft_candidate(draft).await?.1)
+        }
+    }
+
+    pub(crate) async fn verify_authorization_sources(
+        &self,
+        path: &Path,
+        binding: &str,
+        name: &str,
+        candidate: &Profile,
+    ) -> Result<()> {
+        ensure!(
+            self.section.name == "Tailscale"
+                && self.new_name == name
+                && self.binding == binding
+                && self.requested_path.canonicalize()? == path.canonicalize()?,
+            "Authorization copy graph does not match the source"
+        );
+        self.verify_sources().await?;
+        let owned: BTreeSet<_> = self
+            .editor_sources()?
+            .into_iter()
+            .filter(|source| !source.module)
+            .map(|source| source.path)
+            .collect();
+        let mut found = false;
+        for section in candidate
+            .sections_named("Tailscale")
+            .filter(|section| section.arg.as_deref() == Some(name))
+        {
+            found = true;
+            ensure!(
+                section.file.is_some(),
+                "Authorization tunnel has no owned source"
+            );
+            for origin in section
+                .file
+                .iter()
+                .chain(section.entries.iter().filter_map(|entry| entry.file()))
+            {
+                ensure!(
+                    owned.contains(origin),
+                    "Authorization copy source is unrelated"
+                );
+            }
+        }
+        ensure!(found, "Authorization tunnel is unavailable");
+        self.verify_sources().await
+    }
+
+    /// Original inputs and generated destination absence only; not save approval.
+    pub async fn verify_sources(&self) -> Result<()> {
+        let cached = preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        ensure!(
+            cached.root == self.graph.root.path && cached.lease.root == self.cache_generation,
+            "Copied tunnel source location or cache generation changed"
+        );
+        for source in &self.sources {
+            let current = if remote_cache::looks_like_url(&source.path.to_string_lossy()) {
+                cached
+                    .loaded
+                    .remote_documents
+                    .get(&source.path.to_string_lossy().into_owned())
+                    .map(|document| document.text.as_bytes().to_vec())
+                    .ok_or_else(|| anyhow!("Copied tunnel remote source is unavailable"))?
+            } else {
+                spike_profile_files::read::read_file(&source.path)?
+            };
+            ensure!(
+                current == source.original.as_bytes(),
+                "Copied tunnel original source changed"
+            );
+        }
+        for document in &self.graph.new_documents {
+            ensure!(
+                std::fs::symlink_metadata(&document.path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+                "Copied tunnel destination already exists or is unavailable"
+            );
+        }
+        preview::load_cached_sources(
+            &self.requested_path,
+            &self.cache_dir,
+            self.installed_dir.as_deref(),
+            Some(&self.binding),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Bind local and cached remote originals without fetching or writing. Native
+/// node drafts and expanded candidate validation are separate subsequent steps.
+#[doc(hidden)]
+pub async fn prepare_cached_named_tunnel_copy_graph_sources(
+    path: &Path,
+    cache_dir: &Path,
+    installed_dir: Option<&Path>,
+    section: &LinkedProfileSection,
+    new_name: &str,
+    expected_binding: Option<&str>,
+) -> Result<CachedNamedTunnelCopyGraphSources> {
+    preview::validate_editor_section(&section.name, section.arg.as_deref())?;
+    ensure!(
+        path.is_absolute(),
+        "Copied tunnel requires an absolute configuration path"
+    );
+    let cached =
+        preview::load_cached_sources(path, cache_dir, installed_dir, expected_binding).await?;
+    validate_unlink_root(&cached.root, cache_dir, &cached.lease.root, installed_dir)?;
+    let (original, sources) = include_source_documents(&cached)?;
+    let root_source = &sources
+        .iter()
+        .find(|source| source.path == cached.root)
+        .ok_or_else(|| anyhow!("Copied tunnel root source is unavailable"))?
+        .original;
+    let physical = profile::parse_str(
+        root_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow!("Copied tunnel root source is invalid"))?;
+    ensure!(
+        !physical
+            .meta
+            .iter()
+            .any(|meta| meta.key == "MANAGED-CONFIG"),
+        "Convert the managed configuration before copying a tunnel in place"
+    );
+    let folder = cached
+        .root
+        .parent()
+        .ok_or_else(|| anyhow!("Configuration folder is unavailable"))?;
+    let id = format!("{:032x}", rand::random::<u128>());
+    let destinations = sources
+        .iter()
+        .filter(|source| source.path != cached.root)
+        .enumerate()
+        .map(|(index, source)| {
+            (
+                source.path.clone(),
+                folder.join(format!("spike-tunnel-{id}-{index}.dconf")),
+            )
+        })
+        .collect();
+    let mut graph = crate::unlink::materialize::plan_copied_named_tunnel_graph(
+        &cached.root,
+        &sources,
+        section,
+        new_name,
+        &destinations,
+    )?;
+    let mut module_documents = BTreeSet::new();
+    if section.name == "WireGuard" {
+        let modules = preview::prepare_bound_editor_modules(original, &cached.root, installed_dir)?;
+        for (index, declaration) in modules.sources.into_iter().enumerate() {
+            let text = String::from_utf8(spike_profile_files::read::read_file(
+                &declaration.source.path,
+            )?)?;
+            let expanded = profile::expand_module_source_arguments(
+                &text,
+                &declaration.source.path,
+                &ParseOptions::default(),
+                &declaration.arguments,
+            )
+            .map_err(|_| anyhow!("Copy module arguments are unavailable"))?;
+            let physical = profile::parse_str(
+                &expanded,
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| anyhow!("Copy module source is invalid"))?;
+            let loaded = profile::parse_module_source_with_arguments(
+                &text,
+                &declaration.source.path,
+                &ParseOptions::default(),
+                &declaration.arguments,
+            )
+            .map_err(|_| anyhow!("Copy module source is invalid"))?;
+            if !physical
+                .sections_named(&section.name)
+                .any(|block| block.arg == section.arg)
+            {
+                ensure!(
+                    !loaded
+                        .sections_named(&section.name)
+                        .any(|block| block.arg == section.arg),
+                    "Copy module requires a detached named declaration graph"
+                );
+                continue;
+            }
+            let destination = folder.join(format!("spike-tunnel-{id}-module-{index}.sgmodule"));
+            if physical
+                .sections_named(&section.name)
+                .filter(|block| block.arg == section.arg)
+                .flat_map(|block| &block.entries)
+                .any(|entry| matches!(entry, profile::Entry::Include { .. }))
+            {
+                let mut documents = vec![PolicyFileEdit {
+                    path: declaration.source.path.clone(),
+                    original: expanded.clone(),
+                    source: expanded,
+                }];
+                for path in loaded
+                    .expanded_includes
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                {
+                    let original = String::from_utf8(spike_profile_files::read::read_file(&path)?)?;
+                    documents.push(PolicyFileEdit {
+                        path,
+                        source: original.clone(),
+                        original,
+                    });
+                }
+                let references = crate::unlink::materialize::resolve_section_graph_references(
+                    &declaration.source.path,
+                    &documents,
+                    section,
+                )?;
+                let destinations = documents
+                    .iter()
+                    .filter(|document| document.path != declaration.source.path)
+                    .enumerate()
+                    .map(|(dependency, document)| {
+                        (
+                            document.path.clone(),
+                            folder.join(format!(
+                                "spike-tunnel-{id}-module-{index}-{dependency}.dconf"
+                            )),
+                        )
+                    })
+                    .collect();
+                let copied = profile::plan_named_tunnel_module_copy_graph(
+                    &declaration.source.path,
+                    &destination,
+                    section,
+                    new_name,
+                    &documents,
+                    &references,
+                    &destinations,
+                )
+                .map_err(anyhow::Error::msg)?;
+                module_documents.extend(copied.iter().map(|document| document.path.clone()));
+                graph.new_documents.extend(copied);
+                continue;
+            }
+            let source = profile::copy_wireguard_profile_fragment(
+                &expanded,
+                section
+                    .arg
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("Copy section name is unavailable"))?,
+                new_name,
+            )
+            .map_err(|_| anyhow!("Copy module requires a detached named declaration graph"))?;
+            module_documents.insert(destination.clone());
+            graph
+                .new_documents
+                .push(profile::PlannedLinkedSectionDocument {
+                    origin: declaration.source.path,
+                    path: destination,
+                    source,
+                });
+        }
+    }
+    ensure!(
+        graph.new_documents.len() < 128
+            && graph
+                .new_documents
+                .iter()
+                .all(|document| document.source.len() <= 8 * 1024 * 1024)
+            && graph
+                .new_documents
+                .iter()
+                .fold(graph.root.source.len(), |size, document| size
+                    .saturating_add(document.source.len()))
+                <= 32 * 1024 * 1024,
+        "Copied tunnel graph exceeds the document limits"
+    );
+    let prepared = CachedNamedTunnelCopyGraphSources {
+        requested_path: path.into(),
+        cache_dir: cache_dir.into(),
+        installed_dir: installed_dir.map(Path::to_path_buf),
+        binding: cached.binding.clone(),
+        cache_generation: cached.lease.root.clone(),
+        section: section.clone(),
+        new_name: new_name.into(),
+        sources,
+        module_documents,
+        graph,
+    };
+    prepared.verify_sources().await?;
+    Ok(prepared)
 }

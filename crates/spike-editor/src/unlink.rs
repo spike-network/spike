@@ -1,5 +1,5 @@
 //! Unlink plans, their verification around a native file transaction, and
 //! their materialization.
 
-pub mod materialize;
+pub use crate::file::materialize;
 pub mod transaction;

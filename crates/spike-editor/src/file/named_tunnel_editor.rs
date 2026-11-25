@@ -158,7 +158,7 @@ pub fn plan_named_tunnel_proxy_edit(
     plan_named_tunnel_proxy_edit_with_seed(draft, None)
 }
 
-pub(crate) fn plan_named_tunnel_proxy_edit_with_seed(
+pub(super) fn plan_named_tunnel_proxy_edit_with_seed(
     draft: NamedTunnelProxyDraft,
     seed: Option<PolicyFileEdit>,
 ) -> Result<NamedTunnelProxyEditPlan> {
@@ -306,7 +306,7 @@ fn plan_named_tunnel_proxy_edit_with_creation(
             )?
         } else {
             ensure!(tunnel.blocks.is_empty(), "Block edits require WireGuard");
-            crate::update_tailscale_editor_source(
+            super::tailscale_editor::update_tailscale_editor_source(
                 &document.source,
                 &name,
                 &tunnel.changes,
@@ -419,7 +419,7 @@ mod tests {
                 document(child.clone(), &child_source),
             ];
             let graph = || {
-                crate::unlink::materialize::plan_copied_named_tunnel_graph(
+                crate::file::materialize::plan_copied_named_tunnel_graph(
                     &root,
                     &documents,
                     &profile::LinkedProfileSection {

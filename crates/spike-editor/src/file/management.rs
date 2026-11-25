@@ -1,6 +1,6 @@
 //! Guard native file operations with offline configuration dependency snapshots.
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spike_fs::identity::path_identity;
@@ -8,6 +8,48 @@ pub use spike_profile_files::fingerprint::ProfileFileFingerprint;
 pub(crate) use spike_profile_files::fingerprint::{fingerprint, roots};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// Classify the editor namespace without fetching or resolving module bodies.
+/// This is a routing hint; a save must still validate its actual namespace.
+pub fn file_editor_namespace_info(
+    path: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let inspect = || -> Result<bool> {
+        let profile = crate::profile::parse_file(path, &crate::profile::ParseOptions::default())?;
+        if profile.sections.iter().any(|section| {
+            (section.name == "Module" && !section.entries.is_empty())
+                || section.entries.iter().any(|entry| match entry {
+                    crate::profile::Entry::Include { paths, .. } => paths
+                        .iter()
+                        .any(|path| crate::runtime::provider::remote_cache::looks_like_url(path)),
+                    _ => false,
+                })
+        }) {
+            return Ok(true);
+        }
+        if let Some(dir) = installed_dir {
+            let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
+            if catalog.list()?.iter().any(|module| module.enabled) {
+                return Ok(true);
+            }
+            let root = path
+                .canonicalize()?
+                .parent()
+                .context("Configuration has no folder")?
+                .to_path_buf();
+            return Ok(catalog
+                .local_instances()?
+                .iter()
+                .any(|(path, instance)| instance.enabled && path.starts_with(&root)));
+        }
+        Ok(false)
+    };
+    let requires_cached_validation = inspect().map_err(|_| {
+        anyhow::anyhow!("Configuration namespace is unavailable; reload the sources")
+    })?;
+    Ok(serde_json::json!({"requires_cached_validation": requires_cached_validation}))
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

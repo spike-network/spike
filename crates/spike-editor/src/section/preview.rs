@@ -8,44 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Classify the editor namespace without fetching or resolving module bodies.
-/// This is a routing hint; a save must still validate its actual namespace.
-pub fn file_editor_namespace_info(path: &Path, installed_dir: Option<&Path>) -> Result<Value> {
-    let inspect = || -> Result<bool> {
-        let profile = crate::profile::parse_file(path, &ParseOptions::default())?;
-        if profile.sections.iter().any(|section| {
-            (section.name == "Module" && !section.entries.is_empty())
-                || section.entries.iter().any(|entry| match entry {
-                    crate::profile::Entry::Include { paths, .. } => {
-                        paths.iter().any(|path| remote_cache::looks_like_url(path))
-                    }
-                    _ => false,
-                })
-        }) {
-            return Ok(true);
-        }
-        if let Some(dir) = installed_dir {
-            let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
-            if catalog.list()?.iter().any(|module| module.enabled) {
-                return Ok(true);
-            }
-            let root = path
-                .canonicalize()?
-                .parent()
-                .context("Configuration has no folder")?
-                .to_path_buf();
-            return Ok(catalog
-                .local_instances()?
-                .iter()
-                .any(|(path, instance)| instance.enabled && path.starts_with(&root)));
-        }
-        Ok(false)
-    };
-    let requires_cached_validation = inspect().map_err(|_| {
-        anyhow::anyhow!("Configuration namespace is unavailable; reload the sources")
-    })?;
-    Ok(serde_json::json!({"requires_cached_validation": requires_cached_validation}))
-}
+pub use crate::file::management::file_editor_namespace_info;
 
 #[derive(serde::Deserialize)]
 pub struct CachedEntryRenameRequest {
@@ -573,7 +536,7 @@ pub async fn validate_cached_section(
                     arg.context("WireGuard section name is required")?,
                 )?
             }
-            "Tailscale" => crate::tailscale::editor::validate_tailscale_editor_profile(
+            "Tailscale" => crate::file::tailscale_editor::validate_tailscale_editor_profile(
                 profile,
                 arg.context("Tailscale section name is required")?,
             )?,
@@ -812,7 +775,7 @@ pub async fn read_cached_named_section_names(
 
 #[derive(serde::Serialize)]
 pub struct CachedNamedTunnelProxySources {
-    pub sources: crate::named_tunnel::sources::NamedTunnelProxySources,
+    pub sources: crate::file::named_tunnel_sources::NamedTunnelProxySources,
     pub namespace_binding: String,
     pub tunnel_view: Value,
     pub read_only_tunnel_sources: Vec<ReadOnlyNamedTunnelProjection>,
@@ -821,8 +784,85 @@ pub struct CachedNamedTunnelProxySources {
 #[derive(serde::Serialize)]
 pub struct NewNamedTunnelProxyDraft {
     pub definition: crate::profile::ProxyDefinition,
-    pub sources: Option<crate::named_tunnel::sources::NamedTunnelProxySources>,
+    pub sources: Option<crate::file::named_tunnel_sources::NamedTunnelProxySources>,
     pub cached_sources: Option<CachedNamedTunnelProxySources>,
+}
+
+#[derive(serde::Serialize)]
+pub struct CopiedNamedTunnelProxyDraft {
+    pub draft: NewNamedTunnelProxyDraft,
+    pub original_name: String,
+    pub target_path: PathBuf,
+    pub source: String,
+}
+
+/// A preview only. The publisher regenerates the seed from bound originals;
+/// neither the preview nor the planner trusts replacement text from a client.
+pub async fn prepare_copied_named_tunnel_proxy(
+    profile_path: &Path,
+    proxy_path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    mut definition: crate::profile::ProxyDefinition,
+) -> Result<CopiedNamedTunnelProxyDraft> {
+    ensure!(
+        definition.protocol.eq_ignore_ascii_case("wireguard")
+            || definition.protocol.eq_ignore_ascii_case("tailscale"),
+        "Independent copy requires a named tunnel node"
+    );
+    let original_name = crate::profile::proxy_editor_presentation(&definition)
+        .and_then(|presentation| presentation.effective_section_name)
+        .ok_or_else(|| anyhow!("Node has no effective named tunnel reference"))?;
+    definition
+        .parameters
+        .retain(|(key, _)| !key.eq_ignore_ascii_case("section-name"));
+    let draft = prepare_new_named_tunnel_proxy(
+        profile_path,
+        proxy_path,
+        cache_root,
+        installed_dir,
+        definition,
+    )
+    .await?;
+    let seed = if let Some(snapshot) = draft.sources.as_ref() {
+        crate::file::named_tunnel_sources::local_named_tunnel_copy_seed(snapshot, &original_name)?
+    } else if let Some(cached) = draft.cached_sources.as_ref() {
+        cached_named_tunnel_copy_seed(
+            &cached.sources,
+            cache_root,
+            installed_dir,
+            &cached.namespace_binding,
+            &original_name,
+        )
+        .await?
+    } else {
+        return Err(anyhow!("Copy sources are unavailable"));
+    };
+    let snapshot = draft
+        .sources
+        .as_ref()
+        .or_else(|| draft.cached_sources.as_ref().map(|cached| &cached.sources))
+        .ok_or_else(|| anyhow!("Copy sources are unavailable"))?;
+    for expected in &snapshot.fingerprints {
+        ensure!(
+            crate::file::management::fingerprint(&expected.path, None)
+                .map_err(|_| anyhow!("Configuration source is unavailable"))?
+                == *expected,
+            "Configuration source identity or contents changed; reopen the editor"
+        );
+    }
+    crate::profile_source_edit::recheck_targets(&snapshot.source_targets)?;
+    let result = CopiedNamedTunnelProxyDraft {
+        draft,
+        original_name,
+        target_path: seed.path,
+        source: seed.source,
+    };
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+        "Copied tunnel draft exceeds the source limit"
+    );
+    Ok(result)
 }
 
 /// Allocate only in a draft; publication remains guarded by the full namespace.
@@ -898,7 +938,7 @@ pub async fn prepare_new_named_tunnel_proxy(
             cached_sources: Some(sources),
         });
     }
-    let local = crate::named_tunnel::sources::read_named_tunnel_proxy_sources(
+    let local = crate::file::named_tunnel_sources::read_named_tunnel_proxy_sources(
         path,
         proxy_path,
         &definition,
@@ -932,7 +972,7 @@ pub struct CachedNamedTunnelProxyEditPlan {
     pub cache_dir: PathBuf,
     pub installed_dir: Option<PathBuf>,
     pub namespace_binding: String,
-    pub plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
+    pub plan: crate::file::named_tunnel_sources::BoundNamedTunnelProxyEditPlan,
     pub validation: CachedNamedTunnelEditValidation,
 }
 
@@ -967,7 +1007,7 @@ pub async fn read_cached_named_tunnel_proxy_sources(
         .as_str()
         .context("Cached tunnel namespace binding is missing")?
         .to_owned();
-    let mut sources = crate::named_tunnel::sources::read_named_tunnel_proxy_sources(
+    let mut sources = crate::file::named_tunnel_sources::read_named_tunnel_proxy_sources(
         path,
         proxy_path,
         definition,
@@ -1012,7 +1052,7 @@ pub async fn read_cached_named_tunnel_proxy_sources(
 
 fn read_only_named_tunnel_projections(
     cached: &CachedSources,
-    sources: &crate::named_tunnel::sources::NamedTunnelProxySources,
+    sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
     installed_dir: Option<&Path>,
 ) -> Result<Vec<ReadOnlyNamedTunnelProjection>> {
     let local: BTreeSet<_> = sources
@@ -1245,7 +1285,7 @@ fn named_tunnel_effective_source(profile: &Profile, section: &str, name: &str) -
 }
 
 fn bind_cached_named_tunnel_sources(
-    sources: &mut crate::named_tunnel::sources::NamedTunnelProxySources,
+    sources: &mut crate::file::named_tunnel_sources::NamedTunnelProxySources,
     namespace_binding: &str,
 ) -> Result<()> {
     sources.binding.clear();
@@ -1260,7 +1300,7 @@ fn bind_cached_named_tunnel_sources(
 pub async fn plan_cached_named_tunnel_proxy_edit(
     cache_root: &Path,
     expected_namespace_binding: &str,
-    draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+    draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
 ) -> Result<CachedNamedTunnelProxyEditPlan> {
     plan_cached_named_tunnel_proxy_edit_inner(cache_root, expected_namespace_binding, draft, None)
         .await
@@ -1269,7 +1309,7 @@ pub async fn plan_cached_named_tunnel_proxy_edit(
 pub async fn plan_cached_copied_named_tunnel_proxy_edit(
     cache_root: &Path,
     expected_namespace_binding: &str,
-    draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+    draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
     original_name: &str,
 ) -> Result<CachedNamedTunnelProxyEditPlan> {
     plan_cached_named_tunnel_proxy_edit_inner(
@@ -1284,7 +1324,7 @@ pub async fn plan_cached_copied_named_tunnel_proxy_edit(
 async fn plan_cached_named_tunnel_proxy_edit_inner(
     cache_root: &Path,
     expected_namespace_binding: &str,
-    draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+    draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
     original_name: Option<&str>,
 ) -> Result<CachedNamedTunnelProxyEditPlan> {
     let snapshot = read_cached_named_tunnel_proxy_sources(
@@ -1303,7 +1343,7 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
         "Configuration sources changed; reopen the editor"
     );
     let seed = if let Some(original_name) = original_name {
-        crate::named_tunnel::sources::validate_copy_origin(
+        crate::file::named_tunnel_sources::validate_copy_origin(
             &draft,
             &snapshot.sources,
             original_name,
@@ -1321,11 +1361,12 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
     } else {
         None
     };
-    let plan = crate::named_tunnel::sources::plan_named_tunnel_proxy_edit_from_sources_with_seed(
-        draft,
-        snapshot.sources,
-        seed,
-    )?;
+    let plan =
+        crate::file::named_tunnel_sources::plan_named_tunnel_proxy_edit_from_sources_with_seed(
+            draft,
+            snapshot.sources,
+            seed,
+        )?;
     let edited: Vec<_> = plan
         .documents
         .iter()
@@ -1361,7 +1402,7 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
 }
 
 pub(crate) async fn cached_named_tunnel_copy_seed(
-    sources: &crate::named_tunnel::sources::NamedTunnelProxySources,
+    sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
     cache_root: &Path,
     installed_dir: Option<&Path>,
     expected_binding: &str,
@@ -1420,7 +1461,7 @@ pub(crate) async fn cached_named_tunnel_copy_seed(
             && annotated.remote_documents == cached.loaded.remote_documents,
         "Copy namespace changed during materialization"
     );
-    crate::named_tunnel::sources::validate_copy_namespace(
+    crate::file::named_tunnel_sources::validate_copy_namespace(
         sources,
         &annotated.profile,
         original_name,
@@ -1510,7 +1551,7 @@ pub(crate) async fn cached_named_tunnel_copy_seed(
             source: text,
         });
     }
-    let fragment = crate::named_tunnel::sources::materialize_copy_fragment(
+    let fragment = crate::file::named_tunnel_sources::materialize_copy_fragment(
         &annotated.profile,
         &documents,
         &sources.section,
@@ -1525,14 +1566,14 @@ pub(crate) async fn cached_named_tunnel_copy_seed(
         Some(expected_binding),
     )
     .await?;
-    crate::named_tunnel::sources::append_copy_fragment(sources, &fragment)
+    crate::file::named_tunnel_sources::append_copy_fragment(sources, &fragment)
 }
 
 /// Check file identities and full cached dependencies around a native transaction.
 /// Published text also passes section-specific validation against the same binding.
 pub async fn verify_cached_named_tunnel_proxy_edit(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    published: Option<&[crate::named_tunnel::sources::PublishedNamedTunnelSource]>,
+    published: Option<&[crate::file::named_tunnel_sources::PublishedNamedTunnelSource]>,
 ) -> Result<Value> {
     verify_cached_named_tunnel_proxy_edit_with_guard(
         envelope,
@@ -1544,7 +1585,7 @@ pub async fn verify_cached_named_tunnel_proxy_edit(
 
 pub async fn verify_cached_named_tunnel_proxy_edit_publication(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    published: &[crate::named_tunnel::sources::PublishedNamedTunnelSource],
+    published: &[crate::file::named_tunnel_sources::PublishedNamedTunnelSource],
 ) -> Result<Value> {
     verify_cached_named_tunnel_proxy_edit_with_guard(
         envelope,
@@ -1556,10 +1597,10 @@ pub async fn verify_cached_named_tunnel_proxy_edit_publication(
 
 async fn verify_cached_named_tunnel_proxy_edit_with_guard(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    published: Option<&[crate::named_tunnel::sources::PublishedNamedTunnelSource]>,
+    published: Option<&[crate::file::named_tunnel_sources::PublishedNamedTunnelSource]>,
     kind: CachedEditGuardKind,
 ) -> Result<Value> {
-    crate::named_tunnel::sources::verify_named_tunnel_proxy_edit_sources(
+    crate::file::named_tunnel_sources::verify_named_tunnel_proxy_edit_sources(
         &envelope.plan,
         published,
     )?;
@@ -1604,7 +1645,7 @@ async fn verify_cached_named_tunnel_proxy_edit_with_guard(
         )
         .await?;
     }
-    crate::named_tunnel::sources::verify_named_tunnel_proxy_edit_sources(
+    crate::file::named_tunnel_sources::verify_named_tunnel_proxy_edit_sources(
         &envelope.plan,
         published,
     )?;
@@ -1615,7 +1656,7 @@ async fn verify_cached_named_tunnel_proxy_edit_with_guard(
 /// unchanged cached dependencies, and the original window scope must all match.
 pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    restored: &[crate::named_tunnel::sources::PublishedNamedTunnelSource],
+    restored: &[crate::file::named_tunnel_sources::PublishedNamedTunnelSource],
     proxy_path: &Path,
     definition: &crate::profile::ProxyDefinition,
     expected_binding: &str,
@@ -1633,7 +1674,7 @@ pub async fn rebind_cached_named_tunnel_proxy_sources_after_rollback(
 
 pub async fn rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    restored: &[crate::named_tunnel::sources::PublishedNamedTunnelSource],
+    restored: &[crate::file::named_tunnel_sources::PublishedNamedTunnelSource],
     proxy_path: &Path,
     definition: &crate::profile::ProxyDefinition,
     expected_binding: &str,
@@ -1649,18 +1690,31 @@ pub async fn rebind_cached_named_tunnel_proxy_sources_after_runtime_rollback(
     .await
 }
 
+fn verify_restored_named_tunnel_plan(
+    plan: &crate::file::named_tunnel_sources::BoundNamedTunnelProxyEditPlan,
+    restored: &[crate::file::named_tunnel_sources::PublishedNamedTunnelSource],
+) -> Result<()> {
+    ensure!(
+        plan.documents.len() <= 128,
+        "Configuration publication plan exceeds the limit"
+    );
+    crate::profile_source_edit::verify_profile_source_edit(
+        &plan.documents,
+        &plan.fingerprints,
+        &plan.source_targets,
+        crate::profile_source_edit::ProfileSourceEditPhase::Restored(restored),
+    )
+}
+
 async fn rebind_cached_named_tunnel_proxy_sources_with_guard(
     envelope: &CachedNamedTunnelProxyEditPlan,
-    restored: &[crate::named_tunnel::sources::PublishedNamedTunnelSource],
+    restored: &[crate::file::named_tunnel_sources::PublishedNamedTunnelSource],
     proxy_path: &Path,
     definition: &crate::profile::ProxyDefinition,
     expected_binding: &str,
     kind: CachedEditGuardKind,
 ) -> Result<CachedNamedTunnelProxySources> {
-    crate::named_tunnel::sources::verify_named_tunnel_proxy_restored_sources(
-        &envelope.plan,
-        restored,
-    )?;
+    verify_restored_named_tunnel_plan(&envelope.plan, restored)?;
     let changed: BTreeSet<_> = envelope
         .plan
         .documents
@@ -1718,10 +1772,7 @@ async fn rebind_cached_named_tunnel_proxy_sources_with_guard(
     );
     snapshot.sources.fingerprints = fresh_fingerprints;
     snapshot.sources.binding = fresh_binding;
-    crate::named_tunnel::sources::verify_named_tunnel_proxy_restored_sources(
-        &envelope.plan,
-        restored,
-    )?;
+    verify_restored_named_tunnel_plan(&envelope.plan, restored)?;
     let checked = validate_cached_document_edit_with_guard(
         &envelope.profile_path,
         &envelope.cache_dir,
@@ -2011,10 +2062,10 @@ pub(crate) struct EditorKeystoreCandidate {
 pub enum EditorProxySaveDraft {
     Proxy {
         proxy_path: PathBuf,
-        mutation: crate::named_tunnel::editor::ProxyDraftMutation,
+        mutation: crate::file::named_tunnel_editor::ProxyDraftMutation,
     },
     NamedTunnel {
-        draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
         original_name: Option<String>,
     },
 }
@@ -2399,7 +2450,7 @@ impl EditorTestSources {
         keystore: &EditorKeystoreDraft,
         acknowledge_shared_references: bool,
     ) -> Result<EditorProxyKeystoreEditPlan> {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         use crate::profile_source_edit::ProfileSourceTarget;
         ensure!(
             serde_json::to_vec(&node)?
@@ -3097,40 +3148,17 @@ impl EditorTestSources {
         Ok(candidate)
     }
 
-    pub(crate) async fn named_tunnel_draft_namespace(
+    pub(crate) fn installed_dir(&self) -> Option<&Path> {
+        self.installed_dir.as_deref()
+    }
+
+    pub(crate) async fn named_tunnel_inline_draft_namespace(
         &self,
-        definition: &crate::profile::ProxyDefinition,
-        dependency: crate::named_tunnel::sources::EditorNamedTunnelDraft,
+        draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft,
+        original_name: Option<String>,
         keystore: Option<&EditorKeystoreDraft>,
     ) -> Result<remote_include::ProfileWithDocuments> {
-        ensure!(
-            serde_json::to_vec(&dependency)?.len() <= 4 * 1024 * 1024,
-            "Editor dependency draft exceeds 4 MiB"
-        );
-        let mut draft = dependency.draft;
-        ensure!(
-            draft.profile_path.canonicalize()? == self.path.canonicalize()?
-                && serde_json::to_value(draft.mutation.definition())?
-                    == serde_json::to_value(definition)?,
-            "Editor dependency draft does not match the test source"
-        );
-        draft.installed_dir = self.installed_dir.clone();
-        // Shared-reference acknowledgement protects publication. A private
-        // candidate cannot modify any of those sources or active decisions.
-        draft.acknowledge_shared_references = true;
-        self.verify().await?;
-        if let Some(graph) = dependency.copy_graph {
-            ensure!(
-                dependency.original_name.is_none(),
-                "Editor copy draft has ambiguous origins"
-            );
-            let namespace = graph
-                .editor_draft_namespace(&self.path, &self.binding, draft, keystore)
-                .await?;
-            self.verify().await?;
-            return Ok(namespace);
-        }
-        let plan = match dependency.original_name {
+        let plan = match original_name {
             Some(original_name) => {
                 plan_cached_copied_named_tunnel_proxy_edit(
                     &self.cache_root,
@@ -3273,21 +3301,11 @@ impl EditorTestSources {
         &self.binding
     }
 
-    pub(crate) async fn validate_tailscale_authorization_source(
+    fn writable_authorization_sources(
         &self,
-        selected: &Path,
-        definition: &crate::profile::ProxyDefinition,
-        candidate: &Profile,
-        copy_graph: Option<&crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>,
-    ) -> Result<()> {
-        self.verify().await?;
-        ensure!(
-            definition.protocol.eq_ignore_ascii_case("tailscale"),
-            "Authorization requires a Tailscale draft"
-        );
-        let name = crate::profile::proxy_editor_presentation(definition)
-            .and_then(|presentation| presentation.effective_section_name)
-            .context("Authorization section is missing")?;
+        section: &str,
+        arg: Option<&str>,
+    ) -> Result<BTreeSet<PathBuf>> {
         let modules = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
             .into_iter()
             .map(|path| path.canonicalize())
@@ -3300,38 +3318,54 @@ impl EditorTestSources {
         .flatten()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
-        let writable = |section, arg| -> Result<BTreeSet<PathBuf>> {
-            let catalog = crate::profile::profile_section_source_catalog(&self.path, section, arg)
-                .map_err(|_| anyhow!("Authorization source catalog is unavailable"))?;
-            Ok(catalog
-                .sources
-                .into_iter()
-                .filter(|source| {
-                    !source.read_only
-                        && !modules.contains(&source.path)
-                        && !protected.iter().any(|root| source.path.starts_with(root))
-                })
-                .map(|source| source.path)
-                .collect())
-        };
+        let catalog = crate::profile::profile_section_source_catalog(&self.path, section, arg)
+            .map_err(|_| anyhow!("Authorization source catalog is unavailable"))?;
+        Ok(catalog
+            .sources
+            .into_iter()
+            .filter(|source| {
+                !source.read_only
+                    && !modules.contains(&source.path)
+                    && !protected.iter().any(|root| source.path.starts_with(root))
+            })
+            .map(|source| source.path)
+            .collect())
+    }
+
+    pub(crate) async fn validate_tailscale_authorization_selected_source(
+        &self,
+        selected: &Path,
+        definition: &crate::profile::ProxyDefinition,
+    ) -> Result<String> {
+        self.verify().await?;
+        ensure!(
+            definition.protocol.eq_ignore_ascii_case("tailscale"),
+            "Authorization requires a Tailscale draft"
+        );
+        let name = crate::profile::proxy_editor_presentation(definition)
+            .and_then(|presentation| presentation.effective_section_name)
+            .context("Authorization section is missing")?;
         let selected = selected
             .canonicalize()
             .map_err(|_| anyhow!("Authorization source is unavailable"))?;
         ensure!(
-            writable("Proxy", None)?.contains(&selected),
+            self.writable_authorization_sources("Proxy", None)?
+                .contains(&selected),
             "Authorization node source is read-only or unrelated"
         );
-        if let Some(graph) = copy_graph {
-            graph
-                .verify_authorization_sources(&self.path, &self.binding, &name, candidate)
-                .await?;
-            return self.verify().await;
-        }
-        let tunnel_sources = writable("Tailscale", Some(&name))?;
+        Ok(name)
+    }
+
+    pub(crate) async fn validate_tailscale_authorization_inline_source(
+        &self,
+        name: &str,
+        candidate: &Profile,
+    ) -> Result<()> {
+        let tunnel_sources = self.writable_authorization_sources("Tailscale", Some(name))?;
         let mut found = false;
         for section in candidate
             .sections_named("Tailscale")
-            .filter(|section| section.arg.as_deref() == Some(name.as_str()))
+            .filter(|section| section.arg.as_deref() == Some(name))
         {
             found = true;
             for origin in section
@@ -4658,7 +4692,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_keystore_ordered_steps_compose_rename_update_and_node_insertion() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
         let cache = fixture.0.join("cache");
@@ -5020,7 +5054,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn editor_combined_save_plans_shared_keystore_and_guards_publication_and_restore() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
@@ -5179,7 +5213,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_combined_save_add_copy_and_new_section_preserve_shared_scope_and_eof() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
         let cache = fixture.0.join("cache");
@@ -5305,136 +5339,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&root).unwrap(), eof);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn tailscale_graph_authorization_checks_virtual_source_ownership() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
-        use crate::named_tunnel::sources::{BoundNamedTunnelProxyDraft, EditorNamedTunnelDraft};
-        let fixture = Fixture::new();
-        let root = fixture.0.join("Root.conf");
-        let leaf = fixture.0.join("Tunnel.conf");
-        let cache = fixture.0.join("cache");
-        let text = "[Proxy]\nOriginal = tailscale,section-name=Original\n[Tailscale Original]\n#!include Tunnel.conf #!MACOS-ONLY\n[Rule]\nFINAL,DIRECT\n";
-        fs::write(&root, text).unwrap();
-        fs::write(&leaf, "[Tailscale Original]\ninteractive-login=true\ncontrol-url=https://control.example.test\n").unwrap();
-        let entry = crate::profile::proxy_profile_entries(text)
-            .unwrap()
-            .remove(0);
-        let prepared = crate::unlink::transaction::prepare_copied_named_tunnel_proxy_graph(
-            &root,
-            &root,
-            &cache,
-            None,
-            entry.definition.clone().unwrap(),
-        )
-        .await
-        .unwrap();
-        let graph = std::sync::Arc::new(prepared.graph);
-        let sources = EditorTestSources::load(&root, &cache, None, None)
-            .await
-            .unwrap();
-        let dependency = EditorNamedTunnelDraft {
-            draft: BoundNamedTunnelProxyDraft {
-                profile_path: root.clone(),
-                proxy_path: root.clone(),
-                installed_dir: None,
-                expected_binding: prepared.sources.sources.binding.clone(),
-                mutation: ProxyDraftMutation::Duplicate {
-                    line: entry.line,
-                    expected_raw_line: entry.raw_line,
-                    name: "Copy".into(),
-                    definition: prepared.definition.clone(),
-                },
-                tunnel_sources: Vec::new(),
-                acknowledge_shared_references: false,
-            },
-            original_name: None,
-            copy_graph: Some(graph.clone()),
-        };
-        let candidate = sources
-            .named_tunnel_draft_namespace(&prepared.definition, dependency, None)
-            .await
-            .unwrap();
-        sources
-            .validate_tailscale_authorization_source(
-                &root,
-                &prepared.definition,
-                &candidate.profile,
-                Some(&graph),
-            )
-            .await
-            .unwrap();
-        assert!(
-            sources
-                .validate_tailscale_authorization_source(
-                    &root,
-                    &prepared.definition,
-                    &candidate.profile,
-                    None
-                )
-                .await
-                .is_err()
-        );
-        let mut foreign = candidate.profile.clone();
-        let name = &prepared.sources.sources.name;
-        let section = foreign
-            .sections
-            .iter_mut()
-            .find(|section| section.name == "Tailscale" && section.arg.as_ref() == Some(name))
-            .unwrap();
-        section.file = Some(leaf.canonicalize().unwrap());
-        assert!(
-            sources
-                .validate_tailscale_authorization_source(
-                    &root,
-                    &prepared.definition,
-                    &foreign,
-                    Some(&graph)
-                )
-                .await
-                .is_err()
-        );
-        assert!(
-            sources
-                .validate_tailscale_authorization_source(
-                    &leaf,
-                    &prepared.definition,
-                    &candidate.profile,
-                    Some(&graph)
-                )
-                .await
-                .is_err()
-        );
-        let target = &graph.graph().new_documents[0].path;
-        assert!(!target.exists());
-        fs::write(target, "foreign").unwrap();
-        assert!(
-            sources
-                .validate_tailscale_authorization_source(
-                    &root,
-                    &prepared.definition,
-                    &candidate.profile,
-                    Some(&graph)
-                )
-                .await
-                .is_err()
-        );
-        fs::remove_file(target).unwrap();
-        sources
-            .validate_tailscale_authorization_source(
-                &root,
-                &prepared.definition,
-                &candidate.profile,
-                Some(&graph),
-            )
-            .await
-            .unwrap();
-        assert_eq!(fs::read_to_string(&root).unwrap(), text);
-    }
-
     #[tokio::test]
     async fn tailscale_identity_save_candidate_preserves_joint_source_guards() {
-        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::file::named_tunnel_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
         use crate::profile_source_edit::{ProfileSourceEditPhase, PublishedProfileSource};
         for (with_keystore, independent_copy) in
             [(false, false), (true, false), (false, true), (true, true)]
@@ -5452,7 +5359,7 @@ mod tests {
                 .remove(0);
             let original_definition = entry.definition.unwrap();
             let definition = if independent_copy {
-                crate::named_tunnel::sources::prepare_copied_named_tunnel_proxy(
+                prepare_copied_named_tunnel_proxy(
                     &root,
                     &root,
                     &cache,
@@ -5478,7 +5385,7 @@ mod tests {
             .unwrap();
             let node = || EditorProxySaveDraft::NamedTunnel {
                 original_name: independent_copy.then(|| "mock-tunnel".into()),
-                draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
+                draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft {
                     profile_path: root.clone(),
                     proxy_path: root.clone(),
                     installed_dir: None,
@@ -5622,7 +5529,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_combined_save_preserves_named_tunnel_guards_and_managed_node_ownership() {
-        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::file::named_tunnel_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
         let cache = fixture.0.join("cache");
@@ -5650,7 +5557,7 @@ mod tests {
         .unwrap();
         let draft = EditorProxySaveDraft::NamedTunnel {
             original_name: None,
-            draft: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
+            draft: crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft {
                 profile_path: root.clone(),
                 proxy_path: root.clone(),
                 installed_dir: None,
@@ -5739,7 +5646,7 @@ mod tests {
     #[tokio::test]
     async fn editor_combined_save_can_replace_only_node_reference_and_rejects_unrelated_selection()
     {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
         let cache = fixture.0.join("cache");
@@ -5831,7 +5738,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_combined_save_rejects_module_also_exposed_by_include() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
         let fixture = Fixture::new();
         let root = fixture.0.join("Root.conf");
         let module = fixture.0.join("Mock.sgmodule");
@@ -8174,10 +8081,8 @@ mod tests {
 
     #[tokio::test]
     async fn cached_tailscale_copy_materializes_remote_declarations_and_guards_module_sources() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
-        use crate::named_tunnel::sources::{
-            BoundNamedTunnelProxyDraft, prepare_copied_named_tunnel_proxy,
-        };
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft;
         let fixture = Fixture::new();
         let root = fixture.0.join("Example.conf");
         let cache = fixture.0.join("cache");
@@ -8256,10 +8161,9 @@ mod tests {
 
     #[tokio::test]
     async fn cached_wireguard_copy_materializes_bound_remote_and_module_declarations() {
-        use crate::named_tunnel::editor::ProxyDraftMutation;
-        use crate::named_tunnel::sources::{
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
+        use crate::file::named_tunnel_sources::{
             BoundNamedTunnelProxyDraft, PublishedNamedTunnelSource,
-            prepare_copied_named_tunnel_proxy,
         };
         let fixture = Fixture::new();
         let root = fixture.0.join("Example.conf");
@@ -8516,17 +8420,17 @@ mod tests {
             let entry = crate::profile::proxy_profile_entries(&source)
                 .unwrap()
                 .remove(0);
-            crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
+            crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft {
                 profile_path: root.clone(),
                 proxy_path: root.clone(),
                 installed_dir: Some(modules.clone()),
                 expected_binding: snapshot.sources.binding.clone(),
-                mutation: crate::named_tunnel::editor::ProxyDraftMutation::Update {
+                mutation: crate::file::named_tunnel_editor::ProxyDraftMutation::Update {
                     line: entry.line,
                     expected_raw_line: entry.raw_line,
                     definition: definition.clone(),
                 },
-                tunnel_sources: vec![crate::named_tunnel::editor::NamedTunnelSourceDraft {
+                tunnel_sources: vec![crate::file::named_tunnel_editor::NamedTunnelSourceDraft {
                     blocks: vec![],
                     path: local.canonicalize().unwrap(),
                     section: "WireGuard".into(),
@@ -8570,13 +8474,15 @@ mod tests {
         let replacement = fixture.0.join("published.dconf");
         fs::write(&replacement, &edited[0].source).unwrap();
         fs::rename(&replacement, &local).unwrap();
-        let published = vec![crate::named_tunnel::sources::PublishedNamedTunnelSource {
-            path: local.canonicalize().unwrap(),
-            identity: crate::file::management::fingerprint(&local, None)
-                .unwrap()
-                .identity
-                .unwrap(),
-        }];
+        let published = vec![
+            crate::file::named_tunnel_sources::PublishedNamedTunnelSource {
+                path: local.canonicalize().unwrap(),
+                identity: crate::file::management::fingerprint(&local, None)
+                    .unwrap()
+                    .identity
+                    .unwrap(),
+            },
+        ];
         assert!(
             verify_cached_named_tunnel_proxy_edit(&plan, None)
                 .await
@@ -8767,8 +8673,8 @@ mod tests {
 
     #[tokio::test]
     async fn cached_tunnel_rollback_rebinds_each_form_scope_and_rejects_external_changes() {
-        use crate::named_tunnel::editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
-        use crate::named_tunnel::sources::{
+        use crate::file::named_tunnel_editor::{NamedTunnelSourceDraft, ProxyDraftMutation};
+        use crate::file::named_tunnel_sources::{
             BoundNamedTunnelProxyDraft, PublishedNamedTunnelSource,
         };
         let fixture = Fixture::new();
@@ -9117,17 +9023,17 @@ mod tests {
             let entry = crate::profile::proxy_profile_entries(&source)
                 .unwrap()
                 .remove(0);
-            crate::named_tunnel::sources::BoundNamedTunnelProxyDraft {
+            crate::file::named_tunnel_sources::BoundNamedTunnelProxyDraft {
                 profile_path: root.clone(),
                 proxy_path: root.clone(),
                 installed_dir: None,
                 expected_binding: snapshot.sources.binding.clone(),
-                mutation: crate::named_tunnel::editor::ProxyDraftMutation::Update {
+                mutation: crate::file::named_tunnel_editor::ProxyDraftMutation::Update {
                     line: entry.line,
                     expected_raw_line: entry.raw_line,
                     definition: definition.clone(),
                 },
-                tunnel_sources: vec![crate::named_tunnel::editor::NamedTunnelSourceDraft {
+                tunnel_sources: vec![crate::file::named_tunnel_editor::NamedTunnelSourceDraft {
                     blocks: vec![],
                     path,
                     section: "Tailscale".into(),
