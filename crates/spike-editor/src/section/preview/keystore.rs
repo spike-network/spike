@@ -1,9 +1,9 @@
-use super::preview_core::*;
-use super::preview_documents::{
+use super::core::*;
+use super::documents::{
     validate_cached_document_edit, validate_cached_document_edit_with_guard,
     validate_cached_section,
 };
-use super::preview_named_tunnel::*;
+use super::named_tunnel::*;
 use crate::profile::{ParseOptions, Profile};
 use crate::runtime::provider::{remote_cache, remote_include};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -555,6 +555,201 @@ impl EditorTestSources {
         }))
     }
 
+    async fn plan_proxy_save_draft(
+        &self,
+        node: EditorProxySaveDraft,
+    ) -> Result<PlannedProxySaveDraft> {
+        use crate::file::named_tunnel_editor::ProxyDraftMutation;
+        match node {
+            EditorProxySaveDraft::Proxy {
+                proxy_path,
+                mutation,
+            } => {
+                ensure!(
+                    proxy_path.is_absolute() && std::fs::symlink_metadata(&proxy_path)?.is_file(),
+                    "Node draft requires a regular source"
+                );
+                ensure!(
+                    !matches!(
+                        mutation.definition().protocol.to_ascii_lowercase().as_str(),
+                        "wireguard" | "tailscale"
+                    ),
+                    "Named tunnel nodes require their bound source draft"
+                );
+                let path = proxy_path.canonicalize()?;
+                let modules = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
+                    .into_iter()
+                    .map(|path| path.canonicalize())
+                    .collect::<std::io::Result<BTreeSet<_>>>()?;
+                ensure!(!modules.contains(&path), "Node module source is read-only");
+                let catalog =
+                    crate::profile::profile_section_source_catalog(&self.path, "Proxy", None)
+                        .map_err(|_| anyhow!("Node sources unavailable"))?;
+                ensure!(
+                    catalog
+                        .sources
+                        .iter()
+                        .any(|source| source.path == path && !source.read_only),
+                    "Node source is read-only or unavailable"
+                );
+                for protected in [Some(&self.cache_root), self.installed_dir.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    ensure!(
+                        !protected
+                            .canonicalize()
+                            .ok()
+                            .is_some_and(|root| path.starts_with(root)),
+                        "Node source is protected"
+                    );
+                }
+                let document = catalog
+                    .documents
+                    .into_iter()
+                    .find(|document| document.path == path)
+                    .context("Node source is missing")?;
+                let source = match &mutation {
+                    ProxyDraftMutation::Add { name, definition } => {
+                        crate::profile::add_proxy_profile_entry(
+                            &document.original,
+                            name,
+                            definition,
+                        )
+                    }
+                    ProxyDraftMutation::Update {
+                        line,
+                        expected_raw_line,
+                        definition,
+                    } => crate::profile::update_proxy_profile_entry(
+                        &document.original,
+                        *line,
+                        expected_raw_line,
+                        definition,
+                    ),
+                    ProxyDraftMutation::Duplicate {
+                        line,
+                        expected_raw_line,
+                        name,
+                        definition,
+                    } => crate::profile::duplicate_proxy_profile_entry(
+                        &document.original,
+                        *line,
+                        expected_raw_line,
+                        name,
+                        definition,
+                    ),
+                }
+                .map_err(|_| anyhow!("Invalid or stale node draft"))?;
+                Ok(PlannedProxySaveDraft {
+                    proxy_path: path.clone(),
+                    mutation,
+                    dependencies: vec![crate::profile::PolicyFileEdit {
+                        path,
+                        original: document.original,
+                        source,
+                    }],
+                    sections: Vec::new(),
+                    extra_fingerprints: Vec::new(),
+                    extra_targets: Vec::new(),
+                })
+            }
+            EditorProxySaveDraft::NamedTunnel {
+                mut draft,
+                original_name,
+            } => {
+                ensure!(
+                    draft.profile_path.canonicalize()? == self.path.canonicalize()?,
+                    "Node draft profile changed"
+                );
+                draft.installed_dir = self.installed_dir.clone();
+                let path = draft.proxy_path.canonicalize()?;
+                let mutation = draft.mutation.clone();
+                let envelope = if let Some(original_name) = original_name {
+                    plan_cached_copied_named_tunnel_proxy_edit(
+                        &self.cache_root,
+                        &self.binding,
+                        draft,
+                        &original_name,
+                    )
+                    .await?
+                } else {
+                    plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft)
+                        .await?
+                };
+                let plan = envelope.plan;
+                Ok(PlannedProxySaveDraft {
+                    proxy_path: path,
+                    mutation,
+                    dependencies: plan.documents,
+                    sections: vec![crate::profile::LinkedProfileSection {
+                        name: plan.section,
+                        arg: Some(plan.name),
+                    }],
+                    extra_fingerprints: plan.fingerprints,
+                    extra_targets: plan.source_targets,
+                })
+            }
+        }
+    }
+
+    fn collect_proxy_keystore_fingerprints(
+        &self,
+        documents: &[crate::profile::PolicyFileEdit],
+        extra_fingerprints: Vec<crate::file::management::ProfileFileFingerprint>,
+        extra_targets: Vec<crate::profile_source_edit::ProfileSourceTarget>,
+    ) -> Result<(
+        Vec<crate::file::management::ProfileFileFingerprint>,
+        Vec<crate::profile_source_edit::ProfileSourceTarget>,
+    )> {
+        use crate::profile_source_edit::ProfileSourceTarget;
+        let mut fingerprints = BTreeMap::new();
+        let mut targets = BTreeMap::new();
+        for document in documents {
+            fingerprints.insert(
+                document.path.clone(),
+                crate::file::management::fingerprint(
+                    &document.path,
+                    Some(document.original.as_bytes()),
+                )?,
+            );
+            targets.insert(
+                document.path.clone(),
+                ProfileSourceTarget {
+                    path: document.path.clone(),
+                    target: document.path.clone(),
+                },
+            );
+        }
+        for fingerprint in extra_fingerprints {
+            fingerprints.insert(fingerprint.path.clone(), fingerprint);
+        }
+        for target in extra_targets {
+            targets.insert(target.path.clone(), target);
+        }
+        for path in std::iter::once(&self.path).chain(&self.loaded.profile.expanded_includes) {
+            if let Ok(target) = path.canonicalize()
+                && fingerprints.contains_key(&target)
+            {
+                fingerprints.insert(
+                    path.clone(),
+                    crate::file::management::fingerprint(path, None)?,
+                );
+                targets.insert(
+                    path.clone(),
+                    ProfileSourceTarget {
+                        path: path.clone(),
+                        target,
+                    },
+                );
+            }
+        }
+        Ok((
+            fingerprints.into_values().collect(),
+            targets.into_values().collect(),
+        ))
+    }
+
     /// Compose node, named tunnel and Keystore changes into one physical batch.
     /// This only plans: the native publisher must run the guard before writing,
     /// after validation and after reload, and restore the whole batch on failure.
@@ -565,7 +760,6 @@ impl EditorTestSources {
         acknowledge_shared_references: bool,
     ) -> Result<EditorProxyKeystoreEditPlan> {
         use crate::file::named_tunnel_editor::ProxyDraftMutation;
-        use crate::profile_source_edit::ProfileSourceTarget;
         ensure!(
             serde_json::to_vec(&node)?
                 .len()
@@ -574,139 +768,14 @@ impl EditorTestSources {
             "Editor save draft exceeds the input limit"
         );
         self.verify().await?;
-        let (proxy_path, mutation, dependencies, sections, extra_fingerprints, extra_targets) =
-            match node {
-                EditorProxySaveDraft::Proxy {
-                    proxy_path,
-                    mutation,
-                } => {
-                    ensure!(
-                        proxy_path.is_absolute()
-                            && std::fs::symlink_metadata(&proxy_path)?.is_file(),
-                        "Node draft requires a regular source"
-                    );
-                    ensure!(
-                        !matches!(
-                            mutation.definition().protocol.to_ascii_lowercase().as_str(),
-                            "wireguard" | "tailscale"
-                        ),
-                        "Named tunnel nodes require their bound source draft"
-                    );
-                    let path = proxy_path.canonicalize()?;
-                    let modules = resolved_module_paths(&self.path, self.installed_dir.as_deref())?
-                        .into_iter()
-                        .map(|path| path.canonicalize())
-                        .collect::<std::io::Result<BTreeSet<_>>>()?;
-                    ensure!(!modules.contains(&path), "Node module source is read-only");
-                    let catalog =
-                        crate::profile::profile_section_source_catalog(&self.path, "Proxy", None)
-                            .map_err(|_| anyhow!("Node sources unavailable"))?;
-                    ensure!(
-                        catalog
-                            .sources
-                            .iter()
-                            .any(|source| source.path == path && !source.read_only),
-                        "Node source is read-only or unavailable"
-                    );
-                    for protected in [Some(&self.cache_root), self.installed_dir.as_ref()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        ensure!(
-                            !protected
-                                .canonicalize()
-                                .ok()
-                                .is_some_and(|root| path.starts_with(root)),
-                            "Node source is protected"
-                        );
-                    }
-                    let document = catalog
-                        .documents
-                        .into_iter()
-                        .find(|document| document.path == path)
-                        .context("Node source is missing")?;
-                    let source = match &mutation {
-                        ProxyDraftMutation::Add { name, definition } => {
-                            crate::profile::add_proxy_profile_entry(
-                                &document.original,
-                                name,
-                                definition,
-                            )
-                        }
-                        ProxyDraftMutation::Update {
-                            line,
-                            expected_raw_line,
-                            definition,
-                        } => crate::profile::update_proxy_profile_entry(
-                            &document.original,
-                            *line,
-                            expected_raw_line,
-                            definition,
-                        ),
-                        ProxyDraftMutation::Duplicate {
-                            line,
-                            expected_raw_line,
-                            name,
-                            definition,
-                        } => crate::profile::duplicate_proxy_profile_entry(
-                            &document.original,
-                            *line,
-                            expected_raw_line,
-                            name,
-                            definition,
-                        ),
-                    }
-                    .map_err(|_| anyhow!("Invalid or stale node draft"))?;
-                    (
-                        path.clone(),
-                        mutation,
-                        vec![crate::profile::PolicyFileEdit {
-                            path,
-                            original: document.original,
-                            source,
-                        }],
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                    )
-                }
-                EditorProxySaveDraft::NamedTunnel {
-                    mut draft,
-                    original_name,
-                } => {
-                    ensure!(
-                        draft.profile_path.canonicalize()? == self.path.canonicalize()?,
-                        "Node draft profile changed"
-                    );
-                    draft.installed_dir = self.installed_dir.clone();
-                    let path = draft.proxy_path.canonicalize()?;
-                    let mutation = draft.mutation.clone();
-                    let envelope = if let Some(original_name) = original_name {
-                        plan_cached_copied_named_tunnel_proxy_edit(
-                            &self.cache_root,
-                            &self.binding,
-                            draft,
-                            &original_name,
-                        )
-                        .await?
-                    } else {
-                        plan_cached_named_tunnel_proxy_edit(&self.cache_root, &self.binding, draft)
-                            .await?
-                    };
-                    let plan = envelope.plan;
-                    (
-                        path,
-                        mutation,
-                        plan.documents,
-                        vec![crate::profile::LinkedProfileSection {
-                            name: plan.section,
-                            arg: Some(plan.name),
-                        }],
-                        plan.fingerprints,
-                        plan.source_targets,
-                    )
-                }
-            };
+        let PlannedProxySaveDraft {
+            proxy_path,
+            mutation,
+            dependencies,
+            sections,
+            extra_fingerprints,
+            extra_targets,
+        } = self.plan_proxy_save_draft(node).await?;
         let original_node = dependencies
             .iter()
             .find(|document| document.path == proxy_path)
@@ -773,47 +842,11 @@ impl EditorTestSources {
                     == Some(&proxy_path))
         })
         .collect();
-        let mut fingerprints = BTreeMap::new();
-        let mut targets = BTreeMap::new();
-        for document in &candidate.documents {
-            fingerprints.insert(
-                document.path.clone(),
-                crate::file::management::fingerprint(
-                    &document.path,
-                    Some(document.original.as_bytes()),
-                )?,
-            );
-            targets.insert(
-                document.path.clone(),
-                ProfileSourceTarget {
-                    path: document.path.clone(),
-                    target: document.path.clone(),
-                },
-            );
-        }
-        for fingerprint in extra_fingerprints {
-            fingerprints.insert(fingerprint.path.clone(), fingerprint);
-        }
-        for target in extra_targets {
-            targets.insert(target.path.clone(), target);
-        }
-        for path in std::iter::once(&self.path).chain(&self.loaded.profile.expanded_includes) {
-            if let Ok(target) = path.canonicalize()
-                && fingerprints.contains_key(&target)
-            {
-                fingerprints.insert(
-                    path.clone(),
-                    crate::file::management::fingerprint(path, None)?,
-                );
-                targets.insert(
-                    path.clone(),
-                    ProfileSourceTarget {
-                        path: path.clone(),
-                        target,
-                    },
-                );
-            }
-        }
+        let (fingerprints, source_targets) = self.collect_proxy_keystore_fingerprints(
+            &candidate.documents,
+            extra_fingerprints,
+            extra_targets,
+        )?;
         let edited: Vec<_> = candidate
             .documents
             .iter()
@@ -838,8 +871,8 @@ impl EditorTestSources {
             installed_dir: self.installed_dir.clone(),
             namespace_binding: self.binding.clone(),
             documents: candidate.documents,
-            fingerprints: fingerprints.into_values().collect(),
-            source_targets: targets.into_values().collect(),
+            fingerprints,
+            source_targets,
             validation,
             sections,
             shared_references,
@@ -927,6 +960,273 @@ impl EditorTestSources {
             .await
     }
 
+    fn prepare_keystore_graph_candidate(
+        &self,
+        cached: &CachedSources,
+        draft: &EditorKeystoreDraft,
+        dependencies: &[crate::profile::PolicyFileEdit],
+        creations: &[crate::profile::PlannedLinkedSectionDocument],
+    ) -> Result<EditorKeystoreCandidate> {
+        let catalog =
+            crate::profile::profile_section_source_catalog(&cached.root, "Keystore", None)
+                .map_err(|_| anyhow!("Keystore sources unavailable"))?;
+        let modules = resolved_module_paths(&cached.root, self.installed_dir.as_deref())?
+            .into_iter()
+            .map(|path| path.canonicalize())
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        let protected: Vec<_> = [
+            Some(self.cache_root.as_path()),
+            Some(cached.lease.root.as_path()),
+            self.installed_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+        let editable: BTreeSet<_> = catalog
+            .sources
+            .into_iter()
+            .filter(|source| {
+                !source.read_only
+                    && !modules.contains(&source.path)
+                    && !protected.iter().any(|root| source.path.starts_with(root))
+            })
+            .map(|source| source.path)
+            .collect();
+        let originals = load_keystore_namespace_originals(cached, &modules)?;
+        let remote: std::collections::HashMap<_, _> = cached
+            .loaded
+            .remote_documents
+            .iter()
+            .map(|(url, document)| {
+                (
+                    url.clone(),
+                    crate::profile::RemoteIncludeDocument {
+                        source: PathBuf::from(remote_cache::display_remote_resource(url)),
+                        text: document.text.to_string(),
+                    },
+                )
+            })
+            .collect();
+        let expand = |sources: &BTreeMap<PathBuf, String>| -> Result<Profile> {
+            self.expand_keystore_candidate_profile(cached, sources, &remote, creations)
+        };
+        ensure!(
+            serde_json::to_value(expand(&originals)?)?
+                == serde_json::to_value(&self.loaded.profile)?,
+            "Keystore namespace changed"
+        );
+        let mut edited = originals.clone();
+        let mut baseline_sources = originals.clone();
+        let mut dependency_paths = BTreeSet::new();
+        for document in dependencies {
+            let path = document.path.canonicalize()?;
+            ensure!(
+                dependency_paths.insert(path.clone())
+                    && originals.get(&path) == Some(&document.original),
+                "Dependency source is not bound or is repeated"
+            );
+            edited.insert(path, document.source.clone());
+        }
+        let mut creation_paths = BTreeSet::new();
+        let mut creation_bytes = 0usize;
+        for document in creations {
+            creation_bytes = creation_bytes.saturating_add(document.source.len());
+            ensure!(
+                document.path.is_absolute()
+                    && document.source.len() <= 8 * 1024 * 1024
+                    && creation_bytes <= 32 * 1024 * 1024
+                    && creation_paths.len() < 128
+                    && creation_paths.insert(document.path.clone())
+                    && std::fs::symlink_metadata(&document.path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && edited
+                        .insert(document.path.clone(), document.source.clone())
+                        .is_none(),
+                "Keystore graph creation is unavailable or conflicts with bound sources"
+            );
+        }
+        let mut selected = BTreeSet::new();
+        for source in &draft.sources {
+            ensure!(
+                source.path.is_absolute() && std::fs::symlink_metadata(&source.path)?.is_file(),
+                "Keystore draft requires a regular source"
+            );
+            let path = source.path.canonicalize()?;
+            ensure!(
+                editable.contains(&path) && selected.insert(path.clone()),
+                "Keystore draft source is not editable or is repeated"
+            );
+            let text = edited
+                .get_mut(&path)
+                .context("Keystore source is not bound")?;
+            ensure!(
+                originals.get(&path) == Some(&source.original) && !source.mutations.is_empty(),
+                "Keystore draft original changed"
+            );
+            let mut baseline = source.original.clone();
+            for mutation in &source.mutations {
+                apply_keystore_draft_mutation(&mut baseline, text, mutation)?;
+            }
+            baseline_sources.insert(path, baseline);
+        }
+        let rename_writable = if draft
+            .steps
+            .iter()
+            .any(|step| matches!(step, EditorKeystoreDraftStep::Rename { .. }))
+        {
+            collect_keystore_rename_writable(cached, &modules, &protected)?
+        } else {
+            BTreeSet::new()
+        };
+        for step in &draft.steps {
+            let path = match step {
+                EditorKeystoreDraftStep::Mutation { path, .. }
+                | EditorKeystoreDraftStep::Rename { path, .. } => path,
+            };
+            ensure!(
+                path.is_absolute()
+                    && path.as_os_str().as_encoded_bytes().len() <= 4096
+                    && std::fs::symlink_metadata(path)?.is_file(),
+                "Keystore step requires a regular local source"
+            );
+            let path = path.canonicalize()?;
+            ensure!(
+                editable.contains(&path),
+                "Keystore step source is not editable"
+            );
+            match step {
+                EditorKeystoreDraftStep::Mutation { mutation, .. } => {
+                    apply_keystore_draft_mutation(
+                        baseline_sources
+                            .get_mut(&path)
+                            .context("Keystore source is not bound")?,
+                        edited
+                            .get_mut(&path)
+                            .context("Keystore source is not bound")?,
+                        mutation,
+                    )?;
+                }
+                EditorKeystoreDraftStep::Rename {
+                    line,
+                    expected_raw_line,
+                    name,
+                    ..
+                } => {
+                    let entries = bound_keystore_draft_entries(
+                        baseline_sources
+                            .get(&path)
+                            .context("Keystore source is not bound")?,
+                        edited.get(&path).context("Keystore source is not bound")?,
+                    )?;
+                    let (_, candidate) = entries
+                        .iter()
+                        .find(|(original, _)| {
+                            original.line == *line && original.raw_line == *expected_raw_line
+                        })
+                        .context("Keystore rename row changed")?;
+                    let rename = |texts: &mut BTreeMap<PathBuf, String>,
+                                  line: usize,
+                                  raw: &str|
+                     -> Result<()> {
+                        let profile = expand(texts)?;
+                        let snapshots = texts
+                            .iter()
+                            .filter(|(path, _)| rename_writable.contains(*path))
+                            .map(|(path, source)| (path.clone(), source.clone()))
+                            .collect();
+                        let plan = crate::profile::plan_resolved_file_entry_rename(
+                            &profile, snapshots, &path, line, raw, name, true,
+                        )
+                        .map_err(|_| anyhow!("Invalid Keystore draft rename"))?;
+                        for document in plan.documents {
+                            texts.insert(document.path, document.source);
+                        }
+                        Ok(())
+                    };
+                    rename(&mut baseline_sources, *line, expected_raw_line)?;
+                    rename(&mut edited, candidate.line, &candidate.raw_line)?;
+                }
+            }
+        }
+        let namespace = remote_include::ProfileWithDocuments {
+            profile: expand(&edited)?,
+            remote_documents: self.loaded.remote_documents.clone(),
+            remote_resources: self.loaded.remote_resources.clone(),
+        };
+        let documents = originals
+            .into_iter()
+            .map(|(path, original)| crate::profile::PolicyFileEdit {
+                source: edited
+                    .remove(&path)
+                    .expect("All original sources are retained"),
+                path,
+                original,
+            })
+            .collect();
+        let new_documents = creations
+            .iter()
+            .map(|document| crate::profile::PlannedLinkedSectionDocument {
+                origin: document.origin.clone(),
+                path: document.path.clone(),
+                source: edited
+                    .remove(&document.path)
+                    .expect("All graph creations are retained"),
+            })
+            .collect();
+        Ok(EditorKeystoreCandidate {
+            namespace,
+            documents,
+            new_documents,
+        })
+    }
+
+    fn expand_keystore_candidate_profile(
+        &self,
+        cached: &CachedSources,
+        sources: &BTreeMap<PathBuf, String>,
+        remote: &std::collections::HashMap<String, crate::profile::RemoteIncludeDocument>,
+        creations: &[crate::profile::PlannedLinkedSectionDocument],
+    ) -> Result<Profile> {
+        if creations
+            .iter()
+            .any(|document| sources.contains_key(&document.path))
+        {
+            let parsed = crate::profile::parse_planned_profile(
+                &cached.root,
+                &ParseOptions::default(),
+                sources
+                    .iter()
+                    .map(|(path, text)| (path.clone(), text.clone()))
+                    .collect(),
+                remote.clone(),
+            )?;
+            return remote_include::apply_planned_modules(
+                parsed,
+                &cached.root,
+                &ParseOptions::default(),
+                self.installed_dir.as_deref(),
+                sources,
+            );
+        }
+        let parsed = crate::profile::parse_file_with_bound_sources(
+            &cached.root,
+            &ParseOptions::default(),
+            sources
+                .iter()
+                .map(|(path, text)| (path.clone(), text.clone()))
+                .collect(),
+            remote.clone(),
+        )?;
+        remote_include::apply_loaded_modules(
+            parsed,
+            &cached.root,
+            &ParseOptions::default(),
+            self.installed_dir.as_deref(),
+            Some(sources),
+        )
+    }
+
     pub(crate) async fn keystore_graph_draft_candidate(
         &self,
         draft: Option<&EditorKeystoreDraft>,
@@ -955,309 +1255,12 @@ impl EditorTestSources {
             Some(&self.binding),
         )
         .await?;
-        let prepare = || -> Result<EditorKeystoreCandidate> {
-            let catalog =
-                crate::profile::profile_section_source_catalog(&cached.root, "Keystore", None)
-                    .map_err(|_| anyhow!("Keystore sources unavailable"))?;
-            let modules = resolved_module_paths(&cached.root, self.installed_dir.as_deref())?
-                .into_iter()
-                .map(|path| path.canonicalize())
-                .collect::<std::io::Result<BTreeSet<_>>>()?;
-            let protected: Vec<_> = [
-                Some(self.cache_root.as_path()),
-                Some(cached.lease.root.as_path()),
-                self.installed_dir.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(|path| path.canonicalize().ok())
-            .collect();
-            let editable: BTreeSet<_> = catalog
-                .sources
-                .into_iter()
-                .filter(|source| {
-                    !source.read_only
-                        && !modules.contains(&source.path)
-                        && !protected.iter().any(|root| source.path.starts_with(root))
-                })
-                .map(|source| source.path)
-                .collect();
-            let mut paths = BTreeSet::from([cached.root.clone()]);
-            paths.extend(cached.loaded.profile.expanded_includes.iter().cloned());
-            paths.extend(modules.iter().cloned());
-            for section in &cached.loaded.profile.sections {
-                paths.extend(section.file.iter().cloned());
-                paths.extend(
-                    section
-                        .entries
-                        .iter()
-                        .filter_map(|entry| entry.file().cloned()),
-                );
-            }
-            paths.remove(Path::new("<string>"));
-            ensure!(paths.len() <= 256, "Too many Keystore namespace sources");
-            let mut originals = BTreeMap::new();
-            let mut total = 0usize;
-            for path in paths {
-                if remote_cache::looks_like_url(&path.to_string_lossy()) {
-                    continue;
-                }
-                let bytes = spike_profile_files::read::read_file(&path)?;
-                total = total
-                    .checked_add(bytes.len())
-                    .context("Keystore source size overflow")?;
-                ensure!(
-                    total <= 64 * 1024 * 1024,
-                    "Keystore namespace exceeds the size limit"
-                );
-                let text = String::from_utf8(bytes)?;
-                let path = path.canonicalize()?;
-                if let Some(previous) = originals.insert(path, text.clone()) {
-                    ensure!(previous == text, "Keystore source changed");
-                }
-            }
-            let remote: std::collections::HashMap<_, _> = cached
-                .loaded
-                .remote_documents
-                .iter()
-                .map(|(url, document)| {
-                    (
-                        url.clone(),
-                        crate::profile::RemoteIncludeDocument {
-                            source: PathBuf::from(remote_cache::display_remote_resource(url)),
-                            text: document.text.to_string(),
-                        },
-                    )
-                })
-                .collect();
-            let expand = |sources: &BTreeMap<PathBuf, String>| -> Result<Profile> {
-                if creations
-                    .iter()
-                    .any(|document| sources.contains_key(&document.path))
-                {
-                    let parsed = crate::profile::parse_planned_profile(
-                        &cached.root,
-                        &ParseOptions::default(),
-                        sources
-                            .iter()
-                            .map(|(path, text)| (path.clone(), text.clone()))
-                            .collect(),
-                        remote.clone(),
-                    )?;
-                    return remote_include::apply_planned_modules(
-                        parsed,
-                        &cached.root,
-                        &ParseOptions::default(),
-                        self.installed_dir.as_deref(),
-                        sources,
-                    );
-                }
-                let parsed = crate::profile::parse_file_with_bound_sources(
-                    &cached.root,
-                    &ParseOptions::default(),
-                    sources
-                        .iter()
-                        .map(|(path, text)| (path.clone(), text.clone()))
-                        .collect(),
-                    remote.clone(),
-                )?;
-                remote_include::apply_loaded_modules(
-                    parsed,
-                    &cached.root,
-                    &ParseOptions::default(),
-                    self.installed_dir.as_deref(),
-                    Some(sources),
-                )
-            };
-            ensure!(
-                serde_json::to_value(expand(&originals)?)?
-                    == serde_json::to_value(&self.loaded.profile)?,
-                "Keystore namespace changed"
-            );
-            let mut edited = originals.clone();
-            let mut baseline_sources = originals.clone();
-            let mut dependency_paths = BTreeSet::new();
-            for document in dependencies {
-                let path = document.path.canonicalize()?;
-                ensure!(
-                    dependency_paths.insert(path.clone())
-                        && originals.get(&path) == Some(&document.original),
-                    "Dependency source is not bound or is repeated"
-                );
-                edited.insert(path, document.source.clone());
-            }
-            let mut creation_paths = BTreeSet::new();
-            let mut creation_bytes = 0usize;
-            for document in creations {
-                creation_bytes = creation_bytes.saturating_add(document.source.len());
-                ensure!(
-                    document.path.is_absolute()
-                        && document.source.len() <= 8 * 1024 * 1024
-                        && creation_bytes <= 32 * 1024 * 1024
-                        && creation_paths.len() < 128
-                        && creation_paths.insert(document.path.clone())
-                        && std::fs::symlink_metadata(&document.path)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                        && edited
-                            .insert(document.path.clone(), document.source.clone())
-                            .is_none(),
-                    "Keystore graph creation is unavailable or conflicts with bound sources"
-                );
-            }
-            let mut selected = BTreeSet::new();
-            for source in &draft.sources {
-                ensure!(
-                    source.path.is_absolute() && std::fs::symlink_metadata(&source.path)?.is_file(),
-                    "Keystore draft requires a regular source"
-                );
-                let path = source.path.canonicalize()?;
-                ensure!(
-                    editable.contains(&path) && selected.insert(path.clone()),
-                    "Keystore draft source is not editable or is repeated"
-                );
-                let text = edited
-                    .get_mut(&path)
-                    .context("Keystore source is not bound")?;
-                ensure!(
-                    originals.get(&path) == Some(&source.original) && !source.mutations.is_empty(),
-                    "Keystore draft original changed"
-                );
-                let mut baseline = source.original.clone();
-                for mutation in &source.mutations {
-                    apply_keystore_draft_mutation(&mut baseline, text, mutation)?;
-                }
-                baseline_sources.insert(path, baseline);
-            }
-            let mut rename_writable = BTreeSet::new();
-            if draft
-                .steps
-                .iter()
-                .any(|step| matches!(step, EditorKeystoreDraftStep::Rename { .. }))
-            {
-                let mut readonly = modules.clone();
-                for section in ["Keystore", "Proxy", "MITM"] {
-                    let catalog =
-                        crate::profile::profile_section_source_catalog(&cached.root, section, None)
-                            .map_err(|_| anyhow!("Keystore rename sources unavailable"))?;
-                    readonly.extend(
-                        catalog
-                            .sources
-                            .into_iter()
-                            .filter(|source| source.read_only)
-                            .map(|source| source.path),
-                    );
-                    rename_writable
-                        .extend(catalog.documents.into_iter().map(|document| document.path));
-                }
-                rename_writable.retain(|path| {
-                    !readonly.contains(path) && !protected.iter().any(|root| path.starts_with(root))
-                });
-            }
-            for step in &draft.steps {
-                let path = match step {
-                    EditorKeystoreDraftStep::Mutation { path, .. }
-                    | EditorKeystoreDraftStep::Rename { path, .. } => path,
-                };
-                ensure!(
-                    path.is_absolute()
-                        && path.as_os_str().as_encoded_bytes().len() <= 4096
-                        && std::fs::symlink_metadata(path)?.is_file(),
-                    "Keystore step requires a regular local source"
-                );
-                let path = path.canonicalize()?;
-                ensure!(
-                    editable.contains(&path),
-                    "Keystore step source is not editable"
-                );
-                match step {
-                    EditorKeystoreDraftStep::Mutation { mutation, .. } => {
-                        apply_keystore_draft_mutation(
-                            baseline_sources
-                                .get_mut(&path)
-                                .context("Keystore source is not bound")?,
-                            edited
-                                .get_mut(&path)
-                                .context("Keystore source is not bound")?,
-                            mutation,
-                        )?;
-                    }
-                    EditorKeystoreDraftStep::Rename {
-                        line,
-                        expected_raw_line,
-                        name,
-                        ..
-                    } => {
-                        let entries = bound_keystore_draft_entries(
-                            baseline_sources
-                                .get(&path)
-                                .context("Keystore source is not bound")?,
-                            edited.get(&path).context("Keystore source is not bound")?,
-                        )?;
-                        let (_, candidate) = entries
-                            .iter()
-                            .find(|(original, _)| {
-                                original.line == *line && original.raw_line == *expected_raw_line
-                            })
-                            .context("Keystore rename row changed")?;
-                        let rename = |texts: &mut BTreeMap<PathBuf, String>,
-                                      line: usize,
-                                      raw: &str|
-                         -> Result<()> {
-                            let profile = expand(texts)?;
-                            let snapshots = texts
-                                .iter()
-                                .filter(|(path, _)| rename_writable.contains(*path))
-                                .map(|(path, source)| (path.clone(), source.clone()))
-                                .collect();
-                            let plan = crate::profile::plan_resolved_file_entry_rename(
-                                &profile, snapshots, &path, line, raw, name, true,
-                            )
-                            .map_err(|_| anyhow!("Invalid Keystore draft rename"))?;
-                            for document in plan.documents {
-                                texts.insert(document.path, document.source);
-                            }
-                            Ok(())
-                        };
-                        rename(&mut baseline_sources, *line, expected_raw_line)?;
-                        rename(&mut edited, candidate.line, &candidate.raw_line)?;
-                    }
-                }
-            }
-            let namespace = remote_include::ProfileWithDocuments {
-                profile: expand(&edited)?,
-                remote_documents: self.loaded.remote_documents.clone(),
-                remote_resources: self.loaded.remote_resources.clone(),
-            };
-            let documents = originals
-                .into_iter()
-                .map(|(path, original)| crate::profile::PolicyFileEdit {
-                    source: edited
-                        .remove(&path)
-                        .expect("All original sources are retained"),
-                    path,
-                    original,
-                })
-                .collect();
-            let new_documents = creations
-                .iter()
-                .map(|document| crate::profile::PlannedLinkedSectionDocument {
-                    origin: document.origin.clone(),
-                    path: document.path.clone(),
-                    source: edited
-                        .remove(&document.path)
-                        .expect("All graph creations are retained"),
-                })
-                .collect();
-            Ok(EditorKeystoreCandidate {
-                namespace,
-                documents,
-                new_documents,
-            })
-        };
         // Do not expose declaration names, key material, source paths or URLs.
-        let candidate = prepare().map_err(|_| {
-            anyhow!("Keystore draft is unavailable; check editable sources and reload")
-        })?;
+        let candidate = self
+            .prepare_keystore_graph_candidate(&cached, draft, dependencies, creations)
+            .map_err(|_| {
+                anyhow!("Keystore draft is unavailable; check editable sources and reload")
+            })?;
         self.verify().await?;
         Ok(candidate)
     }
@@ -1536,6 +1539,81 @@ impl EditorTestSources {
         .await?;
         Ok(())
     }
+}
+
+struct PlannedProxySaveDraft {
+    proxy_path: PathBuf,
+    mutation: crate::file::named_tunnel_editor::ProxyDraftMutation,
+    dependencies: Vec<crate::profile::PolicyFileEdit>,
+    sections: Vec<crate::profile::LinkedProfileSection>,
+    extra_fingerprints: Vec<crate::file::management::ProfileFileFingerprint>,
+    extra_targets: Vec<crate::profile_source_edit::ProfileSourceTarget>,
+}
+
+fn load_keystore_namespace_originals(
+    cached: &CachedSources,
+    modules: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let mut paths = BTreeSet::from([cached.root.clone()]);
+    paths.extend(cached.loaded.profile.expanded_includes.iter().cloned());
+    paths.extend(modules.iter().cloned());
+    for section in &cached.loaded.profile.sections {
+        paths.extend(section.file.iter().cloned());
+        paths.extend(
+            section
+                .entries
+                .iter()
+                .filter_map(|entry| entry.file().cloned()),
+        );
+    }
+    paths.remove(Path::new("<string>"));
+    ensure!(paths.len() <= 256, "Too many Keystore namespace sources");
+    let mut originals = BTreeMap::new();
+    let mut total = 0usize;
+    for path in paths {
+        if remote_cache::looks_like_url(&path.to_string_lossy()) {
+            continue;
+        }
+        let bytes = spike_profile_files::read::read_file(&path)?;
+        total = total
+            .checked_add(bytes.len())
+            .context("Keystore source size overflow")?;
+        ensure!(
+            total <= 64 * 1024 * 1024,
+            "Keystore namespace exceeds the size limit"
+        );
+        let text = String::from_utf8(bytes)?;
+        let path = path.canonicalize()?;
+        if let Some(previous) = originals.insert(path, text.clone()) {
+            ensure!(previous == text, "Keystore source changed");
+        }
+    }
+    Ok(originals)
+}
+
+fn collect_keystore_rename_writable(
+    cached: &CachedSources,
+    modules: &BTreeSet<PathBuf>,
+    protected: &[PathBuf],
+) -> Result<BTreeSet<PathBuf>> {
+    let mut readonly = modules.clone();
+    let mut rename_writable = BTreeSet::new();
+    for section in ["Keystore", "Proxy", "MITM"] {
+        let catalog = crate::profile::profile_section_source_catalog(&cached.root, section, None)
+            .map_err(|_| anyhow!("Keystore rename sources unavailable"))?;
+        readonly.extend(
+            catalog
+                .sources
+                .into_iter()
+                .filter(|source| source.read_only)
+                .map(|source| source.path),
+        );
+        rename_writable.extend(catalog.documents.into_iter().map(|document| document.path));
+    }
+    rename_writable.retain(|path| {
+        !readonly.contains(path) && !protected.iter().any(|root| path.starts_with(root))
+    });
+    Ok(rename_writable)
 }
 
 #[cfg(test)]

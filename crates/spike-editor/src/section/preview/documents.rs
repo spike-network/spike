@@ -1,4 +1,4 @@
-use super::preview_core::*;
+use super::core::*;
 use crate::profile::{ParseOptions, Profile};
 use crate::runtime::provider::{cache_generation::CacheRead, remote_cache};
 use anyhow::{Context, Result, ensure};
@@ -97,6 +97,82 @@ pub async fn plan_cached_file_policy_delete(
     .await
 }
 
+fn prepare_cached_file_entry_edit(
+    cached: &CachedSources,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedEntrySelection<'_>,
+    planner: impl FnOnce(
+        &Profile,
+        BTreeMap<PathBuf, String>,
+        &Path,
+    ) -> std::result::Result<crate::profile::PolicyFileRenamePlan, String>,
+) -> Result<Value> {
+    ensure!(
+        std::fs::symlink_metadata(request.source_path)?.is_file(),
+        "Entry edit requires a regular local source file"
+    );
+    let selected = request.source_path.canonicalize()?;
+    let sections: &[&str] = if request.keystore {
+        &["Keystore", "Proxy", "MITM"]
+    } else {
+        &["Proxy", "Proxy Group", "Rule", "Port Forwarding", "Ponte"]
+    };
+    let mut documents = BTreeMap::new();
+    let mut readonly = resolved_module_paths(&cached.root, installed_dir)?
+        .into_iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<BTreeSet<_>>>()?;
+    let external_sources = !readonly.is_empty() || !cached.loaded.remote_documents.is_empty();
+    for section in sections {
+        let catalog = crate::profile::profile_section_source_catalog(&cached.root, section, None)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        readonly.extend(
+            catalog
+                .sources
+                .into_iter()
+                .filter(|source| source.read_only)
+                .map(|source| source.path),
+        );
+        for document in catalog.documents {
+            if let Some(previous) = documents.insert(document.path, document.original.clone()) {
+                ensure!(previous == document.original, "Entry edit sources changed");
+            }
+        }
+    }
+    let protected: Vec<_> = [
+        Some(cache_root),
+        Some(cached.lease.root.as_path()),
+        installed_dir,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|path| path.canonicalize().ok())
+    .collect();
+    documents.retain(|path, _| {
+        !readonly.contains(path)
+            && !protected
+                .iter()
+                .any(|directory| path.starts_with(directory))
+    });
+    ensure!(
+        documents.contains_key(&selected),
+        "Selected entry source is read-only or unrelated"
+    );
+    let plan = planner(&cached.loaded.profile, documents, &selected)
+        .map_err(|error| anyhow::anyhow!(error))?;
+    let mut result = serde_json::to_value(plan)?;
+    if external_sources {
+        result["external_references"] = true.into();
+    }
+    result["namespace_binding"] = cached.binding.clone().into();
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
+        "Cached entry edit plan exceeds the size limit"
+    );
+    Ok(result)
+}
+
 async fn plan_cached_file_entry_edit(
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -115,76 +191,11 @@ async fn plan_cached_file_entry_edit(
         request.expected_binding,
     )
     .await?;
-    let prepare = || -> Result<Value> {
-        ensure!(
-            std::fs::symlink_metadata(request.source_path)?.is_file(),
-            "Entry edit requires a regular local source file"
-        );
-        let selected = request.source_path.canonicalize()?;
-        let sections: &[&str] = if request.keystore {
-            &["Keystore", "Proxy", "MITM"]
-        } else {
-            &["Proxy", "Proxy Group", "Rule", "Port Forwarding", "Ponte"]
-        };
-        let mut documents = BTreeMap::new();
-        let mut readonly = resolved_module_paths(&cached.root, installed_dir)?
-            .into_iter()
-            .map(|path| path.canonicalize())
-            .collect::<std::io::Result<BTreeSet<_>>>()?;
-        let external_sources = !readonly.is_empty() || !cached.loaded.remote_documents.is_empty();
-        for section in sections {
-            let catalog =
-                crate::profile::profile_section_source_catalog(&cached.root, section, None)
-                    .map_err(|error| anyhow::anyhow!(error))?;
-            readonly.extend(
-                catalog
-                    .sources
-                    .into_iter()
-                    .filter(|source| source.read_only)
-                    .map(|source| source.path),
-            );
-            for document in catalog.documents {
-                if let Some(previous) = documents.insert(document.path, document.original.clone()) {
-                    ensure!(previous == document.original, "Entry edit sources changed");
-                }
-            }
-        }
-        let protected: Vec<_> = [
-            Some(cache_root),
-            Some(cached.lease.root.as_path()),
-            installed_dir,
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|path| path.canonicalize().ok())
-        .collect();
-        documents.retain(|path, _| {
-            !readonly.contains(path)
-                && !protected
-                    .iter()
-                    .any(|directory| path.starts_with(directory))
-        });
-        ensure!(
-            documents.contains_key(&selected),
-            "Selected entry source is read-only or unrelated"
-        );
-        let plan = planner(&cached.loaded.profile, documents, &selected)
-            .map_err(|error| anyhow::anyhow!(error))?;
-        let mut result = serde_json::to_value(plan)?;
-        if external_sources {
-            result["external_references"] = true.into();
-        }
-        result["namespace_binding"] = cached.binding.clone().into();
-        ensure!(
-            serde_json::to_vec(&result)?.len() <= 60 * 1024 * 1024,
-            "Cached entry edit plan exceeds the size limit"
-        );
-        Ok(result)
-    };
     // Parser/planner failures may contain private declaration names or URLs.
-    let result = prepare().map_err(|_| anyhow::anyhow!(
-        "{operation} is unavailable: check the source, name conflicts, and read-only references; reload the sources"
-    ))?;
+    let result = prepare_cached_file_entry_edit(&cached, cache_root, installed_dir, request, planner)
+        .map_err(|_| anyhow::anyhow!(
+            "{operation} is unavailable: check the source, name conflicts, and read-only references; reload the sources"
+        ))?;
     load_cached_sources(
         request.path,
         cache_root,
@@ -250,24 +261,12 @@ pub async fn validate_cached_document_edit(
     .await
 }
 
-pub(super) async fn validate_cached_document_edit_with_guard(
-    path: &Path,
+fn collect_edited_local_paths(
+    cached: &CachedSources,
     cache_root: &Path,
     installed_dir: Option<&Path>,
     edited_paths: &[PathBuf],
-    expected_guard: Option<&str>,
-    allowed_error_ids: Option<&[String]>,
-    kind: CachedEditGuardKind,
-) -> Result<Value> {
-    ensure!(
-        expected_guard.is_some() == allowed_error_ids.is_some(),
-        "Cached edit guard and previous errors must be supplied together"
-    );
-    ensure!(
-        edited_paths.len() <= 256,
-        "Cached edit exceeds the source limit"
-    );
-    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+) -> Result<BTreeSet<PathBuf>> {
     let mut local_documents = BTreeSet::from([cached.root.clone()]);
     local_documents.extend(cached.loaded.profile.expanded_includes.iter().cloned());
     for section in &cached.loaded.profile.sections {
@@ -309,6 +308,15 @@ pub(super) async fn validate_cached_document_edit_with_guard(
         );
         edited.insert(canonical);
     }
+    Ok(edited)
+}
+
+fn compute_edit_guard_bindings(
+    cached: &CachedSources,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    edited: &BTreeSet<PathBuf>,
+) -> Result<(String, String)> {
     let inputs = input_fingerprints(
         &cached.loaded.profile,
         &cached.root,
@@ -331,7 +339,7 @@ pub(super) async fn validate_cached_document_edit_with_guard(
     digest.update(b"cached-document-edit-v1");
     digest.update(cached.root.as_os_str().as_encoded_bytes());
     digest.update(cached.environment_binding().as_bytes());
-    digest.update(serde_json::to_vec(&edited)?);
+    digest.update(serde_json::to_vec(edited)?);
     digest.update(serde_json::to_vec(&guarded_inputs)?);
     let guard_binding = hex::encode(digest.finalize());
     let mut publication_inputs = input_fingerprints_with_scope(
@@ -356,9 +364,33 @@ pub(super) async fn validate_cached_document_edit_with_guard(
             .map(|dir| optional_fingerprint(&dir.join("index.json")))
             .transpose()?,
     )?);
-    publication.update(serde_json::to_vec(&edited)?);
+    publication.update(serde_json::to_vec(edited)?);
     publication.update(serde_json::to_vec(&publication_inputs)?);
     let publication_guard_binding = hex::encode(publication.finalize());
+    Ok((guard_binding, publication_guard_binding))
+}
+
+pub(super) async fn validate_cached_document_edit_with_guard(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    edited_paths: &[PathBuf],
+    expected_guard: Option<&str>,
+    allowed_error_ids: Option<&[String]>,
+    kind: CachedEditGuardKind,
+) -> Result<Value> {
+    ensure!(
+        expected_guard.is_some() == allowed_error_ids.is_some(),
+        "Cached edit guard and previous errors must be supplied together"
+    );
+    ensure!(
+        edited_paths.len() <= 256,
+        "Cached edit exceeds the source limit"
+    );
+    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let edited = collect_edited_local_paths(&cached, cache_root, installed_dir, edited_paths)?;
+    let (guard_binding, publication_guard_binding) =
+        compute_edit_guard_bindings(&cached, cache_root, installed_dir, &edited)?;
     let selected_guard = match kind {
         CachedEditGuardKind::Generation => &guard_binding,
         CachedEditGuardKind::Publication => &publication_guard_binding,
@@ -418,6 +450,68 @@ pub async fn rule_resource_error_ids(
     Ok(serde_json::json!({"error_ids": errors}))
 }
 
+async fn validate_cached_section_inner(
+    cached: &CachedSources,
+    installed_dir: Option<&Path>,
+    section: &str,
+    arg: Option<&str>,
+) -> Result<()> {
+    let profile = &cached.loaded.profile;
+    if !matches!(section, "WireGuard" | "Tailscale" | "Ruleset") {
+        ensure!(
+            arg.is_none(),
+            "This configuration section cannot have a name"
+        );
+    }
+    match section {
+        "WireGuard" => {
+            crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_profile(
+                profile,
+                arg.context("WireGuard section name is required")?,
+            )?
+        }
+        "Tailscale" => crate::file::tailscale_editor::validate_tailscale_editor_profile(
+            profile,
+            arg.context("Tailscale section name is required")?,
+        )?,
+        "MTProto" => crate::section::mtproto::validate_mtproto_editor_profile(profile)?,
+        "Testing" => {
+            crate::profile::validate_testing_editor_profile(profile).map_err(anyhow::Error::msg)?
+        }
+        "DHCP" => {
+            crate::profile::validate_dhcp_editor_profile(profile).map_err(anyhow::Error::msg)?
+        }
+        "Snell Server" => crate::profile::validate_snell_server_editor_profile(profile)
+            .map_err(anyhow::Error::msg)?,
+        "Ponte" => {
+            crate::profile::validate_ponte_editor_profile(profile).map_err(anyhow::Error::msg)?
+        }
+        "Ruleset" => {
+            let options = resource_expand_options(cached, installed_dir, &[]).await?;
+            let name = arg.context("Ruleset section name is required")?;
+            let expansion = crate::profile::expand_set_reference(
+                profile,
+                "RULE-SET",
+                name,
+                0,
+                Some(&cached.root),
+                &options,
+            );
+            ensure!(
+                expansion
+                    .remote_refs
+                    .iter()
+                    .all(|url| options.remote_texts.contains_key(url)),
+                "Ruleset member cache is unavailable"
+            );
+            crate::profile::validate_ruleset_profile(profile, &cached.root, name, &options)
+                .map_err(anyhow::Error::msg)?;
+        }
+        _ => anyhow::bail!("Unsupported cached section validation"),
+    }
+    Ok(())
+}
+
 /// Apply the same section-specific checks as local editor saves to a cached namespace.
 pub async fn validate_cached_section(
     path: &Path,
@@ -428,64 +522,43 @@ pub async fn validate_cached_section(
     expected_binding: Option<&str>,
 ) -> Result<Value> {
     let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
-    let checked = async {
-        let profile = &cached.loaded.profile;
-        if !matches!(section, "WireGuard" | "Tailscale" | "Ruleset") {
-            ensure!(
-                arg.is_none(),
-                "This configuration section cannot have a name"
-            );
-        }
-        match section {
-            "WireGuard" => {
-                crate::runtime::outbound::wireguard::editor::validate_wireguard_editor_profile(
-                    profile,
-                    arg.context("WireGuard section name is required")?,
-                )?
-            }
-            "Tailscale" => crate::file::tailscale_editor::validate_tailscale_editor_profile(
-                profile,
-                arg.context("Tailscale section name is required")?,
-            )?,
-            "MTProto" => crate::section::mtproto::validate_mtproto_editor_profile(profile)?,
-            "Testing" => crate::profile::validate_testing_editor_profile(profile)
-                .map_err(anyhow::Error::msg)?,
-            "DHCP" => {
-                crate::profile::validate_dhcp_editor_profile(profile).map_err(anyhow::Error::msg)?
-            }
-            "Snell Server" => crate::profile::validate_snell_server_editor_profile(profile)
-                .map_err(anyhow::Error::msg)?,
-            "Ponte" => crate::profile::validate_ponte_editor_profile(profile)
-                .map_err(anyhow::Error::msg)?,
-            "Ruleset" => {
-                let options = resource_expand_options(&cached, installed_dir, &[]).await?;
-                let name = arg.context("Ruleset section name is required")?;
-                let expansion = crate::profile::expand_set_reference(
-                    profile,
-                    "RULE-SET",
-                    name,
-                    0,
-                    Some(&cached.root),
-                    &options,
-                );
-                ensure!(
-                    expansion
-                        .remote_refs
-                        .iter()
-                        .all(|url| options.remote_texts.contains_key(url)),
-                    "Ruleset member cache is unavailable"
-                );
-                crate::profile::validate_ruleset_profile(profile, &cached.root, name, &options)
-                    .map_err(anyhow::Error::msg)?;
-            }
-            _ => anyhow::bail!("Unsupported cached section validation"),
-        }
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    checked.map_err(|_| anyhow::anyhow!("Cached section configuration is invalid"))?;
+    validate_cached_section_inner(&cached, installed_dir, section, arg)
+        .await
+        .map_err(|_| anyhow::anyhow!("Cached section configuration is invalid"))?;
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
     Ok(serde_json::json!({"valid": true, "binding": cached.binding}))
+}
+
+fn verify_linked_document_sources(
+    original: (&Path, &Path, &str),
+    candidate: (&Path, &Path, &str),
+) -> Result<()> {
+    for (path, canonical, expected) in [original, candidate] {
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file()
+                && spike_profile_files::read::read_file(path)? == expected.as_bytes()
+                && path.canonicalize()? == canonical,
+            "Linked configuration sources changed; reopen the conversion"
+        );
+    }
+    Ok(())
+}
+
+fn resolve_managed_upstream_url(original_source: &str) -> Result<String> {
+    let profile = crate::profile::parse_str(
+        original_source,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| anyhow::anyhow!("Original configuration is invalid"))?;
+    let managed = crate::profile::ManagedConfig::from_profile(&profile)
+        .ok()
+        .flatten()
+        .context("Original configuration is not managed")?;
+    crate::profile::resolve_remote_include_url(None, &managed.url)
+        .map_err(|_| anyhow::anyhow!("Original managed upstream is invalid"))
 }
 
 /// Initialize an upstream cache for a newly created, owned managed editing layer.
@@ -512,23 +585,11 @@ pub async fn initialize_managed_linked_document(
         original != candidate && original.parent() == candidate.parent(),
         "Linked configuration requires a distinct file in the original folder"
     );
-    let verify = || -> Result<()> {
-        for (path, expected) in [
-            (original_path, original_source),
-            (candidate_path, source.as_str()),
-        ] {
-            ensure!(
-                std::fs::symlink_metadata(path)?.is_file()
-                    && spike_profile_files::read::read_file(path)? == expected.as_bytes(),
-                "Linked configuration sources changed; reopen the conversion"
-            );
-        }
-        ensure!(
-            original_path.canonicalize()? == original
-                && candidate_path.canonicalize()? == candidate,
-            "Linked configuration sources changed; reopen the conversion"
-        );
-        Ok(())
+    let verify = || {
+        verify_linked_document_sources(
+            (original_path, &original, original_source),
+            (candidate_path, &candidate, source.as_str()),
+        )
     };
     verify()?;
     if selected.is_empty() {
@@ -536,20 +597,7 @@ pub async fn initialize_managed_linked_document(
         verify()?;
         return Ok(checked);
     }
-    let profile = crate::profile::parse_str(
-        original_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow::anyhow!("Original configuration is invalid"))?;
-    let managed = crate::profile::ManagedConfig::from_profile(&profile)
-        .ok()
-        .flatten()
-        .context("Original configuration is not managed")?;
-    let upstream_url = crate::profile::resolve_remote_include_url(None, &managed.url)
-        .map_err(|_| anyhow::anyhow!("Original managed upstream is invalid"))?;
+    let upstream_url = resolve_managed_upstream_url(original_source)?;
     let current = CacheRead::open(cache_root).await?;
     let existing = remote_cache::cache_file(&current.root, "include", &upstream_url);
     match std::fs::symlink_metadata(&existing) {
@@ -774,6 +822,17 @@ pub async fn plan_cached_rule_resource_edit(
     Ok(result)
 }
 
+fn verify_rule_resource_documents(documents: &[crate::profile::PolicyFileEdit]) -> Result<()> {
+    for document in documents {
+        ensure!(
+            spike_profile_files::read::read_rule_resource_file(&document.path)?
+                == document.source.as_bytes(),
+            "Resource editor sources changed; reopen the editor"
+        );
+    }
+    Ok(())
+}
+
 pub async fn validate_cached_rule_resource_changes(
     path: &Path,
     cache_root: &Path,
@@ -786,13 +845,7 @@ pub async fn validate_cached_rule_resource_changes(
         !documents.is_empty() && documents.len() <= 512,
         "Invalid resource editor source plan"
     );
-    for document in documents {
-        ensure!(
-            spike_profile_files::read::read_rule_resource_file(&document.path)?
-                == document.source.as_bytes(),
-            "Resource editor sources changed; reopen the editor"
-        );
-    }
+    verify_rule_resource_documents(documents)?;
     let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
     ensure!(
         cached.environment_binding() == environment_binding,
@@ -800,13 +853,7 @@ pub async fn validate_cached_rule_resource_changes(
     );
     let options = resource_expand_options(&cached, installed_dir, documents).await?;
     validate_resource_namespace(&cached.loaded.profile, path, ruleset_name, &options)?;
-    for document in documents {
-        ensure!(
-            spike_profile_files::read::read_rule_resource_file(&document.path)?
-                == document.source.as_bytes(),
-            "Resource editor sources changed; reopen the editor"
-        );
-    }
+    verify_rule_resource_documents(documents)?;
     load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
     Ok(())
 }

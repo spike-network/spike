@@ -15,7 +15,6 @@ use spike_core::profile::{
     serialize_proxy_definition, update_group_profile_entry, update_proxy_profile_entry,
 };
 
-#[allow(unreachable_patterns)]
 pub(super) fn dispatch(request: Request) -> Result<Value> {
     match request {
         Request::PlanFilePolicyDelete {

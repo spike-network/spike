@@ -1,16 +1,21 @@
 //! Private, cache-only editor projections. No data plane is constructed.
 
+mod core;
+mod documents;
+mod keystore;
+mod named_tunnel;
+mod rename;
+
 pub use crate::file::management::file_editor_namespace_info;
 
-pub use super::preview_core::document_errors;
-#[allow(unused_imports)]
-pub(crate) use super::preview_core::{
-    CachedEditorModules, CachedSources, fingerprint_bytes, input_fingerprints, load_cached_sources,
+pub use core::document_errors;
+pub(crate) use core::{
+    CachedSources, fingerprint_bytes, input_fingerprints, load_cached_sources,
     prepare_bound_editor_modules, resource_expand_options, resource_expansions,
     validate_editor_section,
 };
 
-pub use super::preview_documents::{
+pub use documents::{
     CachedEntryDeleteRequest, CachedEntryRenameRequest, initialize_managed_linked_document,
     plan_cached_file_entry_rename, plan_cached_file_policy_delete, plan_cached_rule_resource_edit,
     read_cached_editable_rule_resource, read_cached_local_rule_resource,
@@ -20,9 +25,7 @@ pub use super::preview_documents::{
     validate_cached_document_edit, validate_cached_rule_resource_changes, validate_cached_section,
 };
 
-#[allow(unused_imports)]
-pub(crate) use super::preview_named_tunnel::cached_named_tunnel_copy_seed;
-pub use super::preview_named_tunnel::{
+pub use named_tunnel::{
     CachedNamedTunnelEditValidation, CachedNamedTunnelProxyEditPlan, CachedNamedTunnelProxySources,
     CopiedNamedTunnelProxyDraft, NewNamedTunnelProxyDraft, ReadOnlyNamedTunnelProjection,
     plan_cached_copied_named_tunnel_proxy_edit, plan_cached_named_tunnel_proxy_edit,
@@ -33,17 +36,14 @@ pub use super::preview_named_tunnel::{
     verify_cached_named_tunnel_proxy_edit, verify_cached_named_tunnel_proxy_edit_publication,
 };
 
-pub use super::preview_rename::{
+pub use rename::{
     CachedProfileRenamePlan, CachedProfileRenameRequest, CachedRenameNamespaceGuard,
     plan_cached_profile_rename, validate_cached_profile_rename_plan,
     validate_cached_profile_rename_result,
 };
 
-#[allow(unused_imports)]
-pub(crate) use super::preview_keystore::{
-    EditorKeystoreCandidate, verify_editor_proxy_keystore_publication_dependencies,
-};
-pub use super::preview_keystore::{
+pub(crate) use keystore::verify_editor_proxy_keystore_publication_dependencies;
+pub use keystore::{
     EditorKeystoreDraft, EditorKeystoreDraftSource, EditorKeystoreDraftStep,
     EditorProxyKeystoreEditPlan, EditorProxySaveDraft, EditorTestSources,
     verify_editor_proxy_keystore_edit,

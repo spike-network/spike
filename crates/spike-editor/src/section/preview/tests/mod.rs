@@ -1,8 +1,8 @@
+use super::core::*;
+use super::documents::validate_cached_document_edit_with_guard;
+use super::rename::rename_path;
 use crate::profile::ParseOptions;
 use crate::runtime::provider::{cache_generation::CacheRead, remote_cache};
-use crate::section::preview_core::*;
-use crate::section::preview_documents::validate_cached_document_edit_with_guard;
-use crate::section::preview_rename::rename_path;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

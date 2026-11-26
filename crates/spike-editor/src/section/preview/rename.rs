@@ -1,4 +1,4 @@
-use super::preview_core::*;
+use super::core::*;
 use crate::profile::ParseOptions;
 use crate::runtime::provider::remote_cache;
 use anyhow::{Context, Result, ensure};
@@ -31,30 +31,36 @@ pub struct CachedRenameNamespaceGuard {
     pub error_ids: BTreeSet<String>,
 }
 
-/// Plan a file rename against every root's pinned namespace, without writes or fetches.
-pub async fn plan_cached_profile_rename(
-    cache_root: &Path,
-    installed_dir: Option<&Path>,
-    request: &CachedProfileRenameRequest,
-) -> Result<CachedProfileRenamePlan> {
-    let directory = request.directory.canonicalize()?;
-    let directory_identity = spike_fs::identity::path_identity(&directory)?;
+fn collect_rename_roots(
+    directory: &Path,
+    protected_paths: &[PathBuf],
+    expected_bindings: Option<&BTreeMap<PathBuf, String>>,
+) -> Result<BTreeSet<PathBuf>> {
     ensure!(
-        request.protected_paths.len() <= 128,
+        protected_paths.len() <= 128,
         "Too many protected configuration paths"
     );
-    let mut roots: BTreeSet<_> = crate::file::management::roots(&directory)?
+    let mut roots: BTreeSet<_> = crate::file::management::roots(directory)?
         .into_iter()
         .collect();
-    for path in &request.protected_paths {
+    for path in protected_paths {
         roots.insert(path.canonicalize()?);
     }
-    if let Some(expected) = &request.expected_bindings {
+    if let Some(expected) = expected_bindings {
         ensure!(
             expected.keys().cloned().collect::<BTreeSet<_>>() == roots,
             "Cached rename roots changed; reopen the file action"
         );
     }
+    Ok(roots)
+}
+
+async fn load_rename_namespaces(
+    roots: BTreeSet<PathBuf>,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_bindings: Option<&BTreeMap<PathBuf, String>>,
+) -> Result<BTreeMap<PathBuf, CachedSources>> {
     let mut namespaces = BTreeMap::new();
     let mut total = 0usize;
     for root in roots {
@@ -62,9 +68,7 @@ pub async fn plan_cached_profile_rename(
             &root,
             cache_root,
             installed_dir,
-            request
-                .expected_bindings
-                .as_ref()
+            expected_bindings
                 .and_then(|bindings| bindings.get(&root))
                 .map(String::as_str),
         )
@@ -87,6 +91,29 @@ pub async fn plan_cached_profile_rename(
         );
         namespaces.insert(root, cached);
     }
+    Ok(namespaces)
+}
+
+/// Plan a file rename against every root's pinned namespace, without writes or fetches.
+pub async fn plan_cached_profile_rename(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    request: &CachedProfileRenameRequest,
+) -> Result<CachedProfileRenamePlan> {
+    let directory = request.directory.canonicalize()?;
+    let directory_identity = spike_fs::identity::path_identity(&directory)?;
+    let roots = collect_rename_roots(
+        &directory,
+        &request.protected_paths,
+        request.expected_bindings.as_ref(),
+    )?;
+    let namespaces = load_rename_namespaces(
+        roots,
+        cache_root,
+        installed_dir,
+        request.expected_bindings.as_ref(),
+    )
+    .await?;
     let plan = crate::file::rename::plan_resolved_profile_rename(
         &directory, &request.path, &request.name, &request.protected_paths,
         |root| cached_rename_namespace(namespaces.get(root).context("Cached rename root is unavailable")?, cache_root, installed_dir),
@@ -229,6 +256,116 @@ fn cached_rename_guard(
     })
 }
 
+fn verify_renamed_files(
+    envelope: &CachedProfileRenamePlan,
+    identities: &BTreeMap<PathBuf, Option<[u64; 2]>>,
+) -> Result<()> {
+    let plan = &envelope.plan;
+    let metadata = std::fs::symlink_metadata(&plan.directory)?;
+    ensure!(
+        metadata.is_dir()
+            && plan.directory.canonicalize()? == plan.directory
+            && spike_fs::identity::path_identity(&plan.directory)? == envelope.directory_identity,
+        "Configuration directory changed"
+    );
+    let mut expected_roots: Vec<_> = plan
+        .profiles
+        .iter()
+        .map(|path| rename_path(path, plan))
+        .collect();
+    expected_roots.sort();
+    ensure!(
+        crate::file::management::roots(&plan.directory)? == expected_roots,
+        "Configuration roots changed"
+    );
+    ensure!(
+        plan.destination.canonicalize()? == plan.destination,
+        "Rename destination changed"
+    );
+    // A case-only rename can still resolve through the old spelling on
+    // a case-insensitive volume; the directory listing above is exact.
+    match std::fs::symlink_metadata(&plan.path) {
+        Ok(_) => ensure!(
+            plan.path.canonicalize()? == plan.destination
+                && plan
+                    .path
+                    .file_name()
+                    .zip(plan.destination.file_name())
+                    .is_some_and(|(old, new)| old
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&new.to_string_lossy())),
+            "Original rename path still exists"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    for document in &plan.documents {
+        let path = rename_path(&document.fingerprint.path, plan);
+        ensure!(
+            std::fs::symlink_metadata(&path)?.is_file() && path.canonicalize()? == path,
+            "Rename sources must be regular files"
+        );
+        let current =
+            crate::file::management::fingerprint(&path, Some(document.source.as_bytes()))?;
+        ensure!(
+            identities.get(&path) == Some(&current.identity)
+                && (document.original != document.source
+                    || current.identity == document.fingerprint.identity),
+            "Rename source identity changed"
+        );
+    }
+    Ok(())
+}
+
+async fn verify_renamed_namespaces(
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    envelope: &CachedProfileRenamePlan,
+) -> Result<()> {
+    let plan = &envelope.plan;
+    ensure!(
+        envelope
+            .namespace_guards
+            .keys()
+            .eq(envelope.namespace_bindings.keys()),
+        "Cached rename guard roots changed"
+    );
+    let expected_roots: BTreeSet<_> = plan
+        .profiles
+        .iter()
+        .chain(&plan.protected_paths)
+        .cloned()
+        .collect();
+    ensure!(
+        envelope
+            .namespace_guards
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            == expected_roots,
+        "Cached rename guard roots changed"
+    );
+    let mut bindings = BTreeMap::new();
+    for (original, previous) in &envelope.namespace_guards {
+        let root = rename_path(original, plan);
+        let cached = load_cached_sources(&root, cache_root, installed_dir, None).await?;
+        let current = cached_rename_guard(&cached, installed_dir, plan, true)?;
+        ensure!(
+            current.binding == previous.binding,
+            "Cached rename dependencies changed"
+        );
+        ensure!(
+            current.error_ids.is_subset(&previous.error_ids),
+            "Cached rename introduces invalid declarations or references"
+        );
+        bindings.insert(root, cached.binding);
+    }
+    for (root, binding) in bindings {
+        load_cached_sources(&root, cache_root, installed_dir, Some(&binding)).await?;
+    }
+    Ok(())
+}
+
 /// Verify a native rename before publishing runtime or startup bindings.
 /// Identities for replaced documents are supplied by the native transaction;
 /// unchanged documents must retain the identities bound in the original plan.
@@ -249,127 +386,20 @@ pub async fn validate_cached_profile_rename_result(
             identities.keys().cloned().collect::<BTreeSet<_>>() == expected_documents,
             "Native rename identities do not cover the planned sources"
         );
-        let verify_files = || -> Result<()> {
-            let metadata = std::fs::symlink_metadata(&plan.directory)?;
-            ensure!(
-                metadata.is_dir()
-                    && plan.directory.canonicalize()? == plan.directory
-                    && spike_fs::identity::path_identity(&plan.directory)?
-                        == envelope.directory_identity,
-                "Configuration directory changed"
-            );
-            let mut expected_roots: Vec<_> = plan
-                .profiles
-                .iter()
-                .map(|path| rename_path(path, plan))
-                .collect();
-            expected_roots.sort();
-            ensure!(
-                crate::file::management::roots(&plan.directory)? == expected_roots,
-                "Configuration roots changed"
-            );
-            ensure!(
-                plan.destination.canonicalize()? == plan.destination,
-                "Rename destination changed"
-            );
-            // A case-only rename can still resolve through the old spelling on
-            // a case-insensitive volume; the directory listing above is exact.
-            match std::fs::symlink_metadata(&plan.path) {
-                Ok(_) => ensure!(
-                    plan.path.canonicalize()? == plan.destination
-                        && plan
-                            .path
-                            .file_name()
-                            .zip(plan.destination.file_name())
-                            .is_some_and(|(old, new)| old
-                                .to_string_lossy()
-                                .eq_ignore_ascii_case(&new.to_string_lossy())),
-                    "Original rename path still exists"
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            for document in &plan.documents {
-                let path = rename_path(&document.fingerprint.path, plan);
-                ensure!(
-                    std::fs::symlink_metadata(&path)?.is_file() && path.canonicalize()? == path,
-                    "Rename sources must be regular files"
-                );
-                let current =
-                    crate::file::management::fingerprint(&path, Some(document.source.as_bytes()))?;
-                ensure!(
-                    identities.get(&path) == Some(&current.identity)
-                        && (document.original != document.source
-                            || current.identity == document.fingerprint.identity),
-                    "Rename source identity changed"
-                );
-            }
-            Ok(())
-        };
-        verify_files()?;
-        ensure!(
-            envelope
-                .namespace_guards
-                .keys()
-                .eq(envelope.namespace_bindings.keys()),
-            "Cached rename guard roots changed"
-        );
-        let expected_roots: BTreeSet<_> = plan
-            .profiles
-            .iter()
-            .chain(&plan.protected_paths)
-            .cloned()
-            .collect();
-        ensure!(
-            envelope
-                .namespace_guards
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                == expected_roots,
-            "Cached rename guard roots changed"
-        );
-        let mut bindings = BTreeMap::new();
-        for (original, previous) in &envelope.namespace_guards {
-            let root = rename_path(original, plan);
-            let cached = load_cached_sources(&root, cache_root, installed_dir, None).await?;
-            let current = cached_rename_guard(&cached, installed_dir, plan, true)?;
-            ensure!(
-                current.binding == previous.binding,
-                "Cached rename dependencies changed"
-            );
-            ensure!(
-                current.error_ids.is_subset(&previous.error_ids),
-                "Cached rename introduces invalid declarations or references"
-            );
-            bindings.insert(root, cached.binding);
-        }
-        for (root, binding) in bindings {
-            load_cached_sources(&root, cache_root, installed_dir, Some(&binding)).await?;
-        }
-        verify_files()?;
+        verify_renamed_files(envelope, identities)?;
+        verify_renamed_namespaces(cache_root, installed_dir, envelope).await?;
+        verify_renamed_files(envelope, identities)?;
         Ok(())
     }
     .await;
     checked.map_err(|_: anyhow::Error| anyhow::anyhow!("Renamed configuration or cached dependencies changed; restore the files and reopen the file action"))
 }
 
-fn cached_rename_namespace(
+fn snapshot_rename_sources(
     cached: &CachedSources,
-    cache_root: &Path,
-    installed_dir: Option<&Path>,
-) -> Result<crate::file::rename::ResolvedRenameNamespace> {
-    let options = ParseOptions::default();
-    let (parsed, instance_arguments, source_arguments, module_sources) =
-        prepare_cached_editor_modules(&cached.root, installed_dir)?.into_parts();
-    let local = crate::profile::apply_profile_modules_with_source_arguments(
-        parsed,
-        &cached.root,
-        &options,
-        installed_dir,
-        &instance_arguments,
-        &source_arguments,
-    )?;
+    local: &crate::profile::Profile,
+    module_sources: &[crate::profile::ModuleResolvedDeclaration],
+) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut paths = BTreeSet::from([cached.root.clone()]);
     paths.extend(
         local
@@ -400,6 +430,26 @@ fn cached_rename_namespace(
         );
         snapshots.insert(path, bytes);
     }
+    Ok(snapshots)
+}
+
+fn cached_rename_namespace(
+    cached: &CachedSources,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+) -> Result<crate::file::rename::ResolvedRenameNamespace> {
+    let options = ParseOptions::default();
+    let (parsed, instance_arguments, source_arguments, module_sources) =
+        prepare_cached_editor_modules(&cached.root, installed_dir)?.into_parts();
+    let local = crate::profile::apply_profile_modules_with_source_arguments(
+        parsed,
+        &cached.root,
+        &options,
+        installed_dir,
+        &instance_arguments,
+        &source_arguments,
+    )?;
+    let snapshots = snapshot_rename_sources(cached, &local, &module_sources)?;
     let discovery = spike_core::runtime::profile_import::resolved_local_profile_dependencies(
         &cached.root,
         &cached.loaded.profile,

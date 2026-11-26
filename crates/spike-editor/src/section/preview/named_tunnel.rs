@@ -1,5 +1,5 @@
-use super::preview_core::*;
-use super::preview_documents::{
+use super::core::*;
+use super::documents::{
     validate_cached_document_edit, validate_cached_document_edit_with_guard,
     validate_cached_section,
 };
@@ -104,6 +104,41 @@ pub async fn prepare_copied_named_tunnel_proxy(
     Ok(result)
 }
 
+fn allocate_named_tunnel_name(profile: &Profile, section: &str) -> Result<String> {
+    let mut names = crate::profile::profile_named_section_names(profile, section)
+        .map_err(anyhow::Error::msg)?;
+    for block in profile.sections_named("Proxy") {
+        for entry in &block.entries {
+            let crate::profile::Entry::Named { body, .. } = entry else {
+                continue;
+            };
+            let node = crate::profile::parse_proxy_definition(body).map_err(|_| {
+                anyhow!("Node reference inventory is incomplete; repair the configuration first")
+            })?;
+            if node.protocol.eq_ignore_ascii_case(section)
+                && let Some(reference) = crate::profile::proxy_editor_presentation(&node)
+                    .and_then(|presentation| presentation.effective_section_name)
+            {
+                names.push(reference);
+            }
+        }
+    }
+    let reserved: BTreeSet<_> = names
+        .into_iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    (1..=reserved.len() + 1)
+        .map(|index| {
+            if index == 1 {
+                section.to_owned()
+            } else {
+                format!("{section} {index}")
+            }
+        })
+        .find(|candidate| !reserved.contains(&candidate.to_ascii_lowercase()))
+        .ok_or_else(|| anyhow!("Named tunnel namespace is exhausted"))
+}
+
 /// Allocate only in a draft; publication remains guarded by the full namespace.
 pub async fn prepare_new_named_tunnel_proxy(
     path: &Path,
@@ -125,38 +160,7 @@ pub async fn prepare_new_named_tunnel_proxy(
         "New tunnel draft already has a section reference"
     );
     let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
-    let mut names = crate::profile::profile_named_section_names(&cached.loaded.profile, section)
-        .map_err(anyhow::Error::msg)?;
-    for block in cached.loaded.profile.sections_named("Proxy") {
-        for entry in &block.entries {
-            let crate::profile::Entry::Named { body, .. } = entry else {
-                continue;
-            };
-            let node = crate::profile::parse_proxy_definition(body).map_err(|_| {
-                anyhow!("Node reference inventory is incomplete; repair the configuration first")
-            })?;
-            if node.protocol.eq_ignore_ascii_case(section)
-                && let Some(reference) = crate::profile::proxy_editor_presentation(&node)
-                    .and_then(|presentation| presentation.effective_section_name)
-            {
-                names.push(reference);
-            }
-        }
-    }
-    let reserved: BTreeSet<_> = names
-        .into_iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
-    let name = (1..=reserved.len() + 1)
-        .map(|index| {
-            if index == 1 {
-                section.to_owned()
-            } else {
-                format!("{section} {index}")
-            }
-        })
-        .find(|candidate| !reserved.contains(&candidate.to_ascii_lowercase()))
-        .ok_or_else(|| anyhow!("Named tunnel namespace is exhausted"))?;
+    let name = allocate_named_tunnel_name(&cached.loaded.profile, section)?;
     definition
         .parameters
         .push(("section-name".to_owned(), name));
@@ -289,17 +293,15 @@ pub async fn read_cached_named_tunnel_proxy_sources(
     Ok(result)
 }
 
-fn read_only_named_tunnel_projections(
+fn collect_readonly_tunnel_origins(
     cached: &CachedSources,
     sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
-    installed_dir: Option<&Path>,
-) -> Result<Vec<ReadOnlyNamedTunnelProjection>> {
+) -> Result<Vec<(PathBuf, PathBuf, bool)>> {
     let local: BTreeSet<_> = sources
         .tunnel_sources
         .iter()
         .map(|source| source.path.clone())
         .collect();
-    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
     let mut origins = Vec::new();
     let mut seen = BTreeSet::new();
     for block in cached
@@ -339,57 +341,71 @@ fn read_only_named_tunnel_projections(
         origins.len() <= 128,
         "Named tunnel projections exceed the source limit"
     );
-    let mut projections = Vec::new();
-    for (origin, canonical, remote) in origins {
-        let (kind, display_path) = if remote {
-            let host = reqwest::Url::parse(&origin.to_string_lossy())?
-                .host_str()
-                .unwrap_or_default()
-                .to_owned();
-            ("remote", host)
-        } else {
-            (
-                "external",
-                canonical
-                    .file_name()
-                    .context("Named tunnel source has no filename")?
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        };
-        let text = if remote {
-            cached
-                .loaded
-                .remote_documents
-                .get(&origin.to_string_lossy().into_owned())
-                .context("Named tunnel source is unavailable")?
-                .text
-                .to_string()
-        } else {
-            String::from_utf8(spike_profile_files::read::read_file(&canonical)?)?
-        };
-        let parsed = crate::profile::parse_str(
-            &text,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )?;
-        let source = crate::profile::profile_section_view_source(
-            &parsed,
-            &sources.section,
-            Some(&sources.name),
-            None,
+    Ok(origins)
+}
+
+fn project_readonly_tunnel_origin(
+    cached: &CachedSources,
+    sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
+    origin: PathBuf,
+    canonical: PathBuf,
+    remote: bool,
+) -> Result<ReadOnlyNamedTunnelProjection> {
+    let (kind, display_path) = if remote {
+        let host = reqwest::Url::parse(&origin.to_string_lossy())?
+            .host_str()
+            .unwrap_or_default()
+            .to_owned();
+        ("remote", host)
+    } else {
+        (
+            "external",
+            canonical
+                .file_name()
+                .context("Named tunnel source has no filename")?
+                .to_string_lossy()
+                .into_owned(),
         )
-        .map_err(anyhow::Error::msg)?;
-        projections.push(ReadOnlyNamedTunnelProjection {
-            id: hex::encode(Sha256::digest(origin.as_os_str().as_encoded_bytes())),
-            kind,
-            display_path,
-            source,
-            read_only: true,
-        });
-    }
+    };
+    let text = if remote {
+        cached
+            .loaded
+            .remote_documents
+            .get(&origin.to_string_lossy().into_owned())
+            .context("Named tunnel source is unavailable")?
+            .text
+            .to_string()
+    } else {
+        String::from_utf8(spike_profile_files::read::read_file(&canonical)?)?
+    };
+    let parsed = crate::profile::parse_str(
+        &text,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )?;
+    let source = crate::profile::profile_section_view_source(
+        &parsed,
+        &sources.section,
+        Some(&sources.name),
+        None,
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(ReadOnlyNamedTunnelProjection {
+        id: hex::encode(Sha256::digest(origin.as_os_str().as_encoded_bytes())),
+        kind,
+        display_path,
+        source,
+        read_only: true,
+    })
+}
+
+fn project_module_tunnel_sources(
+    modules: CachedEditorModules,
+    sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
+) -> Result<Vec<ReadOnlyNamedTunnelProjection>> {
+    let mut projections = Vec::new();
     for declaration in modules.sources {
         let path = &declaration.source.path;
         let text = String::from_utf8(spike_profile_files::read::read_file(path)?)?;
@@ -424,6 +440,23 @@ fn read_only_named_tunnel_projections(
             read_only: true,
         });
     }
+    Ok(projections)
+}
+
+fn read_only_named_tunnel_projections(
+    cached: &CachedSources,
+    sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
+    installed_dir: Option<&Path>,
+) -> Result<Vec<ReadOnlyNamedTunnelProjection>> {
+    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
+    let origins = collect_readonly_tunnel_origins(cached, sources)?;
+    let mut projections = Vec::new();
+    for (origin, canonical, remote) in origins {
+        projections.push(project_readonly_tunnel_origin(
+            cached, sources, origin, canonical, remote,
+        )?);
+    }
+    projections.extend(project_module_tunnel_sources(modules, sources)?);
     ensure!(
         projections.len() <= 128,
         "Named tunnel projections exceed the source limit"
@@ -585,7 +618,80 @@ async fn plan_cached_named_tunnel_proxy_edit_inner(
     })
 }
 
-pub(crate) async fn cached_named_tunnel_copy_seed(
+fn strip_value_origins(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("file");
+            for value in fields.values_mut() {
+                strip_value_origins(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                strip_value_origins(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn profile_semantics_without_origins(profile: &Profile) -> Result<Value> {
+    let mut profile = profile.clone();
+    for section in &mut profile.sections {
+        section
+            .entries
+            .retain(|entry| !matches!(entry, crate::profile::Entry::Comment { .. }));
+    }
+    let mut value = serde_json::to_value(profile)?;
+    strip_value_origins(&mut value);
+    Ok(value)
+}
+
+fn collect_copy_seed_module_texts(
+    cached: &CachedSources,
+    installed_dir: Option<&Path>,
+    origins: &BTreeSet<PathBuf>,
+    options: &ParseOptions,
+) -> Result<BTreeMap<PathBuf, String>> {
+    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
+    let mut module_texts = BTreeMap::new();
+    let mut module_bytes = 0usize;
+    for declaration in modules.sources {
+        let path = declaration.source.path;
+        let canonical = path.canonicalize()?;
+        let text = String::from_utf8(spike_profile_files::read::read_file(&path)?)?;
+        let expanded = crate::profile::expand_module_source_arguments(
+            &text,
+            &path,
+            options,
+            &declaration.arguments,
+        )?;
+        let instance_origins = [
+            crate::profile::module_editor_source_origin(&path, &expanded),
+            crate::profile::module_editor_source_origin(&canonical, &expanded),
+        ];
+        let matching: Vec<_> = origins
+            .iter()
+            .filter(|origin| instance_origins.contains(origin))
+            .collect();
+        for origin in matching {
+            module_bytes = module_bytes.saturating_add(expanded.len());
+            ensure!(
+                module_bytes <= 32 * 1024 * 1024,
+                "Copy module sources exceed the size limit"
+            );
+            if let Some(previous) = module_texts.insert(origin.clone(), expanded.clone()) {
+                ensure!(
+                    previous == expanded,
+                    "Copy module source identity changed during materialization"
+                );
+            }
+        }
+    }
+    Ok(module_texts)
+}
+
+async fn cached_named_tunnel_copy_seed(
     sources: &crate::file::named_tunnel_sources::NamedTunnelProxySources,
     cache_root: &Path,
     installed_dir: Option<&Path>,
@@ -613,35 +719,9 @@ pub(crate) async fn cached_named_tunnel_copy_seed(
         &policy,
     )
     .await?;
-    fn semantics(profile: &Profile) -> Result<Value> {
-        let mut profile = profile.clone();
-        for section in &mut profile.sections {
-            section
-                .entries
-                .retain(|entry| !matches!(entry, crate::profile::Entry::Comment { .. }));
-        }
-        fn strip_origins(value: &mut Value) {
-            match value {
-                Value::Object(fields) => {
-                    fields.remove("file");
-                    for value in fields.values_mut() {
-                        strip_origins(value);
-                    }
-                }
-                Value::Array(values) => {
-                    for value in values {
-                        strip_origins(value);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(profile)?;
-        strip_origins(&mut value);
-        Ok(value)
-    }
     ensure!(
-        semantics(&annotated.profile)? == semantics(&cached.loaded.profile)?
+        profile_semantics_without_origins(&annotated.profile)?
+            == profile_semantics_without_origins(&cached.loaded.profile)?
             && annotated.remote_documents == cached.loaded.remote_documents,
         "Copy namespace changed during materialization"
     );
@@ -669,41 +749,7 @@ pub(crate) async fn cached_named_tunnel_copy_seed(
         origins.len() <= 128,
         "Copy sources exceed the document limit"
     );
-    let modules = prepare_cached_editor_modules(&cached.root, installed_dir)?;
-    let mut module_texts = BTreeMap::new();
-    let mut module_bytes = 0usize;
-    for declaration in modules.sources {
-        let path = declaration.source.path;
-        let canonical = path.canonicalize()?;
-        let text = String::from_utf8(spike_profile_files::read::read_file(&path)?)?;
-        let expanded = crate::profile::expand_module_source_arguments(
-            &text,
-            &path,
-            &options,
-            &declaration.arguments,
-        )?;
-        let instance_origins = [
-            crate::profile::module_editor_source_origin(&path, &expanded),
-            crate::profile::module_editor_source_origin(&canonical, &expanded),
-        ];
-        let matching: Vec<_> = origins
-            .iter()
-            .filter(|origin| instance_origins.contains(origin))
-            .collect();
-        for origin in matching {
-            module_bytes = module_bytes.saturating_add(expanded.len());
-            ensure!(
-                module_bytes <= 32 * 1024 * 1024,
-                "Copy module sources exceed the size limit"
-            );
-            if let Some(previous) = module_texts.insert(origin.clone(), expanded.clone()) {
-                ensure!(
-                    previous == expanded,
-                    "Copy module source identity changed during materialization"
-                );
-            }
-        }
-    }
+    let module_texts = collect_copy_seed_module_texts(&cached, installed_dir, &origins, &options)?;
     let mut documents = Vec::new();
     let mut bytes = 0usize;
     for path in origins {
@@ -974,25 +1020,11 @@ async fn rebind_cached_named_tunnel_proxy_sources_with_guard(
     Ok(snapshot)
 }
 
-/// Complete named-tunnel context from one bound cache namespace. This is a
-/// read projection; it does not authorize physical writes or publish a draft.
-pub async fn read_cached_named_tunnel_proxy_context(
-    path: &Path,
-    cache_root: &Path,
-    installed_dir: Option<&Path>,
-    definition: &crate::profile::ProxyDefinition,
-    expected_binding: Option<&str>,
-) -> Result<Value> {
-    let section = match definition.protocol.to_ascii_lowercase().as_str() {
-        "wireguard" => "WireGuard",
-        "tailscale" => "Tailscale",
-        _ => anyhow::bail!("Node does not reference a named tunnel"),
-    };
-    let name = crate::profile::proxy_editor_presentation(definition)
-        .and_then(|presentation| presentation.effective_section_name)
-        .ok_or_else(|| anyhow::anyhow!("Node has no effective named tunnel reference"))?;
-    validate_editor_section(section, Some(&name))?;
-    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+fn collect_shared_tunnel_nodes(
+    cached: &CachedSources,
+    section: &str,
+    name: &str,
+) -> (Vec<Value>, bool) {
     let mut shared_nodes = Vec::new();
     let mut references_complete = true;
     for block in cached.loaded.profile.sections_named("Proxy") {
@@ -1016,7 +1048,7 @@ pub async fn read_cached_named_tunnel_proxy_context(
                 && crate::profile::proxy_editor_presentation(&node)
                     .and_then(|presentation| presentation.effective_section_name)
                     .as_deref()
-                    == Some(&name)
+                    == Some(name)
             {
                 let origin = file
                     .as_deref()
@@ -1033,6 +1065,29 @@ pub async fn read_cached_named_tunnel_proxy_context(
             }
         }
     }
+    (shared_nodes, references_complete)
+}
+
+/// Complete named-tunnel context from one bound cache namespace. This is a
+/// read projection; it does not authorize physical writes or publish a draft.
+pub async fn read_cached_named_tunnel_proxy_context(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    definition: &crate::profile::ProxyDefinition,
+    expected_binding: Option<&str>,
+) -> Result<Value> {
+    let section = match definition.protocol.to_ascii_lowercase().as_str() {
+        "wireguard" => "WireGuard",
+        "tailscale" => "Tailscale",
+        _ => anyhow::bail!("Node does not reference a named tunnel"),
+    };
+    let name = crate::profile::proxy_editor_presentation(definition)
+        .and_then(|presentation| presentation.effective_section_name)
+        .ok_or_else(|| anyhow::anyhow!("Node has no effective named tunnel reference"))?;
+    validate_editor_section(section, Some(&name))?;
+    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    let (shared_nodes, references_complete) = collect_shared_tunnel_nodes(&cached, section, &name);
     let mut tunnel_view = crate::section::view::loaded_section_view(
         &cached.loaded.profile,
         &cached.root,
