@@ -831,46 +831,224 @@ where
     }
 }
 
-pub(super) async fn forward_chunked_body<S, W>(
+const CHUNK_HEADER_MAX_LEN: usize = 20;
+const CHUNK_READ_CAP: usize = 16 * 1024;
+const SMALL_CHUNK_COALESCE_LIMIT: usize = 4 * 1024;
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// Formats an HTTP/1.1 lowercase hexadecimal chunk-size line (`<hex>\r\n`) into
+/// a stack buffer without heap allocation.
+pub(super) fn format_chunk_header(len: usize, buf: &mut [u8; CHUNK_HEADER_MAX_LEN]) -> &[u8] {
+    format_chunk_header_u64(len as u64, buf)
+}
+
+fn format_chunk_header_u64(mut len: u64, buf: &mut [u8; CHUNK_HEADER_MAX_LEN]) -> &[u8] {
+    buf[CHUNK_HEADER_MAX_LEN - 2] = b'\r';
+    buf[CHUNK_HEADER_MAX_LEN - 1] = b'\n';
+    let mut pos = CHUNK_HEADER_MAX_LEN - 2;
+    loop {
+        pos -= 1;
+        buf[pos] = HEX_DIGITS[(len & 0xf) as usize];
+        len >>= 4;
+        if len == 0 {
+            break;
+        }
+    }
+    &buf[pos..CHUNK_HEADER_MAX_LEN]
+}
+
+async fn write_all_vectored_slices<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[&[u8]],
+) -> io::Result<()> {
+    let (mut slice_idx, mut byte_offset) = (0, 0);
+    while slice_idx < slices.len() {
+        while slice_idx < slices.len() && byte_offset >= slices[slice_idx].len() {
+            slice_idx += 1;
+            byte_offset = 0;
+        }
+        let mut io_slices = [io::IoSlice::new(&[]); 4];
+        let mut count = 0;
+        for (rel_idx, slice) in slices[slice_idx..].iter().enumerate() {
+            let part = if rel_idx == 0 {
+                &slice[byte_offset..]
+            } else {
+                *slice
+            };
+            if !part.is_empty() {
+                io_slices[count] = io::IoSlice::new(part);
+                count += 1;
+                if count == io_slices.len() {
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            break;
+        }
+        let written = match std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut *writer).poll_write_vectored(cx, &io_slices[..count])
+        })
+        .await
+        {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
+            }
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let mut advance = written;
+        while advance > 0 && slice_idx < slices.len() {
+            let avail = slices[slice_idx].len() - byte_offset;
+            if advance < avail {
+                byte_offset += advance;
+                advance = 0;
+            } else {
+                advance -= avail;
+                slice_idx += 1;
+                byte_offset = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_coalesced_slices<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    slices: &[&[u8]],
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    let (mut non_empty, mut last, mut total) = (0usize, &[][..], 0usize);
+    for &slice in slices {
+        if !slice.is_empty() {
+            non_empty += 1;
+            last = slice;
+            total += slice.len();
+        }
+    }
+    if non_empty == 0 {
+        return Ok(());
+    }
+    if non_empty == 1 {
+        return writer.write_all(last).await;
+    }
+    if writer.is_write_vectored() {
+        return write_all_vectored_slices(writer, slices).await;
+    }
+    const STACK_CAP: usize = SMALL_CHUNK_COALESCE_LIMIT + CHUNK_HEADER_MAX_LEN + 2;
+    if total <= STACK_CAP {
+        let mut buf = [0_u8; STACK_CAP];
+        let mut offset = 0;
+        for &slice in slices {
+            buf[offset..offset + slice.len()].copy_from_slice(slice);
+            offset += slice.len();
+        }
+        return writer.write_all(&buf[..total]).await;
+    }
+    scratch.clear();
+    scratch.reserve(total);
+    for &slice in slices {
+        scratch.extend_from_slice(slice);
+    }
+    writer.write_all(scratch).await
+}
+
+async fn write_chunk_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    scratch: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut header_buf = [0_u8; CHUNK_HEADER_MAX_LEN];
+    let header = format_chunk_header(payload.len(), &mut header_buf);
+    write_coalesced_slices(writer, &[header, payload, b"\r\n"], scratch).await
+}
+
+async fn write_framed_segment<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &mut [u8; CHUNK_HEADER_MAX_LEN + CHUNK_READ_CAP + 2],
+    payload_len: usize,
+    header: Option<&[u8]>,
+    include_crlf: bool,
+) -> io::Result<()> {
+    let payload_end = CHUNK_HEADER_MAX_LEN + payload_len;
+    if writer.is_write_vectored() && (header.is_some() || include_crlf) {
+        let payload = &frame[CHUNK_HEADER_MAX_LEN..payload_end];
+        return match (header, include_crlf) {
+            (Some(hdr), true) => write_all_vectored_slices(writer, &[hdr, payload, b"\r\n"]).await,
+            (Some(hdr), false) => write_all_vectored_slices(writer, &[hdr, payload]).await,
+            (None, true) => write_all_vectored_slices(writer, &[payload, b"\r\n"]).await,
+            (None, false) => unreachable!(),
+        };
+    }
+    let start = header.map_or(CHUNK_HEADER_MAX_LEN, |hdr| {
+        let start = CHUNK_HEADER_MAX_LEN - hdr.len();
+        frame[start..CHUNK_HEADER_MAX_LEN].copy_from_slice(hdr);
+        start
+    });
+    let end = if include_crlf {
+        frame[payload_end..payload_end + 2].copy_from_slice(b"\r\n");
+        payload_end + 2
+    } else {
+        payload_end
+    };
+    writer.write_all(&frame[start..end]).await
+}
+
+pub(super) async fn forward_chunked_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut BufferedStream<S>,
     remote: &mut W,
-) -> Result<()>
-where
-    S: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+) -> Result<()> {
     forward_chunked_body_captured(client, remote, None)
         .await
         .map(drop)
 }
 
 /// Forwards a chunked body and returns the trailer fields that ended it.
-pub(super) async fn forward_chunked_body_captured<S, W>(
+pub(super) async fn forward_chunked_body_captured<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut BufferedStream<S>,
+    remote: &mut W,
+    capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
+) -> Result<Vec<HeaderField>> {
+    let mut frame = [0_u8; CHUNK_HEADER_MAX_LEN + CHUNK_READ_CAP + 2];
+    forward_chunked_body_captured_with_frame(client, remote, capture, &mut frame).await
+}
+
+async fn forward_chunked_body_captured_with_frame<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut BufferedStream<S>,
     remote: &mut W,
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
-) -> Result<Vec<HeaderField>>
-where
-    S: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+    frame: &mut [u8; CHUNK_HEADER_MAX_LEN + CHUNK_READ_CAP + 2],
+) -> Result<Vec<HeaderField>> {
     loop {
         let size = read_chunk_size(client).await?;
-        remote.write_all(format!("{size:x}\r\n").as_bytes()).await?;
         if size == 0 {
-            let trailers = read_chunk_trailers(client).await?;
-            remote
-                .write_all(serialize_trailers(&trailers).as_bytes())
-                .await?;
-            remote.flush().await?;
-            return Ok(trailers);
+            return finish_chunked_body_trailers(client, remote).await;
         }
-        forward_chunk_data(client, remote, size, capture.as_deref_mut()).await?;
-        remote.write_all(b"\r\n").await?;
+        forward_single_chunk(client, remote, size, capture.as_deref_mut(), frame).await?;
         if !client.has_buffered() {
             remote.flush().await?;
         }
     }
+}
+
+async fn finish_chunked_body_trailers<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    client: &mut BufferedStream<S>,
+    remote: &mut W,
+) -> Result<Vec<HeaderField>> {
+    let trailers = read_chunk_trailers(client).await?;
+    if trailers.is_empty() {
+        remote.write_all(b"0\r\n\r\n").await?;
+    } else {
+        let mut block = String::from("0\r\n");
+        append_trailers(&mut block, &trailers);
+        remote.write_all(block.as_bytes()).await?;
+    }
+    remote.flush().await?;
+    Ok(trailers)
 }
 
 pub(super) const MAX_CHUNK_LINE: usize = 8 * 1024;
@@ -891,9 +1069,7 @@ where
     u64::from_str_radix(size_text, 16).context("chunk size out of range")
 }
 
-/// The trailer section after the last-chunk line, including the final CRLF.
-pub(super) fn serialize_trailers(trailers: &[HeaderField]) -> String {
-    let mut text = String::new();
+fn append_trailers(text: &mut String, trailers: &[HeaderField]) {
     for field in trailers {
         text.push_str(&field.name);
         text.push_str(": ");
@@ -901,6 +1077,12 @@ pub(super) fn serialize_trailers(trailers: &[HeaderField]) -> String {
         text.push_str("\r\n");
     }
     text.push_str("\r\n");
+}
+
+/// The trailer section after the last-chunk line, including the final CRLF.
+pub(super) fn serialize_trailers(trailers: &[HeaderField]) -> String {
+    let mut text = String::new();
+    append_trailers(&mut text, trailers);
     text
 }
 
@@ -957,39 +1139,76 @@ where
     }
 }
 
-/// Copies one chunk's data and consumes its CRLF terminator; the caller writes
-/// the downstream terminator.
-pub(super) async fn forward_chunk_data<S, W>(
+/// Forwards one non-zero chunk (`header + payload + "\r\n"`), consuming its
+/// upstream CRLF terminator and emitting chunks up to `CHUNK_READ_CAP` in a
+/// single write or vectored-write call.
+async fn forward_single_chunk<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut BufferedStream<S>,
     remote: &mut W,
     size: u64,
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
-) -> Result<()>
-where
-    S: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut remaining = size;
-    let mut buffer = [0_u8; 16 * 1024];
+    frame: &mut [u8; CHUNK_HEADER_MAX_LEN + CHUNK_READ_CAP + 2],
+) -> Result<()> {
+    let mut header_buf = [0_u8; CHUNK_HEADER_MAX_LEN];
+    let header = format_chunk_header_u64(size, &mut header_buf);
+
+    if size <= CHUNK_READ_CAP as u64 {
+        let chunk_len = size as usize;
+        let end = CHUNK_HEADER_MAX_LEN + chunk_len;
+        let mut filled = 0;
+        while filled < chunk_len {
+            let read = client
+                .read(&mut frame[CHUNK_HEADER_MAX_LEN + filled..end])
+                .await?;
+            if read == 0 {
+                bail!("client closed before chunk completed");
+            }
+            filled += read;
+        }
+        read_chunk_terminator(client).await?;
+        write_framed_segment(remote, frame, chunk_len, Some(header), true).await?;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture.observe(&frame[CHUNK_HEADER_MAX_LEN..end]).await;
+        }
+        return Ok(());
+    }
+
+    let (mut remaining, mut header_sent) = (size, false);
     while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
-        let read = client.read(&mut buffer[..wanted]).await?;
+        let wanted =
+            usize::try_from(remaining.min(CHUNK_READ_CAP as u64)).unwrap_or(CHUNK_READ_CAP);
+        let read = client
+            .read(&mut frame[CHUNK_HEADER_MAX_LEN..CHUNK_HEADER_MAX_LEN + wanted])
+            .await?;
         if read == 0 {
             bail!("client closed before chunk completed");
         }
-        remote.write_all(&buffer[..read]).await?;
-        if let Some(capture) = capture.as_deref_mut() {
-            capture.observe(&buffer[..read]).await;
-        }
         remaining = remaining.saturating_sub(read as u64);
+        let is_last = remaining == 0;
+        if is_last {
+            read_chunk_terminator(client).await?;
+        }
+        write_framed_segment(
+            remote,
+            frame,
+            read,
+            (!header_sent).then_some(header),
+            is_last,
+        )
+        .await?;
+        header_sent = true;
+        if let Some(capture) = capture.as_deref_mut() {
+            capture
+                .observe(&frame[CHUNK_HEADER_MAX_LEN..CHUNK_HEADER_MAX_LEN + read])
+                .await;
+        }
     }
-    read_chunk_terminator(client).await
+    Ok(())
 }
 
-pub(super) async fn read_chunk_terminator<S>(client: &mut BufferedStream<S>) -> Result<()>
-where
-    S: AsyncRead + Unpin,
-{
+pub(super) async fn read_chunk_terminator<S: AsyncRead + Unpin>(
+    client: &mut BufferedStream<S>,
+) -> Result<()> {
     let mut terminator = [0u8; 2];
     client.read_exact(&mut terminator).await?;
     if terminator != *b"\r\n" {
@@ -1006,13 +1225,10 @@ pub(super) enum ChunkedBody {
 }
 
 /// Reads a chunked body and its trailers into memory, unless it exceeds `limit`.
-pub(super) async fn read_chunked_body_limited<S>(
+pub(super) async fn read_chunked_body_limited<S: AsyncRead + Unpin>(
     client: &mut BufferedStream<S>,
     limit: usize,
-) -> Result<ChunkedBody>
-where
-    S: AsyncRead + Unpin,
-{
+) -> Result<ChunkedBody> {
     let mut body = Vec::new();
     loop {
         let size = read_chunk_size(client).await?;
@@ -1034,36 +1250,36 @@ where
 }
 
 /// Forwards a chunked body whose first `prefix` bytes were already buffered.
-pub(super) async fn resume_chunked_body_captured<S, W>(
+pub(super) async fn resume_chunked_body_captured<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: &mut BufferedStream<S>,
     remote: &mut W,
     prefix: &[u8],
     next_chunk: u64,
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
-) -> Result<Vec<HeaderField>>
-where
-    S: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+) -> Result<Vec<HeaderField>> {
     if !prefix.is_empty() {
-        remote
-            .write_all(format!("{:x}\r\n", prefix.len()).as_bytes())
-            .await?;
-        remote.write_all(prefix).await?;
-        remote.write_all(b"\r\n").await?;
+        let mut scratch = Vec::new();
+        write_chunk_frame(remote, prefix, &mut scratch).await?;
         if let Some(capture) = capture.as_deref_mut() {
             capture.observe(prefix).await;
         }
     }
-    remote
-        .write_all(format!("{next_chunk:x}\r\n").as_bytes())
-        .await?;
-    forward_chunk_data(client, remote, next_chunk, capture.as_deref_mut()).await?;
-    remote.write_all(b"\r\n").await?;
+    if next_chunk == 0 {
+        return finish_chunked_body_trailers(client, remote).await;
+    }
+    let mut frame = [0_u8; CHUNK_HEADER_MAX_LEN + CHUNK_READ_CAP + 2];
+    forward_single_chunk(
+        client,
+        remote,
+        next_chunk,
+        capture.as_deref_mut(),
+        &mut frame,
+    )
+    .await?;
     if !client.has_buffered() {
         remote.flush().await?;
     }
-    forward_chunked_body_captured(client, remote, capture).await
+    forward_chunked_body_captured_with_frame(client, remote, capture, &mut frame).await
 }
 
 pub(super) async fn write_empty_response<S>(client: &mut S, status: u16, reason: &str) -> Result<()>
@@ -1175,8 +1391,8 @@ where
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    client.write_all(head.as_bytes()).await?;
-    client.write_all(body).await?;
+    let mut scratch = Vec::new();
+    write_coalesced_slices(client, &[head.as_bytes(), body], &mut scratch).await?;
     client.flush().await?;
     Ok(GeneratedHttpResponse {
         status: 200,
@@ -1511,4 +1727,263 @@ pub(super) fn unbracket_uri_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+#[cfg(test)]
+mod chunked_wire_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct SinkState {
+        staged: Vec<u8>,
+        delivered: Vec<u8>,
+        write_calls: usize,
+        vectored_write_calls: usize,
+        flush_calls: usize,
+    }
+
+    struct CountingChunkSink {
+        vectored: bool,
+        max_bytes: Option<usize>,
+        state: Arc<Mutex<SinkState>>,
+    }
+
+    fn new_sink(
+        vectored: bool,
+        max_bytes: Option<usize>,
+    ) -> (CountingChunkSink, Arc<Mutex<SinkState>>) {
+        let state = Arc::new(Mutex::new(SinkState::default()));
+        let sink = CountingChunkSink {
+            vectored,
+            max_bytes,
+            state: Arc::clone(&state),
+        };
+        (sink, state)
+    }
+
+    impl AsyncWrite for CountingChunkSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut s = self.state.lock().unwrap();
+            s.write_calls += 1;
+            let n = self.max_bytes.unwrap_or(buf.len()).min(buf.len());
+            s.staged.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut s = self.state.lock().unwrap();
+            s.vectored_write_calls += 1;
+            let (mut rem, mut written) = (self.max_bytes.unwrap_or(usize::MAX), 0);
+            for slice in bufs {
+                let take = slice.len().min(rem);
+                s.staged.extend_from_slice(&slice[..take]);
+                written += take;
+                rem -= take;
+                if rem == 0 {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut s = self.state.lock().unwrap();
+            s.flush_calls += 1;
+            let staged = std::mem::take(&mut s.staged);
+            s.delivered.extend_from_slice(&staged);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    struct SplitChunkReader {
+        data: Vec<u8>,
+        offset: usize,
+        step: usize,
+    }
+
+    impl AsyncRead for SplitChunkReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let end = (self.offset + self.step)
+                .min(self.data.len())
+                .min(self.offset + buf.remaining());
+            buf.put_slice(&self.data[self.offset..end]);
+            self.offset = end;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn format_chunk_header_matches_exact_hex_wire_format() {
+        let mut buf = [0_u8; CHUNK_HEADER_MAX_LEN];
+        for (value, expected) in [
+            (0usize, b"0\r\n".as_slice()),
+            (1, b"1\r\n"),
+            (15, b"f\r\n"),
+            (16, b"10\r\n"),
+            (255, b"ff\r\n"),
+            (4096, b"1000\r\n"),
+            (65536, b"10000\r\n"),
+        ] {
+            assert_eq!(format_chunk_header(value, &mut buf), expected);
+        }
+        assert_eq!(
+            format_chunk_header(usize::MAX, &mut buf),
+            format!("{:x}\r\n", usize::MAX).as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_chunked_body_writes_each_chunk_in_single_call() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (chunk_b, chunk_c) = (vec![b'B'; 4096], vec![b'C'; 8192]);
+            let mut wire = Vec::new();
+            for part in [b"hello".as_slice(), &chunk_b, &chunk_c] {
+                wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                wire.extend_from_slice(part);
+                wire.extend_from_slice(b"\r\n");
+            }
+            wire.extend_from_slice(b"0\r\nX-Digest: ok\r\n\r\n");
+
+            for vectored in [true, false] {
+                let src = SplitChunkReader {
+                    data: wire.clone(),
+                    offset: 0,
+                    step: 3,
+                };
+                let mut reader = BufferedStream::new(src, &[]);
+                let (mut sink, state) = new_sink(vectored, None);
+                let trailers = forward_chunked_body_captured(&mut reader, &mut sink, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        trailers.len(),
+                        trailers[0].name.as_str(),
+                        trailers[0].value.as_str()
+                    ),
+                    (1, "X-Digest", "ok")
+                );
+                let s = state.lock().unwrap();
+                assert!(s.staged.is_empty() && s.flush_calls >= 1);
+                assert_eq!(s.delivered, wire);
+                assert_eq!(
+                    (s.vectored_write_calls, s.write_calls),
+                    if vectored { (3, 1) } else { (0, 4) }
+                );
+            }
+        })
+        .await
+        .expect("single-write chunked forwarding test timed out");
+    }
+
+    #[tokio::test]
+    async fn resume_chunked_body_coalesces_prefix_and_streams_large_chunks() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (prefix_small, prefix_large, next_chunk) =
+                (vec![b'P'; 512], vec![b'L'; 5000], vec![b'N'; 20 * 1024]);
+            for prefix in [&prefix_small, &prefix_large] {
+                for vectored in [true, false] {
+                    let mut tail = next_chunk.clone();
+                    tail.extend_from_slice(b"\r\n5\r\ntrail\r\n0\r\n\r\n");
+                    let mut expected = format!("{:x}\r\n", prefix.len()).into_bytes();
+                    expected.extend_from_slice(prefix);
+                    expected
+                        .extend_from_slice(format!("\r\n{:x}\r\n", next_chunk.len()).as_bytes());
+                    expected.extend_from_slice(&tail);
+
+                    let mut reader = BufferedStream::new(Cursor::new(tail), &[]);
+                    let (mut sink, state) = new_sink(vectored, None);
+                    let trailers = resume_chunked_body_captured(
+                        &mut reader,
+                        &mut sink,
+                        prefix,
+                        next_chunk.len() as u64,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(trailers.is_empty());
+                    let s = state.lock().unwrap();
+                    assert!(s.staged.is_empty() && s.flush_calls >= 1);
+                    assert_eq!(s.delivered, expected);
+                    assert_eq!(
+                        (s.vectored_write_calls, s.write_calls),
+                        if vectored { (4, 1) } else { (0, 5) }
+                    );
+                }
+            }
+        })
+        .await
+        .expect("resume chunked body test timed out");
+    }
+
+    #[tokio::test]
+    async fn vectored_partial_writes_and_streaming_flushes_stay_exact() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let partial_wire = b"5\r\nhello\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n".to_vec();
+            let mut reader = BufferedStream::new(Cursor::new(partial_wire.clone()), &[]);
+            let (mut sink, state) = new_sink(true, Some(3));
+            forward_chunked_body_captured(&mut reader, &mut sink, None)
+                .await
+                .unwrap();
+            {
+                let s = state.lock().unwrap();
+                assert!(s.staged.is_empty() && s.vectored_write_calls > 2);
+                assert_eq!(s.delivered, partial_wire);
+            }
+
+            let (mut producer, consumer) = tokio::io::duplex(4096);
+            let (mut sink, state) = new_sink(false, None);
+            let mut reader = BufferedStream::new(consumer, &[]);
+            let forward = tokio::spawn(async move {
+                forward_chunked_body_captured(&mut reader, &mut sink, None).await
+            });
+            producer.write_all(b"5\r\nhello\r\n").await.unwrap();
+            loop {
+                {
+                    let s = state.lock().unwrap();
+                    if s.delivered == b"5\r\nhello\r\n" {
+                        assert_eq!((s.write_calls, s.flush_calls), (1, 1));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            producer
+                .write_all(b"6\r\nworld!\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+            forward.await.unwrap().unwrap();
+            let s = state.lock().unwrap();
+            assert!(s.staged.is_empty() && s.flush_calls >= 2);
+            assert_eq!(s.delivered, b"5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n");
+            assert_eq!(s.write_calls, 3);
+        })
+        .await
+        .expect("partial write and streaming flush test timed out");
+    }
 }
