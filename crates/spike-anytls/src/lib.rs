@@ -79,12 +79,15 @@ struct PendingOpen {
 
 /// Serialised session write path with permit-based backpressure.
 ///
-/// Every queued frame carries its semaphore permit; the permit is only
+/// Every queued data frame carries its semaphore permit; the permit is only
 /// released after the writer task has flushed the frame to the socket, so
-/// at most `WRITE_QUEUE_FRAMES` frames can be in flight or queued.
+/// at most `WRITE_QUEUE_FRAMES` data frames can be in flight or queued.
+/// Control frames (`CMD_FIN`, `CMD_HEART_RESP`) bypass data permits while
+/// staying in FIFO order on the same channel so `CMD_FIN` never overtakes
+/// earlier `CMD_PSH` frames for the same stream.
 #[derive(Clone)]
 struct WritePipe {
-    tx: mpsc::UnboundedSender<(OwnedSemaphorePermit, Vec<u8>)>,
+    tx: mpsc::UnboundedSender<(Option<OwnedSemaphorePermit>, Vec<u8>)>,
     permits: Arc<Semaphore>,
     /// Wakers of streams parked on a full queue; the writer task wakes them
     /// whenever it flushes a frame and frees a permit.
@@ -96,7 +99,7 @@ impl WritePipe {
     /// Queues a data frame, waiting for queue capacity so a slow upstream
     /// applies backpressure to the writers instead of growing memory.
     async fn send_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
-        if self.write_dead.load(Ordering::Relaxed) {
+        if self.write_dead.load(Ordering::Acquire) {
             bail!("anytls write closed");
         }
         if data.len() > u16::MAX as usize {
@@ -108,33 +111,39 @@ impl WritePipe {
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
-        self.tx
-            .send((permit, build_frame(cmd, sid, data)))
-            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
-        Ok(())
-    }
-
-    /// Best-effort queue for control frames from synchronous contexts
-    /// (heartbeats, FIN on drop).
-    fn try_control_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
-        if self.write_dead.load(Ordering::Relaxed) {
+        if self.write_dead.load(Ordering::Acquire) {
             bail!("anytls write closed");
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow::anyhow!("anytls write queue full"))?;
         self.tx
-            .send((permit, build_frame(cmd, sid, data)))
+            .send((Some(permit), build_frame(cmd, sid, data)))
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
         Ok(())
     }
 
-    /// Register interest in freed permits, then re-check capacity. Registering
-    /// before re-checking keeps the writer's wake-up from racing past us.
+    /// Queue a control frame (`CMD_FIN`, `CMD_HEART_RESP`) without consuming
+    /// data permits so control traffic is never dropped under data saturation.
+    fn send_control_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
+        if self.write_dead.load(Ordering::Acquire) {
+            bail!("anytls write closed");
+        }
+        if data.len() > u16::MAX as usize {
+            bail!("anytls frame too large");
+        }
+        self.tx
+            .send((None, build_frame(cmd, sid, data)))
+            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        Ok(())
+    }
+
+    /// Register interest in freed permits, then re-check liveness and capacity.
+    /// Registering before re-checking keeps a concurrent permit release or
+    /// reader/writer exit from losing the wake-up.
     fn park(&self, cx: &TaskContext<'_>) {
-        if let Ok(mut waiters) = self.waiters.lock() {
+        if let Ok(mut waiters) = self.waiters.lock()
+            && !waiters
+                .iter()
+                .any(|existing| existing.will_wake(cx.waker()))
+        {
             waiters.push(cx.waker().clone());
         }
     }
@@ -165,6 +174,7 @@ pub struct Session {
     active: Arc<AtomicUsize>,
     last_used: Arc<Mutex<Instant>>,
     dead: Arc<AtomicBool>,
+    peer_v2: Arc<AtomicBool>,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
     pending: Arc<Mutex<HashMap<u32, PendingOpen>>>,
     reader: tokio::task::JoinHandle<()>,
@@ -187,7 +197,8 @@ impl Session {
         auth_and_settings(&mut stream, password).await?;
 
         let (mut rd, mut wr) = tokio::io::split(stream);
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<(OwnedSemaphorePermit, Vec<u8>)>();
+        let (write_tx, mut write_rx) =
+            mpsc::unbounded_channel::<(Option<OwnedSemaphorePermit>, Vec<u8>)>();
         let write_dead = Arc::new(AtomicBool::new(false));
         let write = WritePipe {
             tx: write_tx,
@@ -196,6 +207,7 @@ impl Session {
             write_dead: write_dead.clone(),
         };
         let write_dead_w = write_dead.clone();
+        let write_permits_w = Arc::clone(&write.permits);
         let write_waiters = Arc::clone(&write.waiters);
 
         let writer = spike_transport::tasks::spawn(async move {
@@ -204,15 +216,20 @@ impl Session {
                     Ok(()) => wr.flush().await.is_err(),
                     Err(_) => true,
                 };
-                // Release the queue slot only once the frame has reached the
-                // socket, then let parked writers compete for the freed slot.
-                drop(permit);
-                WritePipe::wake_waiters(&write_waiters);
                 if failed {
-                    write_dead_w.store(true, Ordering::Relaxed);
+                    drop(permit);
                     break;
                 }
+                // Release the queue slot only once the frame has reached the
+                // socket, then let parked writers compete for the freed slot.
+                if let Some(permit) = permit {
+                    drop(permit);
+                    WritePipe::wake_waiters(&write_waiters);
+                }
             }
+            write_dead_w.store(true, Ordering::Release);
+            drop(write_rx);
+            write_permits_w.close();
             WritePipe::wake_waiters(&write_waiters);
             let _ = wr.shutdown().await;
         });
@@ -223,11 +240,13 @@ impl Session {
         let last_used = Arc::new(Mutex::new(Instant::now()));
         let read_permits = Arc::new(Semaphore::new(READ_QUEUE_FRAMES_PER_SESSION));
         let dead = Arc::new(AtomicBool::new(false));
+        let peer_v2 = Arc::new(AtomicBool::new(false));
 
         let streams_r = streams.clone();
         let pending_r = pending.clone();
         let read_permits_r = read_permits.clone();
         let dead_r = dead.clone();
+        let peer_v2_r = peer_v2.clone();
         let write_r = write.clone();
 
         let reader = spike_transport::tasks::spawn(async move {
@@ -236,24 +255,30 @@ impl Session {
                 pending: &pending_r,
                 read_permits: &read_permits_r,
                 write: &write_r,
+                peer_v2: &peer_v2_r,
             };
             loop {
                 match read_frame(&mut rd).await {
-                    Ok((cmd, sid, data)) => {
-                        if let Err(e) = dispatch(cmd, sid, data, &dispatch_state).await {
-                            debug!(error = %e, "anytls dispatch");
-                            if e.to_string().contains("alert") {
-                                break;
-                            }
+                    Ok((cmd, sid, data)) => match dispatch(cmd, sid, data, &dispatch_state).await {
+                        Ok(DispatchOutcome::Continue) => {}
+                        Ok(DispatchOutcome::Alert(msg)) => {
+                            debug!(alert = %msg, "anytls server alert");
+                            break;
                         }
-                    }
+                        Err(e) => {
+                            debug!(error = %e, "anytls dispatch");
+                            break;
+                        }
+                    },
                     Err(e) => {
                         debug!(error = %e, "anytls reader stop");
                         break;
                     }
                 }
             }
-            dead_r.store(true, Ordering::Relaxed);
+            dead_r.store(true, Ordering::Release);
+            write_r.permits.close();
+            WritePipe::wake_waiters(&write_r.waiters);
             if let Ok(mut p) = pending_r.lock() {
                 for (_, pend) in p.drain() {
                     let _ = pend.tx.send(Err(anyhow::anyhow!("anytls session closed")));
@@ -275,6 +300,7 @@ impl Session {
             active,
             last_used,
             dead,
+            peer_v2,
             streams,
             pending,
             reader,
@@ -283,7 +309,13 @@ impl Session {
     }
 
     pub fn alive(&self) -> bool {
-        !self.dead.load(Ordering::Relaxed) && !self.write.write_dead.load(Ordering::Relaxed)
+        !self.dead.load(Ordering::Acquire) && !self.write.write_dead.load(Ordering::Acquire)
+    }
+
+    fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Release);
+        self.write.permits.close();
+        WritePipe::wake_waiters(&self.write.waiters);
     }
 
     pub fn stream_count(&self) -> usize {
@@ -372,7 +404,7 @@ impl Session {
 
         let (data_tx, data_rx) = mpsc::channel(READ_QUEUE_FRAMES_PER_STREAM);
         let close_reason = Arc::new(Mutex::new(None));
-        let (ack_tx, ack_rx) = oneshot::channel();
+        let (ack_tx, mut ack_rx) = oneshot::channel();
 
         {
             let mut streams = self.streams.lock().unwrap();
@@ -389,37 +421,57 @@ impl Session {
             let mut pending = self.pending.lock().unwrap();
             pending.insert(sid, PendingOpen { tx: ack_tx });
         }
+        let mut guard = OpenStreamGuard {
+            session: self,
+            sid,
+            syn_sent: false,
+            armed: true,
+        };
+        if !self.alive() {
+            bail!("anytls session dead");
+        }
         // v2 servers only send SYNACK after reading the SocksAddr and dialing
         // the target (HandshakeSuccess). Waiting for SYNACK before the address
         // deadlocks for ~8s and makes probes always hit the test timeout.
-        // Order must match anytls-go: SYN → PSH(SocksAddr) → wait SYNACK.
-        if let Err(error) = self.write.send_frame(CMD_SYN, sid, &[]).await {
-            self.unregister(sid);
-            return Err(error);
-        }
-        if let Err(error) = self.write.send_frame(CMD_PSH, sid, &addr).await {
-            self.unregister(sid);
-            return Err(error);
-        }
+        // Protocol order: SYN -> PSH(SocksAddr) -> wait SYNACK.
+        self.write.send_frame(CMD_SYN, sid, &[]).await?;
+        guard.syn_sent = true;
+        self.write.send_frame(CMD_PSH, sid, &addr).await?;
 
         // Wait for SYNACK (v2) with timeout; v1 servers may never send one.
         // Early PSH from the remote also completes this wait (see dispatch).
-        match tokio::time::timeout(open_timeout, ack_rx).await {
+        match tokio::time::timeout(open_timeout, &mut ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => {
-                self.unregister(sid);
+                guard.syn_sent = false;
                 return Err(e);
             }
             Ok(Err(_)) => {
-                self.unregister(sid);
+                guard.syn_sent = false;
                 bail!("anytls SYNACK cancelled");
             }
             Err(_) => {
-                // timeout — optimistic continue (v1)
-                let _ = self.pending.lock().unwrap().remove(&sid);
+                let removed = self.pending.lock().unwrap().remove(&sid).is_some();
+                if !removed {
+                    match ack_rx.try_recv() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            guard.syn_sent = false;
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            guard.syn_sent = false;
+                            bail!("anytls SYNACK cancelled");
+                        }
+                    }
+                } else if self.peer_v2.load(Ordering::Acquire) {
+                    self.mark_dead();
+                    bail!("anytls v2 SYNACK timed out");
+                }
             }
         }
 
+        guard.armed = false;
         Ok(MuxStream {
             session: Arc::clone(self),
             sid,
@@ -427,8 +479,7 @@ impl Session {
             pending: None,
             pending_pos: 0,
             close_reason,
-            write_off: 0,
-            closed: false,
+            read_closed: false,
             fin_sent: false,
         })
     }
@@ -439,22 +490,75 @@ impl Session {
     }
 }
 
+struct OpenStreamGuard<'a> {
+    session: &'a Session,
+    sid: u32,
+    syn_sent: bool,
+    armed: bool,
+}
+
+impl Drop for OpenStreamGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if self.syn_sent {
+                let _ = self
+                    .session
+                    .write
+                    .send_control_frame(CMD_FIN, self.sid, &[]);
+            }
+            self.session.unregister(self.sid);
+        }
+    }
+}
+
+enum DispatchOutcome {
+    Continue,
+    Alert(String),
+}
+
 struct DispatchState<'a> {
     streams: &'a Mutex<HashMap<u32, StreamEntry>>,
     pending: &'a Mutex<HashMap<u32, PendingOpen>>,
     read_permits: &'a Arc<Semaphore>,
     write: &'a WritePipe,
+    peer_v2: &'a AtomicBool,
 }
 
-async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -> Result<()> {
+fn server_settings_negotiated_v2(data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            return false;
+        };
+        key.trim() == "v"
+            && value
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|version| version >= 2)
+    })
+}
+
+async fn dispatch(
+    cmd: u8,
+    sid: u32,
+    data: Vec<u8>,
+    state: &DispatchState<'_>,
+) -> Result<DispatchOutcome> {
     match cmd {
-        CMD_WASTE => Ok(()),
+        CMD_WASTE => Ok(DispatchOutcome::Continue),
         CMD_HEART_REQ => {
-            let _ = state.write.try_control_frame(CMD_HEART_RESP, sid, &[]);
-            Ok(())
+            let _ = state.write.send_control_frame(CMD_HEART_RESP, sid, &[]);
+            Ok(DispatchOutcome::Continue)
         }
         CMD_ALERT => {
             let msg = String::from_utf8_lossy(&data).into_owned();
+            if let Ok(mut p) = state.pending.lock() {
+                for (_, pend) in p.drain() {
+                    let _ = pend.tx.send(Err(anyhow::anyhow!("anytls alert: {msg}")));
+                }
+            }
             if let Ok(mut s) = state.streams.lock() {
                 for (_, ent) in s.drain() {
                     if let Ok(mut reason) = ent.close_reason.lock() {
@@ -463,9 +567,10 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
                     let _ = ent.tx.try_send(StreamMsg::Err(msg.clone()));
                 }
             }
-            bail!("anytls alert: {msg}");
+            Ok(DispatchOutcome::Alert(msg))
         }
         CMD_SYNACK => {
+            state.peer_v2.store(true, Ordering::Release);
             if let Ok(mut p) = state.pending.lock()
                 && let Some(pend) = p.remove(&sid)
             {
@@ -478,9 +583,15 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
                     )));
                 }
             }
-            Ok(())
+            Ok(DispatchOutcome::Continue)
         }
-        CMD_SETTINGS | CMD_SERVER_SETTINGS => Ok(()),
+        CMD_SETTINGS => Ok(DispatchOutcome::Continue),
+        CMD_SERVER_SETTINGS => {
+            if server_settings_negotiated_v2(&data) {
+                state.peer_v2.store(true, Ordering::Release);
+            }
+            Ok(DispatchOutcome::Continue)
+        }
         CMD_PSH => {
             // Early data can substitute for SYNACK on v1 servers
             if let Ok(mut p) = state.pending.lock()
@@ -494,7 +605,7 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
                 .ok()
                 .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()))
             else {
-                return Ok(());
+                return Ok(DispatchOutcome::Continue);
             };
             // Dropping a full frame would corrupt the logical byte stream.
             // Since the protocol has no receive-window update or stream reset,
@@ -515,9 +626,18 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
             {
                 close_stream(sid, None, state.streams, state.pending);
             }
-            Ok(())
+            Ok(DispatchOutcome::Continue)
         }
         CMD_FIN => {
+            if let Ok(mut p) = state.pending.lock()
+                && let Some(pend) = p.remove(&sid)
+            {
+                let _ = pend
+                    .tx
+                    .send(Err(anyhow::anyhow!("anytls stream closed before SYNACK")));
+                let _ = state.streams.lock().ok().and_then(|mut s| s.remove(&sid));
+                return Ok(DispatchOutcome::Continue);
+            }
             let tx = state
                 .streams
                 .lock()
@@ -528,9 +648,9 @@ async fn dispatch(cmd: u8, sid: u32, data: Vec<u8>, state: &DispatchState<'_>) -
             {
                 close_stream(sid, None, state.streams, state.pending);
             }
-            Ok(())
+            Ok(DispatchOutcome::Continue)
         }
-        _ => Ok(()),
+        _ => Ok(DispatchOutcome::Continue),
     }
 }
 
@@ -563,17 +683,17 @@ pub struct MuxStream {
     pending: Option<InboundFrame>,
     pending_pos: usize,
     close_reason: Arc<Mutex<Option<String>>>,
-    /// Resumption offset into the current write buffer when the session
-    /// write queue applied backpressure.
-    write_off: usize,
-    closed: bool,
+    read_closed: bool,
     fin_sent: bool,
 }
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
         if !self.fin_sent {
-            let _ = self.session.write.try_control_frame(CMD_FIN, self.sid, &[]);
+            let _ = self
+                .session
+                .write
+                .send_control_frame(CMD_FIN, self.sid, &[]);
             self.fin_sent = true;
         }
         self.session.unregister(self.sid);
@@ -586,6 +706,9 @@ impl AsyncRead for MuxStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if let Some(frame) = self.pending.as_ref()
                 && self.pending_pos < frame.data.len()
@@ -600,7 +723,7 @@ impl AsyncRead for MuxStream {
                 }
                 return Poll::Ready(Ok(()));
             }
-            if self.closed {
+            if self.read_closed {
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut self.rx).poll_recv(cx) {
@@ -612,15 +735,15 @@ impl AsyncRead for MuxStream {
                     self.pending_pos = 0;
                 }
                 Poll::Ready(Some(StreamMsg::Fin)) => {
-                    self.closed = true;
+                    self.read_closed = true;
                     return Poll::Ready(Ok(()));
                 }
                 Poll::Ready(Some(StreamMsg::Err(e))) => {
-                    self.closed = true;
+                    self.read_closed = true;
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)));
                 }
                 Poll::Ready(None) => {
-                    self.closed = true;
+                    self.read_closed = true;
                     let reason = self
                         .close_reason
                         .lock()
@@ -641,11 +764,11 @@ impl AsyncRead for MuxStream {
 
 impl AsyncWrite for MuxStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.closed || self.fin_sent {
+        if self.fin_sent {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "anytls stream closed",
@@ -657,15 +780,17 @@ impl AsyncWrite for MuxStream {
                 "anytls session dead",
             )));
         }
-        let mut off = self.write_off;
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut off = 0;
+        let pipe = &self.session.write;
         while off < buf.len() {
             let end = (off + 0xFFFF).min(buf.len());
-            let frames = u32::try_from((end - off).div_ceil(0xFFFF)).unwrap_or(1);
-            let pipe = self.session.write.clone();
-            match pipe.permits.clone().try_acquire_many_owned(frames) {
+            match pipe.permits.clone().try_acquire_owned() {
                 Ok(permit) => {
                     let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
-                    if self.session.write.tx.send((permit, frame)).is_err() {
+                    if pipe.tx.send((Some(permit), frame)).is_err() {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "anytls write closed",
@@ -673,30 +798,54 @@ impl AsyncWrite for MuxStream {
                     }
                     off = end;
                 }
-                Err(_) => {
-                    // Queue is full: register before re-checking capacity so a
-                    // concurrent permit release cannot lose the wake-up, then
-                    // let a slow upstream apply backpressure instead of letting
-                    // queued frames grow without bound.
+                Err(tokio::sync::TryAcquireError::Closed) => {
+                    if off > 0 {
+                        return Poll::Ready(Ok(off));
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "anytls write closed",
+                    )));
+                }
+                Err(tokio::sync::TryAcquireError::NoPermits) => {
+                    if off > 0 {
+                        return Poll::Ready(Ok(off));
+                    }
+                    // Queue is full: register before re-checking liveness and
+                    // capacity so a concurrent permit release or reader/writer
+                    // exit cannot lose the wake-up.
                     pipe.park(cx);
-                    if let Ok(permit) = pipe.permits.clone().try_acquire_many_owned(frames) {
-                        let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
-                        if self.session.write.tx.send((permit, frame)).is_err() {
+                    if !self.session.alive() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "anytls session dead",
+                        )));
+                    }
+                    match pipe.permits.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
+                            if pipe.tx.send((Some(permit), frame)).is_err() {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "anytls write closed",
+                                )));
+                            }
+                            off = end;
+                        }
+                        Err(tokio::sync::TryAcquireError::Closed) => {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::BrokenPipe,
                                 "anytls write closed",
                             )));
                         }
-                        off = end;
-                        continue;
+                        Err(tokio::sync::TryAcquireError::NoPermits) => {
+                            return Poll::Pending;
+                        }
                     }
-                    self.write_off = off;
-                    return Poll::Pending;
                 }
             }
         }
-        self.write_off = 0;
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(off))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -705,9 +854,11 @@ impl AsyncWrite for MuxStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if !self.fin_sent {
-            let _ = self.session.write.try_control_frame(CMD_FIN, self.sid, &[]);
+            let _ = self
+                .session
+                .write
+                .send_control_frame(CMD_FIN, self.sid, &[]);
             self.fin_sent = true;
-            self.closed = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -1175,11 +1326,13 @@ mod tests {
                 },
             },
         );
+        let peer_v2 = AtomicBool::new(false);
         let state = DispatchState {
             streams: &streams,
             pending: &pending,
             read_permits: &read_permits,
             write: &write,
+            peer_v2: &peer_v2,
         };
 
         dispatch(CMD_PSH, 1, vec![1], &state).await.unwrap();
@@ -1265,11 +1418,13 @@ mod tests {
                 },
             },
         );
+        let peer_v2 = AtomicBool::new(false);
         let state = DispatchState {
             streams: &streams,
             pending: &pending,
             read_permits: &read_permits,
             write: &write,
+            peer_v2: &peer_v2,
         };
 
         dispatch(CMD_PSH, 1, vec![1], &state).await.unwrap();
@@ -1303,7 +1458,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_queue_permits_are_held_until_the_writer_drains() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(OwnedSemaphorePermit, Vec<u8>)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Option<OwnedSemaphorePermit>, Vec<u8>)>();
         let pipe = WritePipe {
             tx,
             permits: Arc::new(Semaphore::new(4)),
@@ -1330,5 +1485,326 @@ mod tests {
         let (permit, _frame) = rx.recv().await.unwrap();
         drop(permit);
         pipe.send_frame(CMD_PSH, 1, &[0xA5; 16]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn half_close_preserves_queued_and_future_inbound_data() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SETTINGS);
+                server
+                    .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
+                    .await
+                    .unwrap();
+                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SYN);
+                let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_PSH);
+                assert_eq!(data_sid, sid);
+                server
+                    .write_all(&build_frame(CMD_SYNACK, sid, &[]))
+                    .await
+                    .unwrap();
+                // Queue inbound data BEFORE client half-closes.
+                server
+                    .write_all(&build_frame(CMD_PSH, sid, b"before-fin|"))
+                    .await
+                    .unwrap();
+                let (cmd, req_sid, req) = read_frame(&mut server).await.unwrap();
+                assert_eq!(
+                    (cmd, req_sid, req),
+                    (CMD_PSH, sid, b"mock-request".to_vec())
+                );
+                let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
+                // Send additional inbound data AFTER client's CMD_FIN.
+                server
+                    .write_all(&build_frame(CMD_PSH, sid, b"after-fin"))
+                    .await
+                    .unwrap();
+                server
+                    .write_all(&build_frame(CMD_FIN, sid, &[]))
+                    .await
+                    .unwrap();
+            });
+
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let reservation = session.try_reserve_stream().unwrap();
+            let mut stream = session
+                .open_stream("example.test", 443, Duration::from_secs(2), reservation)
+                .await
+                .unwrap();
+
+            stream.write_all(b"mock-request").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let err = stream.write_all(b"late").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"before-fin|after-fin");
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_stream_cancellation_sends_fin_and_frees_slot() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(8192);
+            let (syn_seen_tx, syn_seen_rx) = oneshot::channel();
+            let (fin_seen_tx, fin_seen_rx) = oneshot::channel();
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SETTINGS);
+                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SYN);
+                let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!((cmd, data_sid), (CMD_PSH, sid));
+                let _ = syn_seen_tx.send(sid);
+                let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
+                let _ = fin_seen_tx.send(());
+            });
+
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let reservation = session.try_reserve_stream().unwrap();
+            assert_eq!(session.stream_count(), 1);
+
+            {
+                let open =
+                    session.open_stream("example.test", 443, Duration::from_secs(10), reservation);
+                tokio::pin!(open);
+                tokio::select! {
+                    _ = &mut open => panic!("open_stream unexpectedly resolved before SYNACK"),
+                    sid = syn_seen_rx => {
+                        assert!(sid.unwrap() > 0);
+                    }
+                }
+            }
+            // Dropping the pinned future cancels open_stream; slot must be freed and CMD_FIN sent.
+            assert_eq!(session.stream_count(), 0);
+            fin_seen_rx.await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_frames_are_delivered_under_saturated_write_permits() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(Option<OwnedSemaphorePermit>, Vec<u8>)>();
+            let pipe = WritePipe {
+                tx,
+                permits: Arc::new(Semaphore::new(2)),
+                waiters: Arc::new(Mutex::new(Vec::new())),
+                write_dead: Arc::new(AtomicBool::new(false)),
+            };
+
+            pipe.send_frame(CMD_PSH, 1, b"one").await.unwrap();
+            pipe.send_frame(CMD_PSH, 1, b"two").await.unwrap();
+            assert_eq!(pipe.permits.available_permits(), 0);
+
+            // Control frames must bypass data permit exhaustion and preserve FIFO order.
+            pipe.send_control_frame(CMD_FIN, 1, &[]).unwrap();
+            pipe.send_control_frame(CMD_HEART_RESP, 0, &[]).unwrap();
+
+            let mut cmds = Vec::new();
+            for _ in 0..4 {
+                let (_permit, frame) = rx.recv().await.unwrap();
+                cmds.push(frame[0]);
+            }
+            assert_eq!(cmds, vec![CMD_PSH, CMD_PSH, CMD_FIN, CMD_HEART_RESP]);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_write_returns_ready_and_reader_exit_wakes_parked_writer() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let _ = read_frame(&mut server).await.unwrap();
+                let (_, sid, _) = read_frame(&mut server).await.unwrap();
+                let _ = read_frame(&mut server).await.unwrap();
+                server
+                    .write_all(&build_frame(CMD_SYNACK, sid, &[]))
+                    .await
+                    .unwrap();
+                server
+            });
+
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let reservation = session.try_reserve_stream().unwrap();
+            let mut stream = session
+                .open_stream("example.test", 443, Duration::from_secs(2), reservation)
+                .await
+                .unwrap();
+            let server = server_task.await.unwrap();
+
+            // Hold all but 1 data permit so a 2-chunk buffer partially enqueues 1 chunk.
+            let held = session
+                .write
+                .permits
+                .clone()
+                .acquire_many_owned(WRITE_QUEUE_FRAMES - 1)
+                .await
+                .unwrap();
+            let two_chunks = vec![0x42u8; 0xFFFF + 128];
+            let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+            let first_write = Pin::new(&mut stream).poll_write(&mut cx, &two_chunks);
+            assert!(
+                matches!(first_write, Poll::Ready(Ok(0xFFFF))),
+                "partial enqueue must return Poll::Ready(Ok(off)), got {first_write:?}"
+            );
+
+            // Now exhaust the last permit too so the next write parks; dropping server
+            // closes the reader and must wake the parked writer with BrokenPipe.
+            let last_permit = session.write.permits.clone().try_acquire_owned().ok();
+            assert_eq!(session.write.permits.available_permits(), 0);
+            let mut write_fut = Box::pin(stream.write(b"blocked"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), &mut write_fut)
+                    .await
+                    .is_err(),
+                "writer should park when permits are exhausted"
+            );
+            drop(server);
+            let err = write_fut.await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            drop((held, last_permit));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cmd_fin_and_cmd_alert_resolve_pending_open_immediately() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Case 1: CMD_FIN before SYNACK resolves pending open immediately.
+            let (client, mut server) = tokio::io::duplex(4096);
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let _ = read_frame(&mut server).await.unwrap();
+                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SYN);
+                let _ = read_frame(&mut server).await.unwrap();
+                server
+                    .write_all(&build_frame(CMD_FIN, sid, &[]))
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            });
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let reservation = session.try_reserve_stream().unwrap();
+            let err = session
+                .open_stream("example.test", 443, Duration::from_secs(10), reservation)
+                .await
+                .err()
+                .expect("CMD_FIN before SYNACK must fail open_stream");
+            assert!(err.to_string().contains("closed before SYNACK"), "{err:#}");
+            assert_eq!(session.stream_count(), 0);
+            server_task.abort();
+
+            // Case 2: CMD_ALERT resolves pending open with the alert text.
+            let (client, mut server) = tokio::io::duplex(4096);
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let _ = read_frame(&mut server).await.unwrap();
+                let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SYN);
+                let _ = read_frame(&mut server).await.unwrap();
+                server
+                    .write_all(&build_frame(CMD_ALERT, 0, b"mock-server-alert"))
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            });
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let reservation = session.try_reserve_stream().unwrap();
+            let err = session
+                .open_stream("example.test", 443, Duration::from_secs(10), reservation)
+                .await
+                .err()
+                .expect("CMD_ALERT must fail pending open_stream");
+            assert!(err.to_string().contains("mock-server-alert"), "{err:#}");
+            assert_eq!(session.stream_count(), 0);
+            server_task.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_synack_timeout_returns_error_and_retires_session() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let (settings_acked_tx, settings_acked_rx) = oneshot::channel();
+            let server_task = tokio::spawn(async move {
+                let mut auth = [0u8; 64];
+                server.read_exact(&mut auth).await.unwrap();
+                let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SETTINGS);
+                server
+                    .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
+                    .await
+                    .unwrap();
+                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!(cmd, CMD_SYN);
+                let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!((cmd, data_sid), (CMD_PSH, sid));
+                let _ = settings_acked_tx.send(());
+                // Deliberately withhold CMD_SYNACK; client must time out and send CMD_FIN.
+                let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
+                assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
+            });
+
+            let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            // Let the reader ingest CMD_SERVER_SETTINGS before opening the stream.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !session.peer_v2.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "peer_v2 was never observed");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let reservation = session.try_reserve_stream().unwrap();
+            let err = session
+                .open_stream("example.test", 443, Duration::from_millis(40), reservation)
+                .await
+                .err()
+                .expect("v2 SYNACK timeout must return error");
+            assert!(err.to_string().contains("v2 SYNACK timed out"), "{err:#}");
+            assert!(!session.alive());
+            assert_eq!(session.stream_count(), 0);
+            settings_acked_rx.await.unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

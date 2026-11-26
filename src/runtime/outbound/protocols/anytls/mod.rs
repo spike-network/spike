@@ -96,21 +96,6 @@ where
     tls(stream, false).await.context("AnyTLS inner TLS")
 }
 
-/// Takes a pooled session when `reuse` is set, otherwise connects a fresh one.
-async fn direct_session(
-    key: &PoolKey,
-    reuse: bool,
-    opts: crate::runtime::outbound::DialOptions,
-    capacity_context: &'static str,
-) -> Result<(Arc<Session>, StreamReservation)> {
-    if reuse {
-        return get_or_create_session(key, opts).await;
-    }
-    let session = connect_anytls(&key.endpoint(), opts).await?;
-    let reservation = session.try_reserve_stream().context(capacity_context)?;
-    Ok((session, reservation))
-}
-
 /// Dial AnyTLS and open a tunnel to `target_host:target_port`.
 ///
 /// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
@@ -129,18 +114,38 @@ pub async fn dial_anytls(
         transport_scope.to_string(),
         Some(opts.physical_identity()),
     );
-    let (session, reservation) =
-        direct_session(&key, reuse, opts, "reserve AnyTLS stream capacity").await?;
-    let stream = session
+    if !reuse {
+        let session = connect_anytls(&key.endpoint(), opts).await?;
+        let reservation = session
+            .try_reserve_stream()
+            .context("reserve AnyTLS stream capacity")?;
+        let stream = session
+            .open_stream(target_host, target_port, opts.timeout, reservation)
+            .await?;
+        return Ok(AnyStream::new(stream));
+    }
+    let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
+    match session
         .open_stream(target_host, target_port, opts.timeout, reservation)
-        .await?;
-    Ok(AnyStream::new(stream))
+        .await
+    {
+        Ok(stream) => Ok(AnyStream::new(stream)),
+        Err(_) if reused => {
+            remove_session(&key, &session);
+            let (fresh, reservation) = create_direct_session(&key, opts).await?;
+            let stream = fresh
+                .open_stream(target_host, target_port, opts.timeout, reservation)
+                .await?;
+            Ok(AnyStream::new(stream))
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Dial AnyTLS and open a sing-box UDP-over-TCP v2 packet stream.
+/// Dial AnyTLS and open a UDP-over-TCP v2 packet stream.
 ///
 /// The UoT request is sent together with the logical stream destination.
-/// anytls-go waits for that request before reporting handshake success, so
+/// The peer waits for that request before reporting handshake success, so
 /// sending it as early data avoids the TCP-oriented SYNACK wait timing out.
 pub(crate) async fn dial_anytls_udp(
     endpoint: &AnyTlsEndpoint<'_>,
@@ -153,11 +158,27 @@ pub(crate) async fn dial_anytls_udp(
         transport_scope.to_string(),
         Some(opts.physical_identity()),
     );
-    let (session, reservation) =
-        direct_session(&key, reuse, opts, "reserve AnyTLS UoT stream capacity").await?;
-    Ok(AnyStream::new(
-        session.open_uot_stream(opts.timeout, reservation).await?,
-    ))
+    if !reuse {
+        let session = connect_anytls(&key.endpoint(), opts).await?;
+        let reservation = session
+            .try_reserve_stream()
+            .context("reserve AnyTLS UoT stream capacity")?;
+        return Ok(AnyStream::new(
+            session.open_uot_stream(opts.timeout, reservation).await?,
+        ));
+    }
+    let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
+    match session.open_uot_stream(opts.timeout, reservation).await {
+        Ok(stream) => Ok(AnyStream::new(stream)),
+        Err(_) if reused => {
+            remove_session(&key, &session);
+            let (fresh, reservation) = create_direct_session(&key, opts).await?;
+            Ok(AnyStream::new(
+                fresh.open_uot_stream(opts.timeout, reservation).await?,
+            ))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Dial over an already-connected transport (underlying-proxy). No pooling.
@@ -195,7 +216,7 @@ pub(crate) async fn dial_anytls_udp_over(
 
 /// Reuse an AnyTLS session established through an arbitrary underlying
 /// transport. The factory is invoked only when the scoped pool has no live
-/// session with capacity.
+/// session with capacity, or once to retry if opening on a reused session fails.
 pub(crate) async fn dial_anytls_over_reused<F, Fut>(
     transport_scope: String,
     endpoint: &AnyTlsEndpoint<'_>,
@@ -209,12 +230,36 @@ where
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
     let key = PoolKey::new(endpoint, transport_scope, None);
-    let (session, reservation) = get_or_create_raw_session(key, endpoint.password, connect).await?;
-    Ok(AnyStream::new(
-        session
+    match acquire_raw_session(&key, endpoint.password, connect).await? {
+        AcquiredRawSession::Created {
+            session,
+            reservation,
+        } => Ok(AnyStream::new(
+            session
+                .open_stream(target_host, target_port, open_timeout, reservation)
+                .await?,
+        )),
+        AcquiredRawSession::Reused {
+            session,
+            reservation,
+            connect,
+        } => match session
             .open_stream(target_host, target_port, open_timeout, reservation)
-            .await?,
-    ))
+            .await
+        {
+            Ok(stream) => Ok(AnyStream::new(stream)),
+            Err(_) => {
+                remove_session(&key, &session);
+                let (fresh, reservation) =
+                    create_raw_session(&key, endpoint.password, connect).await?;
+                Ok(AnyStream::new(
+                    fresh
+                        .open_stream(target_host, target_port, open_timeout, reservation)
+                        .await?,
+                ))
+            }
+        },
+    }
 }
 
 /// Reuse an AnyTLS session over an arbitrary underlying transport and open a
@@ -230,10 +275,29 @@ where
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
     let key = PoolKey::new(endpoint, transport_scope, None);
-    let (session, reservation) = get_or_create_raw_session(key, endpoint.password, connect).await?;
-    Ok(AnyStream::new(
-        session.open_uot_stream(open_timeout, reservation).await?,
-    ))
+    match acquire_raw_session(&key, endpoint.password, connect).await? {
+        AcquiredRawSession::Created {
+            session,
+            reservation,
+        } => Ok(AnyStream::new(
+            session.open_uot_stream(open_timeout, reservation).await?,
+        )),
+        AcquiredRawSession::Reused {
+            session,
+            reservation,
+            connect,
+        } => match session.open_uot_stream(open_timeout, reservation).await {
+            Ok(stream) => Ok(AnyStream::new(stream)),
+            Err(_) => {
+                remove_session(&key, &session);
+                let (fresh, reservation) =
+                    create_raw_session(&key, endpoint.password, connect).await?;
+                Ok(AnyStream::new(
+                    fresh.open_uot_stream(open_timeout, reservation).await?,
+                ))
+            }
+        },
+    }
 }
 
 async fn connect_anytls(
@@ -312,13 +376,72 @@ struct PooledSession {
     session: Arc<Session>,
 }
 
-static SESSION_POOL: std::sync::OnceLock<Mutex<HashMap<PoolKey, Vec<PooledSession>>>> =
-    std::sync::OnceLock::new();
+#[derive(Default)]
+struct SessionPoolState {
+    sessions: HashMap<PoolKey, Vec<PooledSession>>,
+    scope_epochs: HashMap<String, u64>,
+    active_leases: HashMap<String, usize>,
+}
+
+impl SessionPoolState {
+    fn begin_lease(&mut self, scope: &str) -> ScopeLease {
+        let epoch = *self.scope_epochs.entry(scope.to_string()).or_default();
+        *self.active_leases.entry(scope.to_string()).or_default() += 1;
+        ScopeLease {
+            scope: scope.to_string(),
+            epoch,
+            active: true,
+        }
+    }
+
+    fn finish_lease(&mut self, lease: &mut ScopeLease) -> bool {
+        if !lease.active {
+            return false;
+        }
+        let current = self
+            .scope_epochs
+            .get(&lease.scope)
+            .copied()
+            .unwrap_or_default();
+        if let Some(active) = self.active_leases.get_mut(&lease.scope) {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                self.active_leases.remove(&lease.scope);
+            }
+        }
+        lease.active = false;
+        let valid = current == lease.epoch;
+        if !self.active_leases.contains_key(&lease.scope) {
+            self.scope_epochs.remove(&lease.scope);
+        }
+        valid
+    }
+}
+
+struct ScopeLease {
+    scope: String,
+    epoch: u64,
+    active: bool,
+}
+
+impl Drop for ScopeLease {
+    fn drop(&mut self) {
+        if self.active {
+            session_pool().lock().unwrap().finish_lease(self);
+        }
+    }
+}
+
+static SESSION_POOL: std::sync::OnceLock<Mutex<SessionPoolState>> = std::sync::OnceLock::new();
 static SESSION_CREATION_GATES: std::sync::OnceLock<Mutex<HashMap<PoolKey, Weak<AsyncMutex<()>>>>> =
     std::sync::OnceLock::new();
 
-fn session_pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledSession>>> {
-    SESSION_POOL.get_or_init(|| Mutex::new(HashMap::new()))
+fn session_pool() -> &'static Mutex<SessionPoolState> {
+    SESSION_POOL.get_or_init(|| Mutex::new(SessionPoolState::default()))
+}
+
+fn begin_scope_lease(scope: &str) -> ScopeLease {
+    session_pool().lock().unwrap().begin_lease(scope)
 }
 
 fn session_creation_gate(key: &PoolKey) -> Arc<AsyncMutex<()>> {
@@ -333,20 +456,13 @@ fn session_creation_gate(key: &PoolKey) -> Arc<AsyncMutex<()>> {
     gate
 }
 
-async fn get_or_create_session(
+async fn create_direct_session(
     key: &PoolKey,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<(Arc<Session>, StreamReservation)> {
-    if let Some(session) = find_reusable_session(key) {
-        return Ok(session);
-    }
-    let gate = session_creation_gate(key);
-    let _guard = gate.lock().await;
-    if let Some(session) = find_reusable_session(key) {
-        return Ok(session);
-    }
     let telemetry = super::pool_metrics::telemetry("anytls");
     telemetry.record_miss();
+    let lease = begin_scope_lease(&key.transport_scope);
     let session = connect_anytls(&key.endpoint(), opts)
         .await
         .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
@@ -354,13 +470,41 @@ async fn get_or_create_session(
         .try_reserve_stream()
         .context("reserve new AnyTLS session capacity")
         .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
-    store_session(key.clone(), &session);
+    store_session(key.clone(), &session, lease);
     telemetry.record_created();
     Ok((session, reservation))
 }
 
-async fn get_or_create_raw_session<F, Fut>(
-    key: PoolKey,
+async fn get_or_create_session(
+    key: &PoolKey,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<(Arc<Session>, StreamReservation, bool)> {
+    if let Some((session, reservation)) = find_reusable_session(key) {
+        return Ok((session, reservation, true));
+    }
+    let gate = session_creation_gate(key);
+    let _guard = gate.lock().await;
+    if let Some((session, reservation)) = find_reusable_session(key) {
+        return Ok((session, reservation, true));
+    }
+    let (session, reservation) = create_direct_session(key, opts).await?;
+    Ok((session, reservation, false))
+}
+
+enum AcquiredRawSession<F> {
+    Reused {
+        session: Arc<Session>,
+        reservation: StreamReservation,
+        connect: F,
+    },
+    Created {
+        session: Arc<Session>,
+        reservation: StreamReservation,
+    },
+}
+
+async fn create_raw_session<F, Fut>(
+    key: &PoolKey,
     password: &str,
     connect: F,
 ) -> Result<(Arc<Session>, StreamReservation)>
@@ -368,16 +512,9 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
-    if let Some(session) = find_reusable_session(&key) {
-        return Ok(session);
-    }
-    let gate = session_creation_gate(&key);
-    let _guard = gate.lock().await;
-    if let Some(session) = find_reusable_session(&key) {
-        return Ok(session);
-    }
     let telemetry = super::pool_metrics::telemetry("anytls");
     telemetry.record_miss();
+    let lease = begin_scope_lease(&key.transport_scope);
     let transport = connect()
         .await
         .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Connect))?;
@@ -388,14 +525,69 @@ where
         .try_reserve_stream()
         .context("reserve new chained AnyTLS session capacity")
         .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
-    store_session(key, &session);
+    store_session(key.clone(), &session, lease);
     telemetry.record_created();
     Ok((session, reservation))
 }
 
+async fn acquire_raw_session<F, Fut>(
+    key: &PoolKey,
+    password: &str,
+    connect: F,
+) -> Result<AcquiredRawSession<F>>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    if let Some((session, reservation)) = find_reusable_session(key) {
+        return Ok(AcquiredRawSession::Reused {
+            session,
+            reservation,
+            connect,
+        });
+    }
+    let gate = session_creation_gate(key);
+    let _guard = gate.lock().await;
+    if let Some((session, reservation)) = find_reusable_session(key) {
+        return Ok(AcquiredRawSession::Reused {
+            session,
+            reservation,
+            connect,
+        });
+    }
+    let (session, reservation) = create_raw_session(key, password, connect).await?;
+    Ok(AcquiredRawSession::Created {
+        session,
+        reservation,
+    })
+}
+
+#[cfg(test)]
+async fn get_or_create_raw_session<F, Fut>(
+    key: PoolKey,
+    password: &str,
+    connect: F,
+) -> Result<(Arc<Session>, StreamReservation)>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    match acquire_raw_session(&key, password, connect).await? {
+        AcquiredRawSession::Reused {
+            session,
+            reservation,
+            ..
+        }
+        | AcquiredRawSession::Created {
+            session,
+            reservation,
+        } => Ok((session, reservation)),
+    }
+}
+
 fn find_reusable_session(key: &PoolKey) -> Option<(Arc<Session>, StreamReservation)> {
-    let mut map = session_pool().lock().unwrap();
-    map.retain(|_, sessions| {
+    let mut state = session_pool().lock().unwrap();
+    state.sessions.retain(|_, sessions| {
         sessions.retain(|pooled| {
             pooled.session.alive()
                 && (pooled.session.stream_count() > 0
@@ -403,22 +595,39 @@ fn find_reusable_session(key: &PoolKey) -> Option<(Arc<Session>, StreamReservati
         });
         !sessions.is_empty()
     });
-    let list = map.entry(key.clone()).or_default();
-    for pooled in list.iter_mut().rev() {
-        if let Some(reservation) = pooled.session.try_reserve_stream() {
-            let session = Arc::clone(&pooled.session);
-            super::pool_metrics::telemetry("anytls").record_reuse();
-            sync_pool_metrics(&map);
-            return Some((session, reservation));
+    if let Some(list) = state.sessions.get_mut(key) {
+        for pooled in list.iter_mut().rev() {
+            if let Some(reservation) = pooled.session.try_reserve_stream() {
+                let session = Arc::clone(&pooled.session);
+                super::pool_metrics::telemetry("anytls").record_reuse();
+                sync_pool_metrics(&state.sessions);
+                return Some((session, reservation));
+            }
         }
     }
-    sync_pool_metrics(&map);
+    sync_pool_metrics(&state.sessions);
     None
 }
 
-fn store_session(key: PoolKey, session: &Arc<Session>) {
+fn remove_session(key: &PoolKey, session: &Arc<Session>) {
+    let mut state = session_pool().lock().unwrap();
+    if let Some(list) = state.sessions.get_mut(key) {
+        list.retain(|pooled| !Arc::ptr_eq(&pooled.session, session));
+        if list.is_empty() {
+            state.sessions.remove(key);
+        }
+    }
+    sync_pool_metrics(&state.sessions);
+}
+
+fn store_session(key: PoolKey, session: &Arc<Session>, mut lease: ScopeLease) {
     let telemetry = super::pool_metrics::telemetry("anytls");
-    let mut map = session_pool().lock().unwrap();
+    let mut state = session_pool().lock().unwrap();
+    if !state.finish_lease(&mut lease) || !session.alive() {
+        sync_pool_metrics(&state.sessions);
+        return;
+    }
+    let map = &mut state.sessions;
     if !map.contains_key(&key)
         && map.len() >= MAX_POOL_KEYS
         && let Some(evicted) = map
@@ -440,14 +649,29 @@ fn store_session(key: PoolKey, session: &Arc<Session>) {
         telemetry.record_eviction();
     }
     let sessions = map.entry(key).or_default();
+    sessions.retain(|pooled| pooled.session.alive());
     while sessions.len() >= MAX_SESSIONS_PER_KEY {
-        sessions.remove(0);
+        let victim = sessions
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, pooled)| {
+                let is_idle = pooled.session.stream_count() == 0;
+                let idle_age = if is_idle {
+                    pooled.session.idle_for().unwrap_or(SESSION_IDLE_TTL)
+                } else {
+                    Duration::ZERO
+                };
+                (is_idle, idle_age, std::cmp::Reverse(*idx))
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        sessions.remove(victim);
         telemetry.record_eviction();
     }
     sessions.push(PooledSession {
         session: Arc::clone(session),
     });
-    sync_pool_metrics(&map);
+    sync_pool_metrics(&state.sessions);
 }
 
 fn sync_pool_metrics(map: &HashMap<PoolKey, Vec<PooledSession>>) {
@@ -460,9 +684,26 @@ fn sync_pool_metrics(map: &HashMap<PoolKey, Vec<PooledSession>>) {
 }
 
 pub(crate) fn clear_reused_transport_scopes(prefix: &str) {
-    let mut map = session_pool().lock().unwrap();
-    map.retain(|key, _| !key.has_transport_scope_prefix(prefix));
-    sync_pool_metrics(&map);
+    let mut state = session_pool().lock().unwrap();
+    state
+        .sessions
+        .retain(|key, _| !key.has_transport_scope_prefix(prefix));
+    let affected_scopes: Vec<String> = state
+        .scope_epochs
+        .keys()
+        .filter(|scope| scope.starts_with(prefix))
+        .cloned()
+        .collect();
+    for scope in affected_scopes {
+        if state.active_leases.contains_key(&scope) {
+            if let Some(epoch) = state.scope_epochs.get_mut(&scope) {
+                *epoch = epoch.wrapping_add(1);
+            }
+        } else {
+            state.scope_epochs.remove(&scope);
+        }
+    }
+    sync_pool_metrics(&state.sessions);
 }
 
 #[cfg(test)]
@@ -620,6 +861,219 @@ mod tests {
         assert_eq!(connects.load(Ordering::Relaxed), 3);
         drop((first, fresh, fresh_second, late_old, fresh_third));
         clear_reused_transport_scopes(&prefix);
+    }
+
+    #[tokio::test]
+    async fn reused_session_open_failure_retries_once_on_fresh_session() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let connects = Arc::new(AtomicUsize::new(0));
+            let scope = format!("mock-retry-{}", rand::random::<u64>());
+            let endpoint = test_endpoint("proxy.example.test", "mock-secret");
+
+            let first_connects = Arc::clone(&connects);
+            let first = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "first.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    first_connects.fetch_add(1, Ordering::Relaxed);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    // Accept stream 1, then reject stream 2 with CMD_FIN before SYNACK.
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut auth = [0u8; 64];
+                        server.read_exact(&mut auth).await.unwrap();
+                        let mut hdr = [0u8; 7];
+                        server.read_exact(&mut hdr).await.unwrap();
+                        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; len];
+                        server.read_exact(&mut body).await.unwrap();
+                        let mut opened = 0usize;
+                        let mut waiting_addr = std::collections::HashSet::new();
+                        while server.read_exact(&mut hdr).await.is_ok() {
+                            let cmd = hdr[0];
+                            let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                            let mut payload = vec![0u8; len];
+                            if len > 0 {
+                                server.read_exact(&mut payload).await.unwrap();
+                            }
+                            match cmd {
+                                1 => {
+                                    waiting_addr.insert(sid);
+                                }
+                                2 if waiting_addr.remove(&sid) => {
+                                    opened += 1;
+                                    let reply_cmd = if opened == 1 { 7u8 } else { 3u8 };
+                                    let mut frame = vec![reply_cmd];
+                                    frame.extend_from_slice(&sid.to_be_bytes());
+                                    frame.extend_from_slice(&0u16.to_be_bytes());
+                                    let _ = server.write_all(&frame).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            drop(first);
+            tokio::task::yield_now().await;
+
+            let second_connects = Arc::clone(&connects);
+            let second = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "second.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    second_connects.fetch_add(1, Ordering::Relaxed);
+                    let (client, server) = tokio::io::duplex(4096);
+                    tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(server));
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(connects.load(Ordering::Relaxed), 2);
+            drop(second);
+            clear_reused_transport_scopes(&scope);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_reused_transport_scopes_blocks_in_flight_session_store() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let prefix = format!("mock-epoch-{}:", rand::random::<u64>());
+            let scope = format!("{prefix}policy");
+            let endpoint = test_endpoint("proxy.example.test", "mock-secret");
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            let connects = Arc::new(AtomicUsize::new(0));
+
+            let scope_clone = scope.clone();
+            let first_connects = Arc::clone(&connects);
+            let dial_task = tokio::spawn(async move {
+                dial_anytls_over_reused(
+                    scope_clone,
+                    &endpoint,
+                    "first.example.test",
+                    443,
+                    Duration::from_secs(1),
+                    move || async move {
+                        first_connects.fetch_add(1, Ordering::Relaxed);
+                        let _ = entered_tx.send(());
+                        resume_rx.await.unwrap();
+                        let (client, server) = tokio::io::duplex(4096);
+                        tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(server));
+                        Ok(AnyStream::new(client))
+                    },
+                )
+                .await
+                .unwrap()
+            });
+
+            entered_rx.await.unwrap();
+            clear_reused_transport_scopes(&prefix);
+            let _ = resume_tx.send(());
+            let first = dial_task.await.unwrap();
+            drop(first);
+
+            // The pre-clear session must not have entered the pool.
+            let second_connects = Arc::clone(&connects);
+            let second = dial_anytls_over_reused(
+                scope,
+                &endpoint,
+                "second.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    second_connects.fetch_add(1, Ordering::Relaxed);
+                    let (client, server) = tokio::io::duplex(4096);
+                    tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(server));
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(connects.load(Ordering::Relaxed), 2);
+            drop(second);
+            clear_reused_transport_scopes(&prefix);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pool_miss_inserts_no_empty_entry_and_eviction_prefers_idle_sessions() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let scope = format!("mock-evict-{}", rand::random::<u64>());
+            let key = direct_pool_key(&scope, Default::default());
+
+            assert!(find_reusable_session(&key).is_none());
+            assert!(
+                !session_pool().lock().unwrap().sessions.contains_key(&key),
+                "cache miss must not leave an empty Vec entry in SESSION_POOL"
+            );
+
+            let mut servers = Vec::new();
+            let mut active_reservation = None;
+            let mut active_session = None;
+            for idx in 0..MAX_SESSIONS_PER_KEY {
+                let (client, server) = tokio::io::duplex(4096);
+                servers.push(tokio::spawn(
+                    spike_anytls::test_support::run_fake_anytls_server(server),
+                ));
+                let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+                    .await
+                    .unwrap();
+                if idx == 0 {
+                    active_reservation = Some(session.try_reserve_stream().unwrap());
+                    active_session = Some(Arc::clone(&session));
+                }
+                let lease = begin_scope_lease(&key.transport_scope);
+                store_session(key.clone(), &session, lease);
+            }
+
+            // Storing one more session must evict an idle session rather than the active index 0.
+            let (client, server) = tokio::io::duplex(4096);
+            servers.push(tokio::spawn(
+                spike_anytls::test_support::run_fake_anytls_server(server),
+            ));
+            let newest = Session::from_raw(AnyStream::new(client), "mock-secret")
+                .await
+                .unwrap();
+            let lease = begin_scope_lease(&key.transport_scope);
+            store_session(key.clone(), &newest, lease);
+
+            let kept_active = session_pool()
+                .lock()
+                .unwrap()
+                .sessions
+                .get(&key)
+                .unwrap()
+                .iter()
+                .any(|pooled| Arc::ptr_eq(&pooled.session, active_session.as_ref().unwrap()));
+            assert!(
+                kept_active,
+                "eviction must prefer idle sessions over active ones"
+            );
+
+            drop(active_reservation);
+            clear_reused_transport_scopes(&scope);
+            for task in servers {
+                task.abort();
+            }
+        })
+        .await
+        .unwrap();
     }
 }
 
