@@ -63,7 +63,6 @@ shallow-module spike_core::lib::runtime::outbound::tailscale::publication::regis
 shallow-module spike_core::lib::runtime::outbound::tailscale::staging
 shallow-module spike_core::lib::runtime::snapshot
 shallow-module spike_core::lib::runtime::stats
-shallow-module spike_editor::lib::section
 shallow-module spike_state
 shallow-module spike_state::lib
 wide-directory crates/
