@@ -17,6 +17,7 @@ bench-internals = []
 anyhow = "1"
 aes = "0.9"
 aes-gcm = { version = "0.11", features = ["aes"] }
+base64 = "0.23"
 bytes = "1"
 chacha20 = { version = "0.10", features = ["legacy"] }
 chacha20poly1305 = "0.11"

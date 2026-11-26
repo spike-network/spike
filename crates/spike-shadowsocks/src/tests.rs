@@ -320,14 +320,15 @@ fn aead2017_response_uses_server_salt() {
             method,
             master,
             salt_len: method.salt_len(),
+            request_salt: vec![0x11u8; method.salt_len()],
         },
         max_payload: MAX_PAYLOAD,
         rx_raw: [response_salt, response].concat().as_slice().into(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
 
@@ -374,9 +375,9 @@ fn ss2022_response_initializes_lazily_after_client_write() {
             .into(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
 
@@ -397,9 +398,9 @@ async fn write_waits_until_ciphertext_reaches_the_transport() {
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
     let writer = tokio::spawn(async move {
@@ -429,9 +430,9 @@ async fn read_decrypts_payload_frames_in_the_receive_buffer() {
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
@@ -462,9 +463,9 @@ async fn read_reassembles_frames_split_across_polls() {
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
@@ -499,9 +500,9 @@ async fn read_skips_empty_payload_frames() {
         rx_raw: BytesMut::new(),
         pending_payload_len: None,
         plain_len: 0,
+        read_error: None,
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
         tx_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
@@ -660,14 +661,26 @@ fn ss2022_udp_open_reuses_and_rekeys_the_server_cipher() {
         (h.as_str(), p, data.as_slice()),
         ("9.9.9.9", 53, b"pong".as_slice())
     );
-    assert_eq!(client.open_server_sid, sid_a);
+    assert!(
+        client
+            .server_sessions
+            .iter()
+            .any(|session| session.session_id == sid_a && session.cipher.is_some())
+    );
     // Same server session: cached cipher is reused.
     client.open(&make_server_packet(sid_a, 1)).unwrap();
-    // Server restart: new session_id re-keys the open cipher.
+    // Server restart or second backend: new session_id caches its own cipher
+    // without evicting the first session's cached cipher.
     let sid_b = [9u8; 8];
     let (h, _, _) = client.open(&make_server_packet(sid_b, 0)).unwrap();
     assert_eq!(h, "9.9.9.9");
-    assert_eq!(client.open_server_sid, sid_b);
+    assert_eq!(client.server_sessions.len(), 2);
+    // Interleaved packets across both server sessions reuse per-session cached
+    // ciphers and never trigger unknown-session rate limiting.
+    for pid in 2..14 {
+        client.open(&make_server_packet(sid_a, pid)).unwrap();
+        client.open(&make_server_packet(sid_b, pid)).unwrap();
+    }
 }
 
 #[test]
@@ -793,11 +806,27 @@ fn ss2022_udp_chacha_response_uses_the_same_replay_validation() {
 #[test]
 fn ss2022_udp_replay_window_bounds_out_of_order_packets() {
     let mut replay = Ss2022UdpReplayWindow::default();
-    assert!(replay.accept(64));
+    assert!(replay.accept(1024));
     assert!(replay.accept(1));
     assert!(!replay.accept(1));
     assert!(!replay.accept(0));
-    assert!(replay.accept(65));
+    assert!(replay.accept(1025));
+    assert!(replay.accept(2));
+    assert!(!replay.accept(1));
+    // Verify multi-word shifts preserve seen bits across 64-bit word boundaries.
+    let mut shifted = Ss2022UdpReplayWindow::default();
+    assert!(shifted.accept(0));
+    assert!(shifted.accept(64));
+    assert!(!shifted.accept(0));
+    assert!(shifted.accept(63));
+    assert!(shifted.accept(1023));
+    assert!(!shifted.accept(0));
+    assert!(!shifted.accept(63));
+    assert!(!shifted.accept(64));
+    assert!(shifted.accept(1));
+    assert!(shifted.accept(1024));
+    assert!(!shifted.accept(0));
+    assert!(!shifted.accept(1));
 }
 
 #[test]
@@ -869,4 +898,380 @@ fn ring_ciphers_match_the_reference_implementation() {
         assert_eq!(cipher.seal(&nonce, plain).unwrap(), expected, "{method:?}");
         assert_eq!(cipher.open(&nonce, &expected).unwrap(), plain);
     }
+}
+
+#[test]
+fn ss2022_key_decoding_handles_urlsafe_remainders_raw_fallback_and_rejects_invalid() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+    // Last byte 0xfc produces URL-safe remainder `rem == 2` containing `-` / `_`.
+    let key16 = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xfc,
+    ];
+    let url16 = URL_SAFE.encode(key16);
+    assert!(url16.ends_with("_A=="), "{url16}");
+    assert_eq!(decode_ss2022_key(&url16, 16).unwrap(), key16);
+    assert_eq!(
+        decode_ss2022_key(&URL_SAFE_NO_PAD.encode(key16), 16).unwrap(),
+        key16
+    );
+    assert_eq!(
+        decode_ss2022_key(&STANDARD.encode(key16), 16).unwrap(),
+        key16
+    );
+    assert_eq!(
+        decode_ss2022_key(&STANDARD_NO_PAD.encode(key16), 16).unwrap(),
+        key16
+    );
+
+    // 32-byte key produces `rem == 3` with `-` and `_` in the final quantum.
+    let mut key32 = [0xabu8; 32];
+    key32[30] = 0xfb;
+    key32[31] = 0xef;
+    let url32 = URL_SAFE.encode(key32);
+    assert!(url32.contains('-') || url32.contains('_'), "{url32}");
+    assert_eq!(decode_ss2022_key(&url32, 32).unwrap(), key32);
+    assert_eq!(
+        decode_ss2022_key(&URL_SAFE_NO_PAD.encode(key32), 32).unwrap(),
+        key32
+    );
+
+    // Raw 16-byte ASCII key falls back cleanly even though it is valid 12-byte base64.
+    let raw16 = "mock0123456789ab";
+    assert_eq!(decode_ss2022_key(raw16, 16).unwrap(), raw16.as_bytes());
+
+    // Reject invalid remainder lengths (`rem == 1`) and invalid characters in remainders.
+    assert!(b64_decode("AAAAA").is_err());
+    assert!(b64_decode("AAAAAAAAAAAAAAAAAAAA!!==").is_err());
+    assert!(b64_decode("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA!!=").is_err());
+    assert!(decode_ss2022_key("AAAAAAAAAAAAAAAAAAAA!!==", 16).is_err());
+    assert!(decode_ss2022_key("AAAA", 16).is_err());
+}
+
+#[tokio::test]
+async fn ss2022_tcp_rejects_chacha20_multi_user() {
+    let (client, _server) = tokio::io::duplex(64);
+    let err = dial_ss_over(
+        AnyStream::new(client),
+        SsMethod::Blake3Chacha20Poly1305,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "origin.example.test",
+        443,
+    )
+    .await
+    .err()
+    .expect("chacha20-2022 TCP must reject multi-user keys");
+    assert!(err.to_string().contains("multi-user"), "{err:#}");
+}
+
+#[tokio::test]
+async fn aead2017_rejects_reflected_request_salt() {
+    let method = SsMethod::Aes128Gcm;
+    let password = "mock-password";
+    let (client, mut server) = tokio::io::duplex(4096);
+    let mut tunnel = dial_ss_over(
+        AnyStream::new(client),
+        method,
+        password,
+        "origin.example.test",
+        443,
+    )
+    .await
+    .unwrap();
+
+    let mut request_salt = vec![0u8; method.salt_len()];
+    server.read_exact(&mut request_salt).await.unwrap();
+    // Reflect the exact client salt back as the server's response salt.
+    server.write_all(&request_salt).await.unwrap();
+    server.flush().await.unwrap();
+
+    let mut buf = [0u8; 16];
+    let first = tunnel.read(&mut buf).await.unwrap_err();
+    assert_eq!(first.kind(), io::ErrorKind::InvalidData);
+    // Error must remain sticky on subsequent reads.
+    let second = tunnel.read(&mut buf).await.unwrap_err();
+    assert_eq!(second.kind(), io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn aead_stream_rejects_truncated_eof_and_preserves_valid_frame_before_corrupt_frame() {
+    let method = SsMethod::Aes128Gcm;
+
+    // 1. Truncated mid-frame payload EOF returns UnexpectedEof.
+    let (transport, mut peer) = tokio::io::duplex(1024);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        read_error: None,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_plain: None,
+    };
+    let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let ct = encrypt_chunk(&mut enc, b"hello-world", MAX_PAYLOAD).unwrap();
+    // Drop the last 4 bytes so EOF occurs mid-frame.
+    peer.write_all(&ct[..ct.len() - 4]).await.unwrap();
+    drop(peer);
+    let err = stream.read(&mut [0u8; 32]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    // 2. Partial SS2022 response header before EOF returns UnexpectedEof.
+    let (transport, mut peer) = tokio::io::duplex(1024);
+    let mut stream2022 = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(SsMethod::Blake3Aes128Gcm, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Aead2022Pending {
+            method: SsMethod::Blake3Aes128Gcm,
+            psk: vec![0u8; 16],
+            request_salt: vec![0x11u8; 16],
+        },
+        max_payload: MAX_PAYLOAD_2022,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        read_error: None,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_plain: None,
+    };
+    peer.write_all(&[0x22u8; 8]).await.unwrap();
+    drop(peer);
+    let err = stream2022.read(&mut [0u8; 32]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    // 3. Valid frame followed by a tampered frame delivers the valid frame first,
+    //    then surfaces InvalidData on the next read and stays sticky.
+    let (transport, mut peer) = tokio::io::duplex(1024);
+    let mut stream = SsStream {
+        stream: AnyStream::new(transport),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        read_error: None,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_plain: None,
+    };
+    let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let frame1 = encrypt_chunk(&mut enc, b"valid", MAX_PAYLOAD).unwrap();
+    let mut frame2 = encrypt_chunk(&mut enc, b"corrupt", MAX_PAYLOAD).unwrap();
+    frame2[0] ^= 0xff;
+    let mut wire = frame1;
+    wire.extend_from_slice(&frame2);
+    peer.write_all(&wire).await.unwrap();
+
+    // Zero-length read is a no-op.
+    assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+
+    let mut out = [0u8; 5];
+    let n = stream.read(&mut out).await.unwrap();
+    assert_eq!(&out[..n], b"valid");
+
+    let err = stream.read(&mut out).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let sticky = stream.read(&mut out).await.unwrap_err();
+    assert_eq!(sticky.kind(), io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn dial_coalesces_and_flushes_initial_handshake() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingState {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    struct RecordingIo(Arc<Mutex<RecordingState>>);
+
+    impl AsyncRead for RecordingIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for RecordingIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            self.0.lock().unwrap().flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    for (method, password) in [
+        (SsMethod::None, ""),
+        (SsMethod::Aes128Gcm, "mock-pass"),
+        (SsMethod::Aes128Ctr, "mock-pass"),
+        (SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA=="),
+    ] {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let _stream = dial_ss_over(
+            AnyStream::new(RecordingIo(Arc::clone(&state))),
+            method,
+            password,
+            "origin.example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let recorded = state.lock().unwrap();
+        assert_eq!(
+            recorded.writes.len(),
+            1,
+            "{method:?} handshake must be coalesced into one write"
+        );
+        assert_eq!(
+            recorded.flushes, 1,
+            "{method:?} handshake must flush the transport"
+        );
+    }
+}
+
+#[test]
+fn aead_stream_clears_pending_plaintext_after_poll_flush() {
+    use std::sync::{Arc, Mutex};
+    use std::task::Waker;
+
+    struct StepIo {
+        allow_bytes: Arc<Mutex<usize>>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncRead for StepIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StepIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut allow = self.allow_bytes.lock().unwrap();
+            if *allow == 0 {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(*allow);
+            *allow -= n;
+            self.written.lock().unwrap().extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let allow = Arc::new(Mutex::new(4));
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let method = SsMethod::Aes128Gcm;
+    let mut stream = SsStream {
+        stream: AnyStream::new(StepIo {
+            allow_bytes: Arc::clone(&allow),
+            written: Arc::clone(&written),
+        }),
+        enc: AeadCipher::new(method, &[0u8; 16]).unwrap(),
+        dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &[0u8; 16]).unwrap())),
+        max_payload: MAX_PAYLOAD,
+        rx_raw: BytesMut::new(),
+        pending_payload_len: None,
+        plain_len: 0,
+        read_error: None,
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+        tx_plain: None,
+    };
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    assert!(
+        Pin::new(&mut stream)
+            .poll_write(&mut cx, b"first")
+            .is_pending()
+    );
+    assert!(stream.tx_plain.is_some());
+
+    // Flush finishes draining the pending frame and clears tx_plain.
+    *allow.lock().unwrap() = usize::MAX;
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(stream.tx_plain.is_none());
+
+    // Subsequent write with different bytes must succeed rather than failing on stale tx_plain.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"second"),
+        Poll::Ready(Ok(6))
+    ));
+
+    let wire = written.lock().unwrap().clone();
+    let mut dec = AeadCipher::new(method, &[0u8; 16]).unwrap();
+    let mut offset = 0;
+    let mut frames = Vec::new();
+    while offset < wire.len() {
+        let n0 = dec.next_nonce();
+        let len_pt = dec
+            .open(n0, &wire[offset..offset + LEN_SIZE + TAG_LEN])
+            .unwrap();
+        offset += LEN_SIZE + TAG_LEN;
+        let plen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+        let n1 = dec.next_nonce();
+        frames.push(
+            dec.open(n1, &wire[offset..offset + plen + TAG_LEN])
+                .unwrap(),
+        );
+        offset += plen + TAG_LEN;
+    }
+    assert_eq!(frames, vec![b"first".to_vec(), b"second".to_vec()]);
+}
+
+#[test]
+fn write_addr_and_parse_addr_handle_bracketed_ipv6_and_reject_empty_domain() {
+    let encoded = encode_addr("[2001:db8::1]", 443).unwrap();
+    assert_eq!(encoded[0], 0x04);
+    assert_eq!(encoded.len(), 19);
+    let (host, port, used) = parse_addr(&encoded).unwrap();
+    assert_eq!(host, "2001:db8::1");
+    assert_eq!(port, 443);
+    assert_eq!(used, 19);
+
+    assert!(encode_addr("", 443).is_err());
+    assert!(encode_addr("[]", 443).is_err());
+    assert!(parse_addr(&[0x03, 0x00, 0x00, 0x35]).is_err());
 }

@@ -96,6 +96,10 @@ pub(super) async fn session_ss(
         destination.is_ipv6(),
         opts.for_peer(destination.ip()),
     )?;
+    socket
+        .connect(destination)
+        .await
+        .with_context(|| format!("connect Shadowsocks UDP {destination}"))?;
     let sock = metrics.meter_udp_socket(&socket);
     let mut crypto = SsUdpCrypto::new(method, password)?;
     let mut buf = vec![0u8; 65535];
@@ -105,12 +109,12 @@ pub(super) async fn session_ss(
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
                 let packet = crypto.seal(&host, port, &payload)?;
-                if let Err(e) = sock.send_to(&packet, &destination).await {
+                if let Err(e) = sock.send(&packet).await {
                     debug!(error = %e, "ss udp send");
                 }
             }
-            r = sock.recv_from(&mut buf) => {
-                let (n, _) = r?;
+            r = sock.recv(&mut buf) => {
+                let n = r?;
                 match crypto.open(&buf[..n]) {
                     Ok((h, p, data)) => {
                         reply_sink.send_owned(h, p, data).await?;
