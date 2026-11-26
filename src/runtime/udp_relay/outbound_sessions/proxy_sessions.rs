@@ -1628,14 +1628,19 @@ pub(super) async fn session_trojan(
     };
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = crate::runtime::outbound::trojan::TrojanUdpReader::new(rd);
+    let mut write_buf = Vec::with_capacity(2048);
 
     let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                crate::runtime::outbound::trojan::write_udp_packet(
-                    &mut wr, &host, port, &payload
+                spike_trojan::write_udp_packet_into(
+                    &mut wr,
+                    &mut write_buf,
+                    &host,
+                    port,
+                    &payload,
                 )
                 .await
                 .context("trojan udp write")?;

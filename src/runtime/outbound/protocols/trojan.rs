@@ -9,7 +9,7 @@
 use anyhow::{Context, Result};
 use spike_transport::AnyStream;
 
-pub use spike_trojan::{TrojanUdpReader, dial_trojan_over, write_udp_packet};
+pub use spike_trojan::{TrojanUdpReader, dial_trojan_over};
 
 use crate::runtime::outbound::ws::WsSettings;
 use crate::runtime::transport::tls::{
