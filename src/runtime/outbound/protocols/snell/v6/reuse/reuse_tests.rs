@@ -1549,3 +1549,218 @@ async fn reuse_conn_pending_flush_retry_same_buffer_sends_only_once() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn reuse_conn_pending_flush_new_buffer_sends_both_cleanly() {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mode = Mode::UnsafeRaw;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let scope = "reuse-pending-flush-new-scope";
+        clear_scope(scope);
+
+        let (a, mut b) = tokio::io::duplex(16);
+        let read_connect = tokio::spawn(async move {
+            let mut header = [0u8; 7];
+            b.read_exact(&mut header).await.unwrap();
+            let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+            let mut req = vec![0u8; len];
+            b.read_exact(&mut req).await.unwrap();
+            b
+        });
+        let mut conn = dial_reused(
+            client.clone(),
+            scope,
+            "snell-v6.example.test",
+            4414,
+            V6Target {
+                host: "example.test",
+                port: 443,
+                deadline: Duration::from_secs(5),
+            },
+            |_| None,
+            || async { Ok(AnyStream::new(a)) },
+        )
+        .await
+        .unwrap();
+        let b = read_connect.await.unwrap();
+
+        let first = vec![0x55u8; 64];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::Pin::new(&mut conn).poll_write(&mut cx, &first),
+            std::task::Poll::Pending
+        ));
+
+        let reader = tokio::spawn(async move {
+            let (read, _write) = tokio::io::split(AnyStream::new(b));
+            let mut raw = RawReader::new(read);
+            let mut records = Vec::new();
+            while let Some(rec) = raw.read_record().await.unwrap() {
+                if rec.is_empty() {
+                    break;
+                }
+                records.push(rec);
+            }
+            records
+        });
+
+        conn.flush().await.unwrap();
+        conn.write_all(b"replacement").await.unwrap();
+        conn.shutdown().await.unwrap();
+
+        let records = reader.await.unwrap();
+        assert_eq!(records, vec![first, b"replacement".to_vec()]);
+        drop(conn);
+        clear_scope(scope);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reuse_coalesces_multiple_buffered_records_across_logical_conns() {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Part 1: verify multi-record RX coalescing in a single poll_read on
+        // both the initial and the pooled logical connection without blocking.
+        let scope = "reuse-rx-coalesce-scope";
+        clear_scope(scope);
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), Mode::UnsafeRaw);
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ready1_tx, ready1_rx) = tokio::sync::oneshot::channel();
+        let (release1_tx, release1_rx) = tokio::sync::oneshot::channel();
+        let (ready2_tx, ready2_rx) = tokio::sync::oneshot::channel();
+        let (release2_tx, release2_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (read, write) = tokio::io::split(AnyStream::new(b));
+            let mut reader = RawReader::new(read);
+            let mut writer = RawWriter::new(write);
+            for (ready_tx, release_rx) in [(ready1_tx, release1_rx), (ready2_tx, release2_rx)] {
+                let req = reader.read_record().await.unwrap().unwrap();
+                assert_eq!(req[..2], [REQUEST_VERSION, CMD_CONNECT_V2]);
+                writer.write_bytes(&[REPLY_TUNNEL]).await.unwrap();
+                writer.write_bytes(b"one-1111").await.unwrap();
+                writer.write_bytes(b"two-2222").await.unwrap();
+                writer.write_bytes(b"three-3333").await.unwrap();
+                writer.flush().await.unwrap();
+                let _ = ready_tx.send(());
+                let _ = release_rx.await;
+                let eof = reader.read_record().await.unwrap().unwrap();
+                assert!(eof.is_empty());
+                writer.write_zero_chunk().await.unwrap();
+            }
+        });
+
+        let mut conn1 = dial_reused(
+            client.clone(),
+            scope,
+            "snell-v6.example.test",
+            4415,
+            V6Target {
+                host: "alpha.example.test",
+                port: 443,
+                deadline: Duration::from_secs(5),
+            },
+            |_| None,
+            || async { Ok(AnyStream::new(a)) },
+        )
+        .await
+        .unwrap();
+        ready1_rx.await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = conn1.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"one-1111two-2222three-3333");
+        let _ = release1_tx.send(());
+        conn1.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        conn1.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        drop(conn1);
+
+        let mut conn2 = dial_reused(
+            client.clone(),
+            scope,
+            "snell-v6.example.test",
+            4415,
+            V6Target {
+                host: "beta.example.test",
+                port: 443,
+                deadline: Duration::from_secs(5),
+            },
+            |_| None,
+            || async { panic!("pooled session must be reused without redialing") },
+        )
+        .await
+        .unwrap();
+        ready2_rx.await.unwrap();
+        let n2 = conn2.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"one-1111two-2222three-3333");
+        let _ = release2_tx.send(());
+        conn2.shutdown().await.unwrap();
+        conn2.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
+        drop(conn2);
+        server.await.unwrap();
+        clear_scope(scope);
+
+        // Part 2: verify 32 KiB steady-state transfers roundtrip cleanly across
+        // reused logical connections in both Default (shaped) and Unshaped modes.
+        for (mode, mode_scope, port) in [
+            (Mode::Default, "reuse-32k-default", 4416),
+            (Mode::Unshaped, "reuse-32k-unshaped", 4417),
+        ] {
+            clear_scope(mode_scope);
+            let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let server = tokio::spawn(async move {
+                serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 2)
+                    .await
+                    .unwrap()
+            });
+            let payload: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut conn1 = dial_reused(
+                client.clone(),
+                mode_scope,
+                "snell-v6.example.test",
+                port,
+                V6Target {
+                    host: "first.example.test",
+                    port: 443,
+                    deadline: Duration::from_secs(5),
+                },
+                |_| None,
+                || async { Ok(AnyStream::new(a)) },
+            )
+            .await
+            .unwrap();
+            complete_logical(&mut conn1, &payload).await.unwrap();
+            drop(conn1);
+
+            let mut conn2 = dial_reused(
+                client.clone(),
+                mode_scope,
+                "snell-v6.example.test",
+                port,
+                V6Target {
+                    host: "second.example.test",
+                    port: 443,
+                    deadline: Duration::from_secs(5),
+                },
+                |_| None,
+                || async { panic!("pooled session must be reused in {mode:?}") },
+            )
+            .await
+            .unwrap();
+            complete_logical(&mut conn2, &payload).await.unwrap();
+            drop(conn2);
+
+            assert_eq!(server.await.unwrap(), 2, "{mode:?}");
+            clear_scope(mode_scope);
+        }
+    })
+    .await
+    .unwrap();
+}

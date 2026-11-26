@@ -18,10 +18,7 @@
 use super::Mode;
 use crate::runtime::outbound::AnyStream;
 use anyhow::{Context, Result};
-use spike_snell::v6::{
-    RecordReader, RecordWriter, SnellV6Client, build_tcp_reader, parse_reply, reply_io_error,
-};
-use spike_transport::finish_pending_write;
+use spike_snell::v6::{SnellV6Client, V6Conn};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -30,7 +27,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, split};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
 const POOL_SIZE_PER_KEY: usize = 8;
@@ -203,11 +200,9 @@ pub(crate) async fn park_ready_session_for_test(
         crate::runtime::outbound::DialOptions::default().physical_identity(),
     );
     let route_chain = transport.outbound_policy_chain();
-    let (read, write) = split(transport);
-    let session = Arc::new(V6ReuseSession::new(
-        client.clone(),
-        read,
-        write,
+    let session = Arc::new(V6ReuseSession::new_with_transport(
+        client,
+        transport,
         route_chain,
     ));
     assert!(
@@ -266,12 +261,7 @@ fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> 
         let session = if let Some(list) = pool.sessions.get_mut(key) {
             let mut active = None;
             for i in (0..list.len()).rev() {
-                if list[i]
-                    .session
-                    .state
-                    .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
+                if list[i].session.try_activate() {
                     active = Some(list.swap_remove(i).session);
                     break;
                 }
@@ -367,11 +357,12 @@ fn release_session(
     session: &Arc<V6ReuseSession>,
     mut lease: V6ScopeLease,
     clean: bool,
-) {
+) -> bool {
     // Evicted sessions can own another `V6ReuseConn`. Dropping them while this
     // guard is alive re-enters `pool()` on the same thread and deadlocks.
     let now = Instant::now();
     let mut evicted = Vec::new();
+    let pooled;
     {
         let mut pool = pool().lock().unwrap();
         evicted.extend(pool.prune_expired(now));
@@ -400,12 +391,15 @@ fn release_session(
                 session: Arc::clone(session),
                 idle_since: now,
             });
+            pooled = true;
         } else {
             session.close();
+            pooled = false;
         }
         sync_pool_metrics(&pool);
     }
     drop(evicted);
+    pooled
 }
 
 /// Drop all pooled sessions whose transport scope starts with `prefix`
@@ -456,11 +450,10 @@ pub(crate) fn clear_scope(prefix: &str) {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct V6ReuseSession {
-    client: SnellV6Client,
-    read: tokio::sync::Mutex<Option<tokio::io::ReadHalf<AnyStream>>>,
-    write: tokio::sync::Mutex<Option<tokio::io::WriteHalf<AnyStream>>>,
-    reader: tokio::sync::Mutex<Option<RecordReader>>,
-    writer: tokio::sync::Mutex<Option<RecordWriter>>,
+    /// Parked while READY in the pool; moved exclusively into the active
+    /// `V6ReuseConn` during a logical connection so hot `poll_read`/`poll_write`
+    /// paths never lock a mutex or box a future.
+    conn: StdMutex<Option<V6Conn>>,
     /// Dial-time hop list copied from the physical transport, including
     /// `underlying-proxy` members. Later logical CONNECTs reuse this chain
     /// so logs keep showing the via path after a pool hit.
@@ -469,25 +462,44 @@ pub(crate) struct V6ReuseSession {
 }
 
 impl V6ReuseSession {
-    fn new(
-        client: SnellV6Client,
-        read: tokio::io::ReadHalf<AnyStream>,
-        write: tokio::io::WriteHalf<AnyStream>,
-        route_chain: Vec<String>,
-    ) -> Self {
+    fn new_active(route_chain: Vec<String>) -> Self {
         Self {
-            client,
-            read: tokio::sync::Mutex::new(Some(read)),
-            write: tokio::sync::Mutex::new(Some(write)),
-            reader: tokio::sync::Mutex::new(None),
-            writer: tokio::sync::Mutex::new(None),
+            conn: StdMutex::new(None),
             route_chain,
             state: AtomicU8::new(ACTIVE),
         }
     }
 
+    #[cfg(test)]
+    fn new_with_transport(
+        client: &SnellV6Client,
+        transport: AnyStream,
+        route_chain: Vec<String>,
+    ) -> Self {
+        Self {
+            conn: StdMutex::new(Some(V6Conn::new_idle(client, transport))),
+            route_chain,
+            state: AtomicU8::new(ACTIVE),
+        }
+    }
+
+    fn take_conn(&self) -> Option<V6Conn> {
+        self.conn.lock().unwrap().take()
+    }
+
+    fn put_conn(&self, conn: V6Conn) {
+        *self.conn.lock().unwrap() = Some(conn);
+    }
+
     pub(crate) fn close(&self) {
         self.state.store(CLOSED, Ordering::Release);
+    }
+
+    /// Transition Ready -> Active and return true if it was Ready.
+    fn try_activate(&self) -> bool {
+        self.state
+            .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Transition Active -> Ready and return true if it was Active.
@@ -496,61 +508,49 @@ impl V6ReuseSession {
             .compare_exchange(ACTIVE, READY, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
-}
 
-type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+    fn apply_outbound_route(&self, stream: &mut AnyStream) {
+        if !self.route_chain.is_empty() {
+            let node = self.route_chain.last().cloned().unwrap_or_default();
+            stream.set_outbound_route(self.route_chain.clone(), node);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CLOSED
+    }
+}
 
 pub(crate) struct V6ReuseConn {
     session: Arc<V6ReuseSession>,
+    conn: Option<V6Conn>,
     key: V6PoolKey,
     lease: Option<V6ScopeLease>,
-    reply_read: bool,
     read_closed: bool,
     read_failed: bool,
     write_closed: bool,
     released: bool,
-    reply_future: Option<BoxFuture<io::Result<Vec<u8>>>>,
-    read_future: Option<BoxFuture<io::Result<Option<Vec<u8>>>>>,
-    write_future: Option<BoxFuture<io::Result<usize>>>,
-    write_plain: Option<Vec<u8>>,
-    flushed_write_plain: Option<Vec<u8>>,
-    flush_future: Option<BoxFuture<io::Result<()>>>,
-    shutdown_future: Option<BoxFuture<io::Result<()>>>,
-    pending: Vec<u8>,
-    pending_pos: usize,
 }
 
 impl V6ReuseConn {
     fn wrap(
         session: Arc<V6ReuseSession>,
+        conn: V6Conn,
         key: V6PoolKey,
         lease: V6ScopeLease,
-        pending: Vec<u8>,
-        reply_read: bool,
     ) -> AnyStream {
         let mut stream = AnyStream::new(Self {
             session: Arc::clone(&session),
+            conn: Some(conn),
             key,
             lease: Some(lease),
-            reply_read,
             read_closed: false,
             read_failed: false,
             write_closed: false,
             released: false,
-            reply_future: None,
-            read_future: None,
-            write_future: None,
-            write_plain: None,
-            flushed_write_plain: None,
-            flush_future: None,
-            shutdown_future: None,
-            pending,
-            pending_pos: 0,
         });
-        if !session.route_chain.is_empty() {
-            let node = session.route_chain.last().cloned().unwrap_or_default();
-            stream.set_outbound_route(session.route_chain.clone(), node);
-        }
+        session.apply_outbound_route(&mut stream);
         stream
     }
 
@@ -567,185 +567,25 @@ impl V6ReuseConn {
             session.close();
             return;
         };
-        release_session(
-            key,
-            &session,
-            lease,
-            self.read_closed && self.write_closed && !self.read_failed,
-        );
-    }
-
-    fn start_reply(&mut self) -> io::Result<()> {
-        if self.reply_future.is_some() || self.reply_read {
-            return Ok(());
+        let clean = self.read_closed
+            && self.write_closed
+            && !self.read_failed
+            && self.conn.as_ref().is_some_and(V6Conn::is_reusable);
+        if clean {
+            let mut conn = self.conn.take().expect("clean reuse conn present");
+            conn.reset_for_reuse();
+            session.put_conn(conn);
         }
-        let session = Arc::clone(&self.session);
-        self.reply_future = Some(Box::pin(async move {
-            if session.reader.lock().await.is_none() {
-                let half = session
-                    .read
-                    .lock()
-                    .await
-                    .take()
-                    .ok_or_else(|| io::Error::other("snell v6 read half taken"))?;
-                let reader = build_tcp_reader(half, &session.client)
-                    .await
-                    .map_err(io::Error::other)?;
-                *session.reader.lock().await = Some(reader);
-            }
-            let mut reader = session.reader.lock().await;
-            let record = reader
-                .as_mut()
-                .unwrap()
-                .read_record()
-                .await
-                .map_err(io::Error::other)?;
-            // The reply record carries the tunnel opcode plus any data the
-            // server sent in the same frame; keep that data for the stream.
-            parse_reply(record).map_err(reply_io_error)
-        }));
-        Ok(())
-    }
-
-    fn start_read(&mut self) -> io::Result<()> {
-        if self.read_future.is_some() || self.read_closed {
-            return Ok(());
-        }
-        let session = Arc::clone(&self.session);
-        self.read_future = Some(Box::pin(async move {
-            let mut reader = session.reader.lock().await;
-            let record = reader
-                .as_mut()
-                .ok_or_else(|| io::Error::other("snell v6 reader unavailable"))?
-                .read_record()
-                .await
-                .map_err(io::Error::other)?;
-            Ok(record)
-        }));
-        Ok(())
-    }
-
-    fn start_write(&mut self, buf: &[u8]) {
-        if self.write_future.is_some() {
-            return;
-        }
-        let session = Arc::clone(&self.session);
-        let payload = buf.to_vec();
-        let len = payload.len();
-        self.write_future = Some(Box::pin(async move {
-            let mut writer = session.writer.lock().await;
-            writer
-                .as_mut()
-                .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
-                .write_bytes(&payload)
-                .await
-                .map_err(io::Error::other)?;
-            Ok(len)
-        }));
-    }
-
-    fn poll_write_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
-        let Some(future) = self.write_future.as_mut() else {
-            return Poll::Ready(Err(io::Error::other(
-                "snell v6 write operation unavailable",
-            )));
-        };
-        match Pin::new(future).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => {
-                self.write_future = None;
-                Poll::Ready(result)
+        let pooled = release_session(key, &session, lease, clean);
+        if !pooled {
+            // Drop any returned transport outside SESSION_POOL so nested
+            // V6ReuseConn destructors never re-enter the pool mutex.
+            drop(session.take_conn());
+            if self.write_closed {
+                drop(self.conn.take());
             }
         }
     }
-
-    fn start_flush(&mut self) {
-        if self.flush_future.is_some() {
-            return;
-        }
-        let session = Arc::clone(&self.session);
-        self.flush_future = Some(Box::pin(async move {
-            let mut writer = session.writer.lock().await;
-            writer
-                .as_mut()
-                .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
-                .flush()
-                .await
-                .map_err(io::Error::other)
-        }));
-    }
-
-    fn poll_flush_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let Some(future) = self.flush_future.as_mut() else {
-            return Poll::Ready(Err(io::Error::other(
-                "snell v6 flush operation unavailable",
-            )));
-        };
-        match Pin::new(future).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => {
-                self.flush_future = None;
-                Poll::Ready(result)
-            }
-        }
-    }
-}
-
-/// Write the CONNECT request on a session (first time builds the writer via
-/// the handshake; later writes use the established record writer).
-async fn write_request(session: &Arc<V6ReuseSession>, host: &str, port: u16) -> Result<()> {
-    let mut request = Vec::with_capacity(host.len() + 8);
-    session.client.encode_connect(host, port, &mut request)?;
-    let mut writer_guard = session.writer.lock().await;
-    if writer_guard.is_none() {
-        let half = session
-            .write
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("snell v6 write half taken"))?;
-        let writer = session
-            .client
-            .write_first_record(half, &request)
-            .await
-            .with_context(|| "snell v6 reuse request")?;
-        *writer_guard = Some(writer);
-    } else {
-        let writer = writer_guard.as_mut().unwrap();
-        writer
-            .write_bytes(&request)
-            .await
-            .with_context(|| "snell v6 reuse request")?;
-        writer
-            .flush()
-            .await
-            .with_context(|| "snell v6 reuse request flush")?;
-    }
-    Ok(())
-}
-
-/// Read the CONNECT reply, initializing the record reader on first use.
-async fn read_reply(session: &Arc<V6ReuseSession>) -> Result<Vec<u8>> {
-    if session.reader.lock().await.is_none() {
-        let half = session
-            .read
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("snell v6 read half taken"))?;
-        let reader = build_tcp_reader(half, &session.client)
-            .await
-            .context("snell v6 reuse reply handshake")?;
-        *session.reader.lock().await = Some(reader);
-    }
-    let mut reader = session.reader.lock().await;
-    let record = reader
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("snell v6 reader unavailable"))?
-        .read_record()
-        .await
-        .context("snell v6 reuse reply")?;
-    parse_reply(record).context("snell v6 reuse reply")
 }
 
 fn is_rejected_with_code(error: &anyhow::Error) -> bool {
@@ -799,14 +639,22 @@ async fn try_open_pooled(
         crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_miss();
         return Ok(None);
     };
+    let Some(mut conn) = session.take_conn() else {
+        session.close();
+        invalidate_ready_sessions(&key);
+        return Ok(None);
+    };
     let pooled_deadline = deadline.min(POOLED_OPEN_TIMEOUT);
-    let opened = tokio::time::timeout(pooled_deadline, async {
-        write_request(&session, host, port).await?;
-        read_reply(&session).await
+    let opened = tokio::time::timeout(pooled_deadline, async move {
+        conn.open_logical(host, port)
+            .await
+            .with_context(|| "snell v6 reuse request")?;
+        conn.read_reply().await.context("snell v6 reuse reply")?;
+        Ok::<V6Conn, anyhow::Error>(conn)
     })
     .await;
     match opened {
-        Ok(Ok(pending)) => Ok(Some(V6ReuseConn::wrap(session, key, lease, pending, true))),
+        Ok(Ok(conn)) => Ok(Some(V6ReuseConn::wrap(session, conn, key, lease))),
         Ok(Err(error)) if is_rejected_with_code(&error) => {
             session.close();
             Err(error)
@@ -858,18 +706,18 @@ async fn open_on_transport(
         node.server_port,
         node.physical_dial,
     );
-    let (read, write) = split(transport);
-    let session = Arc::new(V6ReuseSession::new(client, read, write, route_chain));
+    let session = Arc::new(V6ReuseSession::new_active(route_chain));
+    let mut conn = V6Conn::new_idle(&client, transport);
     crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_created();
-    let written = tokio::time::timeout(deadline, write_request(&session, host, port))
+    let written = tokio::time::timeout(deadline, conn.open_logical(host, port))
         .await
         .map_err(|_| anyhow::anyhow!("snell v6 reuse request timed out after {deadline:?}"))
-        .and_then(|result| result);
+        .and_then(|result| result.with_context(|| "snell v6 reuse request"));
     if let Err(error) = written {
         session.close();
         return Err(error);
     }
-    Ok(V6ReuseConn::wrap(session, key, lease, Vec::new(), false))
+    Ok(V6ReuseConn::wrap(session, conn, key, lease))
 }
 
 /// Reuse a pooled session when one is READY; otherwise invoke `connect`
@@ -945,82 +793,39 @@ impl AsyncRead for V6ReuseConn {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        loop {
-            if self.pending_pos < self.pending.len() {
-                let n = buf.remaining().min(self.pending.len() - self.pending_pos);
-                buf.put_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
-                self.pending_pos += n;
-                return Poll::Ready(Ok(()));
+        if self.read_failed {
+            return Poll::Ready(Err(io::Error::other("snell v6 reader failed")));
+        }
+        if self.read_closed {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(&mut *conn).poll_read(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => {
+                self.read_failed = true;
+                self.session.close();
+                Poll::Ready(Err(error))
             }
-            if self.read_failed {
-                return Poll::Ready(Err(io::Error::other("snell v6 reader failed")));
-            }
-            if self.read_closed {
-                return Poll::Ready(Ok(()));
-            }
-            if !self.reply_read {
-                if self.reply_future.is_none() {
-                    self.start_reply()?;
-                }
-                let future = self.reply_future.as_mut().unwrap();
-                match Pin::new(future).poll(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => {
-                        self.reply_future = None;
-                        match result {
-                            Ok(data) => {
-                                self.reply_read = true;
-                                if !data.is_empty() {
-                                    self.pending = data;
-                                    self.pending_pos = 0;
-                                }
-                                continue;
-                            }
-                            Err(error) => {
-                                self.read_failed = true;
-                                self.session.close();
-                                return Poll::Ready(Err(error));
-                            }
-                        }
+            Poll::Ready(Ok(())) => {
+                let physical_eof = conn.physical_eof();
+                let logical_eof = conn.logical_read_eof();
+                if physical_eof {
+                    // Physical EOF is not the protocol zero chunk that
+                    // completes one reusable logical connection.
+                    self.session.close();
+                    self.read_closed = true;
+                    self.release();
+                } else if logical_eof {
+                    // Zero chunk: server closed this logical connection.
+                    self.read_closed = true;
+                    if self.write_closed {
+                        self.release();
                     }
                 }
-            }
-            if self.read_future.is_none() {
-                self.start_read()?;
-            }
-            let future = self.read_future.as_mut().unwrap();
-            match Pin::new(future).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => {
-                    self.read_future = None;
-                    match result {
-                        Ok(Some(record)) if record.is_empty() => {
-                            // Zero chunk: server closed this logical connection.
-                            self.read_closed = true;
-                            if self.write_closed {
-                                self.release();
-                            }
-                            return Poll::Ready(Ok(()));
-                        }
-                        Ok(Some(record)) => {
-                            self.pending = record;
-                            self.pending_pos = 0;
-                        }
-                        Ok(None) => {
-                            // Physical EOF is not the protocol zero chunk that
-                            // completes one reusable logical connection.
-                            self.session.close();
-                            self.read_closed = true;
-                            self.release();
-                            return Poll::Ready(Ok(()));
-                        }
-                        Err(error) => {
-                            self.read_failed = true;
-                            self.session.close();
-                            return Poll::Ready(Err(error));
-                        }
-                    }
-                }
+                Poll::Ready(Ok(()))
             }
         }
     }
@@ -1032,151 +837,57 @@ impl AsyncWrite for V6ReuseConn {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_closed || self.shutdown_future.is_some() {
+        if self.write_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "snell v6 stream is shut down",
             )));
         }
-        if self.write_future.is_some() {
-            return match self.poll_write_operation(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(_)) => {
-                    Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell v6"))
-                }
-                Poll::Ready(Err(error)) => {
-                    self.write_plain = None;
-                    self.flushed_write_plain = None;
-                    Poll::Ready(Err(error))
-                }
-            };
-        }
-        if self.write_plain.is_some() {
-            return Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell v6"));
-        }
-        if self.flush_future.is_some() {
-            match self.poll_flush_operation(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    self.flushed_write_plain = None;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Ok(())) => {}
-            }
-        }
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(flushed) = self.flushed_write_plain.take()
-            && buf.starts_with(&flushed)
-        {
-            return Poll::Ready(Ok(flushed.len()));
-        }
-        // The request was already written at dial time; data goes straight to
-        // the session writer.
-        self.start_write(buf);
-        match self.poll_write_operation(cx) {
-            Poll::Pending => {
-                self.write_plain = Some(buf.to_vec());
-                Poll::Pending
-            }
-            Poll::Ready(result) => Poll::Ready(result),
-        }
+        let Some(conn) = self.conn.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")));
+        };
+        Pin::new(conn).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.write_closed {
-            self.flushed_write_plain = None;
             return Poll::Ready(Ok(()));
         }
-        if self.write_future.is_some() {
-            match self.poll_write_operation(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    self.write_plain = None;
-                    self.flushed_write_plain = None;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Ok(_)) => {
-                    if let Some(plain) = self.write_plain.take() {
-                        self.flushed_write_plain = Some(plain);
-                    }
-                }
-            }
-        }
-        if let Some(plain) = self.write_plain.take() {
-            self.flushed_write_plain = Some(plain);
-        }
-        if self.shutdown_future.is_some() {
-            self.flushed_write_plain = None;
-            let future = self.shutdown_future.as_mut().unwrap();
-            return match Pin::new(future).poll(cx) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(result) => {
-                    self.shutdown_future = None;
-                    result?;
+        let Some(conn) = self.conn.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")));
+        };
+        match Pin::new(&mut *conn).poll_flush(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                let write_closed = conn.write_closed();
+                if write_closed {
                     self.write_closed = true;
                     if self.read_closed {
                         self.release();
+                        drop(self.conn.take());
                     }
-                    Poll::Ready(Ok(()))
                 }
-            };
+                Poll::Ready(Ok(()))
+            }
         }
-        if self.flush_future.is_none() {
-            self.start_flush();
-        }
-        self.poll_flush_operation(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.write_closed {
             return Poll::Ready(Ok(()));
         }
-        if self.write_future.is_some() {
-            match self.poll_write_operation(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    self.write_plain = None;
-                    self.flushed_write_plain = None;
-                    return Poll::Ready(Err(error));
-                }
-                Poll::Ready(Ok(_)) => {
-                    self.write_plain = None;
-                    self.flushed_write_plain = None;
-                }
-            }
-        }
-        self.write_plain = None;
-        self.flushed_write_plain = None;
-        if self.flush_future.is_some() {
-            match self.poll_flush_operation(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
-        }
-        if self.shutdown_future.is_none() {
-            let session = Arc::clone(&self.session);
-            self.shutdown_future = Some(Box::pin(async move {
-                let mut writer = session.writer.lock().await;
-                writer
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
-                    .write_zero_chunk()
-                    .await
-                    .map_err(io::Error::other)
-            }));
-        }
-        let future = self.shutdown_future.as_mut().unwrap();
-        match Pin::new(future).poll(cx) {
+        let Some(conn) = self.conn.as_mut() else {
+            return Poll::Ready(Err(io::Error::other("snell v6 writer unavailable")));
+        };
+        match Pin::new(conn).poll_shutdown(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(result) => {
-                self.shutdown_future = None;
-                result?;
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
                 self.write_closed = true;
                 if self.read_closed {
                     self.release();
+                    drop(self.conn.take());
                 }
                 Poll::Ready(Ok(()))
             }
@@ -1196,7 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn physical_eof_never_returns_session_to_pool() {
-        use tokio::io::AsyncReadExt as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let scope = "snell-v6-physical-eof";
         clear_scope(scope);
@@ -1209,38 +920,45 @@ mod tests {
             crate::runtime::outbound::DialOptions::default().physical_identity(),
         );
         let (stream, peer) = tokio::io::duplex(1024);
-        let (read, write) = split(AnyStream::new(stream));
-        let session = Arc::new(V6ReuseSession::new(client, read, write, Vec::new()));
-        let read = session.read.lock().await.take().unwrap();
-        let reader = spike_snell::v6::build_tcp_reader(read, &session.client)
-            .await
-            .unwrap();
-        *session.reader.lock().await = Some(reader);
+        let server = tokio::spawn(async move {
+            let (read, write) = tokio::io::split(AnyStream::new(peer));
+            let mut reader = spike_snell::test_support::RawReader::new(read);
+            let mut writer = spike_snell::test_support::RawWriter::new(write);
+            let _ = reader.read_record().await.unwrap().unwrap();
+            writer
+                .write_bytes(&[spike_snell::test_support::REPLY_TUNNEL, b'x'])
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let eof_marker = reader.read_record().await.unwrap().unwrap();
+            assert!(eof_marker.is_empty());
+            // Drop peer without sending server zero-chunk to trigger physical EOF.
+        });
+        let mut inner = V6Conn::new_idle(&client, AnyStream::new(stream));
+        inner.open_logical("example.test", 443).await.unwrap();
+        let session = Arc::new(V6ReuseSession::new_active(Vec::new()));
         let mut conn = V6ReuseConn {
             session: Arc::clone(&session),
+            conn: Some(inner),
             key: key.clone(),
             lease: Some(begin_scope_lease(scope)),
-            reply_read: true,
             read_closed: false,
             read_failed: false,
-            write_closed: true,
+            write_closed: false,
             released: false,
-            reply_future: None,
-            read_future: None,
-            write_future: None,
-            write_plain: None,
-            flushed_write_plain: None,
-            flush_future: None,
-            shutdown_future: None,
-            pending: Vec::new(),
-            pending_pos: 0,
         };
 
-        drop(peer);
+        let mut one = [0u8; 1];
+        conn.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"x");
+        conn.shutdown().await.unwrap();
+        server.await.unwrap();
+
         let mut tail = Vec::new();
         conn.read_to_end(&mut tail).await.unwrap();
+        assert!(tail.is_empty());
 
-        assert_eq!(session.state.load(Ordering::Acquire), CLOSED);
+        assert!(session.is_closed());
         assert!(take_session(&key).is_none());
         clear_scope(scope);
     }
@@ -1341,10 +1059,13 @@ mod tests {
         client: SnellV6Client,
         state: &Arc<DropProbeState>,
     ) -> Arc<V6ReuseSession> {
-        let (read, write) = split(AnyStream::new(ReentrantProbe {
-            state: Arc::clone(state),
-        }));
-        Arc::new(V6ReuseSession::new(client, read, write, Vec::new()))
+        Arc::new(V6ReuseSession::new_with_transport(
+            &client,
+            AnyStream::new(ReentrantProbe {
+                state: Arc::clone(state),
+            }),
+            Vec::new(),
+        ))
     }
 
     #[test]
