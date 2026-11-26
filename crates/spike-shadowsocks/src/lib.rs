@@ -169,8 +169,9 @@ async fn dial_ss_aead2017_over(
     let mut salt = vec![0u8; method.salt_len()];
     rand::Rng::fill_bytes(&mut rand::rng(), &mut salt);
 
-    let subkey = hkdf_sha1_ss(&master, &salt, method.key_len())?;
-    let mut enc = AeadCipher::new(method, &subkey)?;
+    let key_len = method.key_len();
+    let subkey = hkdf_sha1_ss(&master, &salt, key_len)?;
+    let mut enc = AeadCipher::new(method, &subkey[..key_len])?;
     let addr = encode_addr(target_host, target_port)?;
     let first = encrypt_chunk(&mut enc, &addr, MAX_PAYLOAD)?;
     let mut wire = Vec::with_capacity(salt.len() + first.len());
@@ -239,7 +240,6 @@ async fn dial_ss_stream_over(
         rx_iv: BytesMut::with_capacity(iv_len),
         tx_cipher: Vec::new(),
         tx_pos: 0,
-        tx_accepted: 0,
     }))
 }
 
@@ -285,7 +285,10 @@ impl SsStreamUdp {
         let mut cipher = StreamCipher::new(self.method, &self.key, iv, Direction::Decrypt)?;
         cipher.apply_keystream(&mut plain);
         let (host, port, used) = parse_addr(&plain)?;
-        Ok((host, port, plain[used..].to_vec()))
+        let payload_len = plain.len() - used;
+        plain.copy_within(used.., 0);
+        plain.truncate(payload_len);
+        Ok((host, port, plain))
     }
 }
 
@@ -301,7 +304,6 @@ struct SsStreamLegacy {
     rx_iv: BytesMut,
     tx_cipher: Vec<u8>,
     tx_pos: usize,
-    tx_accepted: usize,
 }
 
 impl SsStreamLegacy {
@@ -319,6 +321,8 @@ impl SsStreamLegacy {
                 }
                 continue;
             }
+            self.tx_cipher.clear();
+            self.tx_pos = 0;
             return Poll::Ready(Ok(()));
         }
     }
@@ -402,15 +406,15 @@ impl AsyncWrite for SsStreamLegacy {
             }
         }
         let len = buf.len().min(MAX_PAYLOAD);
-        let mut encrypted = buf[..len].to_vec();
-        self.enc.apply_keystream(&mut encrypted);
-        self.tx_cipher = encrypted;
-        self.tx_pos = 0;
-        self.tx_accepted = len;
+        let this = self.as_mut().get_mut();
+        this.tx_cipher.clear();
+        this.tx_cipher.extend_from_slice(&buf[..len]);
+        this.enc.apply_keystream(&mut this.tx_cipher);
+        this.tx_pos = 0;
         match self.poll_fill_tx(cx) {
-            Poll::Pending => Poll::Ready(Ok(self.tx_accepted)),
+            Poll::Pending => Poll::Ready(Ok(len)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.tx_accepted)),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(len)),
         }
     }
 
@@ -580,28 +584,29 @@ fn decode_ss2022_key(t: &str, key_len: usize) -> Result<Vec<u8>> {
 
 /// blake3-512 hash truncated to 16 bytes; the SS2022 identity of a user key.
 fn ss2022_identity_hash(user_key: &[u8]) -> [u8; 16] {
-    let mut out = [0u8; 64];
+    let mut out = [0u8; 16];
     let mut reader = blake3::Hasher::new().update(user_key).finalize_xof();
     reader.fill(&mut out);
-    out[..16].try_into().unwrap()
+    out
+}
+
+fn blake3_derive_key_pair(context: &str, first: &[u8], second: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(context);
+    hasher.update(first);
+    hasher.update(second);
+    *hasher.finalize().as_bytes()
 }
 
 /// AES-ECB-encrypted identity header appended to SS2022 multi-user requests.
 fn ss2022_eih(server_key: &[u8], salt: &[u8], user_key: &[u8]) -> Result<[u8; 16]> {
-    let mut material = Vec::with_capacity(server_key.len() + salt.len());
-    material.extend_from_slice(server_key);
-    material.extend_from_slice(salt);
-    let subkey = blake3::derive_key("shadowsocks 2022 identity subkey", &material);
+    let subkey = blake3_derive_key_pair("shadowsocks 2022 identity subkey", server_key, salt);
     let cipher = AesEcb::new(&subkey[..server_key.len()])?;
     let identity = ss2022_identity_hash(user_key);
     Ok(cipher.encrypt_block(&identity))
 }
 
 fn blake3_session_subkey(psk: &[u8], salt: &[u8]) -> [u8; 32] {
-    let mut material = Vec::with_capacity(psk.len() + salt.len());
-    material.extend_from_slice(psk);
-    material.extend_from_slice(salt);
-    blake3::derive_key("shadowsocks 2022 session subkey", &material)
+    blake3_derive_key_pair("shadowsocks 2022 session subkey", psk, salt)
 }
 
 fn b64_decode(input: &str) -> Result<Vec<u8>> {
@@ -683,8 +688,9 @@ impl SsDecryptor {
                         "ss reflected request salt",
                     ));
                 }
-                let subkey = hkdf_sha1_ss(master, &salt, method.key_len()).map_err(invalid_data)?;
-                let cipher = AeadCipher::new(*method, &subkey).map_err(invalid_data)?;
+                let key_len = method.key_len();
+                let subkey = hkdf_sha1_ss(master, &salt, key_len).map_err(invalid_data)?;
+                let cipher = AeadCipher::new(*method, &subkey[..key_len]).map_err(invalid_data)?;
                 *self = Self::Ready(Box::new(cipher));
                 Ok(true)
             }
@@ -842,6 +848,7 @@ impl AsyncRead for SsStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        let mut wrote_any = false;
         loop {
             if self.plain_len > 0 {
                 let n = std::cmp::min(buf.remaining(), self.plain_len);
@@ -851,22 +858,39 @@ impl AsyncRead for SsStream {
                 if self.plain_len == 0 {
                     self.rx_raw.advance(TAG_LEN);
                 }
-                return Poll::Ready(Ok(()));
+                wrote_any = true;
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
             }
             if let Some((kind, message)) = &self.read_error {
+                if wrote_any {
+                    return Poll::Ready(Ok(()));
+                }
                 return Poll::Ready(Err(io::Error::new(*kind, message.clone())));
             }
             if !self.rx_raw.is_empty() {
                 if let Err(e) = self.pump_decrypt() {
                     self.read_error = Some((e.kind(), e.to_string()));
+                    if wrote_any {
+                        return Poll::Ready(Ok(()));
+                    }
                     return Poll::Ready(Err(e));
                 }
                 if self.plain_len > 0 {
                     continue;
                 }
             }
+            if wrote_any {
+                return Poll::Ready(Ok(()));
+            }
 
-            self.rx_raw.reserve(16 * 1024);
+            let reserve = buf
+                .remaining()
+                .saturating_add(1024)
+                .clamp(16 * 1024 + 64, 64 * 1024 + 1024);
+            self.rx_raw.reserve(reserve);
             let chunk = self.rx_raw.chunk_mut();
             // SAFETY: reinterpreting the unfilled region as MaybeUninit for
             // ReadBuf; the bytes are uninitialised either way.
@@ -894,11 +918,7 @@ impl AsyncRead for SsStream {
                     // SAFETY: poll_read initialised the first `n` bytes of the
                     // unfilled region described by `rb`.
                     unsafe { self.rx_raw.advance_mut(n) };
-                    if let Err(e) = self.pump_decrypt() {
-                        self.read_error = Some((e.kind(), e.to_string()));
-                        return Poll::Ready(Err(e));
-                    }
-                    // loop to serve plain or read more
+                    // loop to decrypt and serve plain, or read more if incomplete
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
@@ -1161,8 +1181,8 @@ struct Ss2022UdpServerSession {
 pub struct Ss2022UdpSession {
     method: SsMethod,
     psk: Vec<u8>,
-    /// Optional user identity key (multi-user `serverKey:userKey`).
-    user_key: Option<Vec<u8>>,
+    /// Precomputed 16-byte BLAKE3 identity hash for multi-user `serverKey:userKey`.
+    user_identity_hash: Option<[u8; 16]>,
     session_id: [u8; 8],
     packet_id: u64,
     /// Request separator and identity cipher keyed with the first identity
@@ -1188,11 +1208,8 @@ impl Ss2022UdpSession {
             bail!("2022-blake3-chacha20-poly1305 does not support multi-user auth");
         }
         let identity_psk = keys.server;
-        let psk = keys
-            .user
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| identity_psk.clone());
+        let user_identity_hash = keys.user.as_deref().map(ss2022_identity_hash);
+        let psk = keys.user.unwrap_or_else(|| identity_psk.clone());
         let mut session_id = [0u8; 8];
         rand::Rng::fill_bytes(&mut rand::rng(), &mut session_id);
         let seal_subkey = blake3_session_subkey(&psk, &session_id);
@@ -1207,7 +1224,7 @@ impl Ss2022UdpSession {
         Ok(Self {
             method,
             psk,
-            user_key: keys.user,
+            user_identity_hash,
             session_id,
             packet_id: 0,
             request_sep_cipher,
@@ -1249,16 +1266,13 @@ impl Ss2022UdpSession {
 
         // Multi-user: 16B identity header = AES(serverKey, sep_plain XOR
         // hash(userKey)) right after the encrypted separator block.
-        let eih = if let Some(user_key) = &self.user_key {
-            let identity = ss2022_identity_hash(user_key);
+        let eih = self.user_identity_hash.map(|identity| {
             let mut block = sep;
             for (a, b) in block.iter_mut().zip(identity.iter()) {
                 *a ^= b;
             }
-            Some(self.request_sep_cipher.encrypt_block(&block))
-        } else {
-            None
-        };
+            self.request_sep_cipher.encrypt_block(&block)
+        });
 
         let mut out = Vec::with_capacity(32 + 32 + MAX_ADDR_LEN + payload.len() + TAG_LEN);
         out.extend_from_slice(&enc_sep);
@@ -1282,13 +1296,11 @@ impl Ss2022UdpSession {
         if packet.len() < 16 + TAG_LEN {
             bail!("ss2022 udp short");
         }
-        let mut enc_sep = [0u8; 16];
-        enc_sep.copy_from_slice(&packet[..16]);
-        let sep = self.response_sep_cipher.decrypt_block(&enc_sep);
+        let enc_sep: &[u8; 16] = packet[..16].try_into().unwrap();
+        let sep = self.response_sep_cipher.decrypt_block(enc_sep);
         let server_sid: [u8; 8] = sep[..8].try_into().unwrap();
         let packet_id = u64::from_be_bytes(sep[8..].try_into().unwrap());
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&sep[4..16]);
+        let nonce = &sep[4..16];
         let now = Instant::now();
 
         if let Some(cached) = self.server_sessions.iter().find(|session| {
@@ -1299,8 +1311,8 @@ impl Ss2022UdpSession {
                 .cipher
                 .as_ref()
                 .expect("authenticated AES server session has a cached cipher")
-                .open(&nonce, &packet[16..])?;
-            return self.open_response_body(server_sid, packet_id, &body, None, now);
+                .open(nonce, &packet[16..])?;
+            return self.open_response_body(server_sid, packet_id, body, 0, None, now);
         }
 
         const UNKNOWN_SERVER_SID_ATTEMPTS_PER_SECOND: u8 = 8;
@@ -1315,8 +1327,9 @@ impl Ss2022UdpSession {
 
         let subkey = blake3_session_subkey(&self.psk, &server_sid);
         let candidate = Ss2022UdpCipher::new(self.method, &subkey)?;
-        let body = candidate.open(&nonce, &packet[16..])?;
-        let opened = self.open_response_body(server_sid, packet_id, &body, Some(candidate), now)?;
+        let body = candidate.open(nonce, &packet[16..])?;
+        let opened =
+            self.open_response_body(server_sid, packet_id, body, 0, Some(candidate), now)?;
 
         self.unknown_server_sid_window_started = now;
         self.unknown_server_sid_attempts = 0;
@@ -1353,25 +1366,27 @@ impl Ss2022UdpSession {
         }
         let server_sid = body[..8].try_into().unwrap();
         let packet_id = u64::from_be_bytes(body[8..16].try_into().unwrap());
-        self.open_response_body(server_sid, packet_id, &body[16..], None, Instant::now())
+        self.open_response_body(server_sid, packet_id, body, 16, None, Instant::now())
     }
 
     fn open_response_body(
         &mut self,
         server_sid: [u8; 8],
         packet_id: u64,
-        body: &[u8],
+        mut body: Vec<u8>,
+        body_offset: usize,
         new_cipher: Option<Ss2022UdpCipher>,
         now: Instant,
     ) -> Result<(String, u16, Vec<u8>)> {
         // type(1) ts(8) client_session_id(8) pad_len(2) pad addr payload
-        if body.len() < 1 + 8 + 8 + 2 {
+        let header = &body[body_offset..];
+        if header.len() < 1 + 8 + 8 + 2 {
             bail!("ss2022 udp body short");
         }
-        if body[0] != 1 {
-            bail!("ss2022 udp unexpected type {}", body[0]);
+        if header[0] != 1 {
+            bail!("ss2022 udp unexpected type {}", header[0]);
         }
-        let timestamp = u64::from_be_bytes(body[1..9].try_into().unwrap());
+        let timestamp = u64::from_be_bytes(header[1..9].try_into().unwrap());
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -1379,21 +1394,24 @@ impl Ss2022UdpSession {
         if now_secs.abs_diff(timestamp) > SS2022_UDP_TIMESTAMP_TOLERANCE_SECS {
             bail!("ss2022 udp timestamp outside tolerance");
         }
-        if body[9..17] != self.session_id {
+        if header[9..17] != self.session_id {
             bail!("ss2022 udp client session mismatch");
         }
 
         let mut off = 1 + 8 + 8;
-        let pad_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        let pad_len = u16::from_be_bytes([header[off], header[off + 1]]) as usize;
         off += 2;
-        if body.len() < off + pad_len {
+        if header.len() < off + pad_len {
             bail!("ss2022 udp pad truncated");
         }
         off += pad_len;
-        let (host, port, n) = parse_addr(&body[off..])?;
-        off += n;
+        let (host, port, n) = parse_addr(&header[off..])?;
+        let payload_start = body_offset + off + n;
         self.accept_server_packet(server_sid, packet_id, new_cipher, now)?;
-        Ok((host, port, body[off..].to_vec()))
+        let payload_len = body.len() - payload_start;
+        body.copy_within(payload_start.., 0);
+        body.truncate(payload_len);
+        Ok((host, port, body))
     }
 
     fn accept_server_packet(
@@ -1566,8 +1584,9 @@ impl SsAead2017Udp {
         ) {
             bail!("ss aead2017 method");
         }
-        let subkey = hkdf_sha1_ss(&self.master, salt, self.method.key_len())?;
-        AeadCipher::new(self.method, &subkey)
+        let key_len = self.method.key_len();
+        let subkey = hkdf_sha1_ss(&self.master, salt, key_len)?;
+        AeadCipher::new(self.method, &subkey[..key_len])
     }
 
     /// AEAD-2017 UDP: salt || AEAD(addr||payload) with zero nonce.
@@ -1591,12 +1610,15 @@ impl SsAead2017Udp {
             bail!("ss udp short");
         }
         let (salt, ct) = packet.split_at(salt_len);
-        let plain = self
+        let mut plain = self
             .packet_cipher(salt)?
             .open(0, ct)
             .context("ss udp open")?;
         let (host, port, n) = parse_addr(&plain)?;
-        Ok((host, port, plain[n..].to_vec()))
+        let payload_len = plain.len() - n;
+        plain.copy_within(n.., 0);
+        plain.truncate(payload_len);
+        Ok((host, port, plain))
     }
 }
 
@@ -1645,8 +1667,9 @@ pub mod bench {
         let method = SsMethod::parse(method).unwrap();
         let master = evp_bytes_to_key(b"mock-pass", method.key_len());
         let salt = vec![7u8; method.salt_len()];
-        let subkey = hkdf_sha1_ss(&master, &salt, method.key_len()).unwrap();
-        AeadCipher::new(method, &subkey).unwrap()
+        let key_len = method.key_len();
+        let subkey = hkdf_sha1_ss(&master, &salt, key_len).unwrap();
+        AeadCipher::new(method, &subkey[..key_len]).unwrap()
     }
 
     pub fn tcp_ciphertext(method: &str, payload: &[u8], repeat: usize) -> Vec<u8> {

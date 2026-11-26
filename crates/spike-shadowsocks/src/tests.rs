@@ -309,8 +309,9 @@ fn aead2017_response_uses_server_salt() {
     let password = "interop-password";
     let master = evp_bytes_to_key(password.as_bytes(), method.key_len());
     let response_salt = vec![0x5au8; method.salt_len()];
-    let response_key = hkdf_sha1_ss(&master, &response_salt, method.key_len()).unwrap();
-    let mut response_cipher = AeadCipher::new(method, &response_key).unwrap();
+    let key_len = method.key_len();
+    let response_key = hkdf_sha1_ss(&master, &response_salt, key_len).unwrap();
+    let mut response_cipher = AeadCipher::new(method, &response_key[..key_len]).unwrap();
     let response = encrypt_chunk(&mut response_cipher, b"reference-response", MAX_PAYLOAD).unwrap();
     let (transport, _peer) = tokio::io::duplex(64);
     let mut stream = SsStream {
@@ -1417,4 +1418,385 @@ fn ss2022_udp_first_packet_seeds_replay_window_and_rejects_duplicate() {
         stale_err.to_string().contains("replayed or stale"),
         "{stale_err:#}"
     );
+}
+
+#[tokio::test]
+async fn aead_stream_coalesces_buffered_frames_into_32k_read_without_blocking() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Waker;
+
+    struct SingleBatchIo {
+        batch: Option<Vec<u8>>,
+        read_polls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for SingleBatchIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.read_polls.fetch_add(1, Ordering::SeqCst);
+            if let Some(mut data) = self.batch.take() {
+                let n = data.len().min(buf.remaining());
+                buf.put_slice(&data[..n]);
+                if n < data.len() {
+                    self.batch = Some(data.split_off(n));
+                }
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for SingleBatchIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let method = SsMethod::Aes128Gcm;
+        let key = [0x42u8; 16];
+
+        // Case 1: Three already-buffered AEAD-2017 frames totaling 32 KiB
+        // (16383 + 16383 + 2) coalesce into a single 32 KiB ReadBuf with zero
+        // calls to the underlying stream.
+        let mut enc = AeadCipher::new(method, &key).unwrap();
+        let part1 = vec![0x11u8; MAX_PAYLOAD];
+        let part2 = vec![0x22u8; MAX_PAYLOAD];
+        let part3 = vec![0x33u8; 2];
+        let mut wire = encrypt_chunk(&mut enc, &part1, MAX_PAYLOAD).unwrap();
+        wire.extend_from_slice(&encrypt_chunk(&mut enc, &part2, MAX_PAYLOAD).unwrap());
+        wire.extend_from_slice(&encrypt_chunk(&mut enc, &part3, MAX_PAYLOAD).unwrap());
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut stream = SsStream {
+            stream: AnyStream::new(SingleBatchIo {
+                batch: None,
+                read_polls: Arc::clone(&polls),
+            }),
+            enc: AeadCipher::new(method, &key).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &key).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::from(wire.as_slice()),
+            pending_payload_len: None,
+            plain_len: 0,
+            read_error: None,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_plain: None,
+            tx_flushed_plain: None,
+        };
+        let mut storage = vec![0u8; 32 * 1024];
+        let mut rb = ReadBuf::new(&mut storage);
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut rb),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rb.filled().len(), 32 * 1024);
+        assert_eq!(&rb.filled()[..MAX_PAYLOAD], part1.as_slice());
+        assert_eq!(&rb.filled()[MAX_PAYLOAD..2 * MAX_PAYLOAD], part2.as_slice());
+        assert_eq!(&rb.filled()[2 * MAX_PAYLOAD..], part3.as_slice());
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            0,
+            "must not poll transport when buffered frames already satisfy ReadBuf"
+        );
+
+        // Case 2: Transport delivers two full frames plus a partial third frame
+        // (complete length header + incomplete payload) in one read and then
+        // returns Pending; poll_read must coalesce both complete frames without
+        // polling the transport a second time.
+        let mut enc = AeadCipher::new(method, &key).unwrap();
+        let f1 = vec![0xaau8; MAX_PAYLOAD];
+        let f2 = vec![0xbbu8; 4096];
+        let mut batch = encrypt_chunk(&mut enc, &f1, MAX_PAYLOAD).unwrap();
+        batch.extend_from_slice(&encrypt_chunk(&mut enc, &f2, MAX_PAYLOAD).unwrap());
+        let f3 = encrypt_chunk(&mut enc, b"incomplete-third", MAX_PAYLOAD).unwrap();
+        batch.extend_from_slice(&f3[..LEN_SIZE + TAG_LEN + 4]);
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut stream = SsStream {
+            stream: AnyStream::new(SingleBatchIo {
+                batch: Some(batch),
+                read_polls: Arc::clone(&polls),
+            }),
+            enc: AeadCipher::new(method, &key).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &key).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain_len: 0,
+            read_error: None,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_plain: None,
+            tx_flushed_plain: None,
+        };
+        let mut out = vec![0u8; 32 * 1024];
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(n, MAX_PAYLOAD + 4096);
+        assert_eq!(&out[..MAX_PAYLOAD], f1.as_slice());
+        assert_eq!(&out[MAX_PAYLOAD..n], f2.as_slice());
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "must not block waiting for a partial trailing frame"
+        );
+    })
+    .await
+    .expect("coalescing test timed out");
+}
+
+#[tokio::test]
+async fn aead_stream_coalesces_valid_frames_and_stashes_sticky_error_on_corrupt_next_frame() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let method = SsMethod::Aes128Gcm;
+        let key = [0x33u8; 16];
+        let (transport, mut peer) = tokio::io::duplex(4096);
+        let mut stream = SsStream {
+            stream: AnyStream::new(transport),
+            enc: AeadCipher::new(method, &key).unwrap(),
+            dec: SsDecryptor::Ready(Box::new(AeadCipher::new(method, &key).unwrap())),
+            max_payload: MAX_PAYLOAD,
+            rx_raw: BytesMut::new(),
+            pending_payload_len: None,
+            plain_len: 0,
+            read_error: None,
+            tx_cipher: Vec::new(),
+            tx_pos: 0,
+            tx_plain: None,
+            tx_flushed_plain: None,
+        };
+
+        let mut enc = AeadCipher::new(method, &key).unwrap();
+        let frame1 = encrypt_chunk(&mut enc, b"first-valid-", MAX_PAYLOAD).unwrap();
+        let frame2 = encrypt_chunk(&mut enc, b"second-valid", MAX_PAYLOAD).unwrap();
+        let mut frame3 = encrypt_chunk(&mut enc, b"corrupted", MAX_PAYLOAD).unwrap();
+        frame3[0] ^= 0xff;
+        let mut wire = frame1;
+        wire.extend_from_slice(&frame2);
+        wire.extend_from_slice(&frame3);
+        peer.write_all(&wire).await.unwrap();
+
+        // Read into a 32 KiB buffer: both valid frames coalesce and return Ok,
+        // while the tampered third frame's error is stashed for the next read.
+        let mut out = vec![0u8; 32 * 1024];
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"first-valid-second-valid");
+
+        // Next read immediately returns the stashed InvalidData error and stays sticky.
+        let err = stream.read(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let sticky = stream.read(&mut out).await.unwrap_err();
+        assert_eq!(sticky.kind(), io::ErrorKind::InvalidData);
+    })
+    .await
+    .expect("corrupt-second-frame coalescing test timed out");
+}
+
+#[test]
+fn legacy_stream_reuses_tx_cipher_capacity_across_steady_state_writes() {
+    use std::sync::{Arc, Mutex};
+    use std::task::Waker;
+
+    struct CaptureWriteIo(Arc<Mutex<Vec<u8>>>);
+
+    impl AsyncRead for CaptureWriteIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for CaptureWriteIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let method = SsMethod::Aes128Ctr;
+    let key = stream_key(method, "mock-secret").unwrap();
+    let iv = vec![0x7au8; stream_iv_len(method)];
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut stream = SsStreamLegacy {
+        stream: AnyStream::new(CaptureWriteIo(Arc::clone(&captured))),
+        method,
+        enc: StreamCipher::new(method, &key, &iv, Direction::Encrypt).unwrap(),
+        dec_key: key.clone(),
+        dec: None,
+        dec_iv_len: iv.len(),
+        rx_iv: BytesMut::with_capacity(iv.len()),
+        tx_cipher: Vec::new(),
+        tx_pos: 0,
+    };
+    let mut cx = TaskContext::from_waker(Waker::noop());
+
+    let mut expected_plain = Vec::new();
+    let first = vec![0x10u8; 4096];
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, &first),
+        Poll::Ready(Ok(4096))
+    ));
+    expected_plain.extend_from_slice(&first);
+
+    let steady_cap = stream.tx_cipher.capacity();
+    let steady_ptr = stream.tx_cipher.as_ptr();
+    assert!(steady_cap >= 4096);
+
+    for step in 1u8..=8 {
+        let len = if step % 2 == 0 { 4096 } else { 1500 };
+        let chunk = vec![step; len];
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut cx, &chunk),
+            Poll::Ready(Ok(n)) if n == len
+        ));
+        expected_plain.extend_from_slice(&chunk);
+        assert_eq!(
+            stream.tx_cipher.capacity(),
+            steady_cap,
+            "tx_cipher capacity must stay constant on step {step}"
+        );
+        assert_eq!(
+            stream.tx_cipher.as_ptr(),
+            steady_ptr,
+            "tx_cipher allocation must be reused on step {step}"
+        );
+    }
+
+    let mut wire = captured.lock().unwrap().clone();
+    StreamCipher::new(method, &key, &iv, Direction::Decrypt)
+        .unwrap()
+        .apply_keystream(&mut wire);
+    assert_eq!(wire, expected_plain);
+}
+
+#[test]
+fn ss2022_multi_user_udp_precomputed_identity_hash_matches_server_interop() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    for (method, key_len) in [
+        (SsMethod::Blake3Aes128Gcm, 16usize),
+        (SsMethod::Blake3Aes256Gcm, 32usize),
+    ] {
+        let server_key: Vec<u8> = (0u8..key_len as u8).map(|i| i.wrapping_add(1)).collect();
+        let user_key: Vec<u8> = (0u8..key_len as u8).map(|i| 0xf0u8 ^ i).collect();
+        let password = format!(
+            "{}:{}",
+            STANDARD.encode(&server_key),
+            STANDARD.encode(&user_key)
+        );
+        let expected_identity = ss2022_identity_hash(&user_key);
+
+        let mut session = Ss2022UdpSession::new(method, &password).unwrap();
+        assert_eq!(session.user_identity_hash, Some(expected_identity));
+
+        let server_ecb = AesEcb::new(&server_key).unwrap();
+        let user_ecb = AesEcb::new(&user_key).unwrap();
+
+        for (pid, (host, port, payload)) in [
+            ("203.0.113.10", 53u16, b"query-0".as_slice()),
+            ("origin.example.test", 443u16, b"query-1-payload".as_slice()),
+            ("192.0.2.25", 5353u16, b"".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pkt = session.seal(host, port, payload).unwrap();
+            let enc_sep: &[u8; 16] = pkt[..16].try_into().unwrap();
+            let enc_eih: &[u8; 16] = pkt[16..32].try_into().unwrap();
+            let sep = server_ecb.decrypt_block(enc_sep);
+            assert_eq!(&sep[..8], &session.session_id);
+            assert_eq!(u64::from_be_bytes(sep[8..].try_into().unwrap()), pid as u64);
+
+            // Recover user identity hash from EIH: decrypt(serverKey, eih) XOR sep.
+            let mut recovered_id = server_ecb.decrypt_block(enc_eih);
+            for (a, b) in recovered_id.iter_mut().zip(sep.iter()) {
+                *a ^= b;
+            }
+            assert_eq!(recovered_id, expected_identity, "{method:?} pid={pid}");
+
+            // Server decrypts AEAD body using userKey-derived session subkey.
+            let client_subkey = blake3_session_subkey(&user_key, &session.session_id);
+            let server_dec = Ss2022UdpCipher::new(method, &client_subkey).unwrap();
+            let plain = server_dec.open(&sep[4..16], &pkt[32..]).unwrap();
+            assert_eq!(plain[0], 0u8);
+            let pad_len = u16::from_be_bytes([plain[9], plain[10]]) as usize;
+            let (parsed_host, parsed_port, used) = parse_addr(&plain[11 + pad_len..]).unwrap();
+            assert_eq!(parsed_host, host);
+            assert_eq!(parsed_port, port);
+            assert_eq!(&plain[11 + pad_len + used..], payload);
+
+            // Server sends back a response encrypted under userKey; verify client open.
+            let server_sid = [0x77u8; 8];
+            let resp_subkey = blake3_session_subkey(&user_key, &server_sid);
+            let server_enc = Ss2022UdpCipher::new(method, &resp_subkey).unwrap();
+            let mut resp_sep = [0u8; 16];
+            resp_sep[..8].copy_from_slice(&server_sid);
+            resp_sep[8..].copy_from_slice(&(pid as u64).to_be_bytes());
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let mut resp_body = Vec::new();
+            resp_body.push(1u8);
+            resp_body.extend_from_slice(&now.to_be_bytes());
+            resp_body.extend_from_slice(&session.session_id);
+            resp_body.extend_from_slice(&0u16.to_be_bytes());
+            resp_body.extend_from_slice(&encode_addr(host, port).unwrap());
+            resp_body.extend_from_slice(payload);
+            let mut resp_pkt = user_ecb.encrypt_block(&resp_sep).to_vec();
+            resp_pkt.extend_from_slice(&server_enc.seal(&resp_sep[4..16], &resp_body).unwrap());
+
+            let (got_host, got_port, got_payload) = session.open(&resp_pkt).unwrap();
+            assert_eq!(got_host, host);
+            assert_eq!(got_port, port);
+            assert_eq!(got_payload, payload);
+            assert!(
+                session.open(&resp_pkt).is_err(),
+                "multi-user replay must still be rejected"
+            );
+        }
+    }
+}
+
+#[test]
+fn hkdf_sha1_ss_returns_stack_array_and_bounds_output_len() {
+    let ikm = evp_bytes_to_key(b"mock-password", 32);
+    let salt = [0x5au8; 32];
+    let k16 = hkdf_sha1_ss(&ikm[..16], &salt[..16], 16).unwrap();
+    let k24 = hkdf_sha1_ss(&ikm[..24], &salt[..24], 24).unwrap();
+    let k32 = hkdf_sha1_ss(&ikm, &salt, 32).unwrap();
+    assert_eq!(&k16[16..], &[0u8; 16]);
+    assert_eq!(&k24[24..], &[0u8; 8]);
+    assert_ne!(&k32[..], &[0u8; 32]);
+    assert!(hkdf_sha1_ss(&ikm, &salt, 33).is_err());
 }

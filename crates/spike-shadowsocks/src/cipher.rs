@@ -503,12 +503,15 @@ pub(crate) fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     key
 }
 
-pub(crate) fn hkdf_sha1_ss(ikm: &[u8], salt: &[u8], out_len: usize) -> Result<Vec<u8>> {
+pub(crate) fn hkdf_sha1_ss(ikm: &[u8], salt: &[u8], out_len: usize) -> Result<[u8; 32]> {
     use hkdf::Hkdf;
     use sha1::Sha1;
+    if out_len > 32 {
+        bail!("hkdf output length {out_len} exceeds 32 bytes");
+    }
     let hk = Hkdf::<Sha1>::new(Some(salt), ikm);
-    let mut okm = vec![0u8; out_len];
-    hk.expand(b"ss-subkey", &mut okm)
+    let mut okm = [0u8; 32];
+    hk.expand(b"ss-subkey", &mut okm[..out_len])
         .map_err(|_| anyhow::anyhow!("hkdf expand failed"))?;
     Ok(okm)
 }
