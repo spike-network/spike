@@ -77,6 +77,43 @@ pub(super) fn is_icmp_permission_error(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_icmp_permission_anyhow_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(is_icmp_permission_error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn is_icmp_interface_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+    ) || matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENODEV
+                | libc::ENXIO
+                | libc::ENETUNREACH
+                | libc::EHOSTUNREACH
+                | libc::EADDRNOTAVAIL
+                | libc::ENETDOWN
+        )
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn is_icmp_binding_invalidation_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(is_icmp_interface_error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn try_open_icmp_socket(
     domain: libc::c_int,
     protocol: libc::c_int,
@@ -84,12 +121,7 @@ fn try_open_icmp_socket(
 ) -> Result<Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>> {
     match open_icmp_socket(domain, protocol, description) {
         Ok(socket) => Ok(Some(socket)),
-        Err(error)
-            if error
-                .chain()
-                .filter_map(|cause| cause.downcast_ref::<io::Error>())
-                .any(is_icmp_permission_error) =>
-        {
+        Err(error) if is_icmp_permission_anyhow_error(&error) => {
             tracing::warn!(
                 protocol = description,
                 error = %error,
@@ -175,10 +207,34 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const ICMP_IFINDEX_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_interface_index(interface_name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(interface_name).ok()?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SocketBindingState {
+    Unbound,
+    Bound {
+        interface: String,
+        ifindex: Option<u32>,
+        checked_at: Instant,
+    },
+    Invalidated {
+        previous_interface: String,
+    },
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) struct BoundIcmpSocket<T = tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     socket: T,
-    bound_interface: Option<String>,
-    warned_unbind_eperm: bool,
+    binding: SocketBindingState,
+    warned_rebind_eperm: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -186,8 +242,8 @@ impl<T> BoundIcmpSocket<T> {
     pub(super) fn new(socket: T) -> Self {
         Self {
             socket,
-            bound_interface: None,
-            warned_unbind_eperm: false,
+            binding: SocketBindingState::Unbound,
+            warned_rebind_eperm: false,
         }
     }
 
@@ -198,11 +254,42 @@ impl<T> BoundIcmpSocket<T> {
 
     #[cfg(test)]
     pub(super) fn bound_interface(&self) -> Option<&str> {
-        self.bound_interface.as_deref()
+        match &self.binding {
+            SocketBindingState::Bound { interface, .. } => Some(interface.as_str()),
+            SocketBindingState::Unbound | SocketBindingState::Invalidated { .. } => None,
+        }
+    }
+
+    /// Invalidates the cached interface binding after a send error so the next
+    /// echo re-applies the binding immediately while preserving awareness that
+    /// the kernel socket was previously bound (for unprivileged `EPERM` reopen).
+    pub(super) fn invalidate_binding(&mut self) {
+        if matches!(self.binding, SocketBindingState::Bound { .. }) {
+            let SocketBindingState::Bound { interface, .. } =
+                std::mem::replace(&mut self.binding, SocketBindingState::Unbound)
+            else {
+                unreachable!()
+            };
+            self.binding = SocketBindingState::Invalidated {
+                previous_interface: interface,
+            };
+        }
+    }
+
+    fn previous_interface(&self) -> Option<&str> {
+        match &self.binding {
+            SocketBindingState::Unbound => None,
+            SocketBindingState::Bound { interface, .. }
+            | SocketBindingState::Invalidated {
+                previous_interface: interface,
+            } => Some(interface.as_str()),
+        }
     }
 
     /// Synchronizes the socket's physical interface binding only when the
-    /// requested interface differs from the currently applied one.
+    /// requested interface differs from the currently applied one, its
+    /// `ifindex` changed on periodic recheck, or a send error invalidated the
+    /// cached binding.
     pub(super) fn ensure_bound<Bind, Reopen>(
         &mut self,
         target: Option<&str>,
@@ -210,40 +297,99 @@ impl<T> BoundIcmpSocket<T> {
         reopen: Reopen,
     ) -> Result<()>
     where
-        Bind: FnOnce(&T, Option<&str>) -> Result<()>,
+        Bind: FnMut(&T, Option<&str>) -> Result<()>,
         Reopen: FnOnce() -> Result<T>,
     {
-        if self.bound_interface.as_deref() == target {
-            return Ok(());
-        }
+        self.ensure_bound_with(
+            target,
+            Instant::now(),
+            resolve_interface_index,
+            apply_bind,
+            reopen,
+        )
+    }
+
+    pub(super) fn ensure_bound_with<Resolve, Bind, Reopen>(
+        &mut self,
+        target: Option<&str>,
+        now: Instant,
+        mut resolve_ifindex: Resolve,
+        mut apply_bind: Bind,
+        reopen: Reopen,
+    ) -> Result<()>
+    where
+        Resolve: FnMut(&str) -> Option<u32>,
+        Bind: FnMut(&T, Option<&str>) -> Result<()>,
+        Reopen: FnOnce() -> Result<T>,
+    {
+        let resolved_ifindex = match (&mut self.binding, target) {
+            (SocketBindingState::Unbound, None) => return Ok(()),
+            (
+                SocketBindingState::Bound {
+                    interface,
+                    ifindex,
+                    checked_at,
+                },
+                Some(target_name),
+            ) if interface == target_name => {
+                if now.saturating_duration_since(*checked_at) < ICMP_IFINDEX_RECHECK_INTERVAL {
+                    return Ok(());
+                }
+                let current_ifindex = resolve_ifindex(target_name);
+                if current_ifindex.is_some() && current_ifindex == *ifindex {
+                    *checked_at = now;
+                    return Ok(());
+                }
+                current_ifindex
+            }
+            (_, Some(target_name)) => resolve_ifindex(target_name),
+            (_, None) => None,
+        };
+
+        let was_bound = !matches!(self.binding, SocketBindingState::Unbound);
         match apply_bind(&self.socket, target) {
             Ok(()) => {
-                self.bound_interface = target.map(str::to_owned);
+                self.binding = match target {
+                    Some(target_name) => SocketBindingState::Bound {
+                        interface: target_name.to_owned(),
+                        ifindex: resolved_ifindex,
+                        checked_at: now,
+                    },
+                    None => SocketBindingState::Unbound,
+                };
                 Ok(())
             }
-            Err(error)
-                if target.is_none()
-                    && self.bound_interface.is_some()
-                    && error
-                        .chain()
-                        .filter_map(|cause| cause.downcast_ref::<io::Error>())
-                        .any(is_icmp_permission_error) =>
-            {
+            Err(error) if was_bound && is_icmp_permission_anyhow_error(&error) => {
                 let replacement = reopen().with_context(|| {
                     format!(
-                        "recreate unbound ICMP socket after unbind permission error ({error:#})"
+                        "recreate ICMP socket after interface binding permission error ({error:#})"
                     )
                 })?;
-                if !self.warned_unbind_eperm {
-                    self.warned_unbind_eperm = true;
+                if let Some(target_name) = target {
+                    apply_bind(&replacement, Some(target_name)).with_context(|| {
+                        format!(
+                            "bind recreated ICMP socket to physical interface `{target_name}` after permission error ({error:#})"
+                        )
+                    })?;
+                }
+                if !self.warned_rebind_eperm {
+                    self.warned_rebind_eperm = true;
                     tracing::warn!(
-                        previous_interface = ?self.bound_interface,
+                        previous_interface = ?self.previous_interface(),
+                        target_interface = ?target,
                         error = %error,
-                        "clearing ICMP socket interface binding failed with EPERM; replaced with a fresh unbound socket"
+                        "changing ICMP socket interface binding failed with EPERM; replaced with a fresh socket"
                     );
                 }
                 self.socket = replacement;
-                self.bound_interface = None;
+                self.binding = match target {
+                    Some(target_name) => SocketBindingState::Bound {
+                        interface: target_name.to_owned(),
+                        ifindex: resolved_ifindex,
+                        checked_at: now,
+                    },
+                    None => SocketBindingState::Unbound,
+                };
                 Ok(())
             }
             Err(error) => Err(error),
@@ -386,6 +532,9 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
                 }
                 tracing::debug!(%source, %destination, sequence = forwarded_sequence, "forwarding TUN ICMP echo request");
                 if let Err(error) = bound_socket.send_echo(destination, &payload).await {
+                    if is_icmp_binding_invalidation_error(&error) {
+                        bound_socket.invalidate_binding();
+                    }
                     pending.remove(&(destination, forwarded_sequence));
                     tracing::debug!(%destination, error = %error, "failed to forward TUN ICMP echo request");
                 }
