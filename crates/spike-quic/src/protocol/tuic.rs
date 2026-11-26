@@ -188,18 +188,14 @@ impl TuicClient {
                 }
             };
 
-            let attempt_deadline = if reused && attempt == 0 {
+            let open_deadline = if reused && attempt == 0 {
                 let remaining = remaining_budget(deadline, "tuic open_bi", dial_opts.timeout)?;
-                let slice = (dial_opts.timeout / 2)
-                    .min(std::time::Duration::from_secs(2))
-                    .max(std::time::Duration::from_millis(1))
-                    .min(remaining);
-                tokio::time::Instant::now() + slice
+                tokio::time::Instant::now() + pooled_open_slice(remaining)
             } else {
                 deadline
             };
 
-            let open_budget = remaining_budget(attempt_deadline, "tuic open_bi", dial_opts.timeout);
+            let open_budget = remaining_budget(open_deadline, "tuic open_bi", dial_opts.timeout);
             let opened = match open_budget {
                 Ok(budget) => tokio::time::timeout(budget, session.conn.open_bi())
                     .await
@@ -224,7 +220,7 @@ impl TuicClient {
                 }
             };
             let write_result =
-                match remaining_budget(attempt_deadline, "tuic write Connect", dial_opts.timeout) {
+                match remaining_budget(open_deadline, "tuic write Connect", dial_opts.timeout) {
                     Ok(budget) => tokio::time::timeout(budget, send.write_all(&hdr))
                         .await
                         .map_err(|_| {
@@ -246,28 +242,56 @@ impl TuicClient {
             }
 
             if cfg.token.is_some() {
+                // Waiting for the v4 Connect response includes the server's
+                // remote target dial, so use the full dial deadline rather than
+                // the short pooled open cap and only evict on transport death.
                 let mut response = [0_u8; 3];
-                let read_result = match remaining_budget(
-                    attempt_deadline,
+                let read_outcome = match remaining_budget(
+                    deadline,
                     "tuic v4 read Connect response",
                     dial_opts.timeout,
                 ) {
-                    Ok(budget) => tokio::time::timeout(budget, recv.read_exact(&mut response))
-                        .await
-                        .map_err(|_| {
-                            anyhow::anyhow!(
-                                "tuic v4 read Connect response timed out after {} ms",
-                                dial_opts.timeout.as_millis()
-                            )
-                        })
-                        .and_then(|result| result.context("tuic v4 read Connect response")),
-                    Err(error) => Err(error),
+                    Ok(budget) => {
+                        match tokio::time::timeout(budget, recv.read_exact(&mut response)).await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(read_error)) => {
+                                let connection_dead = session.conn.close_reason().is_some()
+                                    || matches!(
+                                        read_error,
+                                        quinn::ReadExactError::ReadError(
+                                            quinn::ReadError::ConnectionLost(_)
+                                        )
+                                    );
+                                Err((
+                                    anyhow::Error::new(read_error)
+                                        .context("tuic v4 read Connect response"),
+                                    connection_dead,
+                                ))
+                            }
+                            Err(_) => Err((
+                                anyhow::anyhow!(
+                                    "tuic v4 read Connect response timed out after {} ms",
+                                    dial_opts.timeout.as_millis()
+                                ),
+                                session.conn.close_reason().is_some(),
+                            )),
+                        }
+                    }
+                    Err(error) => Err((error, session.conn.close_reason().is_some())),
                 };
-                if let Err(error) = read_result {
-                    cache.remove_if(&key, &cell);
-                    if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
-                        debug!(%error, "tuic v4 Connect response failed; rebuilding once");
-                        continue;
+                if let Err((error, connection_dead)) = read_outcome {
+                    if connection_dead {
+                        cache.remove_if(&key, &cell);
+                        if attempt == 0
+                            && (!key.policy_transport || datagram.is_some())
+                            && deadline > tokio::time::Instant::now()
+                        {
+                            debug!(
+                                %error,
+                                "tuic v4 session closed during Connect response; rebuilding once"
+                            );
+                            continue;
+                        }
                     }
                     return Err(error);
                 }
@@ -284,6 +308,13 @@ impl TuicClient {
         }
         unreachable!("TUIC Connect retries return from every attempt")
     }
+}
+
+fn pooled_open_slice(remaining: std::time::Duration) -> std::time::Duration {
+    (remaining / 2)
+        .min(std::time::Duration::from_secs(2))
+        .max(std::time::Duration::from_millis(1))
+        .min(remaining)
 }
 
 fn remaining_budget(
@@ -1377,12 +1408,13 @@ mod tests {
             let server_ep = tuic_test_endpoint();
             let addr = server_ep.local_addr().unwrap();
             let (stale_opened_tx, stale_opened_rx) = tokio::sync::oneshot::channel();
+            let (close_stale_tx, close_stale_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
             let accepted = Arc::new(AtomicUsize::new(0));
             let accepted_server = Arc::clone(&accepted);
 
             let server = tokio::spawn(async move {
-                // Connection 1: accepts auth + bi-stream, then withholds v4 Connect response.
+                // Connection 1: accepts auth + bi-stream, then closes once cell2 is installed.
                 let c1 = server_ep.accept().await.unwrap().await.unwrap();
                 accepted_server.fetch_add(1, Ordering::SeqCst);
                 let _auth1 = c1.accept_uni().await.unwrap();
@@ -1394,6 +1426,8 @@ mod tests {
 
                 let (_c1_send, _c1_recv) = c1.accept_bi().await.unwrap();
                 let _ = stale_opened_tx.send(());
+                let _ = close_stale_rx.await;
+                c1.close(0u32.into(), b"mock-stale-session");
 
                 let (mut c2_send, mut c2_recv) = c2.accept_bi().await.unwrap();
                 let mut hdr = [0u8; 64];
@@ -1452,6 +1486,7 @@ mod tests {
                 .get_or_try_init(key.clone(), || async move { Ok::<_, anyhow::Error>(s2) })
                 .await
                 .unwrap();
+            let _ = close_stale_tx.send(());
 
             let _stream = dial_a.await.unwrap().unwrap();
             let (after_cell, _) = client
@@ -1614,5 +1649,156 @@ mod tests {
         })
         .await
         .expect("tuic dissociate backpressure test timed out");
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_v4_slow_connect_response_exceeding_open_slice_succeeds_without_eviction() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        assert_eq!(
+            pooled_open_slice(Duration::from_secs(10)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            pooled_open_slice(Duration::from_millis(700)),
+            Duration::from_millis(350)
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_server = Arc::clone(&accepted);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+            let server = tokio::spawn(async move {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let _auth = conn.accept_uni().await.unwrap();
+
+                // Stream 1: warm pooled session immediately.
+                let (mut s1, mut r1) = conn.accept_bi().await.unwrap();
+                let mut hdr = [0u8; 64];
+                let _ = r1.read(&mut hdr).await.unwrap();
+                s1.write_all(&[VER4, 0xff, 0x00]).await.unwrap();
+                s1.finish().unwrap();
+
+                // Stream 2: remote target takes longer than pooled_open_slice (350ms)
+                // but finishes within the full dial timeout (700ms).
+                let (mut s2, mut r2) = conn.accept_bi().await.unwrap();
+                let _ = r2.read(&mut hdr).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                s2.write_all(&[VER4, 0xff, 0x00]).await.unwrap();
+                s2.finish().unwrap();
+
+                // Stream 3: remote target returns explicit Connect error code.
+                let (mut s3, mut r3) = conn.accept_bi().await.unwrap();
+                let _ = r3.read(&mut hdr).await.unwrap();
+                s3.write_all(&[VER4, 0xff, 0x01]).await.unwrap();
+                s3.finish().unwrap();
+
+                // Stream 4: remote target stalls past full timeout on healthy session.
+                let (_s4, mut r4) = conn.accept_bi().await.unwrap();
+                let _ = r4.read(&mut hdr).await.unwrap();
+
+                let _ = release_rx.await;
+                (server_ep, conn)
+            });
+
+            let client = tuic_test_client();
+            let cfg = tuic_v4_test_config(addr.port());
+            let opts = DialOptions {
+                timeout: Duration::from_millis(700),
+                ..DialOptions::default()
+            };
+            let key = session_key(&cfg, opts, "tuic-v4-slow-target", false);
+
+            let warm = client
+                .dial_tcp(
+                    &cfg,
+                    "warm.example.test",
+                    443,
+                    opts,
+                    "tuic-v4-slow-target",
+                    None,
+                )
+                .await
+                .unwrap();
+            drop(warm);
+            let (cell1, _) = client.sessions.get(&key).expect("session must be cached");
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            // Slow target (>350ms open slice, <700ms full timeout) must succeed on cell1.
+            let slow = client
+                .dial_tcp(
+                    &cfg,
+                    "slow.example.test",
+                    443,
+                    opts,
+                    "tuic-v4-slow-target",
+                    None,
+                )
+                .await
+                .expect("slow v4 target within full deadline must succeed");
+            drop(slow);
+            let (after_slow, _) = client
+                .sessions
+                .get(&key)
+                .expect("slow target must not evict healthy pooled session");
+            assert!(Arc::ptr_eq(&cell1, &after_slow));
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            // Connect error code must not evict the healthy pooled session.
+            let err = client
+                .dial_tcp(
+                    &cfg,
+                    "refused.example.test",
+                    443,
+                    opts,
+                    "tuic-v4-slow-target",
+                    None,
+                )
+                .await
+                .err()
+                .expect("Connect error code must fail dial");
+            assert!(err.to_string().contains("Connect failed"), "{err:#}");
+            let (after_reject, _) = client
+                .sessions
+                .get(&key)
+                .expect("Connect error code must not evict healthy pooled session");
+            assert!(Arc::ptr_eq(&cell1, &after_reject));
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            // Full-deadline timeout on a live QUIC session must not evict it.
+            let short_opts = DialOptions {
+                timeout: Duration::from_millis(120),
+                ..opts
+            };
+            let err = client
+                .dial_tcp(
+                    &cfg,
+                    "blackhole.example.test",
+                    443,
+                    short_opts,
+                    "tuic-v4-slow-target",
+                    None,
+                )
+                .await
+                .err()
+                .expect("stalled target must time out");
+            assert!(err.to_string().contains("timed out"), "{err:#}");
+            let (after_timeout, _) = client
+                .sessions
+                .get(&key)
+                .expect("target timeout on healthy QUIC connection must not evict session");
+            assert!(Arc::ptr_eq(&cell1, &after_timeout));
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            let _ = release_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic slow target test timed out");
     }
 }

@@ -1423,6 +1423,7 @@ enum WriteMessage {
 
 struct H3ConnectStream {
     writer: Option<PollSender<WriteMessage>>,
+    drop_notify: Option<oneshot::Sender<()>>,
     reader: mpsc::Receiver<Result<Bytes, String>>,
     read_buffer: Bytes,
     read_task: tokio::task::JoinHandle<()>,
@@ -1433,54 +1434,129 @@ struct H3ConnectStream {
     _session: H3SessionLease,
 }
 
-impl H3ConnectStream {
-    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
-        let (mut send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
-        let (write_tx, mut write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let _write_task = spike_transport::tasks::spawn(async move {
-            let mut drain_deadline: Option<tokio::time::Instant> = None;
-            loop {
-                let message = write_rx.recv().await;
-                if write_rx.is_closed() && drain_deadline.is_none() {
-                    drain_deadline = Some(tokio::time::Instant::now() + STREAM_DROP_DRAIN_TIMEOUT);
-                }
-                match message {
-                    Some(WriteMessage::Data(data)) => {
-                        let send_fut = send.send_data(data);
-                        let sent = match drain_deadline {
-                            Some(deadline) => matches!(
-                                tokio::time::timeout_at(deadline, send_fut).await,
-                                Ok(Ok(()))
-                            ),
-                            None => send_fut.await.is_ok(),
-                        };
-                        if !sent {
-                            return;
-                        }
-                    }
-                    Some(WriteMessage::Flush(acknowledge)) => {
-                        let _ = acknowledge.send(Ok(()));
-                    }
-                    Some(WriteMessage::Finish(acknowledge)) => {
-                        let result = send.finish().await.map_err(|error| error.to_string());
-                        let _ = acknowledge.send(result);
-                        return;
-                    }
-                    None => {
-                        let finish_fut = send.finish();
-                        match drain_deadline {
-                            Some(deadline) => {
-                                let _ = tokio::time::timeout_at(deadline, finish_fut).await;
-                            }
-                            None => {
-                                let _ = finish_fut.await;
-                            }
-                        }
-                        return;
-                    }
+fn poll_drop_deadline(
+    drain_deadline: &mut Option<tokio::time::Instant>,
+    dropped_rx: &mut Option<oneshot::Receiver<()>>,
+    drop_drain_timeout: Duration,
+) {
+    if drain_deadline.is_some() {
+        return;
+    }
+    if let Some(rx) = dropped_rx.as_mut()
+        && !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    {
+        *dropped_rx = None;
+        *drain_deadline = Some(tokio::time::Instant::now() + drop_drain_timeout);
+    }
+}
+
+async fn await_with_drop_deadline<F, T>(
+    fut: F,
+    drain_deadline: &mut Option<tokio::time::Instant>,
+    dropped_rx: &mut Option<oneshot::Receiver<()>>,
+    drop_drain_timeout: Duration,
+) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    tokio::pin!(fut);
+    if let Some(deadline) = *drain_deadline {
+        return tokio::time::timeout_at(deadline, fut).await.ok();
+    }
+    if let Some(rx) = dropped_rx.as_mut() {
+        tokio::select! {
+            biased;
+            output = &mut fut => return Some(output),
+            _ = rx => {
+                *dropped_rx = None;
+                *drain_deadline = Some(tokio::time::Instant::now() + drop_drain_timeout);
+            }
+        }
+        let deadline = drain_deadline.expect("drain deadline set when stream dropped");
+        return tokio::time::timeout_at(deadline, fut).await.ok();
+    }
+    Some(fut.await)
+}
+
+async fn run_write_task(
+    mut send: H3SendStream,
+    mut write_rx: mpsc::Receiver<WriteMessage>,
+    mut dropped_rx: Option<oneshot::Receiver<()>>,
+    drop_drain_timeout: Duration,
+) {
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        let message = write_rx.recv().await;
+        poll_drop_deadline(&mut drain_deadline, &mut dropped_rx, drop_drain_timeout);
+        match message {
+            Some(WriteMessage::Data(data)) => {
+                let sent = await_with_drop_deadline(
+                    send.send_data(data),
+                    &mut drain_deadline,
+                    &mut dropped_rx,
+                    drop_drain_timeout,
+                )
+                .await
+                .is_some_and(|result| result.is_ok());
+                if !sent {
+                    return;
                 }
             }
-        });
+            Some(WriteMessage::Flush(acknowledge)) => {
+                let _ = acknowledge.send(Ok(()));
+            }
+            Some(WriteMessage::Finish(acknowledge)) => {
+                let Some(result) = await_with_drop_deadline(
+                    send.finish(),
+                    &mut drain_deadline,
+                    &mut dropped_rx,
+                    drop_drain_timeout,
+                )
+                .await
+                else {
+                    return;
+                };
+                let _ = acknowledge.send(result.map_err(|error| error.to_string()));
+                return;
+            }
+            None => {
+                if drain_deadline.is_none() {
+                    dropped_rx = None;
+                    drain_deadline = Some(tokio::time::Instant::now() + drop_drain_timeout);
+                }
+                let _ = await_with_drop_deadline(
+                    send.finish(),
+                    &mut drain_deadline,
+                    &mut dropped_rx,
+                    drop_drain_timeout,
+                )
+                .await;
+                return;
+            }
+        }
+    }
+}
+
+impl H3ConnectStream {
+    fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
+        Self::new_with_drop_timeout(stream, permit, session, STREAM_DROP_DRAIN_TIMEOUT).0
+    }
+
+    fn new_with_drop_timeout(
+        stream: H3RequestStream,
+        permit: OwnedSemaphorePermit,
+        session: H3SessionLease,
+        drop_drain_timeout: Duration,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
+        let (write_tx, write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let (drop_notify, dropped_rx) = oneshot::channel();
+        let write_task = spike_transport::tasks::spawn(run_write_task(
+            send,
+            write_rx,
+            Some(dropped_rx),
+            drop_drain_timeout,
+        ));
         let (read_tx, read_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let read_task = spike_transport::tasks::spawn(async move {
             loop {
@@ -1503,17 +1579,21 @@ impl H3ConnectStream {
                 }
             }
         });
-        Self {
-            writer: Some(PollSender::new(write_tx)),
-            reader: read_rx,
-            read_buffer: Bytes::new(),
-            read_task,
-            flush_ack: None,
-            shutdown_ack: None,
-            shutdown_complete: false,
-            _permit: permit,
-            _session: session,
-        }
+        (
+            Self {
+                writer: Some(PollSender::new(write_tx)),
+                drop_notify: Some(drop_notify),
+                reader: read_rx,
+                read_buffer: Bytes::new(),
+                read_task,
+                flush_ack: None,
+                shutdown_ack: None,
+                shutdown_complete: false,
+                _permit: permit,
+                _session: session,
+            },
+            write_task,
+        )
     }
 }
 
@@ -1620,8 +1700,11 @@ fn poll_write_ack(
 impl Drop for H3ConnectStream {
     fn drop(&mut self) {
         // Closing the write channel lets the writer task drain already-accepted
-        // DATA frames and finish cleanly instead of truncating buffered writes.
+        // DATA frames and finish cleanly instead of truncating buffered writes,
+        // while drop_notify arms the drain timeout even if send_data is already
+        // waiting on HTTP/3 flow control.
         self.writer.take();
+        self.drop_notify.take();
         self.read_task.abort();
     }
 }

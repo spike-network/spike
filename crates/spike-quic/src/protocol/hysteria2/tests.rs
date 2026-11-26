@@ -225,10 +225,26 @@ async fn obfs_gecko_partial_would_block_drains_via_poller() {
             src_ip: None,
         };
 
-        let err = obfs.try_send(&transmit).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        // Fragment 0 already succeeded on the wire, so try_send must return Ok(())
+        // rather than WouldBlock (which would make Quinn duplicate-transmit fragment 0).
+        obfs.try_send(&transmit).unwrap();
         assert_eq!(mock.sent_packets().len(), 1);
         assert!(obfs.has_queued_writes().unwrap());
+
+        // A subsequent transmit while write_q is blocked must propagate WouldBlock
+        // before sending anything from the new packet.
+        let followup = quinn::udp::Transmit {
+            destination: "198.51.100.2:443".parse().unwrap(),
+            ecn: None,
+            contents: b"mock-followup",
+            segment_size: None,
+            src_ip: None,
+        };
+        assert_eq!(
+            obfs.try_send(&followup).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(mock.sent_packets().len(), 1);
 
         let mut poller = Arc::clone(&obfs).create_io_poller();
         let mut cx = StdContext::from_waker(Waker::noop());
@@ -257,6 +273,55 @@ async fn obfs_gecko_partial_would_block_drains_via_poller() {
             }
         }
         assert_eq!(reassembled.unwrap(), long_header);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn obfs_multi_segment_partial_would_block_swallows_error_without_duplicating_segment_zero() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Budget allows segment 0 through, then segment 1 hits WouldBlock.
+        let mock = MockUdpSocket::new(1);
+        let psk = b"mock-salamander-seg-psk".to_vec();
+        let obfs = Arc::new(ObfsUdp::new(mock.clone(), psk.clone(), false));
+        let combined = b"segment-00segment-01";
+        let transmit = quinn::udp::Transmit {
+            destination: "198.51.100.3:443".parse().unwrap(),
+            ecn: None,
+            contents: combined,
+            segment_size: Some(10),
+            src_ip: None,
+        };
+
+        // Must swallow trailing WouldBlock after segment 0 already succeeded.
+        obfs.try_send(&transmit).unwrap();
+        assert_eq!(mock.sent_packets().len(), 1);
+        assert!(obfs.has_queued_writes().unwrap());
+
+        // Drain queued segment 1 once writable; segment 0 must appear exactly once.
+        mock.set_writable(4);
+        let mut poller = Arc::clone(&obfs).create_io_poller();
+        std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+            .await
+            .unwrap();
+        assert!(!obfs.has_queued_writes().unwrap());
+
+        let sent = mock.sent_packets();
+        assert_eq!(sent.len(), 2);
+        let decoded: Vec<Vec<u8>> = sent
+            .iter()
+            .map(|wire| {
+                let mut plain = vec![0u8; wire.len()];
+                let n = crate::salamander::deobfuscate(&psk, wire, &mut plain).unwrap();
+                plain.truncate(n);
+                plain
+            })
+            .collect();
+        assert_eq!(
+            decoded,
+            vec![b"segment-00".to_vec(), b"segment-01".to_vec()]
+        );
     })
     .await
     .unwrap();

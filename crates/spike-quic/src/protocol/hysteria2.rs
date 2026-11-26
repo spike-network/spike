@@ -1132,16 +1132,27 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
         self.flush_write_q()?;
 
-        let plains: Vec<Vec<u8>> = if self.gecko {
-            gecko::fragment(
-                transmit.contents,
-                gecko::default_min_size(),
-                gecko::default_max_size(),
-            )
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-        } else {
-            vec![transmit.contents.to_vec()]
+        let segments: Vec<&[u8]> = match transmit.segment_size {
+            Some(size) if size > 0 && size < transmit.contents.len() => {
+                transmit.contents.chunks(size).collect()
+            }
+            _ => vec![transmit.contents],
         };
+        let mut plains: Vec<Vec<u8>> = Vec::with_capacity(segments.len());
+        for segment in segments {
+            if self.gecko {
+                plains.extend(
+                    gecko::fragment(
+                        segment,
+                        gecko::default_min_size(),
+                        gecko::default_max_size(),
+                    )
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+                );
+            } else {
+                plains.push(segment.to_vec());
+            }
+        }
 
         if plains.len() == 1 {
             let wire = crate::salamander::obfuscate(&self.psk, &plains[0])
@@ -1175,8 +1186,8 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                 segment_size: None,
                 src_ip: first.src_ip,
             };
-            // If the first fragment blocks, nothing has been transmitted yet,
-            // so propagate WouldBlock directly without buffering.
+            // If the first fragment/segment blocks, nothing has been transmitted
+            // yet, so propagate WouldBlock directly without buffering.
             self.inner.try_send(&first_transmit)?;
         }
         if !queued.is_empty() {
@@ -1184,7 +1195,15 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                 .lock()
                 .map_err(|_| std::io::Error::other("obfs q lock"))?
                 .append(&mut queued);
-            self.flush_write_q()?;
+            // Segment/fragment 0 was already sent on the wire. Returning
+            // WouldBlock here would make Quinn duplicate-transmit segment 0;
+            // keep remaining fragments queued (or let QUIC recover) and swallow
+            // the trailing WouldBlock.
+            if let Err(e) = self.flush_write_q()
+                && e.kind() != std::io::ErrorKind::WouldBlock
+            {
+                return Err(e);
+            }
         }
         Ok(())
     }

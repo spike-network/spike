@@ -1420,3 +1420,120 @@ async fn dropping_connect_stream_drains_accepted_writes_before_finishing() {
     .await
     .expect("H3ConnectStream drop drain test timed out");
 }
+
+#[tokio::test]
+async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Build a server with a tiny QUIC flow-control window and never call recv_data(),
+        // forcing H3ConnectStream's write task to stall inside send.send_data(...).await.
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["proxy.example.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_config =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(4096));
+        transport.receive_window(quinn::VarInt::from_u32(4096));
+        server_config.transport_config(Arc::new(transport));
+        let endpoint =
+            quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = endpoint.local_addr().unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("client did not connect");
+            let connection = incoming.await.expect("QUIC handshake failed");
+            let mut h3: h3::server::Connection<_, Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .unwrap();
+            let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+            let (_, mut stream) = resolver.resolve_request().await.unwrap();
+            stream
+                .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                .await
+                .unwrap();
+            // Intentionally never drain recv_data() so peer flow control stays stalled.
+            let _ = done_rx.await;
+            (endpoint, connection, h3, stream)
+        });
+
+        let config = H3ConnectConfig {
+            server: "127.0.0.1".into(),
+            port: address.port(),
+            username: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 2,
+            alpn: Vec::new(),
+            port_hopping: None,
+        };
+        let session = Arc::new(
+            H3Session::connect_with(
+                &config,
+                DialOptions::default(),
+                None,
+                false,
+                test_telemetry(),
+                &test_resolver(),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut sender = session.sender.clone();
+        let mut request_stream = sender
+            .send_request(tcp_connect_request("target.example.test", 443, None).unwrap())
+            .await
+            .unwrap();
+        let response = request_stream.recv_response().await.unwrap();
+        assert!(response.status().is_success());
+
+        let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
+        let lease = H3SessionLease::acquire(Arc::clone(&session), Weak::new()).unwrap();
+        let drop_timeout = Duration::from_millis(80);
+        let (mut stream, write_task) =
+            H3ConnectStream::new_with_drop_timeout(request_stream, permit, lease, drop_timeout);
+
+        // Push more than the 4 KiB flow-control window so send_data() blocks in-flight.
+        let chunk = vec![0x5au8; 16 * 1024];
+        stream.write_all(&chunk).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !write_task.is_finished(),
+            "write task must still be stalled on peer flow control before stream drop"
+        );
+
+        let dropped_at = tokio::time::Instant::now();
+        drop(stream);
+
+        tokio::time::timeout(Duration::from_secs(2), write_task)
+            .await
+            .expect("detached write task hung forever after stream drop while stalled in send_data")
+            .unwrap();
+        assert!(
+            dropped_at.elapsed() >= Duration::from_millis(50),
+            "write task must honor drop drain timeout rather than aborting immediately"
+        );
+
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("H3ConnectStream stalled send_data drop test timed out");
+}
