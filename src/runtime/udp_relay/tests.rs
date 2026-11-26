@@ -2446,7 +2446,9 @@ async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
     .await
     .unwrap();
     let mut initial = vec![0xc0, 0, 0, 0, 1];
-    initial.resize(1200, 0);
+    initial.resize(1200, 0x11);
+    let mut split_initial = vec![0xc0, 0, 0, 0, 1];
+    split_initial.resize(1240, 0x22);
     let envelope_length = crate::runtime::outbound::snell::encode_quic_proxy_envelope(
         b"mock-secret",
         "origin.example.test",
@@ -2456,30 +2458,30 @@ async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
     .unwrap()
     .len();
     let mut buffer = [0; 4096];
+    // Back-to-back split ClientHello Initials (e.g. post-quantum X25519MLKEM768)
+    // stay on one socket: datagram #1 is enveloped, datagram #2 is sent raw.
     datagram
         .send("origin.example.test".into(), 443, initial.clone())
+        .await
+        .unwrap();
+    datagram
+        .send("origin.example.test".into(), 443, split_initial.clone())
         .await
         .unwrap();
     let (length, mut peer) = server.recv_from(&mut buffer).await.unwrap();
     assert_eq!(length, envelope_length);
     let mut sent = length;
-    // A retransmitted QUIC Initial before any server reply rebinds a fresh UDP
-    // socket and sends a fresh Snell v5 QPM envelope so lost datagram #1 recovers.
-    datagram
-        .send("origin.example.test".into(), 443, initial.clone())
-        .await
-        .unwrap();
-    let (length, next_peer) = server.recv_from(&mut buffer).await.unwrap();
+    let (split_length, split_peer) = server.recv_from(&mut buffer).await.unwrap();
     assert_eq!(
-        length, envelope_length,
-        "retransmitted pre-establishment QUIC Initial must be re-enveloped"
+        split_peer, peer,
+        "split ClientHello Initial within cooldown must keep the same UDP socket"
     );
-    assert_ne!(
-        peer, next_peer,
-        "retransmitted pre-establishment QUIC Initial must rebind a fresh UDP socket"
+    assert_eq!(
+        &buffer[..split_length],
+        split_initial.as_slice(),
+        "split ClientHello Initial within cooldown must be raw QUIC"
     );
-    sent += length;
-    peer = next_peer;
+    sent += split_length;
     // Non-Initial pre-establishment datagrams (e.g. QUIC v1 0-RTT) remain raw on
     // the active socket without rebinding.
     let zero_rtt = vec![0xd0, 0, 0, 0, 1, 0xaa, 0xbb];
@@ -2498,6 +2500,36 @@ async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
         "non-Initial pre-establishment QPM datagrams must keep the same UDP socket"
     );
     sent += length;
+    // After the rebind cooldown elapses without a server reply, a retransmitted
+    // QUIC Initial rebinds a fresh UDP socket and replays the buffered Initials
+    // (packet #1 enveloped, packet #2 raw).
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    datagram
+        .send("origin.example.test".into(), 443, initial.clone())
+        .await
+        .unwrap();
+    let (length, next_peer) = server.recv_from(&mut buffer).await.unwrap();
+    assert_eq!(
+        length, envelope_length,
+        "retransmitted pre-establishment QUIC Initial after cooldown must be re-enveloped"
+    );
+    assert_ne!(
+        peer, next_peer,
+        "retransmitted pre-establishment QUIC Initial after cooldown must rebind a fresh UDP socket"
+    );
+    sent += length;
+    let (replayed_split_len, replayed_split_peer) = server.recv_from(&mut buffer).await.unwrap();
+    assert_eq!(
+        replayed_split_peer, next_peer,
+        "replayed split Initial must use the freshly bound UDP socket"
+    );
+    assert_eq!(
+        &buffer[..replayed_split_len],
+        split_initial.as_slice(),
+        "replayed split Initial must be sent raw after the enveloped packet #1"
+    );
+    sent += replayed_split_len;
+    peer = next_peer;
     let first_reply = b"first-reply";
     server.send_to(first_reply, peer).await.unwrap();
     let reply = datagram.recv().await.unwrap();
@@ -4732,6 +4764,142 @@ async fn session_ss_survives_transient_icmp_connection_refused() {
 }
 
 #[tokio::test]
+async fn snell_v5_quic_proxy_split_client_hello_uses_single_socket() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Direct QUIC Proxy Mode branch.
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_port = server.local_addr().unwrap().port();
+        let (reply_tx, mut reply_rx) = mpsc::channel(16);
+        let (sender, receiver) = mpsc::channel(16);
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let target_host = "split-hello.example.test";
+        let envelope_overhead = 61 + target_host.len();
+
+        let session = tokio::spawn(session_snell_v5_auto_quic_proxy_with_limits(
+            UdpReplySink::Channel(reply_tx),
+            SnellUdpServer::for_test("127.0.0.1".into(), server_port, "mock-secret".into(), 5),
+            SnellStreamPath::direct_for_test(DialOptions::default()),
+            Some(SnellV5QuicTransport::Direct(metrics)),
+            receiver,
+            Duration::from_secs(2),
+            SnellV5SessionLimits::new(4, 2)
+                .with_quic_rebind_delay(Duration::from_secs(1), Duration::from_secs(4)),
+        ));
+
+        let mut initial_part_1 = vec![0xc0, 0, 0, 0, 1, 0x11];
+        initial_part_1.resize(1200, 0x11);
+        let mut initial_part_2 = vec![0xc0, 0, 0, 0, 1, 0x22];
+        initial_part_2.resize(1240, 0x22);
+        let handshake_pkt = b"\xe0\x00\x00\x00\x01mock-handshake".to_vec();
+        let mut buffer = [0u8; 4096];
+
+        // Send a 2-datagram split ClientHello back-to-back before any server reply.
+        sender
+            .send((target_host.into(), 443, initial_part_1.clone()))
+            .await
+            .unwrap();
+        sender
+            .send((target_host.into(), 443, initial_part_2.clone()))
+            .await
+            .unwrap();
+
+        let (len_1, peer_1) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(len_1, initial_part_1.len() + envelope_overhead);
+        assert_ne!(&buffer[..len_1], initial_part_1.as_slice());
+
+        let (len_2, peer_2) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(
+            peer_2, peer_1,
+            "back-to-back split ClientHello Initial #2 must stay on the same socket"
+        );
+        assert_eq!(
+            &buffer[..len_2],
+            initial_part_2.as_slice(),
+            "back-to-back split ClientHello Initial #2 must be sent raw without re-enveloping"
+        );
+
+        // Server receives both fragments on the single session and completes handshake.
+        server
+            .send_to(b"mock-server-hello", peer_1)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply_rx.recv().await.unwrap(),
+            (target_host.into(), 443, b"mock-server-hello".to_vec())
+        );
+
+        sender
+            .send((target_host.into(), 443, handshake_pkt.clone()))
+            .await
+            .unwrap();
+        let (len_hs, peer_hs) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(peer_hs, peer_1);
+        assert_eq!(&buffer[..len_hs], handshake_pkt.as_slice());
+
+        server
+            .send_to(b"mock-handshake-done", peer_1)
+            .await
+            .unwrap();
+        assert_eq!(
+            reply_rx.recv().await.unwrap(),
+            (target_host.into(), 443, b"mock-handshake-done".to_vec())
+        );
+
+        drop(sender);
+        session.await.unwrap().unwrap();
+
+        // 2. Underlying-policy QUIC Proxy Mode branch (`Policy`).
+        let policy_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let policy_port = policy_server.local_addr().unwrap().port();
+        let engine = engine_from_profile(&format!(
+            "[Proxy]\nLeaf = snell, 127.0.0.1, {policy_port}, psk=mock-secret, version=5, underlying-proxy=DIRECT\n"
+        ));
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "Leaf",
+            target_host,
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        datagram
+            .send(target_host.into(), 443, initial_part_1.clone())
+            .await
+            .unwrap();
+        datagram
+            .send(target_host.into(), 443, initial_part_2.clone())
+            .await
+            .unwrap();
+
+        let (len_p1, policy_peer_1) = policy_server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(len_p1, initial_part_1.len() + envelope_overhead);
+        assert_ne!(&buffer[..len_p1], initial_part_1.as_slice());
+
+        let (len_p2, policy_peer_2) = policy_server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(
+            policy_peer_2, policy_peer_1,
+            "underlying-policy split ClientHello Initial #2 must stay on the same socket"
+        );
+        assert_eq!(&buffer[..len_p2], initial_part_2.as_slice());
+
+        policy_server
+            .send_to(b"mock-policy-server-hello", policy_peer_1)
+            .await
+            .unwrap();
+        assert_eq!(
+            datagram.recv().await.unwrap(),
+            (target_host.into(), 443, b"mock-policy-server-hello".to_vec())
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_after_loss() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -4751,30 +4919,41 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
             Some(SnellV5QuicTransport::Direct(metrics)),
             receiver,
             Duration::from_secs(2),
-            SnellV5SessionLimits::new(4, 2),
+            SnellV5SessionLimits::new(4, 2)
+                .with_quic_rebind_delay(Duration::from_millis(30), Duration::from_millis(120)),
         ));
 
         let mut initial_1 = vec![0xc0, 0, 0, 0, 1, 0x11];
         initial_1.resize(1200, 0x11);
-        let mut zero_rtt = vec![0xd0, 0, 0, 0, 1, 0x22];
-        zero_rtt.resize(128, 0x22);
-        let mut initial_2 = vec![0xc0, 0, 0, 0, 1, 0x33];
-        initial_2.resize(1200, 0x33);
-        let mut initial_ack = vec![0xc0, 0, 0, 0, 1, 0x44];
-        initial_ack.resize(64, 0x44);
+        let mut initial_2 = vec![0xc0, 0, 0, 0, 1, 0x22];
+        initial_2.resize(1240, 0x22);
+        let mut zero_rtt = vec![0xd0, 0, 0, 0, 1, 0x33];
+        zero_rtt.resize(128, 0x33);
+        let mut initial_pto = vec![0xc0, 0, 0, 0, 1, 0x44];
+        initial_pto.resize(1200, 0x44);
+        let mut initial_ack = vec![0xc0, 0, 0, 0, 1, 0x55];
+        initial_ack.resize(64, 0x55);
         let one_rtt = b"\x40mock-1rtt-payload".to_vec();
 
         let mut buffer = [0u8; 4096];
 
-        // 1. Datagram #1 (enveloped Initial) arrives on socket #1 and is dropped
-        //    by the network/server without a reply.
+        // 1. Split 2-packet ClientHello arrives on socket #1; datagram #1 is dropped
+        //    by the network/server without a reply, datagram #2 stays raw on socket #1.
         sender
             .send((target_host.into(), 443, initial_1.clone()))
+            .await
+            .unwrap();
+        sender
+            .send((target_host.into(), 443, initial_2.clone()))
             .await
             .unwrap();
         let (len_1, peer_1) = server.recv_from(&mut buffer).await.unwrap();
         assert_eq!(len_1, initial_1.len() + envelope_overhead);
         assert_ne!(&buffer[..len_1], initial_1.as_slice());
+
+        let (len_2, peer_1_split) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(peer_1_split, peer_1);
+        assert_eq!(&buffer[..len_2], initial_2.as_slice());
 
         // 2. A non-Initial datagram (e.g. QUIC v1 0-RTT) sent before establishment
         //    stays raw on socket #1 rather than rebinding spuriously.
@@ -4786,21 +4965,37 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
         assert_eq!(peer_0rtt, peer_1);
         assert_eq!(&buffer[..len_0rtt], zero_rtt.as_slice());
 
-        // 3. The QUIC client's PTO-retransmitted Initial triggers a fresh UDP
-        //    socket (new source port) with a fresh Snell v5 QPM envelope.
+        // 3. After waiting past the initial 30ms rebind cooldown, the QUIC client's
+        //    PTO-retransmitted Initial binds a fresh UDP socket and replays both
+        //    buffered Initials in order: packet #1 enveloped, packet #2 raw.
+        tokio::time::sleep(Duration::from_millis(45)).await;
         sender
-            .send((target_host.into(), 443, initial_2.clone()))
+            .send((target_host.into(), 443, initial_1.clone()))
             .await
             .unwrap();
-        let (len_2, peer_2) = server.recv_from(&mut buffer).await.unwrap();
+        let (len_rebound_1, peer_2) = server.recv_from(&mut buffer).await.unwrap();
         assert_ne!(
             peer_2, peer_1,
-            "retransmitted Initial must rebind a fresh UDP socket"
+            "retransmitted Initial after cooldown must rebind a fresh UDP socket"
         );
-        assert_eq!(len_2, initial_2.len() + envelope_overhead);
-        assert_ne!(&buffer[..len_2], initial_2.as_slice());
+        assert_eq!(len_rebound_1, initial_1.len() + envelope_overhead);
+        assert_ne!(&buffer[..len_rebound_1], initial_1.as_slice());
 
-        // 4. Server accepts the fresh enveloped Initial and replies on socket #2.
+        let (len_rebound_2, peer_2_split) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(peer_2_split, peer_2);
+        assert_eq!(&buffer[..len_rebound_2], initial_2.as_slice());
+
+        // 4. Immediately sending another Initial within the doubled 60ms backoff
+        //    cooldown stays raw on socket #2 without rebinding again.
+        sender
+            .send((target_host.into(), 443, initial_pto.clone()))
+            .await
+            .unwrap();
+        let (len_cooldown, peer_cooldown) = server.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(peer_cooldown, peer_2);
+        assert_eq!(&buffer[..len_cooldown], initial_pto.as_slice());
+
+        // 5. Server accepts the fresh session on socket #2 and replies.
         server
             .send_to(b"mock-server-initial", peer_2)
             .await
@@ -4810,8 +5005,9 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
             (target_host.into(), 443, b"mock-server-initial".to_vec())
         );
 
-        // 5. Once established, subsequent Initial ACKs and 1-RTT packets go out
-        //    raw on socket #2 without rebinding or re-enveloping.
+        // 6. Once established, subsequent Initial ACKs (even after waiting past the
+        //    rebind delay) and 1-RTT packets go out raw on socket #2 without rebinding.
+        tokio::time::sleep(Duration::from_millis(75)).await;
         sender
             .send((target_host.into(), 443, initial_ack.clone()))
             .await

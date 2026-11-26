@@ -782,10 +782,24 @@ pub(in crate::runtime::udp_relay) enum SnellV5QuicTransport {
     Policy(Box<DatagramUnderlying>),
 }
 
+#[cfg(not(test))]
+const SNELL_QPM_INITIAL_REBIND_DELAY: Duration = Duration::from_secs(1);
+#[cfg(not(test))]
+const SNELL_QPM_MAX_REBIND_DELAY: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const SNELL_QPM_INITIAL_REBIND_DELAY: Duration = Duration::from_millis(80);
+#[cfg(test)]
+const SNELL_QPM_MAX_REBIND_DELAY: Duration = Duration::from_millis(320);
+
+const SNELL_QPM_MAX_CACHED_INITIALS: usize = 8;
+const SNELL_QPM_MAX_CACHED_INITIAL_BYTES: usize = 16 * 1024;
+
 #[derive(Clone, Copy)]
 pub(in crate::runtime::udp_relay) struct SnellV5SessionLimits {
     max_destinations: usize,
     max_quic_flows: usize,
+    quic_rebind_initial_delay: Duration,
+    quic_rebind_max_delay: Duration,
 }
 
 impl SnellV5SessionLimits {
@@ -796,7 +810,166 @@ impl SnellV5SessionLimits {
         Self {
             max_destinations,
             max_quic_flows,
+            quic_rebind_initial_delay: SNELL_QPM_INITIAL_REBIND_DELAY,
+            quic_rebind_max_delay: SNELL_QPM_MAX_REBIND_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime::udp_relay) const fn with_quic_rebind_delay(
+        mut self,
+        initial_delay: Duration,
+        max_delay: Duration,
+    ) -> Self {
+        self.quic_rebind_initial_delay = initial_delay;
+        self.quic_rebind_max_delay = max_delay;
+        self
+    }
+
+    fn quic_handshake_state(self) -> SnellQpmHandshakeState {
+        SnellQpmHandshakeState::with_rebind_delays(
+            self.quic_rebind_initial_delay,
+            self.quic_rebind_max_delay,
+        )
+    }
+}
+
+/// Pre-establishment handshake tracker for Snell v5 QUIC Proxy Mode.
+///
+/// Modern QUIC clients (e.g. post-quantum `X25519MLKEM768`) split ClientHello
+/// across multiple back-to-back QUIC Initial datagrams. Rebinding immediately on
+/// the second Initial would split the ClientHello across two server sessions.
+/// Instead, we keep all datagrams on the active socket during the rebind
+/// cooldown, retain a bounded cache of unique pre-establishment Initials, and
+/// only rebind and replay (datagram #1 enveloped, rest raw) once the cooldown
+/// elapses without a server reply.
+struct SnellQpmHandshakeState {
+    envelope_sent: bool,
+    established: bool,
+    last_envelope_at: Option<tokio::time::Instant>,
+    rebind_delay: Duration,
+    max_rebind_delay: Duration,
+    cached_initials: Vec<Vec<u8>>,
+    cached_initial_bytes: usize,
+}
+
+impl SnellQpmHandshakeState {
+    fn with_rebind_delays(initial_delay: Duration, max_delay: Duration) -> Self {
+        Self {
+            envelope_sent: false,
+            established: false,
+            last_envelope_at: None,
+            rebind_delay: initial_delay,
+            max_rebind_delay: max_delay.max(initial_delay),
+            cached_initials: Vec::new(),
+            cached_initial_bytes: 0,
+        }
+    }
+
+    fn should_rebind(&self, payload: &[u8], now: tokio::time::Instant) -> bool {
+        if self.established || !self.envelope_sent || !is_quic_initial(payload) {
+            return false;
+        }
+        self.last_envelope_at
+            .is_some_and(|sent_at| now.saturating_duration_since(sent_at) >= self.rebind_delay)
+    }
+
+    fn prepare_current_datagram(
+        &mut self,
+        psk: &str,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<u8>> {
+        if !self.envelope_sent {
+            let wire = snell_v5_quic_proxy_wire(psk, host, port, &payload, false)?;
+            self.envelope_sent = true;
+            self.last_envelope_at = Some(now);
+            if !self.established && is_quic_initial(&payload) {
+                self.cache_initial(&payload);
+            }
+            return Ok(wire);
+        }
+        if !self.established && is_quic_initial(&payload) {
+            self.cache_initial(&payload);
+        }
+        Ok(payload)
+    }
+
+    fn prepare_rebind_datagrams(
+        &mut self,
+        psk: &str,
+        host: &str,
+        port: u16,
+        payload: Vec<u8>,
+        now: tokio::time::Instant,
+    ) -> Result<Vec<Vec<u8>>> {
+        let payload_in_cache = if is_quic_initial(&payload) {
+            self.cache_initial(&payload)
+        } else {
+            false
+        };
+        let extra_payload = (!payload_in_cache).then_some(payload);
+        let total = self.cached_initials.len() + usize::from(extra_payload.is_some());
+        let mut datagrams = Vec::with_capacity(total);
+        for (index, cached) in self.cached_initials.iter().enumerate() {
+            datagrams.push(snell_v5_quic_proxy_wire(
+                psk,
+                host,
+                port,
+                cached,
+                index > 0,
+            )?);
+        }
+        if let Some(extra) = extra_payload {
+            if datagrams.is_empty() {
+                datagrams.push(snell_v5_quic_proxy_wire(psk, host, port, &extra, false)?);
+            } else {
+                datagrams.push(extra);
+            }
+        }
+        self.envelope_sent = true;
+        self.last_envelope_at = Some(now);
+        self.rebind_delay = self
+            .rebind_delay
+            .saturating_mul(2)
+            .min(self.max_rebind_delay);
+        Ok(datagrams)
+    }
+
+    fn mark_established(&mut self) {
+        if !self.established {
+            self.established = true;
+            self.cached_initials.clear();
+            self.cached_initials.shrink_to_fit();
+            self.cached_initial_bytes = 0;
+        }
+    }
+
+    fn cache_initial(&mut self, payload: &[u8]) -> bool {
+        if self.established {
+            return false;
+        }
+        if self
+            .cached_initials
+            .iter()
+            .any(|cached| cached.as_slice() == payload)
+        {
+            return true;
+        }
+        if self.cached_initials.len() >= SNELL_QPM_MAX_CACHED_INITIALS {
+            return false;
+        }
+        let Some(next_bytes) = self.cached_initial_bytes.checked_add(payload.len()) else {
+            return false;
+        };
+        if next_bytes > SNELL_QPM_MAX_CACHED_INITIAL_BYTES {
+            return false;
+        }
+        self.cached_initial_bytes = next_bytes;
+        self.cached_initials.push(payload.to_vec());
+        true
     }
 }
 
@@ -916,6 +1089,7 @@ pub(in crate::runtime::udp_relay) async fn session_snell_v5_auto_quic_proxy_with
                             None => break Err(anyhow::anyhow!("Snell v5 QUIC transport disappeared")),
                         };
                         let opts = path.opts;
+                        let handshake = limits.quic_handshake_state();
                         crate::runtime::dns::spawn_connector_task_in(&mut transports, async move {
                             let result = snell_v5_quic_proxy_flow(
                                 flow_endpoint,
@@ -924,6 +1098,7 @@ pub(in crate::runtime::udp_relay) async fn session_snell_v5_auto_quic_proxy_with
                                 flow_transport,
                                 opts,
                                 idle_timeout,
+                                handshake,
                             )
                             .await;
                             SnellV5TransportExit::QuicProxy {
@@ -1044,13 +1219,14 @@ fn ensure_snell_v5_udp_over_tcp(
     (transport_id, sender)
 }
 
-pub(super) async fn snell_v5_quic_proxy_flow(
+async fn snell_v5_quic_proxy_flow(
     endpoint: SnellUdpServer,
     flow: SnellQuicFlow,
     first_payload: Vec<u8>,
     transport: SnellV5QuicTransport,
     opts: DialOptions,
     idle_timeout: Duration,
+    mut handshake: SnellQpmHandshakeState,
 ) -> Result<()> {
     match transport {
         SnellV5QuicTransport::Direct(metrics) => {
@@ -1061,6 +1237,7 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                 opts,
                 &metrics,
                 idle_timeout,
+                handshake,
             )
             .await
         }
@@ -1078,42 +1255,61 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                 replies,
             } = flow;
             let mut datagram = underlying.dial().await?;
-            let mut envelope_sent = false;
-            let mut established = false;
-            let envelope =
-                snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, envelope_sent)?;
+            let envelope = handshake.prepare_current_datagram(
+                &psk,
+                &host,
+                port,
+                first_payload,
+                tokio::time::Instant::now(),
+            )?;
             datagram
                 .send(server.clone(), sport, envelope)
                 .await
                 .context("send Snell QUIC proxy envelope through underlying-proxy")?;
-            envelope_sent = true;
             let mut idle = IdleTimer::new(idle_timeout);
             loop {
                 tokio::select! {
                     message = rx.recv() => {
                         let Some(payload) = message else { break; };
-                        if !established && envelope_sent && is_quic_initial(&payload) {
+                        if handshake.should_rebind(&payload, tokio::time::Instant::now()) {
                             let fresh_datagram = underlying.dial().await?;
                             datagram = fresh_datagram;
-                            envelope_sent = false;
+                            let replay = handshake.prepare_rebind_datagrams(
+                                &psk,
+                                &host,
+                                port,
+                                payload,
+                                tokio::time::Instant::now(),
+                            )?;
+                            for (index, wire) in replay.into_iter().enumerate() {
+                                let context = if index == 0 {
+                                    "send Snell QUIC proxy envelope through underlying-proxy"
+                                } else {
+                                    "send Snell QUIC proxy datagram through underlying-proxy"
+                                };
+                                datagram
+                                    .send(server.clone(), sport, wire)
+                                    .await
+                                    .context(context)?;
+                            }
+                            continue;
                         }
-                        let payload = snell_v5_quic_proxy_wire(
+                        let wire = handshake.prepare_current_datagram(
                             &psk,
                             &host,
                             port,
-                            &payload,
-                            envelope_sent,
+                            payload,
+                            tokio::time::Instant::now(),
                         )?;
                         datagram
-                            .send(server.clone(), sport, payload)
+                            .send(server.clone(), sport, wire)
                             .await
                             .context("send Snell QUIC proxy datagram through underlying-proxy")?;
-                        envelope_sent = true;
                     }
                     received = datagram.recv() => {
                         let (_server, _server_port, payload) = received
                             .context("receive Snell QUIC proxy datagram through underlying-proxy")?;
-                        established = true;
+                        handshake.mark_established();
                         try_send_flow_reply(
                             &replies,
                             (host.clone(), port, payload),
@@ -1132,13 +1328,14 @@ pub(super) async fn snell_v5_quic_proxy_flow(
     }
 }
 
-pub(super) async fn snell_v5_quic_proxy_flow_direct(
+async fn snell_v5_quic_proxy_flow_direct(
     endpoint: &SnellUdpServer,
     flow: SnellQuicFlow,
     first_payload: Vec<u8>,
     opts: DialOptions,
     metrics: &crate::runtime::stats::RuntimeMetrics,
     idle_timeout: Duration,
+    mut handshake: SnellQpmHandshakeState,
 ) -> Result<()> {
     let (server, sport, psk) = (
         endpoint.server.as_str(),
@@ -1158,15 +1355,18 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
     let mut raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
-    let mut envelope_sent = false;
-    let mut established = false;
-    let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, envelope_sent)?;
+    let envelope = handshake.prepare_current_datagram(
+        psk,
+        host,
+        port,
+        first_payload,
+        tokio::time::Instant::now(),
+    )?;
     metrics
         .meter_udp_socket(&raw_socket)
         .send(&envelope)
         .await
         .context("send Snell QUIC proxy envelope")?;
-    envelope_sent = true;
 
     let mut buffer = vec![0u8; 65_535];
     let mut idle = IdleTimer::new(idle_timeout);
@@ -1176,7 +1376,7 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
             tokio::select! {
                 message = rx.recv() => {
                     let Some(payload) = message else { break 'socket; };
-                    if !established && envelope_sent && is_quic_initial(&payload) {
+                    if handshake.should_rebind(&payload, tokio::time::Instant::now()) {
                         drop(socket);
                         // Bind the replacement socket before dropping the old one so
                         // the kernel assigns a distinct source port for the fresh
@@ -1184,29 +1384,39 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
                         let fresh_socket =
                             connect_snell_v5_quic_proxy_socket(destination, opts).await?;
                         raw_socket = fresh_socket;
-                        let envelope = snell_v5_quic_proxy_wire(psk, host, port, &payload, false)?;
-                        metrics
-                            .meter_udp_socket(&raw_socket)
-                            .send(&envelope)
-                            .await
-                            .context("send Snell QUIC proxy envelope")?;
+                        let replay = handshake.prepare_rebind_datagrams(
+                            psk,
+                            host,
+                            port,
+                            payload,
+                            tokio::time::Instant::now(),
+                        )?;
+                        let fresh_metered = metrics.meter_udp_socket(&raw_socket);
+                        for (index, wire) in replay.into_iter().enumerate() {
+                            let context = if index == 0 {
+                                "send Snell QUIC proxy envelope"
+                            } else {
+                                "send Snell QUIC proxy datagram"
+                            };
+                            fresh_metered.send(&wire).await.context(context)?;
+                        }
                         continue 'socket;
                     }
-                    let payload = snell_v5_quic_proxy_wire(
+                    let wire = handshake.prepare_current_datagram(
                         psk,
                         host,
                         port,
-                        &payload,
-                        envelope_sent,
+                        payload,
+                        tokio::time::Instant::now(),
                     )?;
                     socket
-                        .send(&payload)
+                        .send(&wire)
                         .await
                         .context("send Snell QUIC proxy datagram")?;
                 }
                 received = socket.recv(&mut buffer) => {
                     let length = received.context("receive Snell QUIC proxy datagram")?;
-                    established = true;
+                    handshake.mark_established();
                     try_send_flow_reply(
                         &replies,
                         (host.to_string(), port, buffer[..length].to_vec()),
@@ -1580,9 +1790,16 @@ pub(super) async fn session_snell_v6(
 #[cfg(test)]
 mod snell_v5_quic_proxy_tests {
     use super::{
-        UDP_INITIAL_RECEIVE_BUFFER_SIZE, UDP_MAX_DATAGRAM_SIZE, grow_udp_receive_buffer,
-        parse_snell_udp_reply, snell_v5_quic_proxy_wire,
+        Duration, SNELL_QPM_MAX_CACHED_INITIAL_BYTES, SNELL_QPM_MAX_CACHED_INITIALS,
+        SnellQpmHandshakeState, UDP_INITIAL_RECEIVE_BUFFER_SIZE, UDP_MAX_DATAGRAM_SIZE,
+        grow_udp_receive_buffer, parse_snell_udp_reply, snell_v5_quic_proxy_wire,
     };
+
+    fn mock_quic_initial(fill: u8, len: usize) -> Vec<u8> {
+        let mut packet = vec![0xc0, 0, 0, 0, 1];
+        packet.resize(len, fill);
+        packet
+    }
 
     #[test]
     fn udp_receive_buffer_grows_to_the_protocol_limit() {
@@ -1616,6 +1833,128 @@ mod snell_v5_quic_proxy_tests {
 
         assert_ne!(first, payload);
         assert_eq!(subsequent, payload);
+    }
+
+    #[test]
+    fn handshake_state_enforces_exponential_backoff_and_replays_cached_initials() {
+        let (psk, host) = ("mock-secret", "backoff.example.test");
+        let overhead = 61 + host.len();
+        let t0 = tokio::time::Instant::now();
+        let mut s = SnellQpmHandshakeState::with_rebind_delays(
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+        );
+        let (i1, i2) = (mock_quic_initial(0x11, 1200), mock_quic_initial(0x22, 1240));
+
+        assert_eq!(
+            s.prepare_current_datagram(psk, host, 443, i1.clone(), t0)
+                .unwrap()
+                .len(),
+            i1.len() + overhead
+        );
+        // Split Initial #2 within the 1s cooldown stays raw on the current socket.
+        let t_split = t0 + Duration::from_millis(5);
+        assert!(!s.should_rebind(&i2, t_split));
+        assert_eq!(
+            s.prepare_current_datagram(psk, host, 443, i2.clone(), t_split)
+                .unwrap(),
+            i2
+        );
+        assert_eq!(s.cached_initials.len(), 2);
+
+        // Backoff progression: 1s -> 2s -> 4s -> 4s (capped).
+        assert!(!s.should_rebind(&i1, t0 + Duration::from_millis(999)));
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(s.should_rebind(&i1, t1));
+        let replay = s
+            .prepare_rebind_datagrams(psk, host, 443, i1.clone(), t1)
+            .unwrap();
+        assert_eq!((replay.len(), replay[0].len()), (2, i1.len() + overhead));
+        assert_eq!(replay[1], i2);
+        assert_eq!(s.rebind_delay, Duration::from_secs(2));
+
+        assert!(!s.should_rebind(&i1, t1 + Duration::from_millis(1999)));
+        let t2 = t1 + Duration::from_secs(2);
+        assert!(s.should_rebind(&i1, t2));
+        s.prepare_rebind_datagrams(psk, host, 443, i1.clone(), t2)
+            .unwrap();
+        assert_eq!(s.rebind_delay, Duration::from_secs(4));
+
+        assert!(!s.should_rebind(&i1, t2 + Duration::from_millis(3999)));
+        let t3 = t2 + Duration::from_secs(4);
+        assert!(s.should_rebind(&i1, t3));
+        s.prepare_rebind_datagrams(psk, host, 443, i1.clone(), t3)
+            .unwrap();
+        assert_eq!(s.rebind_delay, Duration::from_secs(4));
+
+        s.mark_established();
+        assert!(s.cached_initials.is_empty());
+        assert_eq!(
+            (s.cached_initials.capacity(), s.cached_initial_bytes),
+            (0, 0)
+        );
+        assert!(!s.should_rebind(&i1, t3 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn handshake_state_bounds_cache_and_deduplicates_retransmits() {
+        let (psk, host) = ("mock-secret", "cache.example.test");
+        let overhead = 61 + host.len();
+        let t0 = tokio::time::Instant::now();
+        let mut s = SnellQpmHandshakeState::with_rebind_delays(
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+        );
+
+        let i0 = mock_quic_initial(0x01, 1200);
+        for _ in 0..5 {
+            s.prepare_current_datagram(psk, host, 443, i0.clone(), t0)
+                .unwrap();
+        }
+        assert_eq!((s.cached_initials.len(), s.cached_initial_bytes), (1, 1200));
+
+        for idx in 1..=(SNELL_QPM_MAX_CACHED_INITIALS + 2) {
+            let pkt = mock_quic_initial(idx as u8 + 1, 1200);
+            s.prepare_current_datagram(psk, host, 443, pkt, t0).unwrap();
+        }
+        assert_eq!(s.cached_initials.len(), SNELL_QPM_MAX_CACHED_INITIALS);
+        assert!(s.cached_initial_bytes <= SNELL_QPM_MAX_CACHED_INITIAL_BYTES);
+
+        let extra = mock_quic_initial(0xee, 1200);
+        let replay = s
+            .prepare_rebind_datagrams(psk, host, 443, extra.clone(), t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(replay.len(), SNELL_QPM_MAX_CACHED_INITIALS + 1);
+        assert_eq!(
+            (replay[0].len(), replay.last().unwrap()),
+            (1200 + overhead, &extra)
+        );
+        assert_eq!(s.cached_initials.len(), SNELL_QPM_MAX_CACHED_INITIALS);
+
+        // Byte budget (16 KiB) caps cached bytes while still delivering extra Initials on rebind.
+        let mut capped = SnellQpmHandshakeState::with_rebind_delays(
+            Duration::from_secs(1),
+            Duration::from_secs(4),
+        );
+        let (large_a, large_b) = (mock_quic_initial(0xa1, 9000), mock_quic_initial(0xb2, 9000));
+        capped
+            .prepare_current_datagram(psk, host, 443, large_a, t0)
+            .unwrap();
+        capped
+            .prepare_current_datagram(psk, host, 443, large_b.clone(), t0)
+            .unwrap();
+        assert_eq!(
+            (capped.cached_initials.len(), capped.cached_initial_bytes),
+            (1, 9000)
+        );
+        let replay_large = capped
+            .prepare_rebind_datagrams(psk, host, 443, large_b.clone(), t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            (replay_large.len(), replay_large[0].len()),
+            (2, 9000 + overhead)
+        );
+        assert_eq!(replay_large[1], large_b);
     }
 
     #[test]
