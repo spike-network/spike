@@ -287,7 +287,7 @@ impl V6Conn {
             && self.deferred_read_error.is_none()
             && !self.tx.has_pending()
             && !self.rx.has_plain()
-            && self.rx.is_at_record_boundary()
+            && self.rx.is_clean_boundary()
     }
 
     /// Clear per-logical-connection flags while preserving the physical stream,
@@ -1728,6 +1728,108 @@ mod tests {
                 let got = server.await.unwrap().unwrap();
                 assert_eq!(got, payload, "{mode:?}");
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn is_reusable_requires_empty_rx_raw_buffer_after_logical_close() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for mode in [Mode::Default, Mode::Unshaped, Mode::UnsafeRaw] {
+                for append_trailing in [false, true] {
+                    let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+                    let (a, b) = tokio::io::duplex(1 << 20);
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+                    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                    let server = tokio::spawn(async move {
+                        let (read, write) = tokio::io::split(AnyStream::new(b));
+                        let mut reader = server_reader(read, PSK.as_bytes(), mode).await?;
+                        let _req = reader.read_record().await?.expect("connect");
+                        let mut writer = reply_tunnel(write, PSK.as_bytes(), mode).await?;
+                        writer.write_bytes(b"hello").await?;
+                        writer.write_zero_chunk().await?;
+                        if append_trailing {
+                            writer.write_bytes(b"unexpected-trailing").await?;
+                        }
+                        writer.flush().await?;
+                        let _ = ready_tx.send(());
+                        let _ = release_rx.await;
+                        anyhow::Ok(())
+                    });
+
+                    let mut conn = client
+                        .dial_tcp(AnyStream::new(a), "example.test", 443)
+                        .await
+                        .unwrap();
+                    ready_rx.await.unwrap();
+
+                    let mut got = Vec::new();
+                    conn.read_to_end(&mut got).await.unwrap();
+                    assert_eq!(got, b"hello", "{mode:?} trailing={append_trailing}");
+                    conn.shutdown().await.unwrap();
+
+                    assert!(
+                        conn.logical_read_eof(),
+                        "expected logical EOF in {mode:?} trailing={append_trailing}"
+                    );
+                    assert!(
+                        conn.write_closed(),
+                        "expected closed write half in {mode:?} trailing={append_trailing}"
+                    );
+                    assert_eq!(
+                        conn.is_reusable(),
+                        !append_trailing,
+                        "is_reusable mismatch in {mode:?} trailing={append_trailing}"
+                    );
+
+                    let _ = release_tx.send(());
+                    server.await.unwrap().unwrap();
+                }
+            }
+
+            // Also reject a single arbitrary trailing raw byte after a clean zero-chunk.
+            let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), Mode::UnsafeRaw);
+            let (a, b) = tokio::io::duplex(1 << 20);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(AnyStream::new(b));
+                let mut reader = RawReader::new(read);
+                let _req = reader.read_record().await?.expect("connect");
+                let mut reply_hdr = [0u8; HEADER_PLAIN_LEN];
+                put_header(&mut reply_hdr, 0, 1);
+                let mut zero_hdr = [0u8; HEADER_PLAIN_LEN];
+                put_header(&mut zero_hdr, 0, 0);
+                write.write_all(&reply_hdr).await?;
+                write.write_all(&[REPLY_TUNNEL]).await?;
+                write.write_all(&zero_hdr).await?;
+                write.write_all(&[0xff]).await?;
+                write.flush().await?;
+                let _ = ready_tx.send(());
+                let _ = release_rx.await;
+                anyhow::Ok(())
+            });
+
+            let mut conn = client
+                .dial_tcp(AnyStream::new(a), "example.test", 443)
+                .await
+                .unwrap();
+            ready_rx.await.unwrap();
+
+            let mut got = Vec::new();
+            conn.read_to_end(&mut got).await.unwrap();
+            assert!(got.is_empty());
+            conn.shutdown().await.unwrap();
+            assert!(conn.logical_read_eof());
+            assert!(conn.write_closed());
+            assert!(
+                !conn.is_reusable(),
+                "1-byte trailing raw garbage after zero-chunk must mark conn non-reusable"
+            );
+
+            let _ = release_tx.send(());
+            server.await.unwrap().unwrap();
         })
         .await
         .unwrap();

@@ -368,10 +368,6 @@ impl RxDecoder {
         self.raw.is_empty() && matches!(self.phase, RxPhase::NeedSalt)
     }
 
-    pub(crate) fn is_at_record_boundary(&self) -> bool {
-        matches!(self.phase, RxPhase::NeedHeader)
-    }
-
     pub(crate) fn eof_error_message(&self) -> &'static str {
         match (&self.mode, self.phase) {
             (RxMode::Unshaped { .. }, RxPhase::NeedSalt) => "read unshaped salt: unexpected eof",
