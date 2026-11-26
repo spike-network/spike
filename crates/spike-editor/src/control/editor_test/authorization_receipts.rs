@@ -719,14 +719,14 @@ impl EditorTailscaleRestoreReceipt {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EditorTailscaleCopyCreationCheckpoint {
     pub(super) fn guards(&self) -> &[crate::tailscale::publication::SealedCreationGuard] {
         self.guards.as_ref()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EditorTailscaleCopyFileReceipt {
     pub(super) fn with_preview_id_for_test(&self, id: String) -> Self {
         let mut cloned = self.clone();
@@ -735,7 +735,7 @@ impl EditorTailscaleCopyFileReceipt {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EditorTailscaleSavePreview {
     pub(super) fn without_namespace_for_test(
         id: String,
@@ -749,7 +749,7 @@ impl EditorTailscaleSavePreview {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EditorTailscaleCopySavePreview {
     pub(super) fn for_test(
         id: String,

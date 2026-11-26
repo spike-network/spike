@@ -1865,7 +1865,7 @@ impl EditorTailscaleAuthorizationSession {
             .map(|candidate| candidate.save_plan())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn candidate_profile_path(&self) -> Result<&std::path::Path> {
         authorization_runtime::candidate_profile_path(
             self.copy_save_preview.as_ref(),
@@ -1873,7 +1873,7 @@ impl EditorTailscaleAuthorizationSession {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn matches_candidate_profile(&self, profile: &crate::profile::Profile) -> Result<bool> {
         authorization_runtime::matches_candidate_profile(
             self.copy_save_preview.as_ref(),
