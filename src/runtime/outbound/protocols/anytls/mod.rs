@@ -4,7 +4,7 @@ use crate::runtime::transport::tls::{
     TlsClientIdentity, TlsSettings, wrap_tls_stream_proxy_configured_with_identity,
 };
 use anyhow::{Context, Result};
-use spike_anytls::{Session, StreamReservation};
+use spike_anytls::{AnyTlsOpenError, Session, StreamReservation};
 pub use spike_anytls::{encode_uot_datagram, read_uot_datagram};
 use spike_transport::AnyStream;
 use std::collections::HashMap;
@@ -16,6 +16,24 @@ use tokio::sync::Mutex as AsyncMutex;
 const MAX_POOL_KEYS: usize = 128;
 const MAX_SESSIONS_PER_KEY: usize = 16;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
+const LIVENESS_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn should_retry_reused_open(
+    session: &Session,
+    error: &AnyTlsOpenError,
+    open_timeout: Duration,
+) -> bool {
+    match error {
+        AnyTlsOpenError::InvalidRequest(_) | AnyTlsOpenError::Rejected(_) => false,
+        AnyTlsOpenError::SynAckTimeout => {
+            !session.alive()
+                || !session
+                    .probe_liveness(open_timeout.min(LIVENESS_PROBE_MAX_TIMEOUT))
+                    .await
+        }
+        AnyTlsOpenError::Transport(_) => true,
+    }
+}
 
 /// An AnyTLS server, its optional CDN carrier, and the inner TLS settings.
 #[derive(Clone, Copy, Debug)]
@@ -130,15 +148,25 @@ pub async fn dial_anytls(
         .await
     {
         Ok(stream) => Ok(AnyStream::new(stream)),
-        Err(_) if reused => {
-            remove_session(&key, &session);
-            let (fresh, reservation) = create_direct_session(&key, opts).await?;
-            let stream = fresh
-                .open_stream(target_host, target_port, opts.timeout, reservation)
-                .await?;
-            Ok(AnyStream::new(stream))
+        Err(first_error) => {
+            if reused && should_retry_reused_open(&session, &first_error, opts.timeout).await {
+                remove_session(&key, &session);
+                async {
+                    let (fresh, reservation) = create_direct_session(&key, opts).await?;
+                    let stream = fresh
+                        .open_stream(target_host, target_port, opts.timeout, reservation)
+                        .await?;
+                    Ok::<_, anyhow::Error>(AnyStream::new(stream))
+                }
+                .await
+                .with_context(|| format!("after reused session open failed: {first_error:#}"))
+            } else {
+                if !session.alive() {
+                    remove_session(&key, &session);
+                }
+                Err(first_error.into())
+            }
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -170,14 +198,24 @@ pub(crate) async fn dial_anytls_udp(
     let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
     match session.open_uot_stream(opts.timeout, reservation).await {
         Ok(stream) => Ok(AnyStream::new(stream)),
-        Err(_) if reused => {
-            remove_session(&key, &session);
-            let (fresh, reservation) = create_direct_session(&key, opts).await?;
-            Ok(AnyStream::new(
-                fresh.open_uot_stream(opts.timeout, reservation).await?,
-            ))
+        Err(first_error) => {
+            if reused && should_retry_reused_open(&session, &first_error, opts.timeout).await {
+                remove_session(&key, &session);
+                async {
+                    let (fresh, reservation) = create_direct_session(&key, opts).await?;
+                    Ok::<_, anyhow::Error>(AnyStream::new(
+                        fresh.open_uot_stream(opts.timeout, reservation).await?,
+                    ))
+                }
+                .await
+                .with_context(|| format!("after reused session open failed: {first_error:#}"))
+            } else {
+                if !session.alive() {
+                    remove_session(&key, &session);
+                }
+                Err(first_error.into())
+            }
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -234,11 +272,18 @@ where
         AcquiredRawSession::Created {
             session,
             reservation,
-        } => Ok(AnyStream::new(
-            session
-                .open_stream(target_host, target_port, open_timeout, reservation)
-                .await?,
-        )),
+        } => match session
+            .open_stream(target_host, target_port, open_timeout, reservation)
+            .await
+        {
+            Ok(stream) => Ok(AnyStream::new(stream)),
+            Err(error) => {
+                if !session.alive() {
+                    remove_session(&key, &session);
+                }
+                Err(error.into())
+            }
+        },
         AcquiredRawSession::Reused {
             session,
             reservation,
@@ -248,15 +293,26 @@ where
             .await
         {
             Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(_) => {
-                remove_session(&key, &session);
-                let (fresh, reservation) =
-                    create_raw_session(&key, endpoint.password, connect).await?;
-                Ok(AnyStream::new(
-                    fresh
-                        .open_stream(target_host, target_port, open_timeout, reservation)
-                        .await?,
-                ))
+            Err(first_error) => {
+                if should_retry_reused_open(&session, &first_error, open_timeout).await {
+                    remove_session(&key, &session);
+                    async {
+                        let (fresh, reservation) =
+                            create_raw_session(&key, endpoint.password, connect).await?;
+                        Ok::<_, anyhow::Error>(AnyStream::new(
+                            fresh
+                                .open_stream(target_host, target_port, open_timeout, reservation)
+                                .await?,
+                        ))
+                    }
+                    .await
+                    .with_context(|| format!("after reused session open failed: {first_error:#}"))
+                } else {
+                    if !session.alive() {
+                        remove_session(&key, &session);
+                    }
+                    Err(first_error.into())
+                }
             }
         },
     }
@@ -279,22 +335,39 @@ where
         AcquiredRawSession::Created {
             session,
             reservation,
-        } => Ok(AnyStream::new(
-            session.open_uot_stream(open_timeout, reservation).await?,
-        )),
+        } => match session.open_uot_stream(open_timeout, reservation).await {
+            Ok(stream) => Ok(AnyStream::new(stream)),
+            Err(error) => {
+                if !session.alive() {
+                    remove_session(&key, &session);
+                }
+                Err(error.into())
+            }
+        },
         AcquiredRawSession::Reused {
             session,
             reservation,
             connect,
         } => match session.open_uot_stream(open_timeout, reservation).await {
             Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(_) => {
-                remove_session(&key, &session);
-                let (fresh, reservation) =
-                    create_raw_session(&key, endpoint.password, connect).await?;
-                Ok(AnyStream::new(
-                    fresh.open_uot_stream(open_timeout, reservation).await?,
-                ))
+            Err(first_error) => {
+                if should_retry_reused_open(&session, &first_error, open_timeout).await {
+                    remove_session(&key, &session);
+                    async {
+                        let (fresh, reservation) =
+                            create_raw_session(&key, endpoint.password, connect).await?;
+                        Ok::<_, anyhow::Error>(AnyStream::new(
+                            fresh.open_uot_stream(open_timeout, reservation).await?,
+                        ))
+                    }
+                    .await
+                    .with_context(|| format!("after reused session open failed: {first_error:#}"))
+                } else {
+                    if !session.alive() {
+                        remove_session(&key, &session);
+                    }
+                    Err(first_error.into())
+                }
             }
         },
     }
@@ -864,7 +937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reused_session_open_failure_retries_once_on_fresh_session() {
+    async fn reused_session_transport_death_retries_once_and_preserves_first_error() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let connects = Arc::new(AtomicUsize::new(0));
             let scope = format!("mock-retry-{}", rand::random::<u64>());
@@ -880,7 +953,7 @@ mod tests {
                 move || async move {
                     first_connects.fetch_add(1, Ordering::Relaxed);
                     let (client, mut server) = tokio::io::duplex(4096);
-                    // Accept stream 1, then reject stream 2 with CMD_FIN before SYNACK.
+                    // Accept stream 1, then terminate session with CMD_ALERT on stream 2.
                     tokio::spawn(async move {
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let mut auth = [0u8; 64];
@@ -906,11 +979,20 @@ mod tests {
                                 }
                                 2 if waiting_addr.remove(&sid) => {
                                     opened += 1;
-                                    let reply_cmd = if opened == 1 { 7u8 } else { 3u8 };
-                                    let mut frame = vec![reply_cmd];
-                                    frame.extend_from_slice(&sid.to_be_bytes());
-                                    frame.extend_from_slice(&0u16.to_be_bytes());
-                                    let _ = server.write_all(&frame).await;
+                                    if opened == 1 {
+                                        let mut frame = vec![7u8];
+                                        frame.extend_from_slice(&sid.to_be_bytes());
+                                        frame.extend_from_slice(&0u16.to_be_bytes());
+                                        let _ = server.write_all(&frame).await;
+                                    } else {
+                                        let msg = b"mock-session-alert";
+                                        let mut frame = vec![5u8];
+                                        frame.extend_from_slice(&0u32.to_be_bytes());
+                                        frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+                                        frame.extend_from_slice(msg);
+                                        let _ = server.write_all(&frame).await;
+                                        break;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -924,6 +1006,7 @@ mod tests {
             drop(first);
             tokio::task::yield_now().await;
 
+            // Transport death retries once on a fresh session and succeeds.
             let second_connects = Arc::clone(&connects);
             let second = dial_anytls_over_reused(
                 scope.clone(),
@@ -943,6 +1026,412 @@ mod tests {
             assert_eq!(connects.load(Ordering::Relaxed), 2);
             drop(second);
             clear_reused_transport_scopes(&scope);
+
+            // When the retry also fails, both the first reused-session error and
+            // the retry failure must remain visible in the returned error chain.
+            let err_scope = format!("mock-retry-err-{}", rand::random::<u64>());
+            let first = dial_anytls_over_reused(
+                err_scope.clone(),
+                &endpoint,
+                "first.example.test",
+                443,
+                Duration::from_secs(1),
+                || async {
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut auth = [0u8; 64];
+                        server.read_exact(&mut auth).await.unwrap();
+                        let mut hdr = [0u8; 7];
+                        server.read_exact(&mut hdr).await.unwrap();
+                        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; len];
+                        server.read_exact(&mut body).await.unwrap();
+                        let mut opened = 0usize;
+                        let mut waiting_addr = std::collections::HashSet::new();
+                        while server.read_exact(&mut hdr).await.is_ok() {
+                            let cmd = hdr[0];
+                            let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                            let mut payload = vec![0u8; len];
+                            if len > 0 {
+                                server.read_exact(&mut payload).await.unwrap();
+                            }
+                            match cmd {
+                                1 => {
+                                    waiting_addr.insert(sid);
+                                }
+                                2 if waiting_addr.remove(&sid) => {
+                                    opened += 1;
+                                    if opened == 1 {
+                                        let mut frame = vec![7u8];
+                                        frame.extend_from_slice(&sid.to_be_bytes());
+                                        frame.extend_from_slice(&0u16.to_be_bytes());
+                                        let _ = server.write_all(&frame).await;
+                                    } else {
+                                        let msg = b"mock-first-alert";
+                                        let mut frame = vec![5u8];
+                                        frame.extend_from_slice(&0u32.to_be_bytes());
+                                        frame.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+                                        frame.extend_from_slice(msg);
+                                        let _ = server.write_all(&frame).await;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            drop(first);
+            tokio::task::yield_now().await;
+
+            let err = dial_anytls_over_reused(
+                err_scope.clone(),
+                &endpoint,
+                "second.example.test",
+                443,
+                Duration::from_secs(1),
+                || async { anyhow::bail!("mock-second-dial-failure") },
+            )
+            .await
+            .err()
+            .expect("retry failure must surface error");
+            let chain = format!("{err:#}");
+            assert!(chain.contains("mock-first-alert"), "{chain}");
+            assert!(chain.contains("mock-second-dial-failure"), "{chain}");
+            clear_reused_transport_scopes(&err_scope);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reused_session_target_rejection_does_not_evict_or_redial() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let connects = Arc::new(AtomicUsize::new(0));
+            let scope = format!("mock-reject-{}", rand::random::<u64>());
+            let endpoint = test_endpoint("proxy.example.test", "mock-secret");
+
+            let first_connects = Arc::clone(&connects);
+            let first = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "ok1.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    first_connects.fetch_add(1, Ordering::Relaxed);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut auth = [0u8; 64];
+                        server.read_exact(&mut auth).await.unwrap();
+                        let mut hdr = [0u8; 7];
+                        server.read_exact(&mut hdr).await.unwrap();
+                        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; len];
+                        server.read_exact(&mut body).await.unwrap();
+                        let mut opened = 0usize;
+                        let mut waiting_addr = std::collections::HashSet::new();
+                        while server.read_exact(&mut hdr).await.is_ok() {
+                            let cmd = hdr[0];
+                            let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                            let mut payload = vec![0u8; len];
+                            if len > 0 {
+                                server.read_exact(&mut payload).await.unwrap();
+                            }
+                            match cmd {
+                                1 => {
+                                    waiting_addr.insert(sid);
+                                }
+                                2 if waiting_addr.remove(&sid) => {
+                                    opened += 1;
+                                    match opened {
+                                        1 | 4 => {
+                                            let mut frame = vec![7u8];
+                                            frame.extend_from_slice(&sid.to_be_bytes());
+                                            frame.extend_from_slice(&0u16.to_be_bytes());
+                                            let _ = server.write_all(&frame).await;
+                                        }
+                                        2 => {
+                                            let msg = b"mock-target-refused";
+                                            let mut frame = vec![7u8];
+                                            frame.extend_from_slice(&sid.to_be_bytes());
+                                            frame.extend_from_slice(
+                                                &(msg.len() as u16).to_be_bytes(),
+                                            );
+                                            frame.extend_from_slice(msg);
+                                            let _ = server.write_all(&frame).await;
+                                        }
+                                        3 => {
+                                            let mut frame = vec![3u8];
+                                            frame.extend_from_slice(&sid.to_be_bytes());
+                                            frame.extend_from_slice(&0u16.to_be_bytes());
+                                            let _ = server.write_all(&frame).await;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            drop(first);
+            tokio::task::yield_now().await;
+
+            // Stream 2: explicit CMD_SYNACK error must not evict or redial.
+            let c2 = Arc::clone(&connects);
+            let err = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "refused.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    c2.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("unexpected redial on SYNACK rejection")
+                },
+            )
+            .await
+            .err()
+            .expect("SYNACK error must fail open");
+            assert!(err.to_string().contains("mock-target-refused"), "{err:#}");
+            assert_eq!(connects.load(Ordering::Relaxed), 1);
+
+            // Stream 3: CMD_FIN before SYNACK must not evict or redial.
+            let c3 = Arc::clone(&connects);
+            let err = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "closed.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    c3.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("unexpected redial on FIN before SYNACK")
+                },
+            )
+            .await
+            .err()
+            .expect("CMD_FIN before SYNACK must fail open");
+            assert!(err.to_string().contains("closed before SYNACK"), "{err:#}");
+            assert_eq!(connects.load(Ordering::Relaxed), 1);
+
+            // Stream 4: healthy pooled session is still reused without dialing again.
+            let c4 = Arc::clone(&connects);
+            let reused = dial_anytls_over_reused(
+                scope.clone(),
+                &endpoint,
+                "ok2.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    c4.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("pooled healthy session was unexpectedly evicted")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(connects.load(Ordering::Relaxed), 1);
+            drop(reused);
+            clear_reused_transport_scopes(&scope);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reused_session_v2_synack_timeout_probes_liveness_before_eviction() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let endpoint = test_endpoint("proxy.example.test", "mock-secret");
+
+            // Case 1: healthy v2 server answers heartbeat -> no eviction, no redial.
+            let healthy_scope = format!("mock-synack-live-{}", rand::random::<u64>());
+            let connects = Arc::new(AtomicUsize::new(0));
+            let c1 = Arc::clone(&connects);
+            let first = dial_anytls_over_reused(
+                healthy_scope.clone(),
+                &endpoint,
+                "ok.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    c1.fetch_add(1, Ordering::Relaxed);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut auth = [0u8; 64];
+                        server.read_exact(&mut auth).await.unwrap();
+                        let mut hdr = [0u8; 7];
+                        server.read_exact(&mut hdr).await.unwrap();
+                        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; len];
+                        server.read_exact(&mut body).await.unwrap();
+                        let mut opened = 0usize;
+                        let mut waiting_addr = std::collections::HashSet::new();
+                        while server.read_exact(&mut hdr).await.is_ok() {
+                            let cmd = hdr[0];
+                            let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                            let mut payload = vec![0u8; len];
+                            if len > 0 {
+                                server.read_exact(&mut payload).await.unwrap();
+                            }
+                            match cmd {
+                                1 => {
+                                    waiting_addr.insert(sid);
+                                }
+                                2 if waiting_addr.remove(&sid) => {
+                                    opened += 1;
+                                    if opened != 2 {
+                                        let mut frame = vec![7u8];
+                                        frame.extend_from_slice(&sid.to_be_bytes());
+                                        frame.extend_from_slice(&0u16.to_be_bytes());
+                                        let _ = server.write_all(&frame).await;
+                                    }
+                                }
+                                8 => {
+                                    let mut frame = vec![9u8];
+                                    frame.extend_from_slice(&sid.to_be_bytes());
+                                    frame.extend_from_slice(&0u16.to_be_bytes());
+                                    let _ = server.write_all(&frame).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+
+            // Stream 2 times out on slow destination while stream 1 stays open.
+            let c2 = Arc::clone(&connects);
+            let err = dial_anytls_over_reused(
+                healthy_scope.clone(),
+                &endpoint,
+                "slow.example.test",
+                443,
+                Duration::from_millis(50),
+                move || async move {
+                    c2.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("unexpected redial on live session SYNACK timeout")
+                },
+            )
+            .await
+            .err()
+            .expect("slow destination must time out");
+            assert!(err.to_string().contains("v2 SYNACK timed out"), "{err:#}");
+            assert_eq!(connects.load(Ordering::Relaxed), 1);
+
+            // Stream 3 still reuses the healthy pooled session.
+            let c3 = Arc::clone(&connects);
+            let third = dial_anytls_over_reused(
+                healthy_scope.clone(),
+                &endpoint,
+                "ok2.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    c3.fetch_add(1, Ordering::Relaxed);
+                    anyhow::bail!("healthy session should have remained pooled")
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(connects.load(Ordering::Relaxed), 1);
+            drop((first, third));
+            clear_reused_transport_scopes(&healthy_scope);
+
+            // Case 2: dead/unresponsive v2 server ignores heartbeat -> evict & retry once.
+            let dead_scope = format!("mock-synack-dead-{}", rand::random::<u64>());
+            let dead_connects = Arc::new(AtomicUsize::new(0));
+            let d1 = Arc::clone(&dead_connects);
+            let first = dial_anytls_over_reused(
+                dead_scope.clone(),
+                &endpoint,
+                "ok.example.test",
+                443,
+                Duration::from_secs(1),
+                move || async move {
+                    d1.fetch_add(1, Ordering::Relaxed);
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut auth = [0u8; 64];
+                        server.read_exact(&mut auth).await.unwrap();
+                        let mut hdr = [0u8; 7];
+                        server.read_exact(&mut hdr).await.unwrap();
+                        let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                        let mut body = vec![0u8; len];
+                        server.read_exact(&mut body).await.unwrap();
+                        let mut opened = 0usize;
+                        let mut waiting_addr = std::collections::HashSet::new();
+                        while server.read_exact(&mut hdr).await.is_ok() {
+                            let cmd = hdr[0];
+                            let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                            let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+                            let mut payload = vec![0u8; len];
+                            if len > 0 {
+                                server.read_exact(&mut payload).await.unwrap();
+                            }
+                            match cmd {
+                                1 => {
+                                    waiting_addr.insert(sid);
+                                }
+                                2 if waiting_addr.remove(&sid) => {
+                                    opened += 1;
+                                    if opened == 1 {
+                                        let mut frame = vec![7u8];
+                                        frame.extend_from_slice(&sid.to_be_bytes());
+                                        frame.extend_from_slice(&0u16.to_be_bytes());
+                                        let _ = server.write_all(&frame).await;
+                                    }
+                                    // Stream 2 and CMD_HEART_REQ are silently dropped.
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            drop(first);
+            tokio::task::yield_now().await;
+
+            let d2 = Arc::clone(&dead_connects);
+            let recovered = dial_anytls_over_reused(
+                dead_scope.clone(),
+                &endpoint,
+                "recover.example.test",
+                443,
+                Duration::from_millis(80),
+                move || async move {
+                    d2.fetch_add(1, Ordering::Relaxed);
+                    let (client, server) = tokio::io::duplex(4096);
+                    tokio::spawn(spike_anytls::test_support::run_fake_anytls_server(server));
+                    Ok(AnyStream::new(client))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(dead_connects.load(Ordering::Relaxed), 2);
+            drop(recovered);
+            clear_reused_transport_scopes(&dead_scope);
         })
         .await
         .unwrap();
