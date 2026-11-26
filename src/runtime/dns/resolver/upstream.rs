@@ -14,6 +14,8 @@ impl DnsResolver {
         let mut source = "none";
         let mut server = None;
         let mut upstream_failed = false;
+        let mut nxdomain = false;
+        let mut any_responded = false;
 
         // Per-domain DNS from the first matching [Host] item. Legacy
         // programmatic configs without ordered mappings retain suffix lookup.
@@ -36,13 +38,16 @@ impl DnsResolver {
             .then(|| domain_servers_for(&self.cfg.domain_servers, &normalized_host))
             .flatten();
         if let Some(resolvers) = mapped_resolvers {
-            let (found, failed) = self.query_host_resolvers(resolvers, host).await;
-            upstream_failed = failed;
-            if let Some(found) = found {
+            let outcome = self.query_host_resolvers(resolvers, host).await;
+            any_responded |= outcome.responded;
+            upstream_failed = outcome.failed;
+            if let Some(found) = outcome.answer {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
                 server = found.server;
+            } else if outcome.nxdomain {
+                nxdomain = true;
             }
             record_dns_step(
                 &mut steps,
@@ -50,26 +55,31 @@ impl DnsResolver {
                 "domain-server",
                 if !ips.is_empty() {
                     "success"
-                } else if failed {
+                } else if outcome.failed {
                     "failed"
+                } else if outcome.nxdomain {
+                    "nxdomain"
                 } else {
                     "miss"
                 },
                 started,
             );
         } else if let Some(servers) = legacy_servers {
-            let (found, failed) = race_first_nonempty(
+            let outcome = race_first_nonempty(
                 servers
                     .iter()
                     .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
             )
             .await;
-            upstream_failed = failed;
-            if let Some(found) = found {
+            any_responded |= outcome.responded;
+            upstream_failed = outcome.failed;
+            if let Some(found) = outcome.answer {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "domain-server";
                 server = found.server;
+            } else if outcome.nxdomain {
+                nxdomain = true;
             }
             record_dns_step(
                 &mut steps,
@@ -77,8 +87,10 @@ impl DnsResolver {
                 "domain-server",
                 if !ips.is_empty() {
                     "success"
-                } else if failed {
+                } else if outcome.failed {
                     "failed"
+                } else if outcome.nxdomain {
+                    "nxdomain"
                 } else {
                     "miss"
                 },
@@ -95,6 +107,7 @@ impl DnsResolver {
         // dedicated upstreams when the system lookup fails.
         let started = Instant::now();
         let special_system = ips.is_empty()
+            && !nxdomain
             && mapped_resolvers.is_none()
             && legacy_servers.is_none()
             && uses_system_hostname_resolver(host);
@@ -104,6 +117,7 @@ impl DnsResolver {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     server = found.server;
+                    nxdomain = found.nxdomain;
                     if !ips.is_empty() {
                         source = "system-special";
                     }
@@ -111,7 +125,13 @@ impl DnsResolver {
                         &mut steps,
                         true,
                         "system-special",
-                        if ips.is_empty() { "miss" } else { "success" },
+                        if !ips.is_empty() {
+                            "success"
+                        } else if nxdomain {
+                            "nxdomain"
+                        } else {
+                            "miss"
+                        },
                         started,
                     );
                     false
@@ -127,6 +147,7 @@ impl DnsResolver {
                 source,
                 server,
                 failed: upstream_failed,
+                nxdomain,
                 steps,
             };
         }
@@ -134,26 +155,29 @@ impl DnsResolver {
 
         // Dedicated TCP/encrypted DNS first when configured.
         let started = Instant::now();
-        if ips.is_empty() {
+        if ips.is_empty() && !nxdomain {
             if !self.encrypted_dns_enabled() {
                 record_dns_step(&mut steps, true, "encrypted", "skipped", started);
             } else if self.cfg.encrypted.is_empty() {
                 record_dns_step(&mut steps, true, "encrypted", "unavailable", started);
-                upstream_failed = true;
+                upstream_failed = !any_responded;
             } else {
-                let (found, failed) = race_first_nonempty(
+                let outcome = race_first_nonempty(
                     self.cfg
                         .encrypted
                         .iter()
                         .map(|upstream| self.query_encrypted(upstream, host)),
                 )
                 .await;
-                upstream_failed = failed;
-                if let Some(found) = found {
+                any_responded |= outcome.responded;
+                upstream_failed = outcome.failed && !any_responded;
+                if let Some(found) = outcome.answer {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "encrypted";
                     server = found.server;
+                } else if outcome.nxdomain {
+                    nxdomain = true;
                 }
                 record_dns_step(
                     &mut steps,
@@ -161,8 +185,10 @@ impl DnsResolver {
                     "encrypted",
                     if !ips.is_empty() {
                         "success"
-                    } else if failed {
+                    } else if outcome.failed {
                         "failed"
+                    } else if outcome.nxdomain {
+                        "nxdomain"
                     } else {
                         "miss"
                     },
@@ -176,25 +202,28 @@ impl DnsResolver {
         // Global UDP DNS is bootstrap-only once a dedicated upstream is configured.
         // A per-domain `[Host] server:` entry above remains an explicit override.
         let started = Instant::now();
-        if ips.is_empty() {
+        if ips.is_empty() && !nxdomain {
             if self.encrypted_dns_enabled() {
                 record_dns_step(&mut steps, true, "plain", "blocked-encrypted", started);
             } else if self.cfg.servers.is_empty() {
                 record_dns_step(&mut steps, true, "plain", "skipped", started);
             } else {
-                let (found, failed) = race_first_nonempty(
+                let outcome = race_first_nonempty(
                     self.cfg
                         .servers
                         .iter()
                         .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
                 )
                 .await;
-                upstream_failed = failed;
-                if let Some(found) = found {
+                any_responded |= outcome.responded;
+                upstream_failed = outcome.failed && !any_responded;
+                if let Some(found) = outcome.answer {
                     ips = found.ips;
                     expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                     source = "plain";
                     server = found.server;
+                } else if outcome.nxdomain {
+                    nxdomain = true;
                 }
                 record_dns_step(
                     &mut steps,
@@ -202,8 +231,10 @@ impl DnsResolver {
                     "plain",
                     if !ips.is_empty() {
                         "success"
-                    } else if failed {
+                    } else if outcome.failed {
                         "failed"
+                    } else if outcome.nxdomain {
+                        "nxdomain"
                     } else {
                         "miss"
                     },
@@ -218,7 +249,7 @@ impl DnsResolver {
         // bootstrap a dedicated endpoint inside
         // `bootstrap_endpoint_addresses`.
         let started = Instant::now();
-        if ips.is_empty() {
+        if ips.is_empty() && !nxdomain {
             if self.encrypted_dns_enabled() {
                 record_dns_step(&mut steps, true, "system", "blocked-encrypted", started);
             } else if !self.cfg.use_system_resolvers {
@@ -226,10 +257,12 @@ impl DnsResolver {
             } else {
                 match self.system_addresses(host, self.cfg.ipv6).await {
                     Ok(found) => {
+                        any_responded = true;
                         upstream_failed = false;
                         ips = found.ips;
                         expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                         server = found.server;
+                        nxdomain = found.nxdomain;
                         if !ips.is_empty() {
                             source = "system";
                         }
@@ -237,12 +270,18 @@ impl DnsResolver {
                             &mut steps,
                             true,
                             "system",
-                            if ips.is_empty() { "miss" } else { "success" },
+                            if !ips.is_empty() {
+                                "success"
+                            } else if nxdomain {
+                                "nxdomain"
+                            } else {
+                                "miss"
+                            },
                             started,
                         );
                     }
                     Err(_) => {
-                        upstream_failed = true;
+                        upstream_failed = !any_responded;
                         record_dns_step(&mut steps, true, "system", "failed", started);
                     }
                 }
@@ -254,8 +293,10 @@ impl DnsResolver {
         // A failed-server endpoint is an explicit last resort for the normal
         // resolver chain. Dedicated encrypted DNS remains fail closed: its
         // failure must never leak the query to a plain fallback endpoint.
+        // An authoritative NXDOMAIN terminates resolution and never falls
+        // through to fallback servers.
         let started = Instant::now();
-        if !ips.is_empty() {
+        if !ips.is_empty() || nxdomain {
             record_dns_step(&mut steps, true, "failed-server", "skipped", started);
         } else if self.encrypted_dns_enabled() {
             record_dns_step(
@@ -268,19 +309,22 @@ impl DnsResolver {
         } else if self.cfg.failed_servers.is_empty() {
             record_dns_step(&mut steps, true, "failed-server", "unconfigured", started);
         } else {
-            let (found, failed) = race_first_nonempty(
+            let outcome = race_first_nonempty(
                 self.cfg
                     .failed_servers
                     .iter()
                     .map(|server| self.query_failed_server(server, host)),
             )
             .await;
-            upstream_failed = failed;
-            if let Some(found) = found {
+            any_responded |= outcome.responded;
+            upstream_failed = outcome.failed && !any_responded;
+            if let Some(found) = outcome.answer {
                 ips = found.ips;
                 expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
                 source = "failed-server";
                 server = found.server;
+            } else if outcome.nxdomain {
+                nxdomain = true;
             }
             record_dns_step(
                 &mut steps,
@@ -288,8 +332,10 @@ impl DnsResolver {
                 "failed-server",
                 if !ips.is_empty() {
                     "success"
-                } else if failed {
+                } else if outcome.failed {
                     "failed"
+                } else if outcome.nxdomain {
+                    "nxdomain"
                 } else {
                     "miss"
                 },
@@ -303,6 +349,7 @@ impl DnsResolver {
             source,
             server,
             failed: upstream_failed,
+            nxdomain,
             steps,
         }
     }
@@ -322,21 +369,23 @@ impl DnsResolver {
                     let query_v6 = build_query(host, 28)?;
                     query_address_families(
                         async {
-                            self.tcp_exchange_direct(server, *port, &query_v4)
-                                .await
-                                .and_then(|response| parse_answers(&response, 1))
+                            let response =
+                                self.tcp_exchange_direct(server, *port, &query_v4).await?;
+                            validate_dns_response(&query_v4, &response)?;
+                            parse_answers(&response, 1)
                         },
                         async {
-                            self.tcp_exchange_direct(server, *port, &query_v6)
-                                .await
-                                .and_then(|response| parse_answers(&response, 28))
+                            let response =
+                                self.tcp_exchange_direct(server, *port, &query_v6).await?;
+                            validate_dns_response(&query_v6, &response)?;
+                            parse_answers(&response, 28)
                         },
                     )
                     .await?
                 } else {
-                    self.tcp_exchange_direct(server, *port, &query_v4)
-                        .await
-                        .and_then(|response| parse_answers(&response, 1))?
+                    let response = self.tcp_exchange_direct(server, *port, &query_v4).await?;
+                    validate_dns_response(&query_v4, &response)?;
+                    parse_answers(&response, 1)?
                 };
                 answer.server = Some(format!("tcp://{server}:{port}"));
                 Ok(answer)
@@ -348,7 +397,7 @@ impl DnsResolver {
         &self,
         resolvers: &[HostResolverEndpoint],
         host: &str,
-    ) -> (Option<AddressAnswer>, bool) {
+    ) -> RaceAddressOutcome {
         race_first_nonempty(resolvers.iter().map(|resolver| async move {
             match resolver {
                 HostResolverEndpoint::Plain(server) => {
@@ -365,14 +414,22 @@ impl DnsResolver {
                 }
                 HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
                     let servers = system_dns_servers()?;
-                    race_first_nonempty(
+                    let outcome = race_first_nonempty(
                         servers
                             .into_iter()
                             .map(|server| self.query_plain(server, host, self.cfg.ipv6)),
                     )
-                    .await
-                    .0
-                    .context("system DNS servers returned no addresses")
+                    .await;
+                    if let Some(answer) = outcome.answer {
+                        Ok(answer)
+                    } else if outcome.responded {
+                        Ok(AddressAnswer {
+                            nxdomain: outcome.nxdomain,
+                            ..AddressAnswer::default()
+                        })
+                    } else {
+                        bail!("system DNS servers returned no addresses")
+                    }
                 }
                 HostResolverEndpoint::System | HostResolverEndpoint::ForceSystem => {
                     self.system_addresses(host, self.cfg.ipv6).await
@@ -533,10 +590,18 @@ impl DnsResolver {
                 )
                 .await
                 {
-                    Ok(Ok(response)) => {
-                        self.tcp_pool.put(key.clone(), stream);
-                        return Ok(response);
-                    }
+                    Ok(Ok(response)) => match validate_dns_tcp_response_envelope(query, &response) {
+                        Ok(()) => {
+                            self.tcp_pool.put(key.clone(), stream);
+                            return Ok(response);
+                        }
+                        Err(error) => {
+                            debug!(
+                                %error,
+                                "pooled DNS-over-TCP response failed envelope check; reconnecting"
+                            );
+                        }
+                    },
                     Ok(Err(error)) => {
                         debug!(%error, "pooled DNS-over-TCP connection failed; reconnecting")
                     }
@@ -555,6 +620,7 @@ impl DnsResolver {
             .with_context(|| format!("DNS-over-TCP connect {host}:{port}"))?;
             let mut stream = stream;
             let response = dns_tcp_exchange(&mut stream, query).await?;
+            validate_dns_tcp_response_envelope(query, &response)?;
             self.tcp_pool.put(key, stream);
             Ok(response)
         })
@@ -610,20 +676,17 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doh3_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
-                let guard = self
-                    .doh3_pool
-                    .invalidate_on_drop(lookup_key.clone(), Arc::clone(&cell));
                 match doh3_exchange(&session.sender, &url, query).await {
-                    Ok(response) => {
-                        guard.disarm();
-                        return Ok(response);
-                    }
-                    Err(error) => {
+                    Ok(response) => return Ok(response),
+                    Err(Doh3ExchangeError::Application(error)) => return Err(error),
+                    Err(Doh3ExchangeError::Transport(error)) => {
                         debug!(%error, "pooled DoH3 outbound exchange failed; redialing");
+                        self.doh3_pool.remove_if(&lookup_key, &cell);
                     }
                 }
+            } else {
+                self.doh3_pool.remove_if(&lookup_key, &cell);
             }
-            self.doh3_pool.remove_if(&lookup_key, &cell);
         }
 
         let route = self
@@ -670,19 +733,16 @@ impl DnsResolver {
                     .get_or_try_init(key.clone(), &connect)
                     .await?
             };
-            let guard = self
-                .doh3_pool
-                .invalidate_on_drop(key.clone(), Arc::clone(&cell));
             match doh3_exchange(&session.sender, url, query).await {
-                Ok(response) => {
-                    guard.disarm();
-                    return Ok(response);
-                }
-                Err(error) if attempt == 0 => {
-                    debug!(%error, "DoH3 exchange failed; replacing session once");
-                }
-                Err(error) => {
-                    return Err(error);
+                Ok(response) => return Ok(response),
+                Err(Doh3ExchangeError::Application(error)) => return Err(error),
+                Err(Doh3ExchangeError::Transport(error)) => {
+                    self.doh3_pool.remove_if(&key, &cell);
+                    if attempt == 0 {
+                        debug!(%error, "DoH3 exchange failed; replacing session once");
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -690,6 +750,7 @@ impl DnsResolver {
     }
 
     async fn doq_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
+        validate_doq_query_length(query)?;
         let key = DoqSessionKey {
             host: normalize_name(host),
             port,
@@ -716,6 +777,7 @@ impl DnsResolver {
         port: u16,
         query: &[u8],
     ) -> Result<Vec<u8>> {
+        validate_doq_query_length(query)?;
         // As with the stream pools, avoid plaintext bootstrap work while a
         // live session can be validated from the previously recorded route.
         let lookup = self.route_encrypted_endpoint_unresolved(host, port, "DOQ", None)?;
@@ -730,20 +792,16 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doq_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
-                let guard = self
-                    .doq_pool
-                    .invalidate_on_drop(lookup_key.clone(), Arc::clone(&cell));
                 match doq_exchange(&session.connection, query).await {
-                    Ok(response) => {
-                        guard.disarm();
-                        return Ok(response);
-                    }
+                    Ok(response) => return Ok(response),
                     Err(error) => {
                         debug!(%error, "pooled DoQ outbound exchange failed; redialing");
+                        self.doq_pool.remove_if(&lookup_key, &cell);
                     }
                 }
+            } else {
+                self.doq_pool.remove_if(&lookup_key, &cell);
             }
-            self.doq_pool.remove_if(&lookup_key, &cell);
         }
 
         let route = self
@@ -787,19 +845,15 @@ impl DnsResolver {
                 }
                 self.doq_pool.get_or_try_init(key.clone(), &connect).await?
             };
-            let guard = self
-                .doq_pool
-                .invalidate_on_drop(key.clone(), Arc::clone(&cell));
             match doq_exchange(&session.connection, query).await {
-                Ok(response) => {
-                    guard.disarm();
-                    return Ok(response);
-                }
-                Err(error) if attempt == 0 => {
-                    debug!(%error, "DoQ exchange failed; replacing session once");
-                }
+                Ok(response) => return Ok(response),
                 Err(error) => {
-                    return Err(error);
+                    self.doq_pool.remove_if(&key, &cell);
+                    if attempt == 0 {
+                        debug!(%error, "DoQ exchange failed; replacing session once");
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
         }

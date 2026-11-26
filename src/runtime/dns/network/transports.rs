@@ -243,6 +243,10 @@ pub(crate) async fn send_doh_request(
 ) -> Result<(DohSender, hyper::Response<hyper::body::Incoming>)> {
     match sender {
         DohSender::Http1(mut sender) => {
+            sender
+                .ready()
+                .await
+                .context("wait for DoH HTTP/1.1 connection readiness")?;
             let response = sender
                 .send_request(request)
                 .await
@@ -250,6 +254,10 @@ pub(crate) async fn send_doh_request(
             Ok((DohSender::Http1(sender), response))
         }
         DohSender::Http2(mut sender) => {
+            sender
+                .ready()
+                .await
+                .context("wait for DoH HTTP/2 connection readiness")?;
             let response = sender
                 .send_request(request)
                 .await
@@ -333,7 +341,7 @@ impl DohSender {
         }
     }
 
-    fn shared_clone(&self) -> Option<Self> {
+    pub(in crate::runtime::dns) fn shared_clone(&self) -> Option<Self> {
         match self {
             Self::Http1(_) => None,
             Self::Http2(sender) => Some(Self::Http2(sender.clone())),
@@ -526,6 +534,84 @@ pub(crate) fn doh3_https_uri(url: &reqwest::Url) -> Result<String> {
     })
 }
 
+pub(in crate::runtime::dns) const QUIC_CANDIDATE_STAGGER_DELAY: Duration =
+    Duration::from_millis(250);
+pub(in crate::runtime::dns) const QUIC_MULTI_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Races QUIC endpoint candidates with Happy Eyeballs-style staggering and a
+/// per-candidate timeout so an unreachable candidate (such as a blackholed IPv6
+/// address) cannot starve later candidates or consume the full query timeout.
+pub(in crate::runtime::dns) async fn race_quic_candidates<T, Connect, Fut>(
+    addresses: &[IpAddr],
+    stagger_delay: Duration,
+    candidate_timeout: Duration,
+    connect: Connect,
+) -> Result<T>
+where
+    Connect: Fn(IpAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let mut pending = addresses.iter().copied();
+    let first = pending
+        .next()
+        .context("no QUIC endpoint candidate was tried")?;
+    let single_candidate = pending.len() == 0;
+    let attempt_timeout = if single_candidate {
+        QUERY_TIMEOUT
+    } else {
+        candidate_timeout
+    };
+    let start_attempt = |address: IpAddr| {
+        let future = connect(address);
+        async move {
+            match tokio::time::timeout(attempt_timeout, future).await {
+                Ok(result) => result,
+                Err(_) => bail!("QUIC connect to {address} timed out"),
+            }
+        }
+    };
+
+    let mut attempts = FuturesUnordered::new();
+    attempts.push(start_attempt(first));
+    let stagger = tokio::time::sleep(stagger_delay);
+    tokio::pin!(stagger);
+
+    loop {
+        tokio::select! {
+            result = attempts.next(), if !attempts.is_empty() => {
+                let Some(result) = result else {
+                    continue;
+                };
+                match result {
+                    Ok(session) => return Ok(session),
+                    Err(error) => {
+                        if attempts.is_empty() {
+                            if let Some(next) = pending.next() {
+                                attempts.push(start_attempt(next));
+                                stagger
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + stagger_delay);
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = &mut stagger, if pending.len() > 0 => {
+                if let Some(next) = pending.next() {
+                    attempts.push(start_attempt(next));
+                    stagger
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + stagger_delay);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn connect_doh3_direct(
     host: &str,
     port: u16,
@@ -540,17 +626,20 @@ pub(crate) async fn connect_doh3_direct(
         bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
     }
 
-    let mut last_error = None;
-    for address in addresses {
-        let peer = SocketAddr::new(*address, port);
-        let socket = direct_quic_socket(peer, interface)?;
-        match connect_doh3_session(host, peer, skip_cert_verify, socket).await {
-            Ok(session) => return Ok(Arc::new(session)),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoH3 endpoint candidate was tried")))
-        .with_context(|| format!("connect DoH3 endpoint {host}:{port}"))
+    race_quic_candidates(
+        addresses,
+        QUIC_CANDIDATE_STAGGER_DELAY,
+        QUIC_MULTI_CANDIDATE_TIMEOUT,
+        |address| async move {
+            let peer = SocketAddr::new(address, port);
+            let socket = direct_quic_socket(peer, interface)?;
+            connect_doh3_session(host, peer, skip_cert_verify, socket)
+                .await
+                .map(Arc::new)
+        },
+    )
+    .await
+    .with_context(|| format!("connect DoH3 endpoint {host}:{port}"))
 }
 
 pub(crate) async fn connect_doh3_session(
@@ -577,45 +666,70 @@ pub(crate) async fn connect_doh3_session(
     })
 }
 
-pub(crate) async fn doh3_exchange(
+pub(in crate::runtime::dns) enum Doh3ExchangeError {
+    /// Request or HTTP status/body error on a healthy HTTP/3 session; callers
+    /// must not evict the pooled QUIC session.
+    Application(anyhow::Error),
+    /// QUIC/HTTP/3 transport failure; callers should invalidate the session.
+    Transport(anyhow::Error),
+}
+
+pub(in crate::runtime::dns) async fn doh3_exchange(
     sender: &Doh3Sender,
     url: &reqwest::Url,
     query: &[u8],
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, Doh3ExchangeError> {
     if query.len() > MAX_DNS_MESSAGE_SIZE {
-        bail!("DoH3 query exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
+        return Err(Doh3ExchangeError::Application(anyhow::anyhow!(
+            "DoH3 query exceeds {MAX_DNS_MESSAGE_SIZE} bytes"
+        )));
     }
-    let request = Request::post(doh3_https_uri(url)?)
+    let uri = doh3_https_uri(url).map_err(Doh3ExchangeError::Application)?;
+    let request = Request::post(uri)
         .header(hyper::header::CONTENT_TYPE, "application/dns-message")
         .header(hyper::header::ACCEPT, "application/dns-message")
         .body(())
-        .context("build DoH3 request")?;
+        .context("build DoH3 request")
+        .map_err(Doh3ExchangeError::Application)?;
     let mut sender = sender.clone();
     let mut stream = sender
         .send_request(request)
         .await
-        .context("send DoH3 request headers")?;
+        .context("send DoH3 request headers")
+        .map_err(Doh3ExchangeError::Transport)?;
     stream
         .send_data(Bytes::copy_from_slice(query))
         .await
-        .context("send DoH3 request body")?;
-    stream.finish().await.context("finish DoH3 request")?;
+        .context("send DoH3 request body")
+        .map_err(Doh3ExchangeError::Transport)?;
+    stream
+        .finish()
+        .await
+        .context("finish DoH3 request")
+        .map_err(Doh3ExchangeError::Transport)?;
 
     let response = stream
         .recv_response()
         .await
-        .context("receive DoH3 response headers")?;
+        .context("receive DoH3 response headers")
+        .map_err(Doh3ExchangeError::Transport)?;
     if !response.status().is_success() {
-        bail!("DoH3 status {}", response.status());
+        return Err(Doh3ExchangeError::Application(anyhow::anyhow!(
+            "DoH3 status {}",
+            response.status()
+        )));
     }
     let mut body = Vec::new();
     while let Some(mut chunk) = stream
         .recv_data()
         .await
-        .context("receive DoH3 response body")?
+        .context("receive DoH3 response body")
+        .map_err(Doh3ExchangeError::Transport)?
     {
         if body.len().saturating_add(chunk.remaining()) > MAX_DNS_MESSAGE_SIZE {
-            bail!("DoH3 response exceeds {MAX_DNS_MESSAGE_SIZE} bytes");
+            return Err(Doh3ExchangeError::Application(anyhow::anyhow!(
+                "DoH3 response exceeds {MAX_DNS_MESSAGE_SIZE} bytes"
+            )));
         }
         while chunk.has_remaining() {
             let bytes = chunk.chunk();
@@ -641,17 +755,20 @@ pub(crate) async fn connect_doq_direct(
         bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
     }
 
-    let mut last_error = None;
-    for address in addresses {
-        let peer = SocketAddr::new(*address, port);
-        let socket = direct_quic_socket(peer, interface)?;
-        match connect_doq_session(host, peer, skip_cert_verify, socket).await {
-            Ok(session) => return Ok(Arc::new(session)),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoQ endpoint candidate was tried")))
-        .with_context(|| format!("connect DoQ endpoint {host}:{port}"))
+    race_quic_candidates(
+        addresses,
+        QUIC_CANDIDATE_STAGGER_DELAY,
+        QUIC_MULTI_CANDIDATE_TIMEOUT,
+        |address| async move {
+            let peer = SocketAddr::new(address, port);
+            let socket = direct_quic_socket(peer, interface)?;
+            connect_doq_session(host, peer, skip_cert_verify, socket)
+                .await
+                .map(Arc::new)
+        },
+    )
+    .await
+    .with_context(|| format!("connect DoQ endpoint {host}:{port}"))
 }
 
 fn direct_quic_socket(
@@ -742,11 +859,15 @@ pub(crate) async fn connect_quic_client(
     })
 }
 
-pub(crate) async fn doq_exchange(connection: &quinn::Connection, query: &[u8]) -> Result<Vec<u8>> {
+pub(in crate::runtime::dns) fn validate_doq_query_length(query: &[u8]) -> Result<u16> {
     if query.len() < 12 {
         bail!("DoQ query is too short");
     }
-    let length = u16::try_from(query.len()).context("DoQ query exceeds 65535 bytes")?;
+    u16::try_from(query.len()).context("DoQ query exceeds 65535 bytes")
+}
+
+pub(crate) async fn doq_exchange(connection: &quinn::Connection, query: &[u8]) -> Result<Vec<u8>> {
+    let length = validate_doq_query_length(query)?;
     let mut wire_query = query.to_vec();
     wire_query[0..2].fill(0);
 
@@ -862,6 +983,71 @@ pub(crate) struct PooledOutboundDnsConn {
     generation: u64,
 }
 
+pub(in crate::runtime::dns) enum BorrowedDohSender {
+    Shared(DohSender),
+    Exclusive(DohSender),
+}
+
+pub(in crate::runtime::dns) async fn exchange_borrowed_doh(
+    pool: &OutboundDnsConnPool,
+    borrowed: BorrowedDohSender,
+    url: &reqwest::Url,
+    query: &[u8],
+    key: &str,
+    policy: &str,
+    generation: u64,
+) -> Option<Result<Vec<u8>>> {
+    match borrowed {
+        BorrowedDohSender::Shared(sender) => {
+            let attempt = async {
+                let request = build_doh_request(url, DohHttpProtocol::Http2, query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((_sender, response))) => Some(parse_doh_body(response).await),
+                Ok(Err(error)) => {
+                    pool.discard_doh(key, policy, generation);
+                    debug!(%error, "shared DoH HTTP/2 request failed; redialing");
+                    None
+                }
+                Err(_) => {
+                    pool.discard_doh(key, policy, generation);
+                    debug!("shared DoH HTTP/2 request stalled; redialing");
+                    None
+                }
+            }
+        }
+        BorrowedDohSender::Exclusive(sender) => {
+            let attempt = async {
+                let request = build_doh_request(url, sender.protocol(), query)?;
+                send_doh_request(sender, request).await
+            };
+            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
+                Ok(Ok((sender, response))) => {
+                    let parsed = parse_doh_body(response).await;
+                    if parsed.is_ok() && !sender.is_closed() {
+                        pool.put(
+                            key.to_string(),
+                            OutboundDnsConn::Doh(sender),
+                            policy.to_string(),
+                            generation,
+                        );
+                    }
+                    Some(parsed)
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "pooled DoH outbound request failed; redialing");
+                    None
+                }
+                Err(_) => {
+                    debug!("pooled DoH outbound request stalled; redialing");
+                    None
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct OutboundDnsConnPool {
     connections: std::sync::Mutex<HashMap<String, Vec<PooledOutboundDnsConn>>>,
@@ -929,6 +1115,7 @@ impl OutboundDnsConnPool {
                 entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX
                     && entry.policy == policy
                     && entry.generation == generation
+                    && !matches!(&entry.conn, OutboundDnsConn::Doh(sender) if sender.is_closed())
             });
             let shared = list.iter_mut().rev().find_map(|entry| match &entry.conn {
                 OutboundDnsConn::Doh(sender) if !sender.is_closed() => {
@@ -944,6 +1131,25 @@ impl OutboundDnsConnPool {
             pool.remove(key);
         }
         shared
+    }
+
+    pub(in crate::runtime::dns) fn borrow_doh(
+        &self,
+        key: &str,
+        policy: &str,
+        generation: u64,
+    ) -> Option<BorrowedDohSender> {
+        if let Some(sender) = self.share_doh(key, policy, generation) {
+            return Some(BorrowedDohSender::Shared(sender));
+        }
+        while let Some(conn) = self.take(key, policy, generation) {
+            if let OutboundDnsConn::Doh(sender) = conn
+                && !sender.is_closed()
+            {
+                return Some(BorrowedDohSender::Exclusive(sender));
+            }
+        }
+        None
     }
 
     pub(in crate::runtime::dns) fn discard_doh(&self, key: &str, policy: &str, generation: u64) {
@@ -1218,10 +1424,17 @@ pub(crate) async fn query_dot_endpoint(
                     )
                     .await
                     {
-                        Ok(Ok(resp)) => {
-                            pool.put(key, tls);
-                            return Ok(resp);
-                        }
+                        Ok(Ok(resp)) => match validate_dns_tcp_response_envelope(query, &resp) {
+                            Ok(()) => {
+                                pool.put(key, tls);
+                                return Ok(resp);
+                            }
+                            Err(error) => tracing::debug!(
+                                address = %key.0,
+                                %error,
+                                "pooled DoT response failed envelope check; reconnecting"
+                            ),
+                        },
                         Ok(Err(error)) => {
                             tracing::debug!(address = %key.0, %error, "pooled DoT connection failed; reconnecting")
                         }
@@ -1233,6 +1446,7 @@ pub(crate) async fn query_dot_endpoint(
         let (peer, mut tls) =
             dot_connect(host, port, sni, skip_cert, options, resolved_addresses).await?;
         let resp = dns_tcp_exchange(&mut tls, query).await?;
+        validate_dns_tcp_response_envelope(query, &resp)?;
         let key = (peer, sni.to_string(), skip_cert);
         pool.put(key, tls);
         Ok(resp)

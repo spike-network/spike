@@ -290,13 +290,13 @@ async fn query_system_servers_on_interface(
     tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     let servers = system_dns_servers()?;
-    let (answer, _) = race_first_nonempty(
+    let outcome = race_first_nonempty(
         servers
             .into_iter()
             .map(|server| query_udp_on_interface(server, name, want_v6, binding, tfo_override)),
     )
     .await;
-    answer.with_context(|| {
+    outcome.answer.with_context(|| {
         format!(
             "DNS lookup for {name} on interface `{}` failed",
             binding.name()
@@ -609,6 +609,7 @@ mod editor_endpoint_tests {
                 ips: vec![IpAddr::from([192, 0, 2, 10])],
                 ttl: Some(Duration::from_secs(300)),
                 server: None,
+                nxdomain: false,
             })
         };
         let name = "editor-cache.example.test";

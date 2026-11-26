@@ -706,6 +706,15 @@ pub(crate) async fn answer_query_for_client(
     if resolution.upstream_failed && resolution.ips.is_empty() {
         return Ok(Some(dns_error_response(req, &question, 2)?));
     }
+    if resolution.nxdomain && resolution.ips.is_empty() {
+        let answer_ttl = resolution
+            .expires_at
+            .map(|expires| expires.saturating_duration_since(Instant::now()))
+            .unwrap_or(DEFAULT_CLIENT_TTL)
+            .as_secs()
+            .min(u64::from(MAX_NEGATIVE_TTL)) as u32;
+        return Ok(Some(negative_response(req, &question, 3, answer_ttl)?));
+    }
     if !resolution.fake
         && let Some(client) = client
     {

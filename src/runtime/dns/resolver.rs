@@ -815,7 +815,7 @@ impl DnsResolver {
                 SessionHostItem::Addresses(addresses.to_vec())
             }
             HostLookup::Resolvers { name, resolvers } => {
-                match self.query_host_resolvers(resolvers, &name).await.0 {
+                match self.query_host_resolvers(resolvers, &name).await.answer {
                     Some(answer) if !answer.ips.is_empty() => {
                         SessionHostItem::Addresses(answer.ips)
                     }
@@ -824,7 +824,7 @@ impl DnsResolver {
             }
             HostLookup::Alias { name, resolvers } => {
                 if let Some(resolvers) = resolvers
-                    && let (Some(answer), _) = self.query_host_resolvers(resolvers, &name).await
+                    && let Some(answer) = self.query_host_resolvers(resolvers, &name).await.answer
                     && !answer.ips.is_empty()
                 {
                     return SessionHostItem::Addresses(answer.ips);
@@ -1243,6 +1243,7 @@ impl DnsResolver {
                             source: "script",
                             server: None,
                             failed: false,
+                            nxdomain: false,
                             steps,
                         });
                     }
@@ -1255,8 +1256,8 @@ impl DnsResolver {
                             })
                             .collect::<Vec<_>>();
                         if !endpoints.is_empty() {
-                            let (found, _) = self.query_host_resolvers(&endpoints, name).await;
-                            if let Some(found) = found {
+                            let outcome = self.query_host_resolvers(&endpoints, name).await;
+                            if let Some(found) = outcome.answer {
                                 record_dns_step(&mut steps, true, "script", "success", started);
                                 return Arc::new(UpstreamOutcome {
                                     ips: found.ips,
@@ -1267,6 +1268,7 @@ impl DnsResolver {
                                     source: "script-server",
                                     server: found.server,
                                     failed: false,
+                                    nxdomain: false,
                                     steps,
                                 });
                             }
@@ -1302,6 +1304,7 @@ impl DnsResolver {
                     source: "none",
                     server: None,
                     failed: false,
+                    nxdomain: false,
                     steps,
                 });
             }
@@ -1332,6 +1335,7 @@ impl DnsResolver {
                 source,
                 server: None,
                 failed: false,
+                nxdomain: false,
                 steps,
             });
         }
@@ -1356,59 +1360,6 @@ impl DnsResolver {
         Arc::new(outcome)
     }
 
-    async fn try_pooled_doh_exchange(
-        &self,
-        url: &reqwest::Url,
-        query: &[u8],
-        key: &str,
-        policy: &str,
-        generation: u64,
-    ) -> Option<Result<Vec<u8>>> {
-        if let Some(sender) = self.outbound_dns_pool.share_doh(key, policy, generation) {
-            let attempt = async {
-                let request = build_doh_request(url, DohHttpProtocol::Http2, query)?;
-                send_doh_request(sender, request).await
-            };
-            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
-                Ok(Ok((_sender, response))) => return Some(parse_doh_body(response).await),
-                Ok(Err(error)) => {
-                    self.outbound_dns_pool.discard_doh(key, policy, generation);
-                    debug!(%error, "shared DoH HTTP/2 request failed; redialing");
-                }
-                Err(_) => {
-                    self.outbound_dns_pool.discard_doh(key, policy, generation);
-                    debug!("shared DoH HTTP/2 request stalled; redialing");
-                }
-            }
-        }
-        if let Some(OutboundDnsConn::Doh(sender)) =
-            self.outbound_dns_pool.take(key, policy, generation)
-            && !sender.is_closed()
-        {
-            let attempt = async {
-                let request = build_doh_request(url, sender.protocol(), query)?;
-                send_doh_request(sender, request).await
-            };
-            match tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, attempt).await {
-                Ok(Ok((sender, response))) => {
-                    let parsed = parse_doh_body(response).await;
-                    if parsed.is_ok() {
-                        self.outbound_dns_pool.put(
-                            key.to_string(),
-                            OutboundDnsConn::Doh(sender),
-                            policy.to_string(),
-                            generation,
-                        );
-                    }
-                    return Some(parsed);
-                }
-                Ok(Err(error)) => debug!(%error, "pooled DoH outbound request failed; redialing"),
-                Err(_) => debug!("pooled DoH outbound request stalled; redialing"),
-            }
-        }
-        None
-    }
-
     pub(super) async fn doh_exchange_pooled(
         &self,
         url: &reqwest::Url,
@@ -1424,22 +1375,46 @@ impl DnsResolver {
             self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
         let generation = self.policy_generation_of(&lookup.policy);
         let key = format!("doh:{url}");
-        if let Some(result) = self
-            .try_pooled_doh_exchange(url, query, &key, &lookup.policy, generation)
+        if let Some(borrowed) = self
+            .outbound_dns_pool
+            .borrow_doh(&key, &lookup.policy, generation)
+            && let Some(result) = exchange_borrowed_doh(
+                &self.outbound_dns_pool,
+                borrowed,
+                url,
+                query,
+                &key,
+                &lookup.policy,
+                generation,
+            )
             .await
         {
             return result;
         }
         let dial_lock = self.outbound_dns_pool.doh_dial_lock(&key);
-        let _dial_guard = dial_lock.lock().await;
+        let mut dial_guard = dial_lock.lock().await;
         let lookup =
             self.route_encrypted_endpoint_unresolved(host, port, "DOH", Some(url.as_str()))?;
         let generation = self.policy_generation_of(&lookup.policy);
-        if let Some(result) = self
-            .try_pooled_doh_exchange(url, query, &key, &lookup.policy, generation)
-            .await
+        if let Some(borrowed) = self
+            .outbound_dns_pool
+            .borrow_doh(&key, &lookup.policy, generation)
         {
-            return result;
+            drop(dial_guard);
+            if let Some(result) = exchange_borrowed_doh(
+                &self.outbound_dns_pool,
+                borrowed,
+                url,
+                query,
+                &key,
+                &lookup.policy,
+                generation,
+            )
+            .await
+            {
+                return result;
+            }
+            dial_guard = dial_lock.lock().await;
         }
         let route = self
             .route_encrypted_endpoint(host, port, "DOH", Some(url.as_str()))
@@ -1448,10 +1423,32 @@ impl DnsResolver {
         let stream = self.dial_encrypted_route(host, port, &route).await?;
         let (sender, protocol) =
             doh_handshake_over_stream(stream, url, self.cfg.skip_cert_verify).await?;
+        let sender = if let Some(shared) = sender.shared_clone() {
+            self.outbound_dns_pool.put(
+                key.clone(),
+                OutboundDnsConn::Doh(sender),
+                route.policy.clone(),
+                generation,
+            );
+            shared
+        } else {
+            sender
+        };
+        drop(dial_guard);
+
         let request = build_doh_request(url, protocol, query)?;
-        let (sender, response) = send_doh_request(sender, request).await?;
+        let (sender, response) = match send_doh_request(sender, request).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                if protocol == DohHttpProtocol::Http2 {
+                    self.outbound_dns_pool
+                        .discard_doh(&key, &route.policy, generation);
+                }
+                return Err(error);
+            }
+        };
         let parsed = parse_doh_body(response).await;
-        if parsed.is_ok() {
+        if parsed.is_ok() && protocol == DohHttpProtocol::Http1 && !sender.is_closed() {
             self.outbound_dns_pool
                 .put(key, OutboundDnsConn::Doh(sender), route.policy, generation);
         }
@@ -1477,15 +1474,20 @@ impl DnsResolver {
             )
             .await
             {
-                Ok(Ok(response)) => {
-                    self.outbound_dns_pool.put(
-                        key,
-                        OutboundDnsConn::Tcp(stream),
-                        lookup.policy,
-                        generation,
-                    );
-                    return Ok(response);
-                }
+                Ok(Ok(response)) => match validate_dns_tcp_response_envelope(query, &response) {
+                    Ok(()) => {
+                        self.outbound_dns_pool.put(
+                            key,
+                            OutboundDnsConn::Tcp(stream),
+                            lookup.policy,
+                            generation,
+                        );
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        debug!(%error, "pooled DNS-over-TCP outbound response failed envelope check; redialing")
+                    }
+                },
                 Ok(Err(error)) => {
                     debug!(%error, "pooled DNS-over-TCP outbound exchange failed; redialing")
                 }
@@ -1498,6 +1500,7 @@ impl DnsResolver {
         let generation = self.policy_generation_of(&route.policy);
         let mut stream = self.dial_encrypted_route(host, port, &route).await?;
         let response = dns_tcp_exchange(&mut stream, query).await?;
+        validate_dns_tcp_response_envelope(query, &response)?;
         self.outbound_dns_pool
             .put(key, OutboundDnsConn::Tcp(stream), route.policy, generation);
         Ok(response)
@@ -1528,15 +1531,20 @@ impl DnsResolver {
                 tokio::time::timeout(DNS_STREAM_REUSE_ATTEMPT_TIMEOUT, exchange).await
             };
             match result {
-                Ok(Ok(response)) => {
-                    self.outbound_dns_pool.put(
-                        key,
-                        OutboundDnsConn::Dot(tls),
-                        lookup.policy,
-                        generation,
-                    );
-                    return Ok(response);
-                }
+                Ok(Ok(response)) => match validate_dns_tcp_response_envelope(query, &response) {
+                    Ok(()) => {
+                        self.outbound_dns_pool.put(
+                            key,
+                            OutboundDnsConn::Dot(tls),
+                            lookup.policy,
+                            generation,
+                        );
+                        return Ok(response);
+                    }
+                    Err(error) => {
+                        debug!(%error, "pooled DoT outbound response failed envelope check; redialing")
+                    }
+                },
                 Ok(Err(error)) => {
                     debug!(%error, "pooled DoT outbound exchange failed; redialing")
                 }
@@ -1562,6 +1570,7 @@ impl DnsResolver {
         .await
         .context("DoT handshake over outbound policy")?;
         let response = dns_tcp_exchange(&mut tls, query).await?;
+        validate_dns_tcp_response_envelope(query, &response)?;
         self.outbound_dns_pool
             .put(key, OutboundDnsConn::Dot(tls), route.policy, generation);
         Ok(response)
@@ -1585,36 +1594,31 @@ impl DnsResolver {
             bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
         }
 
-        let mut last_error = None;
-        for address in addresses {
-            let peer = SocketAddr::new(*address, port);
-            let datagram = match outbound
-                .open_datagram(
-                    &route.policy,
-                    host,
-                    DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                    self.policy_datagram_dial_options(),
-                    self.capture_bootstrap_resolver(),
-                )
-                .await
-            {
-                Ok(datagram) => datagram,
-                Err(error) => {
-                    last_error = Some(
-                        error.context(format!("open DoH3 policy datagram via `{}`", route.policy)),
-                    );
-                    continue;
-                }
-            };
-            let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, address.to_string(), peer);
-            match connect_doh3_session(host, peer, self.cfg.skip_cert_verify, Some(socket)).await {
-                Ok(session) => return Ok(Arc::new(session)),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoH3 endpoint candidate was tried")))
-            .with_context(|| format!("DoH3 endpoint {host}:{port} via policy `{}`", route.policy))
+        race_quic_candidates(
+            addresses,
+            QUIC_CANDIDATE_STAGGER_DELAY,
+            QUIC_MULTI_CANDIDATE_TIMEOUT,
+            |address| async move {
+                let peer = SocketAddr::new(address, port);
+                let datagram = outbound
+                    .open_datagram(
+                        &route.policy,
+                        host,
+                        DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                        self.policy_datagram_dial_options(),
+                        self.capture_bootstrap_resolver(),
+                    )
+                    .await
+                    .with_context(|| format!("open DoH3 policy datagram via `{}`", route.policy))?;
+                let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                    PolicyUdpSocket::new(datagram, address.to_string(), peer);
+                connect_doh3_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
+                    .await
+                    .map(Arc::new)
+            },
+        )
+        .await
+        .with_context(|| format!("DoH3 endpoint {host}:{port} via policy `{}`", route.policy))
     }
 
     async fn connect_doq_via_outbound(
@@ -1635,36 +1639,31 @@ impl DnsResolver {
             bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
         }
 
-        let mut last_error = None;
-        for address in addresses {
-            let peer = SocketAddr::new(*address, port);
-            let datagram = match outbound
-                .open_datagram(
-                    &route.policy,
-                    host,
-                    DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                    self.policy_datagram_dial_options(),
-                    self.capture_bootstrap_resolver(),
-                )
-                .await
-            {
-                Ok(datagram) => datagram,
-                Err(error) => {
-                    last_error = Some(
-                        error.context(format!("open DoQ policy datagram via `{}`", route.policy)),
-                    );
-                    continue;
-                }
-            };
-            let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, address.to_string(), peer);
-            match connect_doq_session(host, peer, self.cfg.skip_cert_verify, Some(socket)).await {
-                Ok(session) => return Ok(Arc::new(session)),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DoQ endpoint candidate was tried")))
-            .with_context(|| format!("DoQ endpoint {host}:{port} via policy `{}`", route.policy))
+        race_quic_candidates(
+            addresses,
+            QUIC_CANDIDATE_STAGGER_DELAY,
+            QUIC_MULTI_CANDIDATE_TIMEOUT,
+            |address| async move {
+                let peer = SocketAddr::new(address, port);
+                let datagram = outbound
+                    .open_datagram(
+                        &route.policy,
+                        host,
+                        DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
+                        self.policy_datagram_dial_options(),
+                        self.capture_bootstrap_resolver(),
+                    )
+                    .await
+                    .with_context(|| format!("open DoQ policy datagram via `{}`", route.policy))?;
+                let socket: Arc<dyn quinn::AsyncUdpSocket> =
+                    PolicyUdpSocket::new(datagram, address.to_string(), peer);
+                connect_doq_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
+                    .await
+                    .map(Arc::new)
+            },
+        )
+        .await
+        .with_context(|| format!("DoQ endpoint {host}:{port} via policy `{}`", route.policy))
     }
 
     /// Bootstrap-free route used only to validate pool entries on lookup.

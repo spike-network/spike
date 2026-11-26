@@ -371,11 +371,6 @@ impl CaptureDnsContext {
     ) -> Result<AddressAnswer> {
         let query = build_query(name, qtype)?;
         let reply = self.wire(endpoint, &query).await?;
-        // A negative answer is not a transport failure and may advance the
-        // search-domain list. Other rcodes retain the existing error behavior.
-        if reply[3] & 0x0f == 3 {
-            return Ok(AddressAnswer::default());
-        }
         validate_dns_response(&query, &reply)?;
         parse_answers(&reply, qtype)
     }
@@ -411,6 +406,8 @@ impl CaptureDnsContext {
             }
         })?;
         let mut answered = false;
+        let mut saw_nodata = false;
+        let mut saw_nxdomain = false;
         for name in candidates {
             let resolver = self.selected_resolver(&name)?;
             if resolver.multicast {
@@ -419,26 +416,37 @@ impl CaptureDnsContext {
                     return Ok(answer);
                 }
                 answered = true;
+                saw_nodata = true;
                 continue;
             }
-            let (answer, failed) = race_first_nonempty(
+            let outcome = race_first_nonempty(
                 resolver
                     .endpoints
                     .iter()
                     .map(|endpoint| self.addresses_at(endpoint, &name, ipv6)),
             )
             .await;
-            if let Some(answer) = answer {
+            if let Some(answer) = outcome.answer {
                 return Ok(answer);
             }
-            answered |= !failed && !resolver.endpoints.is_empty();
+            if !outcome.failed && !resolver.endpoints.is_empty() {
+                answered = true;
+                if outcome.nxdomain {
+                    saw_nxdomain = true;
+                } else {
+                    saw_nodata = true;
+                }
+            }
             // Never try the public/default resolver for a failing split name.
-            if failed || resolver.endpoints.is_empty() {
+            if outcome.failed || resolver.endpoints.is_empty() {
                 bail!("pre-capture system DNS resolver failed for {name}");
             }
         }
         if answered {
-            Ok(AddressAnswer::default())
+            Ok(AddressAnswer {
+                nxdomain: saw_nxdomain && !saw_nodata,
+                ..AddressAnswer::default()
+            })
         } else {
             bail!("no usable pre-capture system DNS server")
         }
@@ -598,6 +606,7 @@ mod tests {
                         ips: vec![IpAddr::from([192, 0, 2, last])],
                         ttl: Some(Duration::from_secs(300)),
                         server: None,
+                        nxdomain: false,
                     })
                 })
                 .await
@@ -649,6 +658,7 @@ mod tests {
             ips: vec![IpAddr::from([192, 0, 2, last])],
             ttl: Some(Duration::from_secs(300)),
             server: None,
+            nxdomain: false,
         };
         source
             .endpoints

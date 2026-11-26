@@ -141,6 +141,7 @@ mod tests {
             ips: vec![IpAddr::from([192, 0, 2, last])],
             ttl: ttl.map(Duration::from_secs),
             server: None,
+            nxdomain: false,
         }
     }
 

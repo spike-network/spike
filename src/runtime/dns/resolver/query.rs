@@ -74,6 +74,7 @@ impl DnsResolver {
                 expires_at: resolution.expires_at,
                 fake: false,
                 upstream_failed: resolution.upstream_failed,
+                nxdomain: resolution.nxdomain,
             };
         }
         let family = match qtype {
@@ -85,6 +86,7 @@ impl DnsResolver {
                     expires_at: None,
                     fake: false,
                     upstream_failed: false,
+                    nxdomain: false,
                 };
             }
             _ => {
@@ -93,6 +95,7 @@ impl DnsResolver {
                     expires_at: None,
                     fake: false,
                     upstream_failed: false,
+                    nxdomain: false,
                 };
             }
         };
@@ -102,6 +105,7 @@ impl DnsResolver {
                 expires_at: None,
                 fake: false,
                 upstream_failed: false,
+                nxdomain: false,
             };
         }
         if !matches!(qtype, 1 | 28) {
@@ -110,6 +114,7 @@ impl DnsResolver {
                 expires_at: None,
                 fake: false,
                 upstream_failed: false,
+                nxdomain: false,
             };
         }
         match self.allocate_fake_ip(&host_l, family).await {
@@ -118,6 +123,7 @@ impl DnsResolver {
                 expires_at: None,
                 fake: true,
                 upstream_failed: false,
+                nxdomain: false,
             },
             None => {
                 debug!(host = %host_l, "fake-IP pool is full; returning real addresses");
@@ -132,6 +138,7 @@ impl DnsResolver {
                     expires_at: resolution.expires_at,
                     fake: false,
                     upstream_failed: resolution.upstream_failed,
+                    nxdomain: resolution.nxdomain,
                 }
             }
         }
@@ -581,6 +588,7 @@ impl DnsResolver {
                     server: None,
                     cached: false,
                     upstream_failed: false,
+                    nxdomain: false,
                     steps,
                 };
             }
@@ -595,6 +603,7 @@ impl DnsResolver {
                 server: None,
                 cached: false,
                 upstream_failed: false,
+                nxdomain: false,
                 steps,
             };
         }
@@ -608,6 +617,7 @@ impl DnsResolver {
                 server: None,
                 cached: false,
                 upstream_failed: false,
+                nxdomain: false,
                 steps,
             };
         }
@@ -637,6 +647,7 @@ impl DnsResolver {
                         server: None,
                         cached: true,
                         upstream_failed: false,
+                        nxdomain: false,
                         steps,
                     };
                 }
@@ -655,6 +666,7 @@ impl DnsResolver {
                 server: None,
                 cached: true,
                 upstream_failed: false,
+                nxdomain: false,
                 steps,
             };
         }
@@ -691,6 +703,7 @@ impl DnsResolver {
             } else {
                 outcome.source
             },
+            nxdomain: ips.is_empty() && outcome.nxdomain,
             ips,
             expires_at,
             server,

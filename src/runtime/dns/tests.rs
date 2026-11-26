@@ -138,7 +138,7 @@ async fn upstream_probe_reports_dns_error_for_one_server() {
         let mut query = [0_u8; 512];
         let (length, peer) = server.recv_from(&mut query).await.unwrap();
         let mut response = empty_response(&query[..length]);
-        response[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+        response[2..4].copy_from_slice(&0x8182u16.to_be_bytes());
         server.send_to(&response, peer).await.unwrap();
     });
     let resolver = DnsResolver::new(DnsConfig {
@@ -153,7 +153,7 @@ async fn upstream_probe_reports_dns_error_for_one_server() {
         probes[0]
             .error
             .as_deref()
-            .is_some_and(|error| error.contains('3'))
+            .is_some_and(|error| error.contains('2'))
     );
     task.await.unwrap();
 }
@@ -4634,6 +4634,7 @@ async fn dual_stack_query_returns_partial_answer_after_family_grace() {
                     ips: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62))],
                     ttl: Some(Duration::from_secs(60)),
                     server: None,
+                    nxdomain: false,
                 })
             },
             std::future::pending::<Result<AddressAnswer>>(),
@@ -4655,6 +4656,7 @@ async fn dual_stack_query_keeps_success_when_other_family_fails() {
             ips: vec![IpAddr::V6("2001:db8::62".parse().unwrap())],
             ttl: Some(Duration::from_secs(30)),
             server: None,
+            nxdomain: false,
         })
     })
     .await
@@ -4971,4 +4973,824 @@ fn from_general_wires_encrypted_and_hijack() {
     assert_eq!(cfg.hijack_binds[0].port(), 5353);
     assert!(cfg.fake_ip_enabled);
     assert!(cfg.always_real_ip.matches("a.lan", 0));
+}
+
+#[tokio::test]
+async fn failed_server_tcp_rejects_mismatched_question_and_servfail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Case 1: matching transaction ID, valid A record, but wrong question name.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let query = read_dot_query(&mut stream).await;
+            let spoofed_query = build_query("spoofed.example.test", 1).unwrap();
+            let mut wrong_question = a_response(&spoofed_query, Ipv4Addr::new(203, 0, 113, 41));
+            wrong_question[0..2].copy_from_slice(&query[0..2]);
+            stream.write_u16(wrong_question.len() as u16).await.unwrap();
+            stream.write_all(&wrong_question).await.unwrap();
+            stream.flush().await.unwrap();
+
+            // Case 2: RCODE 2 (SERVFAIL) carrying a forged A record.
+            let query2 = read_dot_query(&mut stream).await;
+            let mut servfail_with_ip = a_response(&query2, Ipv4Addr::new(203, 0, 113, 42));
+            servfail_with_ip[3] = (servfail_with_ip[3] & 0xf0) | 2;
+            stream
+                .write_u16(servfail_with_ip.len() as u16)
+                .await
+                .unwrap();
+            stream.write_all(&servfail_with_ip).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let resolver = DnsResolver::new(DnsConfig {
+            failed_servers: vec![DnsFallbackUpstream::Tcp {
+                host: "127.0.0.1".into(),
+                port,
+            }],
+            fake_ip_enabled: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+
+        let first_query = build_query("target-a.example.test", 1).unwrap();
+        let first_response = answer_query(&resolver, &first_query)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([first_response[2], first_response[3]]) & 0xf,
+            2,
+            "mismatched question on TCP fallback must be rejected as SERVFAIL"
+        );
+        assert_eq!(
+            u16::from_be_bytes([first_response[6], first_response[7]]),
+            0
+        );
+
+        let second_query = build_query("target-b.example.test", 1).unwrap();
+        let second_response = answer_query(&resolver, &second_query)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            u16::from_be_bytes([second_response[2], second_response[3]]) & 0xf,
+            2,
+            "SERVFAIL with forged A record on TCP fallback must be rejected"
+        );
+        assert_eq!(
+            u16::from_be_bytes([second_response[6], second_response[7]]),
+            0
+        );
+
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nxdomain_returns_rcode3_without_falling_through_to_fallback_servers() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_address = primary.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            for _ in 0..2 {
+                let (length, peer) = primary.recv_from(&mut buffer).await.unwrap();
+                let mut response = empty_response(&buffer[..length]);
+                response[3] = (response[3] & 0xf0) | 3; // NXDOMAIN
+                primary.send_to(&response, peer).await.unwrap();
+            }
+        });
+
+        let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_address = fallback.local_addr().unwrap();
+        let fallback_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            tokio::time::timeout(Duration::from_millis(200), fallback.recv_from(&mut buffer)).await
+        });
+
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![primary_address],
+            failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+            fake_ip_enabled: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+
+        let query = build_query("missing.example.test", 1).unwrap();
+        let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+        assert_negative_answer(&query, &response, 3, 60);
+
+        let diagnostic = resolver
+            .query_diagnostic("missing-diag.example.test", 1, false)
+            .await
+            .unwrap();
+        assert!(diagnostic.addresses.is_empty());
+        assert!(
+            diagnostic
+                .steps
+                .iter()
+                .any(|step| step.stage == "plain" && step.status == "nxdomain"),
+            "steps: {:?}",
+            diagnostic.steps
+        );
+        assert!(
+            diagnostic
+                .steps
+                .iter()
+                .any(|step| step.stage == "failed-server" && step.status == "skipped"),
+            "steps: {:?}",
+            diagnostic.steps
+        );
+
+        primary_task.await.unwrap();
+        assert!(
+            fallback_task.await.unwrap().is_err(),
+            "authoritative NXDOMAIN must not fall through to failed-server"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn servfail_refused_and_formerr_remain_failures_unlike_nxdomain() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // SERVFAIL on primary falls through to fallback server.
+        let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_address = primary.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let (length, peer) = primary.recv_from(&mut buffer).await.unwrap();
+            let mut response = empty_response(&buffer[..length]);
+            response[3] = (response[3] & 0xf0) | 2; // SERVFAIL
+            primary.send_to(&response, peer).await.unwrap();
+        });
+        let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_address = fallback.local_addr().unwrap();
+        let fallback_task = tokio::spawn(async move {
+            let mut buffer = [0_u8; 512];
+            let (length, peer) = fallback.recv_from(&mut buffer).await.unwrap();
+            let response = a_response(&buffer[..length], Ipv4Addr::new(198, 51, 100, 7));
+            fallback.send_to(&response, peer).await.unwrap();
+        });
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![primary_address],
+            failed_servers: vec![DnsFallbackUpstream::Udp(fallback_address)],
+            fake_ip_enabled: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            resolver.resolve("fallback-on-servfail.example.test").await,
+            vec![IpAddr::from([198, 51, 100, 7])]
+        );
+        primary_task.await.unwrap();
+        fallback_task.await.unwrap();
+
+        // REFUSED (5) and FORMERR (1) without fallback emit SERVFAIL (2).
+        for rcode in [1u8, 5u8] {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server_address = server.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let mut buffer = [0_u8; 512];
+                let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+                let mut response = empty_response(&buffer[..length]);
+                response[3] = (response[3] & 0xf0) | rcode;
+                server.send_to(&response, peer).await.unwrap();
+            });
+            let resolver = DnsResolver::new(DnsConfig {
+                servers: vec![server_address],
+                fake_ip_enabled: false,
+                read_etc_hosts: false,
+                use_system_resolvers: false,
+                ..Default::default()
+            });
+            let query = build_query("error-rcode.example.test", 1).unwrap();
+            let response = answer_query(&resolver, &query).await.unwrap().unwrap();
+            assert_eq!(
+                u16::from_be_bytes([response[2], response[3]]) & 0xf,
+                2,
+                "upstream rcode {rcode} must surface as SERVFAIL"
+            );
+            task.await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn doq_cancelled_in_flight_query_keeps_pooled_quic_session() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = encrypted_quic_test_endpoint("mock-doq.example.test", b"doq");
+        let port = endpoint.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+        let cancelled_started = Arc::new(tokio::sync::Notify::new());
+        let server_notify = Arc::clone(&cancelled_started);
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("DoQ client did not connect");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let connection = incoming.await.expect("DoQ handshake failed");
+            let mut served = Vec::new();
+            let mut held_streams = Vec::new();
+            while served.len() < 3 {
+                let (mut send, mut receive) = connection.accept_bi().await.unwrap();
+                let length = receive.read_u16().await.unwrap() as usize;
+                let mut query = vec![0; length];
+                receive.read_exact(&mut query).await.unwrap();
+                let name = parse_dns_question(&query).unwrap().name;
+                served.push(name.clone());
+                if name == "slow-cancel.example.test" {
+                    server_notify.notify_one();
+                    // Hold stream open while continuing to serve later queries on this session.
+                    held_streams.push((send, receive));
+                    continue;
+                }
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 54));
+                send.write_all(&(response.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&response).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            }
+            (served, endpoint, connection, held_streams)
+        });
+
+        let upstream = EncryptedUpstream::Doq {
+            host: "mock-doq.example.test".into(),
+            port,
+        };
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![upstream.clone()],
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "mock-doq.example.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        });
+
+        let warm = build_query("warm.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &warm, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 54])]);
+
+        // Start a second query and drop it mid-flight (like family grace timeout).
+        let slow = build_query("slow-cancel.example.test", 1).unwrap();
+        {
+            let slow_fut = resolver.exchange_validated(&upstream, &slow, 1);
+            tokio::pin!(slow_fut);
+            tokio::select! {
+                _ = &mut slow_fut => panic!("slow query should not complete before cancellation"),
+                _ = cancelled_started.notified() => {}
+            }
+        }
+
+        // Next query must reuse the same pooled QUIC connection.
+        let reuse = build_query("after-cancel.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &reuse, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 54])]);
+
+        let (served, _endpoint, _connection, _held) = server.await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            served,
+            [
+                "warm.example.test",
+                "slow-cancel.example.test",
+                "after-cancel.example.test"
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn doh3_cancel_and_http_error_keep_pooled_quic_session() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = encrypted_quic_test_endpoint("mock-doh3.example.test", b"h3");
+        let port = endpoint.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+        let cancelled_started = Arc::new(tokio::sync::Notify::new());
+        let server_notify = Arc::clone(&cancelled_started);
+        let server = tokio::spawn(async move {
+            let incoming = endpoint
+                .accept()
+                .await
+                .expect("DoH3 client did not connect");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let connection = incoming.await.expect("DoH3 handshake failed");
+            let connection_guard = connection.clone();
+            let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                .await
+                .unwrap();
+            let mut served = Vec::new();
+            let mut held_streams = Vec::new();
+            while served.len() < 4 {
+                let resolver = h3.accept().await.unwrap().expect("missing DoH3 request");
+                let (_request, mut stream) = resolver.resolve_request().await.unwrap();
+                let mut query = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let bytes = chunk.chunk();
+                        query.extend_from_slice(bytes);
+                        let length = bytes.len();
+                        chunk.advance(length);
+                    }
+                }
+                let name = parse_dns_question(&query).unwrap().name;
+                served.push(name.clone());
+                if name == "http-error.example.test" {
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.finish().await.unwrap();
+                } else if name == "slow-cancel.example.test" {
+                    server_notify.notify_one();
+                    held_streams.push(stream);
+                } else {
+                    let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 55));
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.send_data(Bytes::from(response)).await.unwrap();
+                    stream.finish().await.unwrap();
+                }
+            }
+            (served, endpoint, connection_guard, h3, held_streams)
+        });
+
+        let upstream = EncryptedUpstream::Doh3 {
+            url: format!("h3://mock-doh3.example.test:{port}/dns-query"),
+        };
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![upstream.clone()],
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "mock-doh3.example.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        });
+
+        let warm = build_query("warm.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &warm, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 55])]);
+
+        // HTTP 500 must fail the query without evicting or redialing the H3 session.
+        let err_query = build_query("http-error.example.test", 1).unwrap();
+        let error = resolver
+            .exchange_validated(&upstream, &err_query, 1)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("500"), "{error:#}");
+
+        // Cancelling an in-flight DoH3 query must also keep the pooled session intact.
+        let slow = build_query("slow-cancel.example.test", 1).unwrap();
+        {
+            let slow_fut = resolver.exchange_validated(&upstream, &slow, 1);
+            tokio::pin!(slow_fut);
+            tokio::select! {
+                _ = &mut slow_fut => panic!("slow DoH3 query should not complete before cancellation"),
+                _ = cancelled_started.notified() => {}
+            }
+        }
+
+        let reuse = build_query("after-cancel.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &reuse, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 55])]);
+
+        let (served, _endpoint, _connection, _h3, _held) = server.await.unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            served,
+            [
+                "warm.example.test",
+                "http-error.example.test",
+                "slow-cancel.example.test",
+                "after-cancel.example.test",
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_doh_h2_releases_dial_lock_before_query_rtt() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["mock-doh-h2.example.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls_config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Both concurrent queries must reach the single H2 connection before either finishes.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server_barrier = Arc::clone(&barrier);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            let service = hyper::service::service_fn(
+                move |request: hyper::Request<hyper::body::Incoming>| {
+                    let barrier = Arc::clone(&server_barrier);
+                    async move {
+                        let query = request.into_body().collect().await.unwrap().to_bytes();
+                        barrier.wait().await;
+                        let response = a_response(&query, Ipv4Addr::new(198, 51, 100, 31));
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(hyper::StatusCode::OK)
+                                .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                                .body(Full::new(Bytes::from(response)))
+                                .unwrap(),
+                        )
+                    }
+                },
+            );
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), service)
+                .await
+                .unwrap();
+        });
+
+        let url = format!("https://mock-doh-h2.example.test:{port}/dns-query");
+        let upstream = EncryptedUpstream::Doh { url };
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                encrypted: vec![upstream.clone()],
+                follow_outbound: true,
+                skip_cert_verify: true,
+                static_hosts: HashMap::from([(
+                    "mock-doh-h2.example.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+
+        let q1 = build_query("first-h2.example.test", 1).unwrap();
+        let q2 = build_query("second-h2.example.test", 1).unwrap();
+        let (r1, r2) = tokio::join!(
+            resolver.exchange_validated(&upstream, &q1, 1),
+            resolver.exchange_validated(&upstream, &q2, 1),
+        );
+        assert_eq!(r1.unwrap().ips, vec![IpAddr::from([198, 51, 100, 31])]);
+        assert_eq!(r2.unwrap().ips, vec![IpAddr::from([198, 51, 100, 31])]);
+
+        drop(resolver);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_doh_h1_releases_dial_lock_for_concurrent_queries() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Both concurrent HTTP/1.1 queries must arrive before either response is sent.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let server_barrier = Arc::clone(&barrier);
+        let server = tokio::spawn(async move {
+            let mut conn_tasks = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let barrier = Arc::clone(&server_barrier);
+                conn_tasks.push(tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let barrier = Arc::clone(&barrier);
+                            async move {
+                                let query = request.into_body().collect().await.unwrap().to_bytes();
+                                barrier.wait().await;
+                                let response = a_response(&query, Ipv4Addr::new(198, 51, 100, 32));
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(hyper::StatusCode::OK)
+                                        .header(
+                                            hyper::header::CONTENT_TYPE,
+                                            "application/dns-message",
+                                        )
+                                        .body(Full::new(Bytes::from(response)))
+                                        .unwrap(),
+                                )
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                }));
+            }
+            for task in conn_tasks {
+                task.await.unwrap();
+            }
+        });
+
+        let url = format!("http://mock-doh-h1.example.test:{port}/dns-query");
+        let upstream = EncryptedUpstream::Doh { url };
+        let resolver = outbound_resolver(
+            DnsConfig {
+                read_etc_hosts: false,
+                encrypted: vec![upstream.clone()],
+                follow_outbound: true,
+                static_hosts: HashMap::from([(
+                    "mock-doh-h1.example.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            },
+            "[Rule]\nPROTOCOL,DOH,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+
+        let q1 = build_query("first-h1.example.test", 1).unwrap();
+        let q2 = build_query("second-h1.example.test", 1).unwrap();
+        let (r1, r2) = tokio::join!(
+            resolver.exchange_validated(&upstream, &q1, 1),
+            resolver.exchange_validated(&upstream, &q2, 1),
+        );
+        assert_eq!(r1.unwrap().ips, vec![IpAddr::from([198, 51, 100, 32])]);
+        assert_eq!(r2.unwrap().ips, vec![IpAddr::from([198, 51, 100, 32])]);
+
+        drop(resolver);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pooled_tcp_and_dot_drop_mismatched_response_streams_and_reconnect() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Direct PlainTcpPool: pooled conn returns wrong ID on second query -> dropped & redialed.
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        let tcp_server = tokio::spawn(async move {
+            let (mut conn1, _) = tcp_listener.accept().await.unwrap();
+            let q1 = read_dot_query(&mut conn1).await;
+            let r1 = a_response(&q1, Ipv4Addr::new(198, 51, 100, 40));
+            conn1.write_u16(r1.len() as u16).await.unwrap();
+            conn1.write_all(&r1).await.unwrap();
+            conn1.flush().await.unwrap();
+
+            let q2_bad = read_dot_query(&mut conn1).await;
+            let mut mismatched = a_response(&q2_bad, Ipv4Addr::new(198, 51, 100, 99));
+            mismatched[0] ^= 0xff;
+            conn1.write_u16(mismatched.len() as u16).await.unwrap();
+            conn1.write_all(&mismatched).await.unwrap();
+            conn1.flush().await.unwrap();
+
+            let (mut conn2, _) = tcp_listener.accept().await.unwrap();
+            let q2_retry = read_dot_query(&mut conn2).await;
+            let r2 = a_response(&q2_retry, Ipv4Addr::new(198, 51, 100, 41));
+            conn2.write_u16(r2.len() as u16).await.unwrap();
+            conn2.write_all(&r2).await.unwrap();
+            conn2.flush().await.unwrap();
+        });
+
+        let tcp_upstream = EncryptedUpstream::Tcp {
+            host: "127.0.0.1".into(),
+            port: tcp_port,
+        };
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![tcp_upstream.clone()],
+            read_etc_hosts: false,
+            ..Default::default()
+        });
+        let q1 = build_query("tcp-warm.example.test", 1).unwrap();
+        assert_eq!(
+            resolver
+                .exchange_validated(&tcp_upstream, &q1, 1)
+                .await
+                .unwrap()
+                .ips,
+            vec![IpAddr::from([198, 51, 100, 40])]
+        );
+        let q2 = build_query("tcp-mismatch.example.test", 1).unwrap();
+        assert_eq!(
+            resolver
+                .exchange_validated(&tcp_upstream, &q2, 1)
+                .await
+                .unwrap()
+                .ips,
+            vec![IpAddr::from([198, 51, 100, 41])]
+        );
+        tcp_server.await.unwrap();
+
+        // 2. Direct DotPool: pooled conn returns wrong ID on second query -> dropped & redialed;
+        //    fresh conn returning short frame is rejected and never pooled.
+        let dot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dot_address = dot_listener.local_addr().unwrap();
+        let acceptor = dot_test_acceptor();
+        let dot_server = tokio::spawn(async move {
+            let (stream1, _) = dot_listener.accept().await.unwrap();
+            let mut tls1 = acceptor.accept(stream1).await.unwrap();
+            let q1 = read_dot_query(&mut tls1).await;
+            write_dot_response(&mut tls1, &q1).await;
+
+            let q2 = read_dot_query(&mut tls1).await;
+            let mut mismatched = a_response(&q2, Ipv4Addr::new(198, 51, 100, 99));
+            mismatched[1] ^= 0xff;
+            tls1.write_u16(mismatched.len() as u16).await.unwrap();
+            tls1.write_all(&mismatched).await.unwrap();
+            tls1.flush().await.unwrap();
+
+            let (stream2, _) = dot_listener.accept().await.unwrap();
+            let mut tls2 = acceptor.accept(stream2).await.unwrap();
+            let q2_retry = read_dot_query(&mut tls2).await;
+            write_dot_response(&mut tls2, &q2_retry).await;
+
+            // Fresh connection returning a truncated (<12 byte) frame must not be pooled.
+            let (stream3, _) = dot_listener.accept().await.unwrap();
+            let mut tls3 = acceptor.accept(stream3).await.unwrap();
+            let _q3 = read_dot_query(&mut tls3).await;
+            tls3.write_u16(4).await.unwrap();
+            tls3.write_all(&[0, 0, 0, 0]).await.unwrap();
+            tls3.flush().await.unwrap();
+        });
+
+        let pool = DotPool::default();
+        let dot_q1 = build_query("dot-warm.example.test", 1).unwrap();
+        let dot_r1 = query_dot(&pool, dot_address, "dot.test", &dot_q1, true)
+            .await
+            .unwrap();
+        validate_dns_response(&dot_q1, &dot_r1).unwrap();
+
+        let dot_q2 = build_query("dot-mismatch.example.test", 1).unwrap();
+        let dot_r2 = query_dot(&pool, dot_address, "dot.test", &dot_q2, true)
+            .await
+            .unwrap();
+        validate_dns_response(&dot_q2, &dot_r2).unwrap();
+
+        let fresh_pool = DotPool::default();
+        let dot_q3 = build_query("dot-short.example.test", 1).unwrap();
+        assert!(
+            query_dot(&fresh_pool, dot_address, "dot.test", &dot_q3, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            fresh_pool
+                .take(&(dot_address, "dot.test".to_string(), true))
+                .is_none(),
+            "short/mismatched fresh DoT stream must not enter pool"
+        );
+        dot_server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quic_candidates_stagger_past_blackholed_ipv6_to_reachable_ipv4() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Deterministic stagger unit check: unreachable IPv6 pending forever must not starve IPv4.
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let v4: IpAddr = "198.51.100.1".parse().unwrap();
+        let started = Instant::now();
+        let chosen = race_quic_candidates(
+            &[v6, v4],
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+            |address| async move {
+                if address.is_ipv6() {
+                    std::future::pending::<Result<IpAddr>>().await
+                } else {
+                    Ok(address)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen, v4);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // All-pending candidates must still fail within the per-candidate bound.
+        let bounded = race_quic_candidates(
+            &[v6, v4],
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            |_address| std::future::pending::<Result<IpAddr>>(),
+        )
+        .await;
+        assert!(bounded.is_err());
+
+        // End-to-end DoQ connect with a silent loopback IPv6 blackhole + working IPv4 server.
+        let doq_endpoint = encrypted_quic_test_endpoint("mock-doq-stagger.example.test", b"doq");
+        let doq_port = doq_endpoint.local_addr().unwrap().port();
+        if let Ok(_blackhole_v6) =
+            UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), doq_port)).await
+        {
+            let server = tokio::spawn(serve_doq_queries(doq_endpoint, 1));
+            let session = connect_doq_direct(
+                "mock-doq-stagger.example.test",
+                doq_port,
+                true,
+                ResolvedAddresses::resolved([
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+            let query = build_query("stagger-doq.example.test", 1).unwrap();
+            let response = doq_exchange(&session.connection, &query).await.unwrap();
+            validate_dns_response(&query, &response).unwrap();
+            assert_eq!(server.await.unwrap(), ["stagger-doq.example.test"]);
+        }
+
+        // End-to-end DoH3 connect with a silent loopback IPv6 blackhole + working IPv4 server.
+        let doh3_endpoint = encrypted_quic_test_endpoint("mock-doh3-stagger.example.test", b"h3");
+        let doh3_port = doh3_endpoint.local_addr().unwrap().port();
+        if let Ok(_blackhole_v6) =
+            UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), doh3_port)).await
+        {
+            let server = tokio::spawn(serve_doh3_queries(doh3_endpoint, 1));
+            let session = connect_doh3_direct(
+                "mock-doh3-stagger.example.test",
+                doh3_port,
+                true,
+                ResolvedAddresses::resolved([
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+            let url = parse_doh3_url(&format!(
+                "h3://mock-doh3-stagger.example.test:{doh3_port}/dns-query"
+            ))
+            .unwrap();
+            let query = build_query("stagger-doh3.example.test", 1).unwrap();
+            let response = doh3_exchange(&session.sender, &url, &query)
+                .await
+                .map_err(|error| match error {
+                    Doh3ExchangeError::Application(err) | Doh3ExchangeError::Transport(err) => err,
+                })
+                .unwrap();
+            validate_dns_response(&query, &response).unwrap();
+            let (names, _ep, _conn, _h3) = server.await.unwrap();
+            assert_eq!(names, ["stagger-doh3.example.test"]);
+        }
+    })
+    .await
+    .unwrap();
 }

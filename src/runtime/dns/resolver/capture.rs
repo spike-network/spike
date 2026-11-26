@@ -120,6 +120,7 @@ impl DnsResolver {
                 ips: addresses,
                 ttl: None,
                 server: Some("system".to_owned()),
+                nxdomain: false,
             });
         }
         match &self.cfg.capture_dns {

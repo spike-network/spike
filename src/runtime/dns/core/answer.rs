@@ -22,6 +22,15 @@ pub(super) fn parse_addresses(message: &[u8], want_type: u16) -> Result<AddressA
     if question.qclass != 1 || question.qtype != want_type || !matches!(want_type, 1 | 28) {
         bail!("DNS address response question must match the requested IN A/AAAA type");
     }
+    let rcode = u16::from_be_bytes([message[2], message[3]]) & 0x000f;
+    if rcode == 3 {
+        return Ok(AddressAnswer {
+            ips: Vec::new(),
+            ttl: None,
+            server: None,
+            nxdomain: true,
+        });
+    }
     let (mut owner, _) = parse_dns_labels(message, 12)?;
     let answers = usize::from(u16::from_be_bytes([message[6], message[7]]));
     let mut offset = question.end;
@@ -106,6 +115,7 @@ pub(super) fn parse_addresses(message: &[u8], want_type: u16) -> Result<AddressA
             .map(|ttl| Duration::from_secs(u64::from(ttl))),
         ips,
         server: None,
+        nxdomain: false,
     })
 }
 
@@ -416,6 +426,7 @@ pub(crate) async fn query_system_addresses(name: &str, want_v6: bool) -> Result<
         ips,
         ttl: None,
         server: None,
+        nxdomain: false,
     })
 }
 
@@ -600,11 +611,20 @@ pub(crate) async fn tcp_exchange_message(
     Ok(response)
 }
 
+pub(in crate::runtime::dns) struct RaceAddressOutcome {
+    pub(in crate::runtime::dns) answer: Option<AddressAnswer>,
+    pub(in crate::runtime::dns) responded: bool,
+    pub(in crate::runtime::dns) nxdomain: bool,
+    pub(in crate::runtime::dns) failed: bool,
+}
+
 /// Races futures and returns the first non-empty success, dropping the rest.
-/// The second value reports whether every candidate failed.
-pub(crate) async fn race_first_nonempty<F>(
+/// When no candidate yields addresses, reports whether any candidate answered
+/// validly (distinguishing authoritative NXDOMAIN from NODATA) or every
+/// candidate failed.
+pub(in crate::runtime::dns) async fn race_first_nonempty<F>(
     futures: impl IntoIterator<Item = F>,
-) -> (Option<AddressAnswer>, bool)
+) -> RaceAddressOutcome
 where
     F: std::future::Future<Output = Result<AddressAnswer>>,
 {
@@ -612,14 +632,35 @@ where
     let mut running: futures_util::stream::FuturesUnordered<F> = futures.into_iter().collect();
     let mut failed = false;
     let mut responded = false;
+    let mut saw_nodata = false;
+    let mut saw_nxdomain = false;
     while let Some(result) = running.next().await {
         match result {
-            Ok(found) if !found.ips.is_empty() => return (Some(found), failed),
-            Ok(_) => responded = true,
+            Ok(found) if !found.ips.is_empty() => {
+                return RaceAddressOutcome {
+                    answer: Some(found),
+                    responded: true,
+                    nxdomain: false,
+                    failed,
+                };
+            }
+            Ok(empty) => {
+                responded = true;
+                if empty.nxdomain {
+                    saw_nxdomain = true;
+                } else {
+                    saw_nodata = true;
+                }
+            }
             Err(_) => failed = true,
         }
     }
-    (None, failed && !responded)
+    RaceAddressOutcome {
+        answer: None,
+        responded,
+        nxdomain: saw_nxdomain && !saw_nodata,
+        failed: failed && !responded,
+    }
 }
 
 /// Returns the first structurally valid wire response. An upstream rcode is a
@@ -737,13 +778,28 @@ pub(crate) fn validate_dns_response_message(
     let truncated = validate_dns_response_envelope(query, response, allow_truncated)?;
     let response_flags = u16::from_be_bytes([response[2], response[3]]);
     let rcode = response_flags & 0x000f;
-    if rcode != 0 {
+    if !matches!(rcode, 0 | 3) {
         bail!("DNS response error code {rcode}");
     }
     if !truncated {
         validate_dns_message_structure(response)?;
     }
     Ok(truncated)
+}
+
+/// Validates that a TCP/DoT DNS reply carries a full header and matches the
+/// query's 2-byte transaction ID before returning the stream to a pool.
+pub(in crate::runtime::dns) fn validate_dns_tcp_response_envelope(
+    query: &[u8],
+    response: &[u8],
+) -> Result<()> {
+    if query.len() < 12 || response.len() < 12 {
+        bail!("DNS TCP response is too short");
+    }
+    if query[0..2] != response[0..2] {
+        bail!("DNS TCP response transaction ID mismatch");
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_dns_response_envelope(
@@ -864,8 +920,8 @@ pub(crate) fn merge_address_results(
 ) -> Result<AddressAnswer> {
     match (v4, v6) {
         (Ok(v4), Ok(v6)) => Ok(merge_address_answers(v4, v6)),
-        (Ok(v4), Err(_)) if !v4.ips.is_empty() => Ok(v4),
-        (Err(_), Ok(v6)) if !v6.ips.is_empty() => Ok(v6),
+        (Ok(v4), Err(_)) if !v4.ips.is_empty() || v4.nxdomain => Ok(v4),
+        (Err(_), Ok(v6)) if !v6.ips.is_empty() || v6.nxdomain => Ok(v6),
         (Ok(_), Err(error)) | (Err(error), Ok(_)) => Err(error),
         (Err(v4_error), Err(v6_error)) => {
             Err(v6_error.context(format!("A query also failed: {v4_error:#}")))
@@ -883,6 +939,7 @@ pub(crate) fn merge_address_answers(
         (Some(ttl), None) | (None, Some(ttl)) => Some(ttl),
         (None, None) => None,
     };
+    first.nxdomain = first.ips.is_empty() && first.nxdomain && second.nxdomain;
     first
 }
 

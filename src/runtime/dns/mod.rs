@@ -216,6 +216,7 @@ struct RealResolution {
     server: Option<String>,
     cached: bool,
     upstream_failed: bool,
+    nxdomain: bool,
     steps: Vec<ControlDnsStep>,
 }
 
@@ -224,6 +225,7 @@ struct ClientAddressResolution {
     expires_at: Option<Instant>,
     fake: bool,
     upstream_failed: bool,
+    nxdomain: bool,
 }
 
 /// Where the upstream ladder takes per-domain servers from.
@@ -267,6 +269,7 @@ pub(crate) struct AddressAnswer {
     pub(crate) ips: Vec<IpAddr>,
     pub(crate) ttl: Option<Duration>,
     pub(crate) server: Option<String>,
+    pub(crate) nxdomain: bool,
 }
 
 /// Result of one Host action and upstream-ladder run, shared with concurrent same-name
@@ -277,6 +280,7 @@ struct UpstreamOutcome {
     source: &'static str,
     server: Option<String>,
     failed: bool,
+    nxdomain: bool,
     steps: Vec<ControlDnsStep>,
 }
 

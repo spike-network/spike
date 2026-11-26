@@ -71,6 +71,7 @@ async fn unroutable_family_does_not_consume_the_response_grace() {
                         ips: vec![IpAddr::from([203, 0, 113, 7])],
                         ttl: Some(Duration::from_secs(60)),
                         server: None,
+                        nxdomain: false,
                     },
                 ))
             },
@@ -81,6 +82,7 @@ async fn unroutable_family_does_not_consume_the_response_grace() {
                         ips: vec!["2001:db8::7".parse().unwrap()],
                         ttl: Some(Duration::from_secs(60)),
                         server: None,
+                        nxdomain: false,
                     },
                 ))
             },
