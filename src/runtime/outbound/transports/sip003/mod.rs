@@ -5,6 +5,10 @@
 //! policy/configuration share the child process. When an `underlying-proxy`
 //! supplied a preconnected stream, a loopback bridge preserves that policy
 //! path instead of allowing the child to dial the server directly.
+//!
+//! Concurrent bridged plugin instances are bounded per plugin key and globally;
+//! operators may tune those caps with `SPIKE_SIP003_MAX_BRIDGES_PER_KEY`
+//! (default `128`) and `SPIKE_SIP003_MAX_BRIDGES` (default `256`).
 
 use super::child_lifecycle::ManagedChild;
 use anyhow::{Context, Result, bail};
@@ -22,7 +26,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
@@ -208,18 +212,56 @@ impl SaturationWarnTracker {
     }
 }
 
-fn parse_positive_usize(value: Option<&str>) -> Option<usize> {
-    value
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
+fn parse_positive_usize(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
         .filter(|&parsed| parsed > 0)
         .map(|parsed| parsed.min(Semaphore::MAX_PERMITS))
 }
 
+fn resolve_env_limit(name: &str, value: Option<&str>, fallback: usize) -> (usize, bool) {
+    let Some(raw) = value else {
+        return (fallback, false);
+    };
+    if let Some(parsed) = parse_positive_usize(raw) {
+        return (parsed, true);
+    }
+    warn!(
+        env = name,
+        value = raw,
+        default = fallback,
+        "ignoring invalid SIP003 bridged plugin concurrency limit env var; expected a positive integer, falling back to default"
+    );
+    (fallback, false)
+}
+
 fn resolve_bridged_limits(per_key_env: Option<&str>, global_env: Option<&str>) -> (usize, usize) {
-    let max_per_key =
-        parse_positive_usize(per_key_env).unwrap_or(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY);
-    let max_global = parse_positive_usize(global_env)
-        .unwrap_or_else(|| MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL.max(max_per_key));
+    let (max_per_key, per_key_valid) = resolve_env_limit(
+        ENV_MAX_BRIDGES_PER_KEY,
+        per_key_env,
+        MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY,
+    );
+    let global_fallback = MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL.max(max_per_key);
+    let (max_global, global_valid) =
+        resolve_env_limit(ENV_MAX_BRIDGES_GLOBAL, global_env, global_fallback);
+
+    if per_key_valid || global_valid {
+        if !global_valid && max_global > MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL {
+            info!(
+                max_per_key,
+                max_global,
+                default_global = MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL,
+                "configured SIP003 bridged plugin concurrency limits from environment; raised global limit to match per-key limit"
+            );
+        } else {
+            info!(
+                max_per_key,
+                max_global, "configured SIP003 bridged plugin concurrency limits from environment"
+            );
+        }
+    }
+
     (max_per_key, max_global)
 }
 
@@ -233,8 +275,10 @@ struct BridgedPluginLimiter {
 
 impl BridgedPluginLimiter {
     fn from_env() -> Self {
-        let per_key_env = std::env::var(ENV_MAX_BRIDGES_PER_KEY).ok();
-        let global_env = std::env::var(ENV_MAX_BRIDGES_GLOBAL).ok();
+        let per_key_env = std::env::var_os(ENV_MAX_BRIDGES_PER_KEY)
+            .map(|value| value.to_string_lossy().into_owned());
+        let global_env = std::env::var_os(ENV_MAX_BRIDGES_GLOBAL)
+            .map(|value| value.to_string_lossy().into_owned());
         let (max_per_key, max_global) =
             resolve_bridged_limits(per_key_env.as_deref(), global_env.as_deref());
         Self::new(max_per_key, max_global)
@@ -1223,26 +1267,186 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn bridged_plugin_saturation_burst_emits_single_warning_per_window() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tracing::instrument::WithSubscriber;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: HashMap<String, String>,
+    }
 
-        struct WarnCounter(Arc<AtomicUsize>);
+    #[derive(Default)]
+    struct FieldRecorder(HashMap<String, String>);
 
-        impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
-            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-                if *event.metadata().level() == tracing::Level::WARN {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+    impl tracing::field::Visit for FieldRecorder {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
         }
 
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let warned = Arc::new(AtomicUsize::new(0));
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    struct EventCapture(Arc<StdMutex<Vec<CapturedEvent>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for EventCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut recorder = FieldRecorder::default();
+            event.record(&mut recorder);
+            self.0.lock().unwrap().push(CapturedEvent {
+                level: *event.metadata().level(),
+                fields: recorder.0,
+            });
+        }
+    }
+
+    #[test]
+    fn bridged_plugin_limit_env_warns_on_invalid_and_logs_valid_overrides() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let capture = |per_key: Option<&str>, global: Option<&str>| {
+            let events = Arc::new(StdMutex::new(Vec::new()));
             let subscriber =
-                tracing_subscriber::Registry::default().with(WarnCounter(Arc::clone(&warned)));
+                tracing_subscriber::Registry::default().with(EventCapture(Arc::clone(&events)));
+            let limits = tracing::subscriber::with_default(subscriber, || {
+                resolve_bridged_limits(per_key, global)
+            });
+            let recorded = std::mem::take(&mut *events.lock().unwrap());
+            (limits, recorded)
+        };
+
+        // Unset env vars stay silent.
+        let (limits, events) = capture(None, None);
+        assert_eq!(limits, (128, 256));
+        assert!(events.is_empty());
+
+        // Invalid global value (`0`) emits a visible WARN naming env var, raw value, and default.
+        let (limits, events) = capture(None, Some("0"));
+        assert_eq!(limits, (128, 256));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(
+            events[0].fields.get("env").map(String::as_str),
+            Some(ENV_MAX_BRIDGES_GLOBAL)
+        );
+        assert_eq!(events[0].fields.get("value").map(String::as_str), Some("0"));
+        assert_eq!(
+            events[0].fields.get("default").map(String::as_str),
+            Some("256")
+        );
+
+        // Empty and non-numeric values each emit a visible WARN with their fallback defaults.
+        let (limits, events) = capture(Some(""), Some("typo"));
+        assert_eq!(limits, (128, 256));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(
+            events[0].fields.get("env").map(String::as_str),
+            Some(ENV_MAX_BRIDGES_PER_KEY)
+        );
+        assert_eq!(events[0].fields.get("value").map(String::as_str), Some(""));
+        assert_eq!(
+            events[0].fields.get("default").map(String::as_str),
+            Some("128")
+        );
+        assert_eq!(events[1].level, tracing::Level::WARN);
+        assert_eq!(
+            events[1].fields.get("env").map(String::as_str),
+            Some(ENV_MAX_BRIDGES_GLOBAL)
+        );
+        assert_eq!(
+            events[1].fields.get("value").map(String::as_str),
+            Some("typo")
+        );
+        assert_eq!(
+            events[1].fields.get("default").map(String::as_str),
+            Some("256")
+        );
+
+        // Valid env overrides emit INFO with the resolved limits.
+        let (limits, events) = capture(Some("64"), Some("192"));
+        assert_eq!(limits, (64, 192));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, tracing::Level::INFO);
+        assert_eq!(
+            events[0].fields.get("max_per_key").map(String::as_str),
+            Some("64")
+        );
+        assert_eq!(
+            events[0].fields.get("max_global").map(String::as_str),
+            Some("192")
+        );
+
+        // Per-key override above default global raises global limit and notes that at INFO.
+        let (limits, events) = capture(Some("512"), None);
+        assert_eq!(limits, (512, 512));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, tracing::Level::INFO);
+        assert_eq!(
+            events[0].fields.get("max_per_key").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            events[0].fields.get("max_global").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(
+            events[0].fields.get("default_global").map(String::as_str),
+            Some("256")
+        );
+        assert!(
+            events[0]
+                .fields
+                .get("message")
+                .is_some_and(|message| message.contains("raised global limit")),
+            "expected raised-global note in INFO message: {:?}",
+            events[0].fields
+        );
+
+        // Valid per-key > 256 paired with an invalid global emits WARN (with raised fallback) + INFO.
+        let (limits, events) = capture(Some("512"), Some("0"));
+        assert_eq!(limits, (512, 512));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].level, tracing::Level::WARN);
+        assert_eq!(
+            events[0].fields.get("env").map(String::as_str),
+            Some(ENV_MAX_BRIDGES_GLOBAL)
+        );
+        assert_eq!(
+            events[0].fields.get("default").map(String::as_str),
+            Some("512")
+        );
+        assert_eq!(events[1].level, tracing::Level::INFO);
+        assert_eq!(
+            events[1].fields.get("max_global").map(String::as_str),
+            Some("512")
+        );
+    }
+
+    #[tokio::test]
+    async fn bridged_plugin_saturation_burst_emits_single_warning_per_window() {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let subscriber =
+                tracing_subscriber::Registry::default().with(EventCapture(Arc::clone(&events)));
+            let warn_count = || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.level == tracing::Level::WARN)
+                    .count()
+            };
             let limiter = BridgedPluginLimiter::new(1, 1);
             let key_a = PluginKey {
                 scope: "mock-sip003-burst".into(),
@@ -1274,7 +1478,7 @@ mod tests {
                             .is_err()
                     );
                 }
-                assert_eq!(warned.load(Ordering::Relaxed), 1);
+                assert_eq!(warn_count(), 1);
                 assert_eq!(
                     limiter.record_saturation_warn(
                         SaturationScope::PerKey,
@@ -1292,7 +1496,7 @@ mod tests {
                             .is_err()
                     );
                 }
-                assert_eq!(warned.load(Ordering::Relaxed), 2);
+                assert_eq!(warn_count(), 2);
                 assert_eq!(
                     limiter.record_saturation_warn(
                         SaturationScope::Global,
