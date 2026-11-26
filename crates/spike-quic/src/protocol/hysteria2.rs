@@ -661,60 +661,6 @@ impl Hy2UdpRouter {
     }
 }
 
-#[cfg(test)]
-mod hy2_udp_router_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn shared_udp_router_isolates_logical_sessions() {
-        let router = Hy2UdpRouter::default();
-        let (first_tx, mut first_rx) = mpsc::channel(1);
-        let (second_tx, mut second_rx) = mpsc::channel(1);
-        let first = router.register(first_tx);
-        let second = router.register(second_tx);
-        assert_ne!(first, second);
-
-        assert!(router.dispatch(first, ("first.example.test".to_string(), 53, vec![1])));
-        assert!(router.dispatch(second, ("second.example.test".to_string(), 443, vec![2])));
-        assert_eq!(
-            first_rx.recv().await.unwrap(),
-            ("first.example.test".to_string(), 53, vec![1])
-        );
-        assert_eq!(
-            second_rx.recv().await.unwrap(),
-            ("second.example.test".to_string(), 443, vec![2])
-        );
-
-        router.unregister(first);
-        assert!(!router.dispatch(first, ("stale.example.test".to_string(), 53, vec![3])));
-    }
-
-    #[test]
-    fn udp_packets_fragment_to_datagram_limit_and_reassemble() {
-        let payload: Vec<u8> = (0..1300_u16).map(|i| i as u8).collect();
-        let datagrams = hy2_udp_datagrams(7, 9, "2001:db8::1", 443, &payload, 600).unwrap();
-        assert_eq!(datagrams.len(), 3);
-        assert!(datagrams.iter().all(|datagram| datagram.len() <= 600));
-        assert_eq!(&datagrams[1][6..8], &[1, 3]);
-        assert_eq!(
-            hy2_udp_datagrams(7, 9, "192.0.2.1", 443, b"ok", 600)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(hy2_udp_datagrams(7, 9, "192.0.2.1", 443, &payload, 20).is_err());
-
-        let mut defragmenter = Defragmenter::default();
-        let mut joined = None;
-        for datagram in datagrams.iter().rev() {
-            joined = defragmenter
-                .push(parse_hy2_udp_message(datagram).unwrap())
-                .unwrap();
-        }
-        assert_eq!(joined, Some((("2001:db8::1".to_string(), 443), payload)));
-    }
-}
-
 /// Encodes one UDP packet, splitting the payload when it does not fit in a
 /// single datagram of `max` bytes. Every fragment repeats the full header.
 fn hy2_udp_datagrams(
@@ -860,14 +806,27 @@ fn make_endpoint(
     dial_opts: DialOptions,
 ) -> Result<Endpoint> {
     let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
+    let obfs_enabled = gecko.is_some() || salamander.is_some();
     let inner = match transport {
         Some(transport) => transport,
         None => {
             let std_sock = bind_udp_socket_std(peer.is_ipv6(), dial_opts.for_peer(peer.ip()))
                 .context("bind udp for hy2")?;
-            runtime
+            #[cfg(target_os = "linux")]
+            let gro_ctl = if obfs_enabled {
+                std_sock.try_clone().ok()
+            } else {
+                None
+            };
+            let wrapped = runtime
                 .wrap_udp_socket(std_sock)
-                .context("wrap udp socket")?
+                .context("wrap udp socket")?;
+            #[cfg(target_os = "linux")]
+            if let Some(sock) = gro_ctl {
+                disable_udp_gro(&sock);
+            }
+            let _ = obfs_enabled;
+            wrapped
         }
     };
     let inner = crate::ecn_udp::EcnUdpSocket::wrap(inner, dial_opts.ecn);
@@ -881,28 +840,12 @@ fn make_endpoint(
         if psk.len() < 4 {
             bail!("salamander-password must be at least 4 bytes");
         }
-        Arc::new(ObfsUdp {
-            inner,
-            psk: psk.as_bytes().to_vec(),
-            gecko: true,
-            write_q: std::sync::Mutex::new(VecDeque::new()),
-            write_buf: std::sync::Mutex::new(Vec::with_capacity(2048)),
-            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
-            ready: std::sync::Mutex::new(VecDeque::new()),
-        })
+        Arc::new(ObfsUdp::new(inner, psk.as_bytes().to_vec(), true))
     } else if let Some(psk) = salamander {
         if psk.len() < 4 {
             bail!("salamander-password must be at least 4 bytes");
         }
-        Arc::new(ObfsUdp {
-            inner,
-            psk: psk.as_bytes().to_vec(),
-            gecko: false,
-            write_q: std::sync::Mutex::new(VecDeque::new()),
-            write_buf: std::sync::Mutex::new(Vec::with_capacity(2048)),
-            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
-            ready: std::sync::Mutex::new(VecDeque::new()),
-        })
+        Arc::new(ObfsUdp::new(inner, psk.as_bytes().to_vec(), false))
     } else {
         inner
     };
@@ -914,13 +857,32 @@ fn make_endpoint(
     Ok(endpoint)
 }
 
+#[cfg(target_os = "linux")]
+fn disable_udp_gro(sock: &std::net::UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let off: libc::c_int = 0;
+    // SAFETY: `sock` owns a live UDP file descriptor and `off` is a valid c_int.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_UDP,
+            libc::UDP_GRO,
+            (&raw const off).cast(),
+            std::mem::size_of_val(&off) as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        debug!(%error, "hysteria2 could not disable UDP_GRO on obfuscated socket");
+    }
+}
+
 /// Quinn UDP socket with optional Gecko framing + Salamander XOR.
 struct ObfsUdp {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     psk: Vec<u8>,
     gecko: bool,
     write_q: std::sync::Mutex<VecDeque<QueuedObfsTransmit>>,
-    write_buf: std::sync::Mutex<Vec<u8>>,
     reasm: std::sync::Mutex<GeckoReassembler>,
     ready: std::sync::Mutex<VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
 }
@@ -932,29 +894,36 @@ struct QueuedObfsTransmit {
     wire: Vec<u8>,
 }
 
-fn finish_accepted_obfs_flush(result: std::io::Result<()>) -> std::io::Result<()> {
-    match result {
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
-        other => other,
+struct ObfsUdpPoller {
+    socket: Arc<ObfsUdp>,
+    inner: Pin<Box<dyn quinn::UdpPoller>>,
+}
+
+impl std::fmt::Debug for ObfsUdpPoller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObfsUdpPoller").finish_non_exhaustive()
     }
 }
 
-#[cfg(test)]
-mod obfs_write_tests {
-    use super::finish_accepted_obfs_flush;
-
-    #[test]
-    fn accepted_obfs_datagram_absorbs_would_block() {
-        let would_block = std::io::Error::from(std::io::ErrorKind::WouldBlock);
-        finish_accepted_obfs_flush(Err(would_block)).unwrap();
-
-        let broken_pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
-        assert_eq!(
-            finish_accepted_obfs_flush(Err(broken_pipe))
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
+impl quinn::UdpPoller for ObfsUdpPoller {
+    fn poll_writable(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        loop {
+            if !self.socket.has_queued_writes()? {
+                return self.inner.as_mut().poll_writable(cx);
+            }
+            match self.inner.as_mut().poll_writable(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => match self.socket.flush_write_q() {
+                    Ok(()) => return Poll::Ready(Ok(())),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(error) => return Poll::Ready(Err(error)),
+                },
+            }
+        }
     }
 }
 
@@ -967,6 +936,25 @@ impl std::fmt::Debug for ObfsUdp {
 }
 
 impl ObfsUdp {
+    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, psk: Vec<u8>, gecko: bool) -> Self {
+        Self {
+            inner,
+            psk,
+            gecko,
+            write_q: std::sync::Mutex::new(VecDeque::new()),
+            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
+            ready: std::sync::Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn has_queued_writes(&self) -> std::io::Result<bool> {
+        Ok(!self
+            .write_q
+            .lock()
+            .map_err(|_| std::io::Error::other("obfs q lock"))?
+            .is_empty())
+    }
+
     fn flush_write_q(&self) -> std::io::Result<()> {
         loop {
             let next = {
@@ -979,15 +967,10 @@ impl ObfsUdp {
             let Some(next) = next else {
                 break;
             };
-            let mut guard = self
-                .write_buf
-                .lock()
-                .map_err(|_| std::io::Error::other("obfs write lock"))?;
-            *guard = next.wire;
             let t = quinn::udp::Transmit {
                 destination: next.destination,
                 ecn: next.ecn,
-                contents: guard.as_slice(),
+                contents: next.wire.as_slice(),
                 segment_size: None,
                 src_ip: next.src_ip,
             };
@@ -998,12 +981,7 @@ impl ObfsUdp {
                         .write_q
                         .lock()
                         .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                    q.push_front(QueuedObfsTransmit {
-                        destination: next.destination,
-                        ecn: next.ecn,
-                        src_ip: next.src_ip,
-                        wire: guard.clone(),
-                    });
+                    q.push_front(next);
                     return Err(e);
                 }
                 Err(e) => return Err(e),
@@ -1015,7 +993,11 @@ impl ObfsUdp {
 
 impl quinn::AsyncUdpSocket for ObfsUdp {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(ObfsUdpPoller {
+            socket: self,
+            inner,
+        })
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
@@ -1032,6 +1014,19 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
             vec![transmit.contents.to_vec()]
         };
 
+        if plains.len() == 1 {
+            let wire = crate::salamander::obfuscate(&self.psk, &plains[0])
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let single = quinn::udp::Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                contents: wire.as_slice(),
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            return self.inner.try_send(&single);
+        }
+
         let mut queued = VecDeque::with_capacity(plains.len());
         for plain in plains {
             let wire = crate::salamander::obfuscate(&self.psk, &plain)
@@ -1043,12 +1038,26 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                 wire,
             });
         }
-        self.write_q
-            .lock()
-            .map_err(|_| std::io::Error::other("obfs q lock"))?
-            .append(&mut queued);
-
-        finish_accepted_obfs_flush(self.flush_write_q())
+        if let Some(first) = queued.pop_front() {
+            let first_transmit = quinn::udp::Transmit {
+                destination: first.destination,
+                ecn: first.ecn,
+                contents: first.wire.as_slice(),
+                segment_size: None,
+                src_ip: first.src_ip,
+            };
+            // If the first fragment blocks, nothing has been transmitted yet,
+            // so propagate WouldBlock directly without buffering.
+            self.inner.try_send(&first_transmit)?;
+        }
+        if !queued.is_empty() {
+            self.write_q
+                .lock()
+                .map_err(|_| std::io::Error::other("obfs q lock"))?
+                .append(&mut queued);
+            self.flush_write_q()?;
+        }
+        Ok(())
     }
 
     fn poll_recv(
@@ -1057,90 +1066,121 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
         bufs: &mut [std::io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
+        let cap = bufs.len().min(meta.len());
+        if cap == 0 {
             return Poll::Ready(Ok(0));
         }
+        let mut delivered = 0usize;
         {
             let mut ready = self
                 .ready
                 .lock()
                 .map_err(|_| std::io::Error::other("obfs ready lock"))?;
-            if let Some((pkt, mut m)) = ready.pop_front() {
-                let n = pkt.len().min(bufs[0].len());
-                bufs[0][..n].copy_from_slice(&pkt[..n]);
-                m.len = n;
-                meta[0] = m;
-                return Poll::Ready(Ok(1));
+            while delivered < cap {
+                let Some((pkt, mut m)) = ready.pop_front() else {
+                    break;
+                };
+                let ncopy = pkt.len().min(bufs[delivered].len());
+                bufs[delivered][..ncopy].copy_from_slice(&pkt[..ncopy]);
+                m.len = ncopy;
+                m.stride = ncopy;
+                meta[delivered] = m;
+                delivered += 1;
             }
         }
+        if delivered > 0 {
+            return Poll::Ready(Ok(delivered));
+        }
 
-        let mut tmp_bufs: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + 64]).collect();
-        let mut ios: Vec<std::io::IoSliceMut<'_>> = tmp_bufs
-            .iter_mut()
-            .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
+        let mut tmp_bufs: Vec<Vec<u8>> = bufs[..cap]
+            .iter()
+            .map(|b| vec![0u8; b.len() + 64])
             .collect();
-        match self.inner.poll_recv(cx, &mut ios, meta) {
-            Poll::Ready(Ok(n)) => {
-                let mut delivered = 0usize;
-                for i in 0..n {
-                    let got = meta[i].len;
-                    let packet = &tmp_bufs[i][..got];
-                    let mut plain_buf = vec![0u8; got];
-                    let plain_len =
-                        match crate::salamander::deobfuscate(&self.psk, packet, &mut plain_buf) {
-                            Ok(l) => l,
-                            Err(_) => continue,
-                        };
-                    plain_buf.truncate(plain_len);
+        let mut inner_meta = vec![quinn::udp::RecvMeta::default(); cap];
+        const MAX_EMPTY_BATCHES: usize = 16;
 
-                    if self.gecko {
-                        let mut re = self
-                            .reasm
-                            .lock()
-                            .map_err(|_| std::io::Error::other("obfs reasm lock"))?;
-                        match re.push(&plain_buf) {
-                            Ok(gecko::GeckoIn::Complete(pkt)) => {
-                                if delivered == 0 {
-                                    let ncopy = pkt.len().min(bufs[0].len());
-                                    bufs[0][..ncopy].copy_from_slice(&pkt[..ncopy]);
-                                    meta[0].len = ncopy;
-                                    delivered = 1;
-                                } else {
-                                    let mut ready = self
-                                        .ready
-                                        .lock()
-                                        .map_err(|_| std::io::Error::other("obfs ready lock"))?;
-                                    let mut m = meta[i];
-                                    m.len = pkt.len();
-                                    ready.push_back((pkt, m));
-                                }
-                            }
-                            Ok(gecko::GeckoIn::Partial) | Err(_) => {}
+        for _ in 0..MAX_EMPTY_BATCHES {
+            let mut ios: Vec<std::io::IoSliceMut<'_>> = tmp_bufs
+                .iter_mut()
+                .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
+                .collect();
+            for item in &mut inner_meta {
+                *item = quinn::udp::RecvMeta::default();
+            }
+            match self.inner.poll_recv(cx, &mut ios, &mut inner_meta) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(0)),
+                Poll::Ready(Ok(n)) => {
+                    let count = n.min(cap);
+                    for i in 0..count {
+                        let src_meta = inner_meta[i];
+                        let got = src_meta.len.min(tmp_bufs[i].len());
+                        if got == 0 {
+                            continue;
                         }
-                    } else if delivered == 0 {
-                        let ncopy = plain_buf.len().min(bufs[0].len());
-                        bufs[0][..ncopy].copy_from_slice(&plain_buf[..ncopy]);
-                        meta[0].len = ncopy;
-                        delivered = 1;
-                    } else {
-                        let mut ready = self
-                            .ready
-                            .lock()
-                            .map_err(|_| std::io::Error::other("obfs ready lock"))?;
-                        let mut m = meta[i];
-                        m.len = plain_buf.len();
-                        ready.push_back((plain_buf, m));
+                        let stride = if src_meta.stride > 0 && src_meta.stride < got {
+                            src_meta.stride
+                        } else {
+                            got
+                        };
+                        for segment in tmp_bufs[i][..got].chunks(stride) {
+                            let mut plain_buf = vec![0u8; segment.len()];
+                            let plain_len = match crate::salamander::deobfuscate(
+                                &self.psk,
+                                segment,
+                                &mut plain_buf,
+                            ) {
+                                Ok(l) => l,
+                                Err(_) => continue,
+                            };
+                            plain_buf.truncate(plain_len);
+                            let complete = if self.gecko {
+                                let mut re = self
+                                    .reasm
+                                    .lock()
+                                    .map_err(|_| std::io::Error::other("obfs reasm lock"))?;
+                                match re.push(&plain_buf) {
+                                    Ok(gecko::GeckoIn::Complete(pkt)) => Some(pkt),
+                                    Ok(gecko::GeckoIn::Partial) | Err(_) => None,
+                                }
+                            } else {
+                                Some(plain_buf)
+                            };
+                            let Some(pkt) = complete else {
+                                continue;
+                            };
+                            if pkt.is_empty() {
+                                continue;
+                            }
+                            if delivered < cap {
+                                let ncopy = pkt.len().min(bufs[delivered].len());
+                                bufs[delivered][..ncopy].copy_from_slice(&pkt[..ncopy]);
+                                let mut m = src_meta;
+                                m.len = ncopy;
+                                m.stride = ncopy;
+                                meta[delivered] = m;
+                                delivered += 1;
+                            } else {
+                                let mut ready = self
+                                    .ready
+                                    .lock()
+                                    .map_err(|_| std::io::Error::other("obfs ready lock"))?;
+                                let mut m = src_meta;
+                                m.len = pkt.len();
+                                m.stride = pkt.len();
+                                ready.push_back((pkt, m));
+                            }
+                        }
+                    }
+                    if delivered > 0 {
+                        return Poll::Ready(Ok(delivered));
                     }
                 }
-                if delivered > 0 {
-                    Poll::Ready(Ok(delivered))
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
+                other => return other,
             }
-            other => other,
         }
+
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -1434,84 +1474,5 @@ impl AsyncWrite for Hy2Stream {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_silent_server_fails_the_handshake_after_three_seconds() {
-        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(
-            make_client_config(true, None, &[], None, false, None, None).unwrap(),
-        );
-        let started = std::time::Instant::now();
-        let error = endpoint
-            .connect(silent.local_addr().unwrap(), "example.test")
-            .unwrap()
-            .await
-            .unwrap_err();
-        let elapsed = started.elapsed();
-        assert!(matches!(error, quinn::ConnectionError::TimedOut), "{error}");
-        assert!(
-            elapsed >= std::time::Duration::from_millis(2_500)
-                && elapsed < std::time::Duration::from_millis(3_700),
-            "{elapsed:?}"
-        );
-    }
-
-    #[test]
-    fn varint_roundtrip_small() {
-        let mut buf = Vec::new();
-        put_varint(&mut buf, 0x401);
-        // 0x401 = 1025 > 63, <= 16383 → 2-byte form
-        assert_eq!(buf.len(), 2);
-        assert_eq!(buf[0] & 0xc0, 0x40);
-    }
-
-    #[test]
-    fn tcp_request_starts_with_frame_type() {
-        let enc = encode_tcp_request("example.com:443");
-        // first varint is 0x401
-        assert_eq!(enc[0] & 0xc0, 0x40);
-    }
-
-    #[tokio::test]
-    async fn injected_resolver_forwards_arguments_and_selects_first_address() {
-        let seen = Arc::new(std::sync::Mutex::new(None));
-        let resolver: Resolver = {
-            let seen = Arc::clone(&seen);
-            Arc::new(move |host, port, opts| {
-                let seen = Arc::clone(&seen);
-                Box::pin(async move {
-                    *seen.lock().unwrap() = Some((host, port, opts.ipv6));
-                    Ok(vec![
-                        "127.0.0.1:443".parse().unwrap(),
-                        "127.0.0.2:443".parse().unwrap(),
-                    ])
-                })
-            })
-        };
-        let addr = resolve_udp_addr(
-            &resolver,
-            "origin.example.test",
-            443,
-            DialOptions::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(addr, "127.0.0.1:443".parse().unwrap());
-        assert_eq!(
-            seen.lock().unwrap().as_ref().unwrap(),
-            &("origin.example.test".to_string(), 443, false)
-        );
-
-        let empty: Resolver = Arc::new(|_host, _port, _opts| Box::pin(async { Ok(Vec::new()) }));
-        let error = resolve_udp_addr(&empty, "empty.example.test", 8443, DialOptions::default())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "no usable address for empty.example.test:8443"
-        );
-    }
-}
+#[path = "hysteria2/tests.rs"]
+mod tests;
