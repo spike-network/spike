@@ -920,51 +920,42 @@ async fn write_all_vectored_slices<W: AsyncWrite + Unpin>(
 async fn write_coalesced_slices<W: AsyncWrite + Unpin>(
     writer: &mut W,
     slices: &[&[u8]],
-    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let (mut non_empty, mut last, mut total) = (0usize, &[][..], 0usize);
-    for &slice in slices {
-        if !slice.is_empty() {
-            non_empty += 1;
-            last = slice;
-            total += slice.len();
-        }
-    }
-    if non_empty == 0 {
-        return Ok(());
-    }
-    if non_empty == 1 {
-        return writer.write_all(last).await;
-    }
-    if writer.is_write_vectored() {
-        return write_all_vectored_slices(writer, slices).await;
+    let mut non_empty = slices.iter().copied().filter(|s| !s.is_empty());
+    match (non_empty.next(), non_empty.next()) {
+        (None, _) => return Ok(()),
+        (Some(only), None) => return writer.write_all(only).await,
+        _ if writer.is_write_vectored() => return write_all_vectored_slices(writer, slices).await,
+        _ => {}
     }
     const STACK_CAP: usize = SMALL_CHUNK_COALESCE_LIMIT + CHUNK_HEADER_MAX_LEN + 2;
-    if total <= STACK_CAP {
-        let mut buf = [0_u8; STACK_CAP];
-        let mut offset = 0;
-        for &slice in slices {
-            buf[offset..offset + slice.len()].copy_from_slice(slice);
-            offset += slice.len();
+    let mut buf = [0_u8; STACK_CAP];
+    let mut buffered = 0usize;
+    for &slice in slices.iter().filter(|s| !s.is_empty()) {
+        if slice.len() > STACK_CAP - buffered && buffered > 0 {
+            writer.write_all(&buf[..buffered]).await?;
+            buffered = 0;
         }
-        return writer.write_all(&buf[..total]).await;
+        if slice.len() >= STACK_CAP {
+            writer.write_all(slice).await?;
+            continue;
+        }
+        buf[buffered..buffered + slice.len()].copy_from_slice(slice);
+        buffered += slice.len();
     }
-    scratch.clear();
-    scratch.reserve(total);
-    for &slice in slices {
-        scratch.extend_from_slice(slice);
+    if buffered > 0 {
+        writer.write_all(&buf[..buffered]).await?;
     }
-    writer.write_all(scratch).await
+    Ok(())
 }
 
 async fn write_chunk_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     payload: &[u8],
-    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut header_buf = [0_u8; CHUNK_HEADER_MAX_LEN];
     let header = format_chunk_header(payload.len(), &mut header_buf);
-    write_coalesced_slices(writer, &[header, payload, b"\r\n"], scratch).await
+    write_coalesced_slices(writer, &[header, payload, b"\r\n"]).await
 }
 
 async fn write_framed_segment<W: AsyncWrite + Unpin>(
@@ -1258,8 +1249,7 @@ pub(super) async fn resume_chunked_body_captured<S: AsyncRead + Unpin, W: AsyncW
     mut capture: Option<&mut crate::runtime::http_capture::HttpCaptureBodyWriter>,
 ) -> Result<Vec<HeaderField>> {
     if !prefix.is_empty() {
-        let mut scratch = Vec::new();
-        write_chunk_frame(remote, prefix, &mut scratch).await?;
+        write_chunk_frame(remote, prefix).await?;
         if let Some(capture) = capture.as_deref_mut() {
             capture.observe(prefix).await;
         }
@@ -1391,8 +1381,7 @@ where
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let mut scratch = Vec::new();
-    write_coalesced_slices(client, &[head.as_bytes(), body], &mut scratch).await?;
+    write_coalesced_slices(client, &[head.as_bytes(), body]).await?;
     client.flush().await?;
     Ok(GeneratedHttpResponse {
         status: 200,
@@ -1741,7 +1730,7 @@ mod chunked_wire_tests {
     struct SinkState {
         staged: Vec<u8>,
         delivered: Vec<u8>,
-        write_calls: usize,
+        write_sizes: Vec<usize>,
         vectored_write_calls: usize,
         flush_calls: usize,
     }
@@ -1772,8 +1761,8 @@ mod chunked_wire_tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let mut s = self.state.lock().unwrap();
-            s.write_calls += 1;
             let n = self.max_bytes.unwrap_or(buf.len()).min(buf.len());
+            s.write_sizes.push(n);
             s.staged.extend_from_slice(&buf[..n]);
             Poll::Ready(Ok(n))
         }
@@ -1891,7 +1880,7 @@ mod chunked_wire_tests {
                 assert!(s.staged.is_empty() && s.flush_calls >= 1);
                 assert_eq!(s.delivered, wire);
                 assert_eq!(
-                    (s.vectored_write_calls, s.write_calls),
+                    (s.vectored_write_calls, s.write_sizes.len()),
                     if vectored { (3, 1) } else { (0, 4) }
                 );
             }
@@ -1910,6 +1899,7 @@ mod chunked_wire_tests {
                     let mut tail = next_chunk.clone();
                     tail.extend_from_slice(b"\r\n5\r\ntrail\r\n0\r\n\r\n");
                     let mut expected = format!("{:x}\r\n", prefix.len()).into_bytes();
+                    let hdr_len = expected.len();
                     expected.extend_from_slice(prefix);
                     expected
                         .extend_from_slice(format!("\r\n{:x}\r\n", next_chunk.len()).as_bytes());
@@ -1930,12 +1920,25 @@ mod chunked_wire_tests {
                     let s = state.lock().unwrap();
                     assert!(s.staged.is_empty() && s.flush_calls >= 1);
                     assert_eq!(s.delivered, expected);
-                    assert_eq!(
-                        (s.vectored_write_calls, s.write_calls),
-                        if vectored { (4, 1) } else { (0, 5) }
-                    );
+                    if vectored {
+                        assert_eq!((s.vectored_write_calls, s.write_sizes.len()), (4, 1));
+                    } else {
+                        assert_eq!(s.vectored_write_calls, 0);
+                        let sizes: &[usize] = if prefix.len() <= SMALL_CHUNK_COALESCE_LIMIT {
+                            &[hdr_len + prefix.len() + 2, 16390, 4098, 10, 5]
+                        } else {
+                            &[hdr_len, prefix.len(), 2, 16390, 4098, 10, 5]
+                        };
+                        assert_eq!(s.write_sizes, sizes);
+                    }
                 }
             }
+            let (mut sink, state) = new_sink(false, None);
+            let slices = [b"ab".as_slice(), b"cd", &prefix_large, b"ef", b"gh"];
+            write_coalesced_slices(&mut sink, &slices).await.unwrap();
+            let s = state.lock().unwrap();
+            assert_eq!(s.write_sizes, [4, prefix_large.len(), 4]);
+            assert_eq!(s.staged, slices.concat());
         })
         .await
         .expect("resume chunked body test timed out");
@@ -1967,7 +1970,7 @@ mod chunked_wire_tests {
                 {
                     let s = state.lock().unwrap();
                     if s.delivered == b"5\r\nhello\r\n" {
-                        assert_eq!((s.write_calls, s.flush_calls), (1, 1));
+                        assert_eq!((s.write_sizes.len(), s.flush_calls), (1, 1));
                         break;
                     }
                 }
@@ -1981,7 +1984,7 @@ mod chunked_wire_tests {
             let s = state.lock().unwrap();
             assert!(s.staged.is_empty() && s.flush_calls >= 2);
             assert_eq!(s.delivered, b"5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n");
-            assert_eq!(s.write_calls, 3);
+            assert_eq!(s.write_sizes.len(), 3);
         })
         .await
         .expect("partial write and streaming flush test timed out");
