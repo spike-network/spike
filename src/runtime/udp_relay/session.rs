@@ -6,28 +6,57 @@ use crate::runtime::transport::datagram::{DatagramFeedback, DatagramObserver};
 pub(super) type PolicyDatagramFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<PolicyDatagram>> + Send + 'a>>;
 
-/// Idle deadline of one UDP session loop. Each `select!` turn pushes the
-/// session's one timer back by the idle timeout, instead of registering a new
-/// timer with the runtime for every datagram and dropping it again.
+/// Idle deadline of one UDP session loop. Each `select!` turn advances the
+/// logical deadline in place without touching the runtime timer wheel; the
+/// single underlying `Sleep` is only reset when it actually fires and the
+/// session has seen activity since it was armed.
 pub(super) struct IdleTimer {
     timeout: Duration,
+    deadline: tokio::time::Instant,
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 
 impl IdleTimer {
     pub(super) fn new(timeout: Duration) -> Self {
+        let deadline = tokio::time::Instant::now() + timeout;
         Self {
             timeout,
-            sleep: Box::pin(tokio::time::sleep(timeout)),
+            deadline,
+            sleep: Box::pin(tokio::time::sleep_until(deadline)),
         }
     }
 
-    /// Completes once the timeout passes without another call.
-    pub(super) fn restart(&mut self) -> &mut std::pin::Pin<Box<tokio::time::Sleep>> {
-        self.sleep
-            .as_mut()
-            .reset(tokio::time::Instant::now() + self.timeout);
-        &mut self.sleep
+    /// Extends the idle deadline without rescheduling the timer wheel and
+    /// completes once the timeout passes without another call.
+    pub(super) fn restart(&mut self) -> IdleWait<'_> {
+        self.deadline = tokio::time::Instant::now() + self.timeout;
+        IdleWait { timer: self }
+    }
+}
+
+pub(super) struct IdleWait<'a> {
+    timer: &'a mut IdleTimer,
+}
+
+impl std::future::Future for IdleWait<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        loop {
+            if self.timer.sleep.as_mut().poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            let now = tokio::time::Instant::now();
+            if self.timer.deadline > now {
+                let deadline = self.timer.deadline;
+                self.timer.sleep.as_mut().reset(deadline);
+                continue;
+            }
+            return std::task::Poll::Ready(());
+        }
     }
 }
 
@@ -662,5 +691,74 @@ mod reply_sink_tests {
                 .is_err(),
             "closed channel must return Err"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_idle_timer_defers_sleep_reset_and_supports_select_cancellation() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let timeout = Duration::from_millis(500);
+            let mut idle = IdleTimer::new(timeout);
+            let initial_sleep_deadline = idle.sleep.deadline();
+
+            // Extending the deadline before the armed sleep fires must not mutate
+            // the runtime timer wheel.
+            tokio::time::advance(Duration::from_millis(200)).await;
+            {
+                let mut wait = idle.restart();
+                assert_eq!(
+                    wait.timer.sleep.deadline(),
+                    initial_sleep_deadline,
+                    "restart must not reschedule the underlying Sleep eagerly"
+                );
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(
+                        std::pin::Pin::new(&mut wait).poll(cx)
+                    ))
+                    .await
+                    .is_pending()
+                );
+            }
+
+            // Simulate a cancel-safe `tokio::select!` loop where traffic extends
+            // the deadline past the initial 500ms sleep, then stops so idle fires
+            // at t = 900ms (500ms after the packet at t = 400ms).
+            let (tx, mut rx) = mpsc::channel::<u8>(4);
+            let t_start = tokio::time::Instant::now();
+            tokio::time::advance(Duration::from_millis(200)).await; // t = 400ms
+            tx.send(1).await.unwrap();
+
+            let mut received = 0u8;
+            let mut expired_once = false;
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        received += msg.unwrap();
+                    }
+                    _ = idle.restart() => {
+                        if !expired_once {
+                            // First expiry should occur at t = 900ms (500ms after packet at t = 400ms),
+                            // which is 700ms after t_start (t = 200ms).
+                            assert_eq!(
+                                tokio::time::Instant::now().duration_since(t_start),
+                                Duration::from_millis(700)
+                            );
+                            expired_once = true;
+                            // Re-arming after expiry (e.g., when rx was not empty) must
+                            // wait another full timeout before firing again.
+                            continue;
+                        }
+                        assert_eq!(
+                            tokio::time::Instant::now().duration_since(t_start),
+                            Duration::from_millis(1200)
+                        );
+                        break;
+                    }
+                }
+            }
+            assert_eq!(received, 1);
+            assert!(expired_once);
+        })
+        .await
+        .unwrap();
     }
 }

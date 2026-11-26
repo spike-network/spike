@@ -28,11 +28,13 @@ impl RelayObservers {
             upload: Some(Box::new(move |chunk| {
                 let protocol = protocol.then(|| prefix_protocol(chunk));
                 let application = client_application(chunk);
-                tokio::spawn(async move {
-                    upload_log
-                        .record_first_bytes(id, protocol, application)
-                        .await;
-                });
+                if protocol.is_some() || application.is_some() {
+                    tokio::spawn(async move {
+                        upload_log
+                            .record_first_bytes(id, protocol, application)
+                            .await;
+                    });
+                }
             })),
             download: Some(Box::new(move |chunk| {
                 if let Some(application) = server_application(chunk) {
@@ -129,5 +131,15 @@ mod tests {
         assert_eq!(prefix_protocol(b"\x16\x03\x01\x02\x00\x01"), "HTTPS");
         assert_eq!(prefix_protocol(b"GET / HTTP/1.1\r\n"), "HTTP");
         assert_eq!(prefix_protocol(b"SSH-2.0-mock\r\n"), "TCP");
+    }
+
+    #[test]
+    fn upload_observer_skips_spawn_when_neither_protocol_nor_application_matches() {
+        // Running synchronously outside any Tokio runtime guarantees this test
+        // would panic if `tokio::spawn` were called for an unclassified chunk.
+        let conn_log = ConnectionLog::new(4);
+        let observers = RelayObservers::record(&conn_log, 1, false);
+        let upload = observers.upload.expect("upload observer present");
+        upload(b"\x01\x02\x03\x04plain-unclassified");
     }
 }

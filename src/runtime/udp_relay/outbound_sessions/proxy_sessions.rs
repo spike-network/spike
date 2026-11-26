@@ -1079,6 +1079,7 @@ pub(super) async fn snell_v5_quic_proxy_flow(
             } = flow;
             let mut datagram = underlying.dial().await?;
             let mut envelope_sent = false;
+            let mut established = false;
             let envelope =
                 snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, envelope_sent)?;
             datagram
@@ -1091,6 +1092,11 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                 tokio::select! {
                     message = rx.recv() => {
                         let Some(payload) = message else { break; };
+                        if !established && envelope_sent && is_quic_initial(&payload) {
+                            let fresh_datagram = underlying.dial().await?;
+                            datagram = fresh_datagram;
+                            envelope_sent = false;
+                        }
                         let payload = snell_v5_quic_proxy_wire(
                             &psk,
                             &host,
@@ -1102,10 +1108,12 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                             .send(server.clone(), sport, payload)
                             .await
                             .context("send Snell QUIC proxy datagram through underlying-proxy")?;
+                        envelope_sent = true;
                     }
                     received = datagram.recv() => {
                         let (_server, _server_port, payload) = received
                             .context("receive Snell QUIC proxy datagram through underlying-proxy")?;
+                        established = true;
                         try_send_flow_reply(
                             &replies,
                             (host.clone(), port, payload),
@@ -1149,11 +1157,12 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
         .into_iter()
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
-    let raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
-    let socket = metrics.meter_udp_socket(&raw_socket);
+    let mut raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
     let mut envelope_sent = false;
+    let mut established = false;
     let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, envelope_sent)?;
-    socket
+    metrics
+        .meter_udp_socket(&raw_socket)
         .send(&envelope)
         .await
         .context("send Snell QUIC proxy envelope")?;
@@ -1161,33 +1170,53 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
 
     let mut buffer = vec![0u8; 65_535];
     let mut idle = IdleTimer::new(idle_timeout);
-    loop {
-        tokio::select! {
-            message = rx.recv() => {
-                let Some(payload) = message else { break; };
-                let payload = snell_v5_quic_proxy_wire(
-                    psk,
-                    host,
-                    port,
-                    &payload,
-                    envelope_sent,
-                )?;
-                socket
-                    .send(&payload)
-                    .await
-                    .context("send Snell QUIC proxy datagram")?;
-            }
-            received = socket.recv(&mut buffer) => {
-                let length = received.context("receive Snell QUIC proxy datagram")?;
-                try_send_flow_reply(
-                    &replies,
-                    (host.to_string(), port, buffer[..length].to_vec()),
-                    "Snell QUIC proxy",
-                )?;
-            }
-            _ = idle.restart() => {
-                if rx.is_empty() {
-                    break;
+    'socket: loop {
+        let socket = metrics.meter_udp_socket(&raw_socket);
+        loop {
+            tokio::select! {
+                message = rx.recv() => {
+                    let Some(payload) = message else { break 'socket; };
+                    if !established && envelope_sent && is_quic_initial(&payload) {
+                        drop(socket);
+                        // Bind the replacement socket before dropping the old one so
+                        // the kernel assigns a distinct source port for the fresh
+                        // Snell v5 QUIC proxy envelope.
+                        let fresh_socket =
+                            connect_snell_v5_quic_proxy_socket(destination, opts).await?;
+                        raw_socket = fresh_socket;
+                        let envelope = snell_v5_quic_proxy_wire(psk, host, port, &payload, false)?;
+                        metrics
+                            .meter_udp_socket(&raw_socket)
+                            .send(&envelope)
+                            .await
+                            .context("send Snell QUIC proxy envelope")?;
+                        continue 'socket;
+                    }
+                    let payload = snell_v5_quic_proxy_wire(
+                        psk,
+                        host,
+                        port,
+                        &payload,
+                        envelope_sent,
+                    )?;
+                    socket
+                        .send(&payload)
+                        .await
+                        .context("send Snell QUIC proxy datagram")?;
+                }
+                received = socket.recv(&mut buffer) => {
+                    let length = received.context("receive Snell QUIC proxy datagram")?;
+                    established = true;
+                    try_send_flow_reply(
+                        &replies,
+                        (host.to_string(), port, buffer[..length].to_vec()),
+                        "Snell QUIC proxy",
+                    )?;
+                }
+                _ = idle.restart() => {
+                    if rx.is_empty() {
+                        break 'socket;
+                    }
                 }
             }
         }
