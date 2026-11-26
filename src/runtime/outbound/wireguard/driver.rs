@@ -215,7 +215,7 @@ pub(super) struct PeerWorker {
 }
 
 fn is_transient_udp_error(error: &io::Error) -> bool {
-    if matches!(
+    let common = matches!(
         error.kind(),
         io::ErrorKind::ConnectionRefused
             | io::ErrorKind::ConnectionReset
@@ -229,17 +229,24 @@ fn is_transient_udp_error(error: &io::Error) -> bool {
             | io::ErrorKind::TimedOut
             | io::ErrorKind::PermissionDenied
             | io::ErrorKind::OutOfMemory
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::ENOBUFS | libc::ENOMEM | libc::EHOSTDOWN | libc::EMSGSIZE)
-    ) {
-        return true;
+    {
+        common
+            || matches!(
+                error.raw_os_error(),
+                Some(libc::ENOBUFS | libc::ENOMEM | libc::EHOSTDOWN | libc::EMSGSIZE)
+            )
     }
-    false
+    #[cfg(windows)]
+    {
+        // WSAEMSGSIZE (10040), WSAENOBUFS (10055), WSAEHOSTDOWN (10064)
+        common || matches!(error.raw_os_error(), Some(10040 | 10055 | 10064))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        common
+    }
 }
 
 pub(super) async fn run_direct_peer(
