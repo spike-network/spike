@@ -1,11 +1,11 @@
-mod part_1;
-mod part_2;
-mod part_3;
-mod part_4;
-mod part_5;
-mod part_6;
-mod part_7;
-mod part_8;
+mod authorization_and_tasks;
+mod draft_configuration;
+mod editor_inputs;
+mod protocol_probe_and_session;
+mod publication_scenarios;
+mod refresh_and_activation;
+mod runtime_reload;
+mod save_activation;
 
 use super::*;
 use crate::runtime::control::editor_network::EditorNetworkTracker;

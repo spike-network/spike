@@ -916,7 +916,11 @@ macro_rules! prepared_publication_scenarios {
             $(
                 #[tokio::test]
                 async fn $name() {
-                    super::super::part_4::run_prepared_publication_scenario($retirement, $with_keystore).await;
+                    super::super::publication_scenarios::run_prepared_publication_scenario(
+                        $retirement,
+                        $with_keystore,
+                    )
+                    .await;
                 }
             )*
         }
