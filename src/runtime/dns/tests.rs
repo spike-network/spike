@@ -34,7 +34,8 @@ pub(super) async fn bind_tcp_udp_pair(ip: IpAddr) -> (TcpListener, UdpSocket) {
 }
 
 fn empty_response(query: &[u8]) -> Vec<u8> {
-    let mut response = query.to_vec();
+    let end = parse_dns_question(query).map_or(query.len(), |q| q.end);
+    let mut response = query[..end].to_vec();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
     response[6..12].fill(0);
     response
@@ -4320,15 +4321,7 @@ async fn concurrent_same_name_misses_share_one_upstream_flight() {
             // Hold the flight open long enough for all concurrent resolvers
             // to join the single in-flight resolution.
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let mut response = query[..length].to_vec();
-            response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
-            response[6..8].copy_from_slice(&1u16.to_be_bytes());
-            response.extend_from_slice(&[0xc0, 0x0c]);
-            response.extend_from_slice(&1u16.to_be_bytes());
-            response.extend_from_slice(&1u16.to_be_bytes());
-            response.extend_from_slice(&60u32.to_be_bytes());
-            response.extend_from_slice(&4u16.to_be_bytes());
-            response.extend_from_slice(&[203, 0, 113, 9]);
+            let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 9));
             dns.send_to(&response, peer).await.unwrap();
         }
     });
@@ -4485,15 +4478,7 @@ async fn query_started_before_flush_cannot_repopulate_real_ip_cache() {
         let (length, peer) = dns.recv_from(&mut query).await.unwrap();
         query_seen_tx.send(()).unwrap();
         release_rx.await.unwrap();
-        let mut response = query[..length].to_vec();
-        response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
-        response[6..8].copy_from_slice(&1u16.to_be_bytes());
-        response.extend_from_slice(&[0xc0, 0x0c]);
-        response.extend_from_slice(&1u16.to_be_bytes());
-        response.extend_from_slice(&1u16.to_be_bytes());
-        response.extend_from_slice(&60u32.to_be_bytes());
-        response.extend_from_slice(&4u16.to_be_bytes());
-        response.extend_from_slice(&[192, 0, 2, 77]);
+        let response = a_response(&query[..length], Ipv4Addr::new(192, 0, 2, 77));
         dns.send_to(&response, peer).await.unwrap();
     });
     let mut config = DnsConfig {
@@ -6570,6 +6555,441 @@ async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
         };
 
         tokio::join!(doq_test, doh3_test);
+    })
+    .await
+    .unwrap();
+}
+
+struct WriteCountingStream<S> {
+    inner: S,
+    writes: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+}
+
+impl<S> WriteCountingStream<S> {
+    fn new(inner: S) -> (Self, Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                inner,
+                writes: Arc::clone(&writes),
+            },
+            writes,
+        )
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteCountingStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteCountingStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(written)) = &result
+            && *written > 0
+        {
+            self.writes.lock().unwrap().push(buf[..*written].to_vec());
+        }
+        result
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn tcp_dot_and_doq_send_length_and_query_in_single_write() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. TCP: both stack fast path and >512B heap fallback write [len_be, query] in one call.
+        let small_query = build_query("single-write.example.test", 1).unwrap();
+        let mut large_query = build_query("large-frame.example.test", 1).unwrap();
+        large_query[10..12].copy_from_slice(&1u16.to_be_bytes());
+        large_query.push(0);
+        large_query.extend_from_slice(&41u16.to_be_bytes());
+        large_query.extend_from_slice(&EDNS0_UDP_PAYLOAD_SIZE.to_be_bytes());
+        large_query.extend_from_slice(&0u32.to_be_bytes());
+        large_query.extend_from_slice(&540u16.to_be_bytes());
+        large_query.extend(std::iter::repeat_n(0u8, 540));
+        assert!(large_query.len() > 512);
+
+        for query in [&small_query, &large_query] {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let (mut counted, writes) = WriteCountingStream::new(client_io);
+            let server = tokio::spawn(async move {
+                let wire = read_dot_query(&mut server_io).await;
+                let reply = a_response(&wire, Ipv4Addr::new(192, 0, 2, 60));
+                server_io.write_u16(reply.len() as u16).await.unwrap();
+                server_io.write_all(&reply).await.unwrap();
+                server_io.flush().await.unwrap();
+            });
+            let reply = dns_tcp_exchange(&mut counted, query).await.unwrap();
+            validate_dns_response(query, &reply).unwrap();
+            server.await.unwrap();
+
+            let recorded = writes.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "TCP DNS must coalesce length prefix and query into one write"
+            );
+            assert_eq!(&recorded[0][..2], &(query.len() as u16).to_be_bytes());
+            assert_eq!(&recorded[0][2..], query.as_slice());
+        }
+
+        // 2. DoT: one TLS record / one underlying transport write after handshake.
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (counted_client, dot_writes) = WriteCountingStream::new(client_io);
+        let acceptor = dot_test_acceptor();
+        let connector = tokio_rustls::TlsConnector::from(build_tls_client(true).unwrap());
+        let server_name = rustls_pki_types::ServerName::try_from("dot.test".to_string()).unwrap();
+        let (client_tls, server_tls) = tokio::join!(
+            connector.connect(server_name, counted_client),
+            acceptor.accept(server_io),
+        );
+        let mut client_tls = client_tls.unwrap();
+        let mut server_tls = server_tls.unwrap();
+        dot_writes.lock().unwrap().clear();
+
+        let expected_dot_len = small_query.len() + 2;
+        let dot_server = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let read = server_tls.read(&mut buf).await.unwrap();
+            assert_eq!(
+                read, expected_dot_len,
+                "DoT peer must receive [len_be, query] in a single TLS record"
+            );
+            let reply = a_response(&buf[2..read], Ipv4Addr::new(192, 0, 2, 61));
+            server_tls.write_u16(reply.len() as u16).await.unwrap();
+            server_tls.write_all(&reply).await.unwrap();
+            server_tls.flush().await.unwrap();
+        });
+        let dot_reply = dns_tcp_exchange(&mut client_tls, &small_query)
+            .await
+            .unwrap();
+        validate_dns_response(&small_query, &dot_reply).unwrap();
+        dot_server.await.unwrap();
+        assert_eq!(
+            dot_writes.lock().unwrap().len(),
+            1,
+            "DoT query must emit a single underlying TLS record write"
+        );
+
+        // 3. DoQ: single write with zeroed TXID (stack & heap) and single QUIC stream chunk.
+        for query in [&small_query, &large_query] {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let (mut counted, writes) = WriteCountingStream::new(client_io);
+            let reader = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                server_io.read_to_end(&mut buf).await.unwrap();
+                buf
+            });
+            write_doq_query_frame(&mut counted, query).await.unwrap();
+            counted.shutdown().await.unwrap();
+            let received = reader.await.unwrap();
+            let recorded = writes.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "DoQ framing must send length and query in one write"
+            );
+            assert_eq!(recorded[0], received);
+            assert_eq!(&recorded[0][..2], &(query.len() as u16).to_be_bytes());
+            assert_eq!(&recorded[0][2..4], &[0, 0]);
+            assert_eq!(&recorded[0][4..], &query[2..]);
+        }
+
+        let endpoint = encrypted_quic_test_endpoint("mock-doq-single.example.test", b"doq");
+        let port = endpoint.local_addr().unwrap().port();
+        let expected_doq_query = small_query.clone();
+        let doq_server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let first_chunk = recv
+                .read_chunk(usize::MAX, true)
+                .await
+                .unwrap()
+                .expect("missing DoQ query chunk");
+            assert_eq!(first_chunk.bytes.len(), expected_doq_query.len() + 2);
+            assert_eq!(
+                &first_chunk.bytes[..2],
+                &(expected_doq_query.len() as u16).to_be_bytes()
+            );
+            assert_eq!(&first_chunk.bytes[2..4], &[0, 0]);
+            assert_eq!(&first_chunk.bytes[4..], &expected_doq_query[2..]);
+            assert!(recv.read_chunk(16, true).await.unwrap().is_none());
+
+            let mut reply = a_response(&first_chunk.bytes[2..], Ipv4Addr::new(192, 0, 2, 62));
+            reply[0..2].fill(0);
+            let mut framed = Vec::with_capacity(reply.len() + 2);
+            framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&reply);
+            send.write_all(&framed).await.unwrap();
+            send.finish().unwrap();
+            let _ = conn.closed().await;
+            endpoint
+        });
+        let session = connect_doq_direct(
+            "mock-doq-single.example.test",
+            port,
+            true,
+            ResolvedAddresses::resolved([IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            None,
+        )
+        .await
+        .unwrap();
+        let doq_reply = doq_exchange(&session.connection, &small_query)
+            .await
+            .unwrap();
+        validate_dns_response(&small_query, &doq_reply).unwrap();
+        assert_eq!(
+            parse_answers(&doq_reply, 1).unwrap().ips,
+            vec![IpAddr::from([192, 0, 2, 62])]
+        );
+        session.connection.close(0u32.into(), b"done");
+        let _endpoint = doq_server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_dns_appends_edns0_1232_accepts_large_replies_and_retries_on_formerr_or_badvers() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Helper appends a single 1232B OPT RR and does not duplicate an existing OPT.
+        let base_query = build_query("edns-helper.example.test", 1).unwrap();
+        let edns_query = append_edns0_opt(&base_query).expect("appends OPT");
+        assert_eq!(edns_query.len(), base_query.len() + 11);
+        assert_eq!(u16::from_be_bytes([edns_query[10], edns_query[11]]), 1);
+        assert_eq!(
+            &edns_query[base_query.len()..],
+            &[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(dns_udp_payload_limit(&edns_query).unwrap(), 1232);
+        assert!(append_edns0_opt(&edns_query).is_none());
+
+        // 2. Outbound UDP advertises EDNS0 1232B and accepts >512B response without truncation.
+        let large_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let large_addr = large_server.local_addr().unwrap();
+        let large_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len, peer) = large_server.recv_from(&mut buf).await.unwrap();
+            let req = &buf[..len];
+            assert_eq!(u16::from_be_bytes([req[10], req[11]]), 1);
+            assert_eq!(dns_udp_payload_limit(req).unwrap(), 1232);
+
+            let mut reply = empty_response(req);
+            reply[6..8].copy_from_slice(&60u16.to_be_bytes());
+            reply[10..12].copy_from_slice(&1u16.to_be_bytes());
+            for last in 1..=60u8 {
+                append_a_answer(&mut reply, Ipv4Addr::new(198, 51, 100, last), 60);
+            }
+            // Append matching OPT RR in AR section.
+            reply.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+            assert!(reply.len() > 950);
+            large_server.send_to(&reply, peer).await.unwrap();
+        });
+        let large_answer = query_udp(large_addr, "large-edns.example.test", false, None)
+            .await
+            .unwrap();
+        assert_eq!(large_answer.ips.len(), 60);
+        assert_eq!(large_answer.ips[0], IpAddr::from([198, 51, 100, 1]));
+        assert_eq!(large_answer.ips[59], IpAddr::from([198, 51, 100, 60]));
+        large_task.await.unwrap();
+
+        // 3. FORMERR (RCODE=1, even with QDCOUNT=0) triggers a single non-EDNS0 retry.
+        let formerr_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let formerr_addr = formerr_server.local_addr().unwrap();
+        let formerr_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len1, peer1) = formerr_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 1);
+            let txid = [buf[0], buf[1]];
+            let mut formerr = [0u8; 12];
+            formerr[0..2].copy_from_slice(&txid);
+            formerr[2..4].copy_from_slice(&0x8181u16.to_be_bytes()); // QR=1, RCODE=1 (FORMERR)
+            formerr_server.send_to(&formerr, peer1).await.unwrap();
+
+            let (len2, peer2) = formerr_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(len2 + 11, len1);
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 0);
+            assert_eq!(&buf[0..2], &txid);
+            let reply = a_response(&buf[..len2], Ipv4Addr::new(198, 51, 100, 71));
+            formerr_server.send_to(&reply, peer2).await.unwrap();
+        });
+        let formerr_answer = query_udp(formerr_addr, "formerr.example.test", false, None)
+            .await
+            .unwrap();
+        assert_eq!(formerr_answer.ips, vec![IpAddr::from([198, 51, 100, 71])]);
+        formerr_task.await.unwrap();
+
+        // 4. BADVERS (extended RCODE=16 via OPT TTL upper byte = 1) triggers a single retry.
+        let badvers_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let badvers_addr = badvers_server.local_addr().unwrap();
+        let badvers_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (len1, peer1) = badvers_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 1);
+            let mut badvers = empty_response(&buf[..len1]);
+            badvers[10..12].copy_from_slice(&1u16.to_be_bytes());
+            // OPT RR with EXTENDED-RCODE=1 (TTL upper 8 bits => (1<<4)|0 = 16 = BADVERS).
+            badvers.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0x01, 0, 0, 0, 0, 0]);
+            assert_eq!(dns_response_extended_rcode(&badvers), 16);
+            assert!(validate_dns_response(&buf[..len1], &badvers).is_err());
+            badvers_server.send_to(&badvers, peer1).await.unwrap();
+
+            let (len2, peer2) = badvers_server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(len2 + 11, len1);
+            assert_eq!(u16::from_be_bytes([buf[10], buf[11]]), 0);
+            let reply = a_response(&buf[..len2], Ipv4Addr::new(198, 51, 100, 72));
+            badvers_server.send_to(&reply, peer2).await.unwrap();
+        });
+        let badvers_answer = query_udp(badvers_addr, "badvers.example.test", false, None)
+            .await
+            .unwrap();
+        assert_eq!(badvers_answer.ips, vec![IpAddr::from([198, 51, 100, 72])]);
+        badvers_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn truncated_udp_tcp_fallback_reuses_plain_tcp_pool_and_validates_responses() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut pair = None;
+        for _ in 0..32 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                pair = Some((tcp, udp));
+                break;
+            }
+        }
+        let (tcp, udp) = pair.expect("bind shared TCP/UDP loopback port");
+        let server_addr = tcp.local_addr().unwrap();
+        let tcp_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts = Arc::clone(&tcp_accepts);
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..5 {
+                let (len, peer) = udp.recv_from(&mut buf).await.unwrap();
+                let mut truncated = empty_response(&buf[..len]);
+                truncated[2] |= 0x02; // TC=1
+                udp.send_to(&truncated, peer).await.unwrap();
+            }
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            // Connection 1: serves two truncated queries on one pooled stream,
+            // then returns a mismatched TXID on the third so the pool redials.
+            let (mut conn1, _) = tcp.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            for ip_last in [81u8, 82] {
+                let query = read_dot_query(&mut conn1).await;
+                let reply = a_response(&query, Ipv4Addr::new(192, 0, 2, ip_last));
+                conn1.write_u16(reply.len() as u16).await.unwrap();
+                conn1.write_all(&reply).await.unwrap();
+                conn1.flush().await.unwrap();
+            }
+            let bad_query = read_dot_query(&mut conn1).await;
+            let mut mismatched = a_response(&bad_query, Ipv4Addr::new(192, 0, 2, 99));
+            mismatched[0] ^= 0xff;
+            conn1.write_u16(mismatched.len() as u16).await.unwrap();
+            conn1.write_all(&mismatched).await.unwrap();
+            conn1.flush().await.unwrap();
+            drop(conn1);
+
+            // Connection 2: serves the retry, then sends an invalid TC=1 TCP reply
+            // which validate_dns_response must reject without pooling conn2 back.
+            let (mut conn2, _) = tcp.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let retry_query = read_dot_query(&mut conn2).await;
+            let retry_reply = a_response(&retry_query, Ipv4Addr::new(192, 0, 2, 83));
+            conn2.write_u16(retry_reply.len() as u16).await.unwrap();
+            conn2.write_all(&retry_reply).await.unwrap();
+            conn2.flush().await.unwrap();
+
+            let invalid_query = read_dot_query(&mut conn2).await;
+            let mut tc_on_tcp = a_response(&invalid_query, Ipv4Addr::new(192, 0, 2, 84));
+            tc_on_tcp[2] |= 0x02;
+            conn2.write_u16(tc_on_tcp.len() as u16).await.unwrap();
+            conn2.write_all(&tc_on_tcp).await.unwrap();
+            conn2.flush().await.unwrap();
+
+            // Connection 3: proves conn2 was evicted after validation failure.
+            let (mut conn3, _) = tcp.accept().await.unwrap();
+            accepts.fetch_add(1, Ordering::SeqCst);
+            let final_query = read_dot_query(&mut conn3).await;
+            let final_reply = a_response(&final_query, Ipv4Addr::new(192, 0, 2, 85));
+            conn3.write_u16(final_reply.len() as u16).await.unwrap();
+            conn3.write_all(&final_reply).await.unwrap();
+            conn3.flush().await.unwrap();
+            drop(conn2);
+        });
+
+        let resolver = DnsResolver::new(DnsConfig {
+            servers: vec![server_addr],
+            ipv6: false,
+            read_etc_hosts: false,
+            use_system_resolvers: false,
+            ..Default::default()
+        });
+
+        assert_eq!(
+            resolver.resolve("first-tc.example.test").await,
+            vec![IpAddr::from([192, 0, 2, 81])]
+        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            resolver.resolve("second-tc.example.test").await,
+            vec![IpAddr::from([192, 0, 2, 82])]
+        );
+        assert_eq!(
+            tcp_accepts.load(Ordering::SeqCst),
+            1,
+            "second TC=1 fallback must reuse pooled PlainTcpPool stream"
+        );
+
+        assert_eq!(
+            resolver.resolve("reconnect-tc.example.test").await,
+            vec![IpAddr::from([192, 0, 2, 83])]
+        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+
+        assert!(resolver.resolve("bad-tcp.example.test").await.is_empty());
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            resolver.resolve("after-evict.example.test").await,
+            vec![IpAddr::from([192, 0, 2, 85])]
+        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 3);
+
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
     })
     .await
     .unwrap();

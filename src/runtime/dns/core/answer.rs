@@ -22,7 +22,7 @@ pub(super) fn parse_addresses(message: &[u8], want_type: u16) -> Result<AddressA
     if question.qclass != 1 || question.qtype != want_type || !matches!(want_type, 1 | 28) {
         bail!("DNS address response question must match the requested IN A/AAAA type");
     }
-    let rcode = u16::from_be_bytes([message[2], message[3]]) & 0x000f;
+    let rcode = dns_response_extended_rcode(message);
     if rcode == 3 {
         return Ok(AddressAnswer {
             ips: Vec::new(),
@@ -371,35 +371,40 @@ pub(crate) async fn udp_exchange_on_interface(
         let options = DialOptions::default()
             .with_interface(Some(binding))
             .with_tfo_override(tfo_override);
-        let socket = crate::runtime::transport::socket::bind_udp_socket(
-            server.is_ipv6(),
-            options.for_peer(server.ip()),
-        )?;
-        socket.connect(server).await?;
-        let traffic = spike_transport::UdpTrafficContext::capture();
-        let socket = traffic.meter(&socket);
-        let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-        let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
-        response.truncate(length);
-        if validate_dns_response_message(query, &response, true)? {
-            let stream = spike_transport::connect_candidates(
-                &server.ip().to_string(),
-                server.port(),
-                vec![server],
-                options,
-            )
-            .await?;
-            let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(stream);
-            stream.write_u16(query.len() as u16).await?;
-            stream.write_all(query).await?;
-            stream.flush().await?;
-            let length = stream.read_u16().await? as usize;
-            let mut response = vec![0_u8; length];
-            stream.read_exact(&mut response).await?;
-            validate_dns_response(query, &response)?;
-            return parse_answers(&response, qtype);
+        let edns_query = append_edns0_opt(query);
+        let outcome = {
+            let socket = crate::runtime::transport::socket::bind_udp_socket(
+                server.is_ipv6(),
+                options.for_peer(server.ip()),
+            )?;
+            socket.connect(server).await?;
+            let traffic = spike_transport::UdpTrafficContext::capture();
+            let socket = traffic.meter(&socket);
+            udp_address_exchange_on_socket(&socket, server, query, edns_query.as_deref(), qtype)
+                .await?
+        };
+        match outcome {
+            UdpAddressOutcome::Answered(answer) => Ok(answer),
+            UdpAddressOutcome::Truncated { use_edns0 } => {
+                let tcp_query = if use_edns0 {
+                    edns_query.as_deref().unwrap_or(query)
+                } else {
+                    query
+                };
+                let stream = spike_transport::connect_candidates(
+                    &server.ip().to_string(),
+                    server.port(),
+                    vec![server],
+                    options,
+                )
+                .await?;
+                let mut stream =
+                    spike_transport::TcpTrafficContext::capture().meter_connection(stream);
+                let response = dns_tcp_exchange(&mut stream, tcp_query).await?;
+                validate_dns_response(tcp_query, &response)?;
+                parse_answers(&response, qtype)
+            }
         }
-        parse_answers(&response, qtype)
     })
     .await
     .with_context(|| {
@@ -486,24 +491,191 @@ pub(crate) async fn udp_send_awaiting_reply(
     socket.recv(response).await
 }
 
-pub(crate) async fn udp_exchange(
+/// EDNS0 requestor UDP payload size per DNS Flag Day 2020 (RFC 6891).
+pub(in crate::runtime::dns) const EDNS0_UDP_PAYLOAD_SIZE: u16 = 1232;
+const DNS_RECORD_TYPE_OPT: u16 = 41;
+const DNS_TCP_FRAME_STACK_LEN: usize = 514;
+
+/// Appends an RFC 6891 EDNS0 OPT pseudo-RR (NAME=0x00, TYPE=41, CLASS=1232,
+/// TTL=0, RDLEN=0) and increments ARCOUNT when `query` does not already carry
+/// an OPT record. Returns `None` if `query` already has an OPT record or is
+/// malformed / cannot grow by 11 bytes.
+pub(crate) fn append_edns0_opt(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() < 12 || query.len() + 11 > MAX_DNS_MESSAGE_SIZE {
+        return None;
+    }
+    let question_count = usize::from(u16::from_be_bytes([query[4], query[5]]));
+    let answer_count = usize::from(u16::from_be_bytes([query[6], query[7]]));
+    let authority_count = usize::from(u16::from_be_bytes([query[8], query[9]]));
+    let additional_count = u16::from_be_bytes([query[10], query[11]]);
+    let next_additional = additional_count.checked_add(1)?;
+    let mut offset = 12;
+    for _ in 0..question_count {
+        offset = skip_name(query, offset).ok()?;
+        if offset + 4 > query.len() {
+            return None;
+        }
+        offset += 4;
+    }
+    for _ in 0..answer_count.checked_add(authority_count)? {
+        offset = skip_dns_record(query, offset).ok()?.0;
+    }
+    for _ in 0..usize::from(additional_count) {
+        let (next, record_type, _) = skip_dns_record(query, offset).ok()?;
+        if record_type == DNS_RECORD_TYPE_OPT {
+            return None;
+        }
+        offset = next;
+    }
+    if offset != query.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(query.len() + 11);
+    out.extend_from_slice(query);
+    out[10..12].copy_from_slice(&next_additional.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(&DNS_RECORD_TYPE_OPT.to_be_bytes());
+    out.extend_from_slice(&EDNS0_UDP_PAYLOAD_SIZE.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    Some(out)
+}
+
+/// Computes the 12-bit extended RCODE per RFC 6891 §6.1.3 by combining the
+/// header's lower 4 bits with the upper 8 bits from any OPT record's TTL.
+pub(crate) fn dns_response_extended_rcode(message: &[u8]) -> u16 {
+    if message.len() < 12 {
+        return 0;
+    }
+    let base_rcode = u16::from_be_bytes([message[2], message[3]]) & 0x000f;
+    let additional_count = usize::from(u16::from_be_bytes([message[10], message[11]]));
+    if additional_count == 0 {
+        return base_rcode;
+    }
+    let question_count = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answer_count = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let authority_count = usize::from(u16::from_be_bytes([message[8], message[9]]));
+    let mut offset = 12;
+    for _ in 0..question_count {
+        let Ok(next) = skip_name(message, offset) else {
+            return base_rcode;
+        };
+        if next + 4 > message.len() {
+            return base_rcode;
+        }
+        offset = next + 4;
+    }
+    for _ in 0..answer_count.saturating_add(authority_count) {
+        let Ok((next, _, _)) = skip_dns_record(message, offset) else {
+            return base_rcode;
+        };
+        offset = next;
+    }
+    for _ in 0..additional_count {
+        let Ok(header) = skip_name(message, offset) else {
+            return base_rcode;
+        };
+        if header + 10 > message.len() {
+            return base_rcode;
+        }
+        let record_type = u16::from_be_bytes([message[header], message[header + 1]]);
+        let data_length = usize::from(u16::from_be_bytes([
+            message[header + 8],
+            message[header + 9],
+        ]));
+        let Some(next) = header
+            .checked_add(10)
+            .and_then(|o| o.checked_add(data_length))
+        else {
+            return base_rcode;
+        };
+        if next > message.len() {
+            return base_rcode;
+        }
+        if record_type == DNS_RECORD_TYPE_OPT {
+            let extended_upper = u16::from(message[header + 4]);
+            return (extended_upper << 4) | base_rcode;
+        }
+        offset = next;
+    }
+    base_rcode
+}
+
+pub(crate) fn is_edns0_fallback_error(query: &[u8], response: &[u8]) -> bool {
+    if query.len() < 12 || response.len() < 12 || query[0..2] != response[0..2] {
+        return false;
+    }
+    let query_flags = u16::from_be_bytes([query[2], query[3]]);
+    let response_flags = u16::from_be_bytes([response[2], response[3]]);
+    if response_flags & 0x8000 == 0 || (query_flags & 0x7800) != (response_flags & 0x7800) {
+        return false;
+    }
+    matches!(dns_response_extended_rcode(response), 1 | 16)
+}
+
+pub(in crate::runtime::dns) enum UdpAddressOutcome {
+    Answered(AddressAnswer),
+    Truncated { use_edns0: bool },
+}
+
+pub(in crate::runtime::dns) async fn udp_address_exchange_on_socket(
+    socket: &spike_transport::MeteredUdpSocket<'_>,
+    server: SocketAddr,
+    query: &[u8],
+    edns_query: Option<&[u8]>,
+    qtype: u16,
+) -> Result<UdpAddressOutcome> {
+    let mut buf = [0_u8; MAX_UDP_DNS_PAYLOAD];
+    let initial_query = edns_query.unwrap_or(query);
+    let mut length = udp_send_awaiting_reply(socket, initial_query, &mut buf).await?;
+    let mut active_query = initial_query;
+    let mut used_edns0 = edns_query.is_some();
+    if used_edns0 && is_edns0_fallback_error(active_query, &buf[..length]) {
+        debug!(
+            %server,
+            rcode = dns_response_extended_rcode(&buf[..length]),
+            "UDP DNS server rejected EDNS0; retrying without OPT"
+        );
+        active_query = query;
+        used_edns0 = false;
+        length = udp_send_awaiting_reply(socket, active_query, &mut buf).await?;
+    }
+    let response = &buf[..length];
+    if validate_dns_response_message(active_query, response, true)? {
+        return Ok(UdpAddressOutcome::Truncated {
+            use_edns0: used_edns0,
+        });
+    }
+    Ok(UdpAddressOutcome::Answered(parse_answers(response, qtype)?))
+}
+
+async fn udp_exchange(
     server: SocketAddr,
     query: &[u8],
     qtype: u16,
     tfo_override: Option<bool>,
 ) -> Result<AddressAnswer> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
-        let sock = UdpSocket::bind(udp_bind_address(server)).await?;
-        sock.connect(server).await?;
-        let traffic = spike_transport::UdpTrafficContext::capture();
-        let sock = traffic.meter(&sock);
-        let mut buf = [0_u8; 1500];
-        let length = udp_send_awaiting_reply(&sock, query, &mut buf).await?;
-        let response = &buf[..length];
-        if validate_dns_response_message(query, response, true)? {
-            return tcp_exchange(server, query, qtype, tfo_override).await;
+        let edns_query = append_edns0_opt(query);
+        let outcome = {
+            let sock = UdpSocket::bind(udp_bind_address(server)).await?;
+            sock.connect(server).await?;
+            let traffic = spike_transport::UdpTrafficContext::capture();
+            let sock = traffic.meter(&sock);
+            udp_address_exchange_on_socket(&sock, server, query, edns_query.as_deref(), qtype)
+                .await?
+        };
+        match outcome {
+            UdpAddressOutcome::Answered(answer) => Ok(answer),
+            UdpAddressOutcome::Truncated { use_edns0 } => {
+                let tcp_query = if use_edns0 {
+                    edns_query.as_deref().unwrap_or(query)
+                } else {
+                    query
+                };
+                tcp_exchange_address(server, tcp_query, qtype, tfo_override).await
+            }
         }
-        parse_answers(response, qtype)
     })
     .await
     .context("dns query timeout")?
@@ -515,17 +687,24 @@ pub(crate) async fn udp_exchange_message(
     tfo_override: Option<bool>,
 ) -> Result<Vec<u8>> {
     tokio::time::timeout(QUERY_TIMEOUT, async {
-        let socket = UdpSocket::bind(udp_bind_address(server)).await?;
-        socket.connect(server).await?;
-        let traffic = spike_transport::UdpTrafficContext::capture();
-        let socket = traffic.meter(&socket);
-        let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
-        let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
-        response.truncate(length);
-        if validate_dns_response_for_relay(query, &response, true)? {
-            return tcp_exchange_message(server, query, tfo_override).await;
+        let maybe_response = {
+            let socket = UdpSocket::bind(udp_bind_address(server)).await?;
+            socket.connect(server).await?;
+            let traffic = spike_transport::UdpTrafficContext::capture();
+            let socket = traffic.meter(&socket);
+            let mut buf = [0_u8; MAX_UDP_DNS_PAYLOAD];
+            let length = udp_send_awaiting_reply(&socket, query, &mut buf).await?;
+            let response = &buf[..length];
+            if validate_dns_response_for_relay(query, response, true)? {
+                None
+            } else {
+                Some(response.to_vec())
+            }
+        };
+        match maybe_response {
+            Some(response) => Ok(response),
+            None => tcp_exchange_message(server, query, tfo_override).await,
         }
-        Ok(response)
     })
     .await
     .with_context(|| format!("DNS query to {server} timed out"))?
@@ -560,7 +739,7 @@ mod doh_body_limit_tests {
     }
 }
 
-pub(crate) async fn tcp_exchange(
+async fn tcp_exchange_address(
     server: SocketAddr,
     query: &[u8],
     qtype: u16,
@@ -578,16 +757,7 @@ pub(crate) async fn tcp_exchange(
     .await
     .with_context(|| format!("connect DNS TCP upstream {server}"))?;
     let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(socket);
-    stream.write_u16(query.len() as u16).await?;
-    stream.write_all(query).await?;
-    stream.flush().await?;
-
-    let length = stream.read_u16().await? as usize;
-    if length < 12 {
-        bail!("DNS TCP response is too short");
-    }
-    let mut response = vec![0_u8; length];
-    stream.read_exact(&mut response).await?;
+    let response = dns_tcp_exchange(&mut stream, query).await?;
     validate_dns_response(query, &response)?;
     parse_answers(&response, qtype)
 }
@@ -776,8 +946,7 @@ pub(crate) fn validate_dns_response_message(
     allow_truncated: bool,
 ) -> Result<bool> {
     let truncated = validate_dns_response_envelope(query, response, allow_truncated)?;
-    let response_flags = u16::from_be_bytes([response[2], response[3]]);
-    let rcode = response_flags & 0x000f;
+    let rcode = dns_response_extended_rcode(response);
     if !matches!(rcode, 0 | 3) {
         bail!("DNS response error code {rcode}");
     }
@@ -973,13 +1142,65 @@ pub(crate) fn skip_name(msg: &[u8], mut off: usize) -> Result<usize> {
     }
 }
 
+/// Coalesces `[len_be, query]` into one contiguous buffer (RFC 7766 §8) so
+/// TCP, DoT, and DoQ write both length prefix and body in a single call.
+#[allow(clippy::large_enum_variant)]
+pub(in crate::runtime::dns) enum DnsFramedQuery {
+    Stack {
+        buf: [u8; DNS_TCP_FRAME_STACK_LEN],
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl DnsFramedQuery {
+    pub(in crate::runtime::dns) fn new(query: &[u8], zero_txid: bool) -> Result<Self> {
+        let len = u16::try_from(query.len()).context("DNS TCP query exceeds 65535 bytes")?;
+        let total = query.len() + 2;
+        if total <= DNS_TCP_FRAME_STACK_LEN {
+            let mut buf = [0_u8; DNS_TCP_FRAME_STACK_LEN];
+            buf[..2].copy_from_slice(&len.to_be_bytes());
+            buf[2..total].copy_from_slice(query);
+            if zero_txid && total >= 4 {
+                buf[2..4].fill(0);
+            }
+            Ok(Self::Stack { buf, len: total })
+        } else {
+            let mut buf = Vec::with_capacity(total);
+            buf.extend_from_slice(&len.to_be_bytes());
+            buf.extend_from_slice(query);
+            if zero_txid && total >= 4 {
+                buf[2..4].fill(0);
+            }
+            Ok(Self::Heap(buf))
+        }
+    }
+
+    pub(in crate::runtime::dns) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Stack { buf, len } => &buf[..*len],
+            Self::Heap(buf) => buf.as_slice(),
+        }
+    }
+}
+
+pub(in crate::runtime::dns) async fn write_dns_tcp_frame<W>(
+    stream: &mut W,
+    query: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let frame = DnsFramedQuery::new(query, false)?;
+    stream.write_all(frame.as_bytes()).await?;
+    Ok(())
+}
+
 pub(crate) async fn dns_tcp_exchange<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let len = u16::try_from(query.len()).context("DNS TCP query exceeds 65535 bytes")?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(query).await?;
+    write_dns_tcp_frame(stream, query).await?;
     stream.flush().await?;
 
     let mut len_buf = [0u8; 2];

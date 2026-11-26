@@ -599,9 +599,19 @@ async fn spawn_dns_answer_sequence(answers: Vec<Option<[u8; 4]>>) -> (SocketAddr
         for answer in answers {
             let mut query = [0u8; 512];
             let (length, peer) = dns.recv_from(&mut query).await.unwrap();
-            let mut response = query[..length].to_vec();
+            let mut q_end = 12;
+            while let Some(&label_len) = query[..length].get(q_end) {
+                q_end += 1;
+                if label_len == 0 {
+                    break;
+                }
+                q_end += usize::from(label_len);
+            }
+            let q_end = (q_end + 4).min(length);
+            let mut response = query[..q_end].to_vec();
             response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
             response[6..8].copy_from_slice(&u16::from(answer.is_some()).to_be_bytes());
+            response[8..12].fill(0);
             if let Some(address) = answer {
                 response.extend_from_slice(&[0xc0, 0x0c]);
                 response.extend_from_slice(&1u16.to_be_bytes());

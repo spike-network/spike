@@ -136,7 +136,8 @@ mod endpoint_bootstrap_race_tests {
         let server = tokio::spawn(async move {
             let mut query = [0_u8; 512];
             let (length, peer) = working.recv_from(&mut query).await.unwrap();
-            let mut response = query[..length].to_vec();
+            let end = super::parse_dns_question(&query[..length]).unwrap().end;
+            let mut response = query[..end].to_vec();
             response[2] = 0x81;
             response[3] = 0x80;
             response[6] = 0;
@@ -506,6 +507,115 @@ impl PlainTcpPool {
             });
         }
     }
+}
+
+pub(crate) async fn query_udp_with_pool(
+    server: SocketAddr,
+    name: &str,
+    want_v6: bool,
+    tfo_override: Option<bool>,
+    tcp_pool: Option<&PlainTcpPool>,
+) -> Result<AddressAnswer> {
+    let q = build_query(name, 1)?;
+    if !want_v6 {
+        return udp_exchange_with_pool(server, &q, 1, tfo_override, tcp_pool).await;
+    }
+    let q6 = build_query(name, 28)?;
+    // Two serial RTTs per lookup add up; query both families concurrently.
+    query_address_families(
+        udp_exchange_with_pool(server, &q, 1, tfo_override, tcp_pool),
+        udp_exchange_with_pool(server, &q6, 28, tfo_override, tcp_pool),
+    )
+    .await
+}
+
+async fn udp_exchange_with_pool(
+    server: SocketAddr,
+    query: &[u8],
+    qtype: u16,
+    tfo_override: Option<bool>,
+    tcp_pool: Option<&PlainTcpPool>,
+) -> Result<AddressAnswer> {
+    tokio::time::timeout(QUERY_TIMEOUT, async {
+        let edns_query = append_edns0_opt(query);
+        let outcome = {
+            let sock = UdpSocket::bind(udp_bind_address(server)).await?;
+            sock.connect(server).await?;
+            let traffic = spike_transport::UdpTrafficContext::capture();
+            let sock = traffic.meter(&sock);
+            udp_address_exchange_on_socket(&sock, server, query, edns_query.as_deref(), qtype)
+                .await?
+        };
+        match outcome {
+            UdpAddressOutcome::Answered(answer) => Ok(answer),
+            UdpAddressOutcome::Truncated { use_edns0 } => {
+                let tcp_query = if use_edns0 {
+                    edns_query.as_deref().unwrap_or(query)
+                } else {
+                    query
+                };
+                tcp_exchange_with_pool(server, tcp_query, qtype, tfo_override, tcp_pool).await
+            }
+        }
+    })
+    .await
+    .context("dns query timeout")?
+}
+
+async fn tcp_exchange_with_pool(
+    server: SocketAddr,
+    query: &[u8],
+    qtype: u16,
+    tfo_override: Option<bool>,
+    tcp_pool: Option<&PlainTcpPool>,
+) -> Result<AddressAnswer> {
+    if query.len() > MAX_DNS_MESSAGE_SIZE {
+        bail!("DNS query exceeds the TCP framing limit");
+    }
+    if let Some(pool) = tcp_pool {
+        let key = (server.ip().to_string(), server.port());
+        if let Some(mut stream) = pool.take(&key) {
+            match tokio::time::timeout(
+                DNS_STREAM_REUSE_ATTEMPT_TIMEOUT,
+                dns_tcp_exchange(&mut stream, query),
+            )
+            .await
+            {
+                Ok(Ok(response)) => match validate_dns_tcp_response_envelope(query, &response) {
+                    Ok(()) => {
+                        validate_dns_response(query, &response)?;
+                        pool.put(key, stream);
+                        return parse_answers(&response, qtype);
+                    }
+                    Err(error) => {
+                        debug!(
+                            %error,
+                            "pooled DNS TCP fallback response failed envelope check; reconnecting"
+                        );
+                    }
+                },
+                Ok(Err(error)) => {
+                    debug!(%error, "pooled DNS TCP fallback connection failed; reconnecting");
+                }
+                Err(_) => debug!("pooled DNS TCP fallback connection stalled; reconnecting"),
+            }
+        }
+    }
+    let socket = spike_transport::connect_candidates(
+        &server.ip().to_string(),
+        server.port(),
+        vec![server],
+        DialOptions::default().with_tfo_override(tfo_override),
+    )
+    .await
+    .with_context(|| format!("connect DNS TCP upstream {server}"))?;
+    let mut stream = spike_transport::TcpTrafficContext::capture().meter_connection(socket);
+    let response = dns_tcp_exchange(&mut stream, query).await?;
+    validate_dns_response(query, &response)?;
+    if let Some(pool) = tcp_pool {
+        pool.put((server.ip().to_string(), server.port()), stream);
+    }
+    parse_answers(&response, qtype)
 }
 
 pub(crate) fn parse_doh3_url(raw_url: &str) -> Result<reqwest::Url> {
@@ -881,21 +991,29 @@ pub(in crate::runtime::dns) fn validate_doq_query_length(query: &[u8]) -> Result
     u16::try_from(query.len()).context("DoQ query exceeds 65535 bytes")
 }
 
+pub(in crate::runtime::dns) async fn write_doq_query_frame<W>(
+    writer: &mut W,
+    query: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    validate_doq_query_length(query)?;
+    let frame = DnsFramedQuery::new(query, true)?;
+    writer
+        .write_all(frame.as_bytes())
+        .await
+        .context("write DoQ query")
+}
+
 pub(crate) async fn doq_exchange(connection: &quinn::Connection, query: &[u8]) -> Result<Vec<u8>> {
-    let length = validate_doq_query_length(query)?;
-    let mut wire_query = query.to_vec();
-    wire_query[0..2].fill(0);
+    validate_doq_query_length(query)?;
 
     let (mut send, mut receive) = connection
         .open_bi()
         .await
         .context("open DoQ query stream")?;
-    send.write_all(&length.to_be_bytes())
-        .await
-        .context("write DoQ query length")?;
-    send.write_all(&wire_query)
-        .await
-        .context("write DoQ query")?;
+    write_doq_query_frame(&mut send, query).await?;
     send.finish().context("finish DoQ query stream")?;
 
     let response_length = receive

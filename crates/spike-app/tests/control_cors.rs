@@ -200,10 +200,22 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
             let _ = self.worker.take().unwrap().join();
         }
     }
+    fn question_end(query: &[u8]) -> usize {
+        let mut offset = 12;
+        while let Some(&len) = query.get(offset) {
+            offset += 1;
+            if len == 0 {
+                break;
+            }
+            offset += usize::from(len);
+        }
+        (offset + 4).min(query.len())
+    }
     fn answer(query: &[u8], last_octet: u8) -> Vec<u8> {
-        let mut response = query.to_vec();
+        let mut response = query[..question_end(query)].to_vec();
         response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
         response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+        response[8..12].fill(0);
         response.extend_from_slice(&[
             0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, last_octet,
         ]);
@@ -1135,9 +1147,19 @@ fn dns_interface_metrics_survive_reload_skip_cache_hits_and_reset_on_restart() {
         for _ in 0..3 {
             let mut buffer = [0; 512];
             let (length, source) = server.recv_from(&mut buffer).unwrap();
-            let mut response = buffer[..length].to_vec();
+            let mut q_end = 12;
+            while let Some(&label_len) = buffer[..length].get(q_end) {
+                q_end += 1;
+                if label_len == 0 {
+                    break;
+                }
+                q_end += usize::from(label_len);
+            }
+            let q_end = (q_end + 4).min(length);
+            let mut response = buffer[..q_end].to_vec();
             response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
             response[6..8].copy_from_slice(&1_u16.to_be_bytes());
+            response[8..12].fill(0);
             response
                 .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 14]);
             server.send_to(&response, source).unwrap();

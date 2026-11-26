@@ -717,7 +717,7 @@ impl DnsResolver {
             let outcome = race_first_nonempty(
                 servers
                     .iter()
-                    .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
+                    .map(|server| self.query_plain_pooled(*server, host, self.cfg.ipv6)),
             )
             .await;
             any_responded |= outcome.responded;
@@ -861,7 +861,7 @@ impl DnsResolver {
                     self.cfg
                         .servers
                         .iter()
-                        .map(|server| self.query_plain(*server, host, self.cfg.ipv6)),
+                        .map(|server| self.query_plain_pooled(*server, host, self.cfg.ipv6)),
                 )
                 .await;
                 any_responded |= outcome.responded;
@@ -1003,6 +1003,31 @@ impl DnsResolver {
         }
     }
 
+    async fn query_plain_pooled(
+        &self,
+        server: SocketAddr,
+        name: &str,
+        ipv6: bool,
+    ) -> Result<AddressAnswer> {
+        if self.cfg.diagnostic_interface.is_some() || self.cfg.capture_dns.is_some() {
+            return self.query_plain(server, name, ipv6).await;
+        }
+        self.physical_traffic_context()
+            .scope(async {
+                let mut answer = query_udp_with_pool(
+                    server,
+                    name,
+                    ipv6,
+                    self.cfg.tfo_override,
+                    Some(&self.tcp_pool),
+                )
+                .await?;
+                answer.server = Some(server.to_string());
+                Ok(answer)
+            })
+            .await
+    }
+
     async fn query_failed_server(
         &self,
         upstream: &DnsFallbackUpstream,
@@ -1010,7 +1035,7 @@ impl DnsResolver {
     ) -> Result<AddressAnswer> {
         match upstream {
             DnsFallbackUpstream::Udp(server) => {
-                self.query_plain(*server, host, self.cfg.ipv6).await
+                self.query_plain_pooled(*server, host, self.cfg.ipv6).await
             }
             DnsFallbackUpstream::Tcp { host: server, port } => {
                 let query_v4 = build_query(host, 1)?;
@@ -1050,7 +1075,7 @@ impl DnsResolver {
         race_first_nonempty(resolvers.iter().map(|resolver| async move {
             match resolver {
                 HostResolverEndpoint::Plain(server) => {
-                    self.query_plain(*server, host, self.cfg.ipv6).await
+                    self.query_plain_pooled(*server, host, self.cfg.ipv6).await
                 }
                 HostResolverEndpoint::Encrypted(upstream) => {
                     self.query_encrypted(upstream, host).await
@@ -1066,7 +1091,7 @@ impl DnsResolver {
                     let outcome = race_first_nonempty(
                         servers
                             .into_iter()
-                            .map(|server| self.query_plain(server, host, self.cfg.ipv6)),
+                            .map(|server| self.query_plain_pooled(server, host, self.cfg.ipv6)),
                     )
                     .await;
                     if let Some(answer) = outcome.answer {
