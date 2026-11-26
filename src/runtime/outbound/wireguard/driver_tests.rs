@@ -805,17 +805,53 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
 
 #[test]
 fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
-    assert_eq!(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE, 256 * 1024);
-    assert_eq!(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE, 128 * 1024);
-    assert_eq!(GLOBAL_WIREGUARD_TCP_BUFFER_BUDGET_BYTES, 32 * 1024 * 1024);
+    assert_eq!(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE, 128 * 1024);
+    assert_eq!(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE, 64 * 1024);
+    assert_eq!(inbound::MAX_FORWARD_LISTENERS, 64);
+    let inbound_config = inbound::inbound_netstack_config();
+    assert_eq!(inbound_config.tcp_buffer_size, 64 * 1024);
+    assert_eq!(inbound_config.tcp_listen_backlog, 16);
     assert_eq!(
         tcp_socket_budget_permits(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE).unwrap(),
-        512
+        256
     );
     assert_eq!(
         tcp_socket_budget_permits(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE).unwrap(),
-        256
+        128
     );
+
+    // Budget scales with host physical RAM (RAM / 16 clamped to [32 MiB, 256 MiB], fallback 64 MiB).
+    assert_eq!(
+        derive_budget_bytes(Some(256 * 1024 * 1024)),
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        derive_budget_bytes(Some(512 * 1024 * 1024)),
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        derive_budget_bytes(Some(1024 * 1024 * 1024)),
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        derive_budget_bytes(Some(16 * 1024 * 1024 * 1024)),
+        256 * 1024 * 1024
+    );
+    assert_eq!(derive_budget_bytes(None), 64 * 1024 * 1024);
+    assert_eq!(
+        parse_proc_meminfo_total_bytes("MemTotal:       16384256 kB\nMemFree: 1000 kB\n"),
+        Some(16_384_256 * 1024)
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(detect_total_memory_bytes().is_some_and(|bytes| bytes > 0));
+
+    let mut warn_limiter = BudgetWarnLimiter::default();
+    let t0 = Instant::now();
+    assert_eq!(warn_limiter.record(t0), Some(0));
+    assert_eq!(warn_limiter.record(t0 + Duration::from_secs(1)), None);
+    assert_eq!(warn_limiter.record(t0 + Duration::from_secs(59)), None);
+    assert_eq!(warn_limiter.record(t0 + Duration::from_secs(60)), Some(2));
+    assert_eq!(warn_limiter.record(t0 + Duration::from_secs(120)), Some(0));
 
     let policy = RebindPolicy::default();
     assert_eq!(policy.failure_budget, Duration::from_secs(30));
@@ -1282,14 +1318,14 @@ impl AsyncWrite for RecordingVectoredWriter {
 #[tokio::test]
 async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_on_drop() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        // 1 MiB budget = 1024 KiB permits = 1 outbound (512 KiB) + 2 inbound (256 KiB each).
-        let budget = WireGuardTcpBufferBudget::new(1024 * 1024);
-        assert_eq!(budget.available_permits(), 1024);
+        // 512 KiB budget = 512 KiB permits = 1 outbound (256 KiB) + 2 inbound (128 KiB each).
+        let budget = WireGuardTcpBufferBudget::new(512 * 1024);
+        assert_eq!(budget.available_permits(), 512);
 
         let outbound_permit = budget
             .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
             .unwrap();
-        assert_eq!(budget.available_permits(), 512);
+        assert_eq!(budget.available_permits(), 256);
 
         let inbound_permit_1 = budget
             .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
@@ -1303,14 +1339,16 @@ async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_
             .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
             .unwrap_err();
         assert!(
-            format!("{outbound_err:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            format!("{outbound_err:#}")
+                .contains("WireGuard active TCP stream buffer budget exhausted"),
             "{outbound_err:#}"
         );
         let inbound_err = budget
             .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
             .unwrap_err();
         assert!(
-            format!("{inbound_err:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            format!("{inbound_err:#}")
+                .contains("WireGuard active TCP stream buffer budget exhausted"),
             "{inbound_err:#}"
         );
 
@@ -1351,23 +1389,23 @@ async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_
             assert!(recorded.shutdown);
         }
 
-        // Dropping one inbound stream releases 256 KiB permits immediately.
+        // Dropping one inbound stream releases 128 KiB permits immediately.
         drop(vectored);
-        assert_eq!(budget.available_permits(), 256);
+        assert_eq!(budget.available_permits(), 128);
         assert!(
             budget
                 .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
                 .is_err(),
-            "256 KiB free must still reject 512 KiB outbound socket"
+            "128 KiB free must still reject 256 KiB outbound socket"
         );
         let inbound_permit_3 = budget
             .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
             .unwrap();
         assert_eq!(budget.available_permits(), 0);
 
-        // Dropping the outbound stream releases 512 KiB permits immediately.
+        // Dropping the outbound stream releases 256 KiB permits immediately.
         drop(duplex_stream);
-        assert_eq!(budget.available_permits(), 512);
+        assert_eq!(budget.available_permits(), 256);
         let outbound_permit_2 = budget
             .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
             .unwrap();
@@ -1376,14 +1414,14 @@ async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_
         drop(outbound_permit_2);
         drop(inbound_permit_2);
         drop(inbound_permit_3);
-        assert_eq!(budget.available_permits(), 1024);
+        assert_eq!(budget.available_permits(), 512);
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn wireguard_outbound_tcp_connect_enforces_buffer_budget_and_releases_on_drop() {
+async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_cleanly() {
     use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
 
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1451,7 +1489,7 @@ async fn wireguard_outbound_tcp_connect_enforces_buffer_budget_and_releases_on_d
             }
         });
 
-        // 1 MiB budget = room for exactly 2 outbound TCP sockets (2 * 256 KiB = 512 KiB each).
+        // 512 KiB budget = room for exactly 2 outbound TCP sockets (2 * 128 KiB = 256 KiB each).
         let budget = WireGuardTcpBufferBudget::new(2 * 2 * NETSTACK_OUTBOUND_TCP_BUFFER_SIZE);
         let transports =
             prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
@@ -1480,20 +1518,24 @@ async fn wireguard_outbound_tcp_connect_enforces_buffer_budget_and_releases_on_d
         assert_eq!(session.active_tcp.load(Ordering::Acquire), 2);
         let syns_before = syn_count.load(Ordering::Acquire);
 
-        // 3rd outbound connection must fail fast before creating a smoltcp socket or sending a SYN.
+        // 1. When no active stream drops before the connect timeout, connect_ip blocks until
+        //    the timeout expires, emits no SYN, and fails cleanly with a budget exhaustion error.
         let started = Instant::now();
         let error = session
-            .connect("192.0.2.1", 8082, Duration::from_secs(2))
+            .connect_ip(
+                "192.0.2.1:8082".parse().unwrap(),
+                Duration::from_millis(120),
+            )
             .await
             .err()
-            .expect("exceeding outbound TCP buffer budget must fail fast");
+            .expect("saturated outbound TCP buffer budget must time out when no stream drops");
         assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "budget exhaustion must fail fast, took {:?}",
+            started.elapsed() >= Duration::from_millis(90),
+            "outbound connect_ip must wait for the connect timeout instead of failing immediately, took {:?}",
             started.elapsed()
         );
         assert!(
-            format!("{error:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            format!("{error:#}").contains("WireGuard active TCP stream buffer budget exhausted"),
             "{error:#}"
         );
         assert_eq!(
@@ -1502,18 +1544,56 @@ async fn wireguard_outbound_tcp_connect_enforces_buffer_budget_and_releases_on_d
             "exhausted budget must not emit a TCP SYN"
         );
 
-        // Dropping one stream immediately releases its 512 KiB permits for a subsequent connect.
-        drop(stream_1);
-        assert_eq!(budget.available_permits(), 512);
-        let stream_3 = session
-            .connect("192.0.2.1", 8082, Duration::from_secs(2))
+        // Also verify `connect()` surfaces the budget exhaustion error cleanly at its deadline.
+        let connect_error = session
+            .connect("192.0.2.1", 8082, Duration::from_millis(80))
             .await
-            .unwrap();
+            .err()
+            .expect("connect() must time out cleanly on saturated budget");
+        assert!(
+            format!("{connect_error:#}")
+                .contains("WireGuard active TCP stream buffer budget exhausted"),
+            "{connect_error:#}"
+        );
+        assert_eq!(syn_count.load(Ordering::Acquire), syns_before);
+
+        // 2. When a waiting connect_ip blocks on a full budget and an active stream drops before
+        //    the connect timeout, the waiting connect_ip succeeds immediately after the drop.
+        let waiting_session = Arc::clone(&session);
+        let waiter = tokio::spawn(async move {
+            waiting_session
+                .connect_ip("192.0.2.1:8083".parse().unwrap(), Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !waiter.is_finished(),
+            "waiting connect_ip must remain blocked while all budget permits are held"
+        );
+        assert_eq!(
+            syn_count.load(Ordering::Acquire),
+            syns_before,
+            "blocked connect_ip must not emit a TCP SYN before acquiring permits"
+        );
+
+        let dropped_at = Instant::now();
+        drop(stream_1);
+        let stream_3 = waiter
+            .await
+            .unwrap()
+            .expect("waiting connect_ip must succeed once an active stream drops");
+        assert!(
+            dropped_at.elapsed() < Duration::from_secs(1),
+            "waiting connect_ip took too long after stream drop: {:?}",
+            dropped_at.elapsed()
+        );
         assert_eq!(budget.available_permits(), 0);
+        assert_eq!(session.active_tcp.load(Ordering::Acquire), 2);
+        assert_eq!(syn_count.load(Ordering::Acquire), syns_before + 1);
 
         drop(stream_2);
         drop(stream_3);
-        assert_eq!(budget.available_permits(), 1024);
+        assert_eq!(budget.available_permits(), 512);
         assert_eq!(session.active_tcp.load(Ordering::Acquire), 0);
         peer.abort();
         drop(session);
@@ -1623,7 +1703,7 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
             Arc::new(CaptureInbound(Mutex::new(Some(attached))));
         let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
 
-        // 512 KiB budget = room for exactly 2 inbound TCP sockets (2 * 128 KiB = 256 KiB each).
+        // 256 KiB budget = room for exactly 2 inbound TCP sockets (2 * 64 KiB = 128 KiB each).
         let budget =
             WireGuardTcpBufferBudget::new(2 * 2 * inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE);
         let transports =
@@ -1654,7 +1734,7 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
         assert!(!dial_inbound(40_001).await);
         let conn_1 = io.tcp.recv().await.unwrap();
         assert_eq!(conn_1.source, "192.0.2.1:40001".parse().unwrap());
-        assert_eq!(budget.available_permits(), 256);
+        assert_eq!(budget.available_permits(), 128);
 
         assert!(!dial_inbound(40_002).await);
         let conn_2 = io.tcp.recv().await.unwrap();
@@ -1673,10 +1753,10 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
         );
         assert_eq!(budget.available_permits(), 0);
 
-        // Dropping one accepted connection releases its 256 KiB permits immediately so the
+        // Dropping one accepted connection releases its 128 KiB permits immediately so the
         // listener accepts the next connection cleanly.
         drop(conn_1);
-        assert_eq!(budget.available_permits(), 256);
+        assert_eq!(budget.available_permits(), 128);
         assert!(!dial_inbound(40_004).await);
         let conn_4 = io.tcp.recv().await.unwrap();
         assert_eq!(conn_4.source, "192.0.2.1:40004".parse().unwrap());
@@ -1684,7 +1764,7 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
 
         drop(conn_2);
         drop(conn_4);
-        assert_eq!(budget.available_permits(), 512);
+        assert_eq!(budget.available_permits(), 256);
         drop(open_tx);
         peer.abort();
         drop(session);

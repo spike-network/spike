@@ -27,13 +27,14 @@ use ts_netstack_smoltcp::{
     CreateSocket, Netstack, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender,
 };
 
-pub(super) const NETSTACK_INBOUND_TCP_BUFFER_SIZE: usize = 128 * 1024;
+pub(super) const NETSTACK_INBOUND_TCP_BUFFER_SIZE: usize = 64 * 1024;
+pub(super) const NETSTACK_INBOUND_TCP_LISTEN_BACKLOG: usize = 16;
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
 const TCP_SYN: u8 = 0x02;
 const TCP_ACK: u8 = 0x10;
 const PEER_CONNECTION_QUEUE: usize = 64;
-const MAX_FORWARD_LISTENERS: usize = 256;
+pub(super) const MAX_FORWARD_LISTENERS: usize = 64;
 const MAX_TRACKED_FLOWS: usize = 1024;
 const TRACKED_FLOW_IDLE: Duration = Duration::from_secs(30 * 60);
 
@@ -132,17 +133,22 @@ struct ForwardPacket {
     listen: Option<u16>,
 }
 
+pub(super) fn inbound_netstack_config() -> ts_netstack_smoltcp::netcore::Config {
+    ts_netstack_smoltcp::netcore::Config {
+        mtu: NETSTACK_MTU,
+        tcp_buffer_size: NETSTACK_INBOUND_TCP_BUFFER_SIZE,
+        tcp_listen_backlog: NETSTACK_INBOUND_TCP_LISTEN_BACKLOG,
+        command_channel_capacity: Some(256),
+        ..Default::default()
+    }
+}
+
 pub(super) async fn start(
     config: &WireGuardConfig,
     slot: PeerInboundSlot,
     tcp_buffer_budget: WireGuardTcpBufferBudget,
 ) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
-    let netstack_config = ts_netstack_smoltcp::netcore::Config {
-        mtu: NETSTACK_MTU,
-        tcp_buffer_size: NETSTACK_INBOUND_TCP_BUFFER_SIZE,
-        command_channel_capacity: Some(256),
-        ..Default::default()
-    };
+    let netstack_config = inbound_netstack_config();
     let (stack_pipe, network_pipe) =
         WakingPipe::ingress_bounded(NETWORK_PACKET_QUEUE, NETSTACK_INGRESS_BYTES);
     let stack = Netstack::new(
@@ -541,7 +547,7 @@ async fn accept_connections(
                     %source,
                     %destination,
                     %error,
-                    "dropping WireGuard peer TCP connection"
+                    "dropping WireGuard peer TCP connection at active TCP stream buffer budget"
                 );
                 drop(stream);
                 continue;
