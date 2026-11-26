@@ -11,10 +11,10 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context as TaskContext, Poll, Waker};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, futures::OwnedNotified, mpsc, oneshot};
 use tracing::debug;
 
 const CMD_WASTE: u8 = 0;
@@ -31,15 +31,50 @@ const CMD_SERVER_SETTINGS: u8 = 10;
 const MAX_STREAMS_PER_SESSION: usize = 64;
 /// Cap on queued wire frames per session. A slow upstream must not let a
 /// fast client buffer without bound; data writers wait for permits while
-/// control frames fall back to a non-blocking send.
+/// control frames bypass data permits.
 const WRITE_QUEUE_FRAMES: u32 = 1024;
-/// Bound remote data retained for one logical stream and for the complete
+/// Maximum coalesced payload written in a single `write_all` call by the
+/// session writer task (individual frames larger than this still proceed).
+const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
+/// Buffer size for the inbound `BufReader` wrapping the TLS read half.
+const READ_BUF_CAPACITY: usize = 32 * 1024;
+/// Fixed stack buffer used to discard `CMD_WASTE` payloads without heap allocation.
+const WASTE_DISCARD_BUF_SIZE: usize = 4096;
+/// Bound remote bytes retained for one logical stream and for the complete
 /// multiplexed session. AnyTLS has no per-stream receive window, so a full
-/// logical stream applies backpressure to the shared TLS reader. This keeps
-/// memory bounded and preserves bytes, at the cost of head-of-line blocking.
-const READ_QUEUE_FRAMES_PER_STREAM: usize = 16;
-const READ_QUEUE_FRAMES_PER_SESSION: usize = 256;
+/// logical stream applies backpressure to the shared TLS reader. Byte budgets
+/// prevent small frames from stalling prematurely while capping memory usage.
+const READ_QUEUE_BYTES_PER_STREAM: usize = 256 * 1024;
+const READ_QUEUE_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
 const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
+
+#[derive(Clone)]
+struct ReadBudget {
+    permits: Arc<Semaphore>,
+    limit: usize,
+}
+
+impl ReadBudget {
+    fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            limit,
+        }
+    }
+
+    async fn acquire(
+        &self,
+        payload_len: usize,
+    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        let cost = payload_len.clamp(1, self.limit) as u32;
+        self.permits.clone().acquire_many_owned(cost).await
+    }
+
+    fn close(&self) {
+        self.permits.close();
+    }
+}
 
 enum StreamMsg {
     Data(InboundFrame),
@@ -49,6 +84,7 @@ enum StreamMsg {
 
 struct InboundFrame {
     data: Vec<u8>,
+    _stream_permit: OwnedSemaphorePermit,
     _session_permit: OwnedSemaphorePermit,
 }
 
@@ -68,7 +104,8 @@ impl Drop for StreamReservation {
 }
 
 struct StreamEntry {
-    tx: mpsc::Sender<StreamMsg>,
+    tx: Option<mpsc::UnboundedSender<StreamMsg>>,
+    read_budget: ReadBudget,
     close_reason: Arc<Mutex<Option<String>>>,
     _reservation: StreamReservation,
 }
@@ -114,28 +151,47 @@ struct PendingOpen {
     tx: oneshot::Sender<std::result::Result<(), AnyTlsOpenError>>,
 }
 
-/// Serialised session write path with permit-based backpressure.
+struct QueuedDataFrame {
+    permit: Option<OwnedSemaphorePermit>,
+    frame: Vec<u8>,
+    stream_queued: Option<Arc<AtomicUsize>>,
+}
+
+/// Serialised session write path with permit-based backpressure and priority
+/// control framing.
 ///
 /// Every queued data frame carries its semaphore permit; the permit is only
-/// released after the writer task has flushed the frame to the socket, so
-/// at most `WRITE_QUEUE_FRAMES` data frames can be in flight or queued.
-/// Control frames (`CMD_FIN`, `CMD_HEART_RESP`) bypass data permits while
-/// staying in FIFO order on the same channel so `CMD_FIN` never overtakes
-/// earlier `CMD_PSH` frames for the same stream.
+/// released after the writer task has written the coalesced batch (and flushed
+/// when queues drain), so at most `WRITE_QUEUE_FRAMES` data frames can be in
+/// flight or queued.
+///
+/// Session-level control frames (`CMD_HEART_REQ`, `CMD_HEART_RESP`) and
+/// `CMD_FIN` for streams with no queued data travel on the priority `control_tx`
+/// lane ahead of data frames. `CMD_FIN` for a stream with queued `CMD_SYN` /
+/// `CMD_PSH` frames bypasses data permits on `data_tx` so it is never dropped
+/// or blocked under data saturation and never overtakes earlier frames for the
+/// same stream.
 #[derive(Clone)]
 struct WritePipe {
-    tx: mpsc::UnboundedSender<(Option<OwnedSemaphorePermit>, Vec<u8>)>,
+    control_tx: mpsc::UnboundedSender<Vec<u8>>,
+    data_tx: mpsc::UnboundedSender<QueuedDataFrame>,
     permits: Arc<Semaphore>,
-    /// Wakers of streams parked on a full queue; the writer task wakes them
-    /// whenever it flushes a frame and frees a permit.
-    waiters: Arc<Mutex<Vec<Waker>>>,
+    /// Notifies parked stream writers when write permits are freed (targeted
+    /// `notify_one`) or when the session closes/dies (`notify_waiters`).
+    write_notify: Arc<Notify>,
     write_dead: Arc<AtomicBool>,
 }
 
 impl WritePipe {
     /// Queues a data frame, waiting for queue capacity so a slow upstream
     /// applies backpressure to the writers instead of growing memory.
-    async fn send_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
+    async fn send_frame(
+        &self,
+        cmd: u8,
+        sid: u32,
+        data: &[u8],
+        stream_queued: &Arc<AtomicUsize>,
+    ) -> Result<()> {
         if self.write_dead.load(Ordering::Acquire) {
             bail!("anytls write closed");
         }
@@ -151,14 +207,35 @@ impl WritePipe {
         if self.write_dead.load(Ordering::Acquire) {
             bail!("anytls write closed");
         }
-        self.tx
-            .send((Some(permit), build_frame(cmd, sid, data)))
-            .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        self.enqueue_data_frame(permit, cmd, sid, data, stream_queued)
+    }
+
+    fn enqueue_data_frame(
+        &self,
+        permit: OwnedSemaphorePermit,
+        cmd: u8,
+        sid: u32,
+        data: &[u8],
+        stream_queued: &Arc<AtomicUsize>,
+    ) -> Result<()> {
+        stream_queued.fetch_add(1, Ordering::AcqRel);
+        if self
+            .data_tx
+            .send(QueuedDataFrame {
+                permit: Some(permit),
+                frame: build_frame(cmd, sid, data),
+                stream_queued: Some(Arc::clone(stream_queued)),
+            })
+            .is_err()
+        {
+            stream_queued.fetch_sub(1, Ordering::AcqRel);
+            bail!("anytls write closed");
+        }
         Ok(())
     }
 
-    /// Queue a control frame (`CMD_FIN`, `CMD_HEART_RESP`) without consuming
-    /// data permits so control traffic is never dropped under data saturation.
+    /// Queue a session-level priority control frame (`CMD_HEART_REQ`,
+    /// `CMD_HEART_RESP`) ahead of data traffic without consuming data permits.
     fn send_control_frame(&self, cmd: u8, sid: u32, data: &[u8]) -> Result<()> {
         if self.write_dead.load(Ordering::Acquire) {
             bail!("anytls write closed");
@@ -166,31 +243,40 @@ impl WritePipe {
         if data.len() > u16::MAX as usize {
             bail!("anytls frame too large");
         }
-        self.tx
-            .send((None, build_frame(cmd, sid, data)))
+        self.control_tx
+            .send(build_frame(cmd, sid, data))
             .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
         Ok(())
     }
 
-    /// Register interest in freed permits, then re-check liveness and capacity.
-    /// Registering before re-checking keeps a concurrent permit release or
-    /// reader/writer exit from losing the wake-up.
-    fn park(&self, cx: &TaskContext<'_>) {
-        if let Ok(mut waiters) = self.waiters.lock()
-            && !waiters
-                .iter()
-                .any(|existing| existing.will_wake(cx.waker()))
-        {
-            waiters.push(cx.waker().clone());
+    /// Queue `CMD_FIN` for `sid` without consuming data permits. Uses the
+    /// priority control lane when `sid` has no queued frames in `data_tx`,
+    /// or stays in FIFO order behind `sid`'s queued `CMD_SYN`/`CMD_PSH` frames
+    /// otherwise.
+    fn send_stream_fin(&self, sid: u32, stream_queued: &Arc<AtomicUsize>) -> Result<()> {
+        if self.write_dead.load(Ordering::Acquire) {
+            bail!("anytls write closed");
         }
+        let frame = build_frame(CMD_FIN, sid, &[]);
+        if stream_queued.load(Ordering::Acquire) == 0 {
+            self.control_tx
+                .send(frame)
+                .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        } else {
+            self.data_tx
+                .send(QueuedDataFrame {
+                    permit: None,
+                    frame,
+                    stream_queued: None,
+                })
+                .map_err(|_| anyhow::anyhow!("anytls write closed"))?;
+        }
+        Ok(())
     }
 
-    fn wake_waiters(waiters: &Mutex<Vec<Waker>>) {
-        if let Ok(mut waiters) = waiters.lock() {
-            for waker in waiters.drain(..) {
-                waker.wake();
-            }
-        }
+    fn close_and_notify_all(&self) {
+        self.permits.close();
+        self.write_notify.notify_waiters();
     }
 }
 
@@ -235,43 +321,187 @@ impl Session {
         // Auth + settings on the still-unified stream
         auth_and_settings(&mut stream, password).await?;
 
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        let (write_tx, mut write_rx) =
-            mpsc::unbounded_channel::<(Option<OwnedSemaphorePermit>, Vec<u8>)>();
+        let (rd, mut wr) = tokio::io::split(stream);
+        let mut rd = BufReader::with_capacity(READ_BUF_CAPACITY, rd);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel::<QueuedDataFrame>();
         let write_dead = Arc::new(AtomicBool::new(false));
         let write = WritePipe {
-            tx: write_tx,
+            control_tx,
+            data_tx,
             permits: Arc::new(Semaphore::new(WRITE_QUEUE_FRAMES as usize)),
-            waiters: Arc::new(Mutex::new(Vec::new())),
+            write_notify: Arc::new(Notify::new()),
             write_dead: write_dead.clone(),
         };
         let heartbeats = Arc::new(Mutex::new(Vec::<oneshot::Sender<bool>>::new()));
         let write_dead_w = write_dead.clone();
         let write_permits_w = Arc::clone(&write.permits);
-        let write_waiters = Arc::clone(&write.waiters);
+        let write_notify_w = Arc::clone(&write.write_notify);
         let heartbeats_w = Arc::clone(&heartbeats);
 
         let writer = spike_transport::tasks::spawn(async move {
-            while let Some((permit, buf)) = write_rx.recv().await {
-                let failed = match wr.write_all(&buf).await {
-                    Ok(()) => wr.flush().await.is_err(),
-                    Err(_) => true,
-                };
-                if failed {
-                    drop(permit);
+            let mut batch = Vec::with_capacity(WRITE_BATCH_MAX_BYTES + 7);
+            let mut batch_permits: Vec<OwnedSemaphorePermit> = Vec::new();
+            let mut deferred_control: Option<Vec<u8>> = None;
+            let mut deferred_data: Option<QueuedDataFrame> = None;
+            let mut control_closed = false;
+            let mut data_closed = false;
+
+            loop {
+                if deferred_control.is_none() && deferred_data.is_none() {
+                    if control_closed && data_closed {
+                        break;
+                    }
+                    if control_closed {
+                        match data_rx.recv().await {
+                            Some(item) => deferred_data = Some(item),
+                            None => break,
+                        }
+                    } else if data_closed {
+                        match control_rx.recv().await {
+                            Some(frame) => deferred_control = Some(frame),
+                            None => break,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            maybe_ctrl = control_rx.recv() => match maybe_ctrl {
+                                Some(frame) => deferred_control = Some(frame),
+                                None => {
+                                    control_closed = true;
+                                    continue;
+                                }
+                            },
+                            maybe_data = data_rx.recv() => match maybe_data {
+                                Some(item) => deferred_data = Some(item),
+                                None => {
+                                    data_closed = true;
+                                    continue;
+                                }
+                            },
+                        }
+                    }
+                }
+
+                // Drain priority control frames strictly before data frames.
+                let mut batch_full = false;
+                if let Some(frame) = deferred_control.take() {
+                    batch.extend_from_slice(&frame);
+                }
+                if !control_closed {
+                    loop {
+                        match control_rx.try_recv() {
+                            Ok(frame) => {
+                                if !batch.is_empty()
+                                    && batch.len() + frame.len() > WRITE_BATCH_MAX_BYTES
+                                {
+                                    deferred_control = Some(frame);
+                                    batch_full = true;
+                                    break;
+                                }
+                                batch.extend_from_slice(&frame);
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                control_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if !batch_full && let Some(item) = deferred_data.take() {
+                    if !batch.is_empty() && batch.len() + item.frame.len() > WRITE_BATCH_MAX_BYTES {
+                        deferred_data = Some(item);
+                        batch_full = true;
+                    } else {
+                        batch.extend_from_slice(&item.frame);
+                        if let Some(queued) = item.stream_queued {
+                            queued.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if let Some(permit) = item.permit {
+                            batch_permits.push(permit);
+                        }
+                    }
+                }
+                if !batch_full && !data_closed {
+                    loop {
+                        match data_rx.try_recv() {
+                            Ok(item) => {
+                                if !batch.is_empty()
+                                    && batch.len() + item.frame.len() > WRITE_BATCH_MAX_BYTES
+                                {
+                                    deferred_data = Some(item);
+                                    break;
+                                }
+                                batch.extend_from_slice(&item.frame);
+                                if let Some(queued) = item.stream_queued {
+                                    queued.fetch_sub(1, Ordering::AcqRel);
+                                }
+                                if let Some(permit) = item.permit {
+                                    batch_permits.push(permit);
+                                }
+                            }
+                            Err(mpsc::error::TryRecvError::Empty) => break,
+                            Err(mpsc::error::TryRecvError::Disconnected) => {
+                                data_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if batch.is_empty() {
+                    continue;
+                }
+
+                if wr.write_all(&batch).await.is_err() {
+                    batch_permits.clear();
                     break;
                 }
-                // Release the queue slot only once the frame has reached the
-                // socket, then let parked writers compete for the freed slot.
-                if let Some(permit) = permit {
-                    drop(permit);
-                    WritePipe::wake_waiters(&write_waiters);
+                batch.clear();
+
+                // Peek both queues before flushing so back-to-back batches avoid
+                // redundant TLS flushes until the queues actually drain.
+                if deferred_control.is_none() && !control_closed {
+                    match control_rx.try_recv() {
+                        Ok(frame) => deferred_control = Some(frame),
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => control_closed = true,
+                    }
+                }
+                if deferred_control.is_none() && deferred_data.is_none() && !data_closed {
+                    match data_rx.try_recv() {
+                        Ok(item) => deferred_data = Some(item),
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                        Err(mpsc::error::TryRecvError::Disconnected) => data_closed = true,
+                    }
+                }
+
+                if deferred_control.is_none()
+                    && deferred_data.is_none()
+                    && wr.flush().await.is_err()
+                {
+                    batch_permits.clear();
+                    break;
+                }
+
+                let released = batch_permits.len();
+                if released > 0 {
+                    batch_permits.clear();
+                    let wakes = released.min(MAX_STREAMS_PER_SESSION);
+                    for _ in 0..wakes {
+                        write_notify_w.notify_one();
+                    }
                 }
             }
             write_dead_w.store(true, Ordering::Release);
-            drop(write_rx);
+            drop(deferred_control);
+            drop(deferred_data);
+            drop(control_rx);
+            drop(data_rx);
             write_permits_w.close();
-            WritePipe::wake_waiters(&write_waiters);
+            write_notify_w.notify_waiters();
             if let Ok(mut waiters) = heartbeats_w.lock() {
                 for tx in waiters.drain(..) {
                     let _ = tx.send(false);
@@ -285,7 +515,7 @@ impl Session {
         let active = Arc::new(AtomicUsize::new(0));
         let last_used = Arc::new(Mutex::new(Instant::now()));
         let rx_frames = Arc::new(AtomicU64::new(0));
-        let read_permits = Arc::new(Semaphore::new(READ_QUEUE_FRAMES_PER_SESSION));
+        let read_budget = ReadBudget::new(READ_QUEUE_BYTES_PER_SESSION);
         let dead = Arc::new(AtomicBool::new(false));
         let peer_v2 = Arc::new(AtomicBool::new(false));
 
@@ -293,7 +523,7 @@ impl Session {
         let pending_r = pending.clone();
         let heartbeats_r = Arc::clone(&heartbeats);
         let rx_frames_r = Arc::clone(&rx_frames);
-        let read_permits_r = read_permits.clone();
+        let read_budget_r = read_budget.clone();
         let dead_r = dead.clone();
         let peer_v2_r = peer_v2.clone();
         let write_r = write.clone();
@@ -303,7 +533,7 @@ impl Session {
                 streams: &streams_r,
                 pending: &pending_r,
                 heartbeats: &heartbeats_r,
-                read_permits: &read_permits_r,
+                read_budget: &read_budget_r,
                 write: &write_r,
                 dead: &dead_r,
                 peer_v2: &peer_v2_r,
@@ -333,8 +563,7 @@ impl Session {
                 }
             }
             dead_r.store(true, Ordering::Release);
-            write_r.permits.close();
-            WritePipe::wake_waiters(&write_r.waiters);
+            write_r.close_and_notify_all();
             if let Ok(mut waiters) = heartbeats_r.lock() {
                 for tx in waiters.drain(..) {
                     let _ = tx.send(false);
@@ -348,11 +577,14 @@ impl Session {
                 }
             }
             if let Ok(mut s) = streams_r.lock() {
-                for (_, ent) in s.drain() {
+                for (_, mut ent) in s.drain() {
+                    ent.read_budget.close();
                     if let Ok(mut reason) = ent.close_reason.lock() {
                         *reason = Some("session closed".into());
                     }
-                    let _ = ent.tx.try_send(StreamMsg::Err("session closed".into()));
+                    if let Some(tx) = ent.tx.take() {
+                        let _ = tx.send(StreamMsg::Err("session closed".into()));
+                    }
                 }
             }
         });
@@ -379,8 +611,7 @@ impl Session {
 
     fn mark_dead(&self) {
         self.dead.store(true, Ordering::Release);
-        self.write.permits.close();
-        WritePipe::wake_waiters(&self.write.waiters);
+        self.write.close_and_notify_all();
         if let Ok(mut waiters) = self.heartbeats.lock() {
             for tx in waiters.drain(..) {
                 let _ = tx.send(false);
@@ -537,7 +768,10 @@ impl Session {
             }
         };
 
-        let (data_tx, data_rx) = mpsc::channel(READ_QUEUE_FRAMES_PER_STREAM);
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let read_budget = ReadBudget::new(READ_QUEUE_BYTES_PER_STREAM);
+        let stream_read_budget = read_budget.clone();
+        let stream_queued = Arc::new(AtomicUsize::new(0));
         let close_reason = Arc::new(Mutex::new(None));
         let (ack_tx, mut ack_rx) = oneshot::channel();
 
@@ -546,7 +780,8 @@ impl Session {
             streams.insert(
                 sid,
                 StreamEntry {
-                    tx: data_tx,
+                    tx: Some(data_tx),
+                    read_budget,
                     close_reason: close_reason.clone(),
                     _reservation: reservation,
                 },
@@ -559,6 +794,7 @@ impl Session {
         let mut guard = OpenStreamGuard {
             session: self,
             sid,
+            stream_queued: Arc::clone(&stream_queued),
             syn_sent: false,
             armed: true,
         };
@@ -572,12 +808,12 @@ impl Session {
         // deadlocks for ~8s and makes probes always hit the test timeout.
         // Protocol order: SYN -> PSH(SocksAddr) -> wait SYNACK.
         self.write
-            .send_frame(CMD_SYN, sid, &[])
+            .send_frame(CMD_SYN, sid, &[], &stream_queued)
             .await
             .map_err(AnyTlsOpenError::Transport)?;
         guard.syn_sent = true;
         self.write
-            .send_frame(CMD_PSH, sid, &addr)
+            .send_frame(CMD_PSH, sid, &addr, &stream_queued)
             .await
             .map_err(AnyTlsOpenError::Transport)?;
 
@@ -625,16 +861,21 @@ impl Session {
             session: Arc::clone(self),
             sid,
             rx: data_rx,
+            read_budget: stream_read_budget,
             pending: None,
             pending_pos: 0,
             close_reason,
             read_closed: false,
             fin_sent: false,
+            stream_queued,
+            write_waiter: None,
         })
     }
 
     fn unregister(&self, sid: u32) {
-        let _ = self.streams.lock().unwrap().remove(&sid);
+        if let Some(entry) = self.streams.lock().unwrap().remove(&sid) {
+            entry.read_budget.close();
+        }
         let _ = self.pending.lock().unwrap().remove(&sid);
     }
 }
@@ -642,6 +883,7 @@ impl Session {
 struct OpenStreamGuard<'a> {
     session: &'a Session,
     sid: u32,
+    stream_queued: Arc<AtomicUsize>,
     syn_sent: bool,
     armed: bool,
 }
@@ -653,7 +895,7 @@ impl Drop for OpenStreamGuard<'_> {
                 let _ = self
                     .session
                     .write
-                    .send_control_frame(CMD_FIN, self.sid, &[]);
+                    .send_stream_fin(self.sid, &self.stream_queued);
             }
             self.session.unregister(self.sid);
         }
@@ -669,7 +911,7 @@ struct DispatchState<'a> {
     streams: &'a Mutex<HashMap<u32, StreamEntry>>,
     pending: &'a Mutex<HashMap<u32, PendingOpen>>,
     heartbeats: &'a Mutex<Vec<oneshot::Sender<bool>>>,
-    read_permits: &'a Arc<Semaphore>,
+    read_budget: &'a ReadBudget,
     write: &'a WritePipe,
     dead: &'a AtomicBool,
     peer_v2: &'a AtomicBool,
@@ -714,8 +956,7 @@ async fn dispatch(
         CMD_ALERT => {
             let msg = String::from_utf8_lossy(&data).into_owned();
             state.dead.store(true, Ordering::Release);
-            state.write.permits.close();
-            WritePipe::wake_waiters(&state.write.waiters);
+            state.write.close_and_notify_all();
             if let Ok(mut waiters) = state.heartbeats.lock() {
                 for tx in waiters.drain(..) {
                     let _ = tx.send(false);
@@ -729,11 +970,14 @@ async fn dispatch(
                 }
             }
             if let Ok(mut s) = state.streams.lock() {
-                for (_, ent) in s.drain() {
+                for (_, mut ent) in s.drain() {
+                    ent.read_budget.close();
                     if let Ok(mut reason) = ent.close_reason.lock() {
                         *reason = Some(msg.clone());
                     }
-                    let _ = ent.tx.try_send(StreamMsg::Err(msg.clone()));
+                    if let Some(tx) = ent.tx.take() {
+                        let _ = tx.send(StreamMsg::Err(msg.clone()));
+                    }
                 }
             }
             Ok(DispatchOutcome::Alert(msg))
@@ -746,7 +990,10 @@ async fn dispatch(
                 if data.is_empty() {
                     let _ = pend.tx.send(Ok(()));
                 } else {
-                    let _ = state.streams.lock().ok().and_then(|mut s| s.remove(&sid));
+                    if let Some(entry) = state.streams.lock().ok().and_then(|mut s| s.remove(&sid))
+                    {
+                        entry.read_budget.close();
+                    }
                     let _ = pend.tx.send(Err(AnyTlsOpenError::Rejected(format!(
                         "anytls SYNACK error: {}",
                         String::from_utf8_lossy(&data)
@@ -769,29 +1016,39 @@ async fn dispatch(
             {
                 let _ = pend.tx.send(Ok(()));
             }
-            let Some(tx) = state
-                .streams
-                .lock()
-                .ok()
-                .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()))
-            else {
+            if data.is_empty() {
+                return Ok(DispatchOutcome::Continue);
+            }
+            let Some((tx, stream_budget)) = state.streams.lock().ok().and_then(|s| {
+                s.get(&sid).and_then(|entry| {
+                    entry
+                        .tx
+                        .as_ref()
+                        .map(|tx| (tx.clone(), entry.read_budget.clone()))
+                })
+            }) else {
                 return Ok(DispatchOutcome::Continue);
             };
             // Dropping a full frame would corrupt the logical byte stream.
             // Since the protocol has no receive-window update or stream reset,
             // lossless bounded-memory handling must backpressure shared input.
-            let permit = state
-                .read_permits
-                .clone()
-                .acquire_owned()
+            let Ok(stream_permit) = stream_budget.acquire(data.len()).await else {
+                // Stream was closed/dropped while waiting on its byte budget;
+                // never tear down sibling streams on the shared session.
+                close_stream(sid, None, state.streams, state.pending);
+                return Ok(DispatchOutcome::Continue);
+            };
+            let session_permit = state
+                .read_budget
+                .acquire(data.len())
                 .await
                 .context("anytls inbound session queue closed")?;
             if tx
                 .send(StreamMsg::Data(InboundFrame {
                     data,
-                    _session_permit: permit,
+                    _stream_permit: stream_permit,
+                    _session_permit: session_permit,
                 }))
-                .await
                 .is_err()
             {
                 close_stream(sid, None, state.streams, state.pending);
@@ -802,7 +1059,9 @@ async fn dispatch(
             if let Ok(mut p) = state.pending.lock()
                 && let Some(pend) = p.remove(&sid)
             {
-                let _ = state.streams.lock().ok().and_then(|mut s| s.remove(&sid));
+                if let Some(entry) = state.streams.lock().ok().and_then(|mut s| s.remove(&sid)) {
+                    entry.read_budget.close();
+                }
                 let _ = pend.tx.send(Err(AnyTlsOpenError::Rejected(
                     "anytls stream closed before SYNACK".into(),
                 )));
@@ -812,9 +1071,9 @@ async fn dispatch(
                 .streams
                 .lock()
                 .ok()
-                .and_then(|s| s.get(&sid).map(|entry| entry.tx.clone()));
+                .and_then(|mut s| s.get_mut(&sid).and_then(|entry| entry.tx.take()));
             if let Some(tx) = tx
-                && tx.send(StreamMsg::Fin).await.is_err()
+                && tx.send(StreamMsg::Fin).is_err()
             {
                 close_stream(sid, None, state.streams, state.pending);
             }
@@ -831,11 +1090,13 @@ fn close_stream(
     pending: &Mutex<HashMap<u32, PendingOpen>>,
 ) {
     let entry = streams.lock().ok().and_then(|mut s| s.remove(&sid));
-    if let Some(entry) = entry
-        && let Some(reason) = reason
-        && let Ok(mut close_reason) = entry.close_reason.lock()
-    {
-        *close_reason = Some(reason.to_string());
+    if let Some(entry) = entry {
+        entry.read_budget.close();
+        if let Some(reason) = reason
+            && let Ok(mut close_reason) = entry.close_reason.lock()
+        {
+            *close_reason = Some(reason.to_string());
+        }
     }
     if let Ok(mut pending) = pending.lock()
         && let Some(open) = pending.remove(&sid)
@@ -851,12 +1112,15 @@ fn close_stream(
 pub struct MuxStream {
     session: Arc<Session>,
     sid: u32,
-    rx: mpsc::Receiver<StreamMsg>,
+    rx: mpsc::UnboundedReceiver<StreamMsg>,
+    read_budget: ReadBudget,
     pending: Option<InboundFrame>,
     pending_pos: usize,
     close_reason: Arc<Mutex<Option<String>>>,
     read_closed: bool,
     fin_sent: bool,
+    stream_queued: Arc<AtomicUsize>,
+    write_waiter: Option<Pin<Box<OwnedNotified>>>,
 }
 
 impl Drop for MuxStream {
@@ -865,9 +1129,10 @@ impl Drop for MuxStream {
             let _ = self
                 .session
                 .write
-                .send_control_frame(CMD_FIN, self.sid, &[]);
+                .send_stream_fin(self.sid, &self.stream_queued);
             self.fin_sent = true;
         }
+        self.read_budget.close();
         self.session.unregister(self.sid);
     }
 }
@@ -940,13 +1205,21 @@ impl AsyncWrite for MuxStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.fin_sent {
+        let this = self.get_mut();
+        if let Some(waiter) = this.write_waiter.as_mut()
+            && waiter.as_mut().poll(cx).is_ready()
+        {
+            this.write_waiter = None;
+        }
+        if this.fin_sent {
+            this.write_waiter = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "anytls stream closed",
             )));
         }
-        if !self.session.alive() {
+        if !this.session.alive() {
+            this.write_waiter = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "anytls session dead",
@@ -956,13 +1229,22 @@ impl AsyncWrite for MuxStream {
             return Poll::Ready(Ok(0));
         }
         let mut off = 0;
-        let pipe = &self.session.write;
+        let pipe = &this.session.write;
         while off < buf.len() {
             let end = (off + 0xFFFF).min(buf.len());
             match pipe.permits.clone().try_acquire_owned() {
                 Ok(permit) => {
-                    let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
-                    if pipe.tx.send((Some(permit), frame)).is_err() {
+                    this.write_waiter = None;
+                    if pipe
+                        .enqueue_data_frame(
+                            permit,
+                            CMD_PSH,
+                            this.sid,
+                            &buf[off..end],
+                            &this.stream_queued,
+                        )
+                        .is_err()
+                    {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "anytls write closed",
@@ -971,6 +1253,7 @@ impl AsyncWrite for MuxStream {
                     off = end;
                 }
                 Err(tokio::sync::TryAcquireError::Closed) => {
+                    this.write_waiter = None;
                     if off > 0 {
                         return Poll::Ready(Ok(off));
                     }
@@ -981,13 +1264,27 @@ impl AsyncWrite for MuxStream {
                 }
                 Err(tokio::sync::TryAcquireError::NoPermits) => {
                     if off > 0 {
+                        this.write_waiter = None;
                         return Poll::Ready(Ok(off));
                     }
                     // Queue is full: register before re-checking liveness and
                     // capacity so a concurrent permit release or reader/writer
                     // exit cannot lose the wake-up.
-                    pipe.park(cx);
-                    if !self.session.alive() {
+                    let waiter = this.write_waiter.get_or_insert_with(|| {
+                        Box::pin(Arc::clone(&pipe.write_notify).notified_owned())
+                    });
+                    if waiter.as_mut().poll(cx).is_ready() {
+                        this.write_waiter = None;
+                        if !this.session.alive() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "anytls session dead",
+                            )));
+                        }
+                        continue;
+                    }
+                    if !this.session.alive() {
+                        this.write_waiter = None;
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "anytls session dead",
@@ -995,8 +1292,17 @@ impl AsyncWrite for MuxStream {
                     }
                     match pipe.permits.clone().try_acquire_owned() {
                         Ok(permit) => {
-                            let frame = build_frame(CMD_PSH, self.sid, &buf[off..end]);
-                            if pipe.tx.send((Some(permit), frame)).is_err() {
+                            this.write_waiter = None;
+                            if pipe
+                                .enqueue_data_frame(
+                                    permit,
+                                    CMD_PSH,
+                                    this.sid,
+                                    &buf[off..end],
+                                    &this.stream_queued,
+                                )
+                                .is_err()
+                            {
                                 return Poll::Ready(Err(io::Error::new(
                                     io::ErrorKind::BrokenPipe,
                                     "anytls write closed",
@@ -1005,6 +1311,7 @@ impl AsyncWrite for MuxStream {
                             off = end;
                         }
                         Err(tokio::sync::TryAcquireError::Closed) => {
+                            this.write_waiter = None;
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::BrokenPipe,
                                 "anytls write closed",
@@ -1029,7 +1336,7 @@ impl AsyncWrite for MuxStream {
             let _ = self
                 .session
                 .write
-                .send_control_frame(CMD_FIN, self.sid, &[]);
+                .send_stream_fin(self.sid, &self.stream_queued);
             self.fin_sent = true;
         }
         Poll::Ready(Ok(()))
@@ -1044,11 +1351,6 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     let hash = Sha256::digest(password.as_bytes());
     let mut pad = [0u8; 30];
     rand::rng().fill_bytes(&mut pad);
-    let mut auth = Vec::with_capacity(32 + 2 + pad.len());
-    auth.extend_from_slice(&hash);
-    auth.extend_from_slice(&(pad.len() as u16).to_be_bytes());
-    auth.extend_from_slice(&pad);
-    stream.write_all(&auth).await?;
 
     // padding-md5 must match the client's current scheme so the server can
     // skip (or send) cmdUpdatePaddingScheme. Zeroes forced a scheme push on
@@ -1056,11 +1358,18 @@ async fn auth_and_settings(stream: &mut AnyStream, password: &str) -> Result<()>
     let version = env!("CARGO_PKG_VERSION");
     let settings = format!("v=2\nclient=spike/{version}\npadding-md5={DEFAULT_PADDING_MD5}\n");
     let settings = settings.as_bytes();
-    let mut hdr = [0u8; 7];
-    hdr[0] = CMD_SETTINGS;
-    hdr[5..7].copy_from_slice(&(settings.len() as u16).to_be_bytes());
-    stream.write_all(&hdr).await?;
-    stream.write_all(settings).await?;
+
+    // Coalesce auth + CMD_SETTINGS into a single write and flush.
+    let mut wire = Vec::with_capacity(32 + 2 + pad.len() + 7 + settings.len());
+    wire.extend_from_slice(&hash);
+    wire.extend_from_slice(&(pad.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&pad);
+    wire.push(CMD_SETTINGS);
+    wire.extend_from_slice(&0u32.to_be_bytes());
+    wire.extend_from_slice(&(settings.len() as u16).to_be_bytes());
+    wire.extend_from_slice(settings);
+
+    stream.write_all(&wire).await?;
     stream.flush().await?;
     Ok(())
 }
@@ -1071,6 +1380,16 @@ async fn read_frame(stream: &mut (impl AsyncReadExt + Unpin)) -> Result<(u8, u32
     let cmd = hdr[0];
     let sid = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+    if cmd == CMD_WASTE {
+        let mut discard = [0u8; WASTE_DISCARD_BUF_SIZE];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(discard.len());
+            stream.read_exact(&mut discard[..chunk]).await?;
+            remaining -= chunk;
+        }
+        return Ok((cmd, sid, Vec::new()));
+    }
     let mut data = vec![0u8; len];
     if len > 0 {
         stream.read_exact(&mut data).await?;
