@@ -1972,3 +1972,6 @@ mod dns_deadline_tests {
         let _ = writer.await;
     }
 }
+
+#[path = "driver_tests.rs"]
+mod driver_tests;

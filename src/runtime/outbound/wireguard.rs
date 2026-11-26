@@ -51,6 +51,7 @@ use ts_netstack_smoltcp::{CreateSocket, Netstack, WakingPipe, WakingPipeDev};
 const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
+const NETSTACK_MTU: usize = 65_535;
 const NETWORK_PACKET_QUEUE: usize = 256;
 const NETSTACK_INGRESS_BYTES: usize = NETWORK_PACKET_QUEUE * 4096;
 const PEER_CONTROL_QUEUE: usize = 32;
@@ -411,7 +412,7 @@ impl WireGuardSession {
         }));
 
         let netstack_config = ts_netstack_smoltcp::netcore::Config {
-            mtu: config.mtu,
+            mtu: NETSTACK_MTU,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
             tcp_buffer_size: 64 * 1024,
@@ -423,7 +424,7 @@ impl WireGuardSession {
         let device = WakingPipeDev {
             pipe: stack_pipe,
             medium: Medium::Ip,
-            mtu: config.mtu,
+            mtu: NETSTACK_MTU,
         };
         let stack = Netstack::new(device, netstack_config);
         let command = stack.command_channel();
