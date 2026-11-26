@@ -17,6 +17,41 @@ use tokio::net::UdpSocket;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+const TPROXY_RECV_BACKOFF_MAX: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TproxyRecvErrorAction {
+    Continue,
+    Backoff(Duration),
+    Abort,
+}
+
+fn classify_tproxy_recv_error(
+    error: &anyhow::Error,
+    consecutive_errors: &mut u32,
+) -> TproxyRecvErrorAction {
+    if let Some(io_error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        #[cfg(unix)]
+        if matches!(
+            io_error.raw_os_error(),
+            Some(libc::EBADF) | Some(libc::ENOTSOCK) | Some(libc::EFAULT)
+        ) {
+            return TproxyRecvErrorAction::Abort;
+        }
+        if io_error.kind() == std::io::ErrorKind::InvalidData {
+            *consecutive_errors = 0;
+            return TproxyRecvErrorAction::Continue;
+        }
+    }
+    let shift = (*consecutive_errors).min(8);
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    let delay = Duration::from_millis(1_u64 << shift).min(TPROXY_RECV_BACKOFF_MAX);
+    TproxyRecvErrorAction::Backoff(delay)
+}
+
 enum ManagerCommand {
     StopAccepting(oneshot::Sender<()>),
     Shutdown,
@@ -88,6 +123,10 @@ async fn run_manager<S: CaptureSnapshot>(
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
     let mut recv_buf = vec![0_u8; u16::MAX as usize];
+    let mut consecutive_recv_errors = 0_u32;
+    let mut recv_backing_off = false;
+    let recv_backoff = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(recv_backoff);
     #[cfg(target_os = "linux")]
     let traffic = conn_log.runtime_metrics().udp_traffic_context();
     let listener_port = socket
@@ -110,12 +149,37 @@ async fn run_manager<S: CaptureSnapshot>(
             }
             _ = maintenance.tick(), if sessions.has_state() => sessions.maintain(),
             _ = sessions.run_next_background() => {}
-            datagram = recv_tproxy_udp(&socket, &mut recv_buf, listener_port), if accepting => {
+            _ = &mut recv_backoff, if recv_backing_off => {
+                recv_backing_off = false;
+            }
+            datagram = recv_tproxy_udp(&socket, &mut recv_buf, listener_port), if accepting && !recv_backing_off => {
                 let datagram = match datagram {
-                    Ok(datagram) => datagram,
+                    Ok(datagram) => {
+                        consecutive_recv_errors = 0;
+                        datagram
+                    }
                     Err(error) => {
-                        tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
-                        continue;
+                        match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
+                            TproxyRecvErrorAction::Continue => {
+                                tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
+                                continue;
+                            }
+                            TproxyRecvErrorAction::Backoff(delay) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    consecutive_errors = consecutive_recv_errors,
+                                    backoff_ms = delay.as_millis(),
+                                    "TPROXY UDP recv failed; backing off"
+                                );
+                                recv_backoff.as_mut().reset(tokio::time::Instant::now() + delay);
+                                recv_backing_off = true;
+                                continue;
+                            }
+                            TproxyRecvErrorAction::Abort => {
+                                tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                                break Err(error);
+                            }
+                        }
                     }
                 };
                 #[cfg(target_os = "linux")]
@@ -204,4 +268,52 @@ async fn run_manager<S: CaptureSnapshot>(
     sessions.shutdown().await;
     tracing::info!("Linux TPROXY UDP session manager stopped");
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_error_classifier_aborts_permanent_errors_and_backs_off_repeated_failures() {
+        let mut consecutive = 0_u32;
+
+        #[cfg(unix)]
+        {
+            let ebadf = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::EBADF));
+            assert_eq!(
+                classify_tproxy_recv_error(&ebadf, &mut consecutive),
+                TproxyRecvErrorAction::Abort
+            );
+            let enotsock = anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOTSOCK));
+            assert_eq!(
+                classify_tproxy_recv_error(&enotsock, &mut consecutive),
+                TproxyRecvErrorAction::Abort
+            );
+        }
+
+        let mut last_delay = Duration::ZERO;
+        for _ in 0..12 {
+            let transient = anyhow::Error::new(std::io::Error::other("mock-transient"));
+            let TproxyRecvErrorAction::Backoff(delay) =
+                classify_tproxy_recv_error(&transient, &mut consecutive)
+            else {
+                panic!("expected bounded backoff on repeated errors");
+            };
+            assert!(delay >= last_delay);
+            assert!(delay <= TPROXY_RECV_BACKOFF_MAX);
+            last_delay = delay;
+        }
+        assert_eq!(last_delay, TPROXY_RECV_BACKOFF_MAX);
+
+        let malformed = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mock-truncated",
+        ));
+        assert_eq!(
+            classify_tproxy_recv_error(&malformed, &mut consecutive),
+            TproxyRecvErrorAction::Continue
+        );
+        assert_eq!(consecutive, 0);
+    }
 }

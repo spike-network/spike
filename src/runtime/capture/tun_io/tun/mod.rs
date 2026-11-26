@@ -269,7 +269,7 @@ impl TunDeviceConfig {
 }
 
 #[cfg(target_os = "linux")]
-fn host_has_usable_ipv6(tun_name: &str) -> bool {
+pub(crate) fn host_has_usable_ipv6(tun_name: &str) -> bool {
     let has_address = std::fs::read_to_string("/proc/net/if_inet6")
         .ok()
         .is_some_and(|contents| {
@@ -294,7 +294,7 @@ fn host_has_usable_ipv6(tun_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn host_has_usable_ipv6(tun_name: &str) -> bool {
+pub(crate) fn host_has_usable_ipv6(tun_name: &str) -> bool {
     let Ok(output) = std::process::Command::new("/sbin/route")
         .env("LC_ALL", "C")
         .args(["-n", "get", "-inet6", "default"])
@@ -311,7 +311,7 @@ fn host_has_usable_ipv6(tun_name: &str) -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn host_has_usable_ipv6(_tun_name: &str) -> bool {
+pub(crate) fn host_has_usable_ipv6(_tun_name: &str) -> bool {
     false
 }
 

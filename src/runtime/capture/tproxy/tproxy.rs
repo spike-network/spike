@@ -156,6 +156,25 @@ impl TproxyPlanReport {
         gateway: &GatewayPlan,
         effective_uid: u32,
     ) -> Self {
+        let host_has_usable_ipv6 = crate::runtime::capture::tun::host_has_usable_ipv6("");
+        Self::compile_with_ipv6_availability(
+            profile,
+            profile_path,
+            config,
+            gateway,
+            effective_uid,
+            host_has_usable_ipv6,
+        )
+    }
+
+    fn compile_with_ipv6_availability(
+        profile: &Profile,
+        profile_path: &Path,
+        config: TproxyConfig,
+        gateway: &GatewayPlan,
+        effective_uid: u32,
+        host_has_usable_ipv6: bool,
+    ) -> Self {
         let mut issues = Vec::new();
         if let Err(error) = config.validate() {
             issues.push(CapturePlanIssue {
@@ -175,9 +194,14 @@ impl TproxyPlanReport {
                 issues,
             };
         };
+        let ipv6_enabled = resolve_tproxy_ipv6_enabled(capture.ipv6.mode, host_has_usable_ipv6);
+        if capture.ipv6.mode == CaptureIpv6Mode::Auto && !ipv6_enabled {
+            tracing::info!(
+                "ipv6-vif=auto left TPROXY IPv6 disabled because the host has no usable IPv6 default route"
+            );
+        }
         if let Some(port) = config.dns_redirect_port {
             let general = GeneralSettings::from_profile(profile);
-            let ipv6_enabled = capture.ipv6.mode != CaptureIpv6Mode::Off;
             if !has_wildcard_hijack_binds(general.hijack_dns.as_deref(), port, ipv6_enabled) {
                 issues.push(CapturePlanIssue {
                     key: "hijack-dns".into(),
@@ -216,7 +240,7 @@ impl TproxyPlanReport {
             TproxyCaptureRoutes {
                 ipv4_included: &capture.ipv4.included_routes,
                 ipv4_excluded: &capture.ipv4.excluded_routes,
-                ipv6: (capture.ipv6.mode != CaptureIpv6Mode::Off).then_some((
+                ipv6: ipv6_enabled.then_some((
                     capture.ipv6.included_routes.as_slice(),
                     capture.ipv6.excluded_routes.as_slice(),
                 )),
@@ -237,7 +261,7 @@ impl TproxyPlanReport {
             rule.replacen(" rule add ", " rule del ", 1),
             route.replacen(" route add ", " route del ", 1),
         ];
-        if capture.ipv6.mode != CaptureIpv6Mode::Off {
+        if ipv6_enabled {
             let route = format!(
                 "ip -6 route add table {} local ::/0 dev lo proto {}",
                 config.route_table, TPROXY_ROUTE_PROTOCOL
@@ -255,6 +279,7 @@ impl TproxyPlanReport {
                 ],
             );
         }
+        let nft_family = if ipv6_enabled { "inet" } else { "ip" };
         Self {
             schema_version: TPROXY_PLAN_SCHEMA_VERSION,
             ok: true,
@@ -263,30 +288,18 @@ impl TproxyPlanReport {
                 effective_uid,
                 listener_port: config.port,
                 dns_redirect_port: config.dns_redirect_port,
-                ipv6_enabled: capture.ipv6.mode != CaptureIpv6Mode::Off,
+                ipv6_enabled,
                 included_routes: capture.ipv4.included_routes,
                 excluded_routes: capture.ipv4.excluded_routes,
                 ipv6_included_routes: capture.ipv6.included_routes,
                 ipv6_excluded_routes: capture.ipv6.excluded_routes,
                 gateway: gateway.clone(),
                 nftables: TproxyNftPlan {
-                    family: if capture.ipv6.mode == CaptureIpv6Mode::Off {
-                        "ip"
-                    } else {
-                        "inet"
-                    }
-                    .into(),
+                    family: nft_family.into(),
                     table: table.clone(),
                     comment,
                     script,
-                    rollback_command: format!(
-                        "nft delete table {} {table}",
-                        if capture.ipv6.mode == CaptureIpv6Mode::Off {
-                            "ip"
-                        } else {
-                            "inet"
-                        }
-                    ),
+                    rollback_command: format!("nft delete table {nft_family} {table}"),
                 },
                 policy_routing: TproxyPolicyRoutingPlan {
                     mark: config.mark,
@@ -301,6 +314,14 @@ impl TproxyPlanReport {
             }),
             issues,
         }
+    }
+}
+
+fn resolve_tproxy_ipv6_enabled(mode: CaptureIpv6Mode, host_has_usable_ipv6: bool) -> bool {
+    match mode {
+        CaptureIpv6Mode::Off => false,
+        CaptureIpv6Mode::Always => true,
+        CaptureIpv6Mode::Auto => host_has_usable_ipv6,
     }
 }
 
@@ -494,14 +515,14 @@ fn render_nft_script(
     ];
     render_safe_destination_returns(&mut lines, owner, "prerouting", ipv6.is_some());
     render_gateway_prerouting_guard(&mut lines, owner, gateway, ipv6.is_some(), true);
-    if let Some(port) = config.dns_redirect_port {
-        render_dns_tproxy_rules(&mut lines, owner, port, &mark, ipv6.is_some());
-    }
     lines.push(format!(
         "        meta l4proto tcp socket transparent 1 socket wildcard 0 meta mark set {mark} accept comment \"{owner}:divert-tcp\""
     ));
     for (prefix, include) in &ipv4_specific {
         if *include {
+            if let Some(port) = config.dns_redirect_port {
+                render_dns_tproxy_rules(&mut lines, owner, &prefix.to_string(), port, &mark);
+            }
             render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
         } else {
             lines.push(format!(
@@ -509,16 +530,25 @@ fn render_nft_script(
             ));
         }
     }
+    if let Some(port) = config.dns_redirect_port {
+        render_dns_tproxy_rules(&mut lines, owner, "0.0.0.0/0", port, &mark);
+    }
     render_tproxy_rules(&mut lines, owner, "0.0.0.0/0", config.port, &mark);
     if let Some(specific) = &ipv6_specific {
         for (prefix, include) in specific {
             if *include {
+                if let Some(port) = config.dns_redirect_port {
+                    render_dns_tproxy_rules(&mut lines, owner, &prefix.to_string(), port, &mark);
+                }
                 render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
             } else {
                 lines.push(format!(
                     "        ip6 daddr {prefix} return comment \"{owner}:exclude:{prefix}\""
                 ));
             }
+        }
+        if let Some(port) = config.dns_redirect_port {
+            render_dns_tproxy_rules(&mut lines, owner, "::/0", port, &mark);
         }
         render_tproxy_rules(&mut lines, owner, "::/0", config.port, &mark);
     }
@@ -540,7 +570,7 @@ fn render_nft_script(
     for (prefix, include) in &ipv4_specific {
         if *include {
             lines.push(format!(
-                "        ip daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
+                "        ip daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} accept comment \"{owner}:include-output:{prefix}\""
             ));
         } else {
             lines.push(format!(
@@ -552,7 +582,7 @@ fn render_nft_script(
         for (prefix, include) in specific {
             if *include {
                 lines.push(format!(
-                    "        ip6 daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} comment \"{owner}:include-output:{prefix}\""
+                    "        ip6 daddr {prefix} meta l4proto {{ tcp, udp }} meta mark set {mark} accept comment \"{owner}:include-output:{prefix}\""
                 ));
             } else {
                 lines.push(format!(
@@ -728,19 +758,19 @@ fn render_tproxy_rules(lines: &mut Vec<String>, owner: &str, prefix: &str, port:
 fn render_dns_tproxy_rules(
     lines: &mut Vec<String>,
     owner: &str,
+    prefix: &str,
     port: u16,
     mark: &str,
-    ipv6_enabled: bool,
 ) {
-    for (address_expression, prefix, family) in [("ip daddr", "0.0.0.0/0", "ip")]
-        .into_iter()
-        .chain(ipv6_enabled.then_some(("ip6 daddr", "::/0", "ip6")))
-    {
-        for protocol in ["tcp", "udp"] {
-            lines.push(format!(
-                "        {address_expression} {prefix} {protocol} dport 53 tproxy {family} to :{port} meta mark set {mark} accept comment \"{owner}:dns-capture-{protocol}:{prefix}\""
-            ));
-        }
+    let (address_expression, family) = if prefix.contains(':') {
+        ("ip6 daddr", "ip6")
+    } else {
+        ("ip daddr", "ip")
+    };
+    for protocol in ["tcp", "udp"] {
+        lines.push(format!(
+            "        {address_expression} {prefix} {protocol} dport 53 tproxy {family} to :{port} meta mark set {mark} accept comment \"{owner}:dns-capture-{protocol}:{prefix}\""
+        ));
     }
 }
 
@@ -963,8 +993,12 @@ mod tests {
         );
         assert!(report.ok, "{:?}", report.issues);
         let script = &report.plan.unwrap().nftables.script;
-        let dns_tproxy = script.find("tcp dport 53 tproxy ip to :5353").unwrap();
-        let tproxy = script.find("tproxy ip to :6154").unwrap();
+        let divert = script.find("divert-tcp").unwrap();
+        let include_dns_tproxy = script.find("dns-capture-tcp:203.0.113.53/32").unwrap();
+        let include_tproxy = script.find("capture-tcp:203.0.113.53/32").unwrap();
+        let prerouting_exclude = script.find("exclude:203.0.113.0/24").unwrap();
+        let catchall_dns_tproxy = script.find("dns-capture-tcp:0.0.0.0/0").unwrap();
+        let catchall_tproxy = script.find("capture-tcp:0.0.0.0/0").unwrap();
         let output = script.find("chain output").unwrap();
         let output_bypass = script[output..]
             .find("tcp dport 53 return")
@@ -975,9 +1009,13 @@ mod tests {
             .map(|offset| output + offset)
             .unwrap();
         let output_nat = script.find("chain dns_output_redirect").unwrap();
-        assert!(dns_tproxy < tproxy);
+        assert!(divert < include_dns_tproxy);
+        assert!(include_dns_tproxy < include_tproxy);
+        assert!(include_tproxy < prerouting_exclude);
+        assert!(prerouting_exclude < catchall_dns_tproxy);
+        assert!(catchall_dns_tproxy < catchall_tproxy);
         assert!(output_bypass < output_capture);
-        assert!(tproxy < output_nat);
+        assert!(catchall_tproxy < output_nat);
         assert!(script.contains("tcp dport 53 redirect to :5353"));
         assert!(script.contains("udp dport 53 redirect to :5353"));
         assert!(!script.contains("chain dns_redirect"));
@@ -1050,7 +1088,7 @@ mod tests {
     #[test]
     fn manual_plan_enables_ipv6_without_changing_requirement_behavior() {
         let source = profile(
-            "ipv6-vif = auto\n\
+            "ipv6-vif = always\n\
              tun-included-routes = 203.0.113.0/24 #!REQUIREMENT SYSTEM==\"macOS\"",
         );
         let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
@@ -1068,6 +1106,123 @@ mod tests {
                 .issues
                 .iter()
                 .any(|issue| issue.key.contains("REQUIREMENT"))
+        );
+    }
+
+    #[test]
+    fn auto_ipv6_mode_probes_host_ipv6_availability() {
+        let source = profile("ipv6-vif = auto\nhijack-dns = *:5353");
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let config = TproxyConfig {
+            dns_redirect_port: Some(5353),
+            mode: TproxyMode::Managed,
+            ..TproxyConfig::default()
+        };
+
+        let ipv4_only = TproxyPlanReport::compile_with_ipv6_availability(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            config,
+            &gateway,
+            1000,
+            false,
+        );
+        assert!(ipv4_only.ok, "{:?}", ipv4_only.issues);
+        let plan = ipv4_only.plan.unwrap();
+        assert!(!plan.ipv6_enabled);
+        assert_eq!(plan.nftables.family, "ip");
+        assert_eq!(plan.policy_routing.apply_commands.len(), 2);
+        assert!(!plan.nftables.script.contains("ip6 daddr"));
+
+        let missing_v6_listener = TproxyPlanReport::compile_with_ipv6_availability(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            config,
+            &gateway,
+            1000,
+            true,
+        );
+        assert!(!missing_v6_listener.ok);
+        assert!(
+            missing_v6_listener
+                .issues
+                .iter()
+                .any(|issue| issue.key == "hijack-dns" && issue.message.contains("[::]:5353"))
+        );
+
+        let dual_source = profile("ipv6-vif = auto\nhijack-dns = *:5353, [::]:5353");
+        let dual_stack = TproxyPlanReport::compile_with_ipv6_availability(
+            &dual_source,
+            Path::new("/etc/spike/Profile.conf"),
+            config,
+            &gateway,
+            1000,
+            true,
+        );
+        assert!(dual_stack.ok, "{:?}", dual_stack.issues);
+        let plan = dual_stack.plan.unwrap();
+        assert!(plan.ipv6_enabled);
+        assert_eq!(plan.nftables.family, "inet");
+        assert_eq!(plan.policy_routing.apply_commands.len(), 4);
+        assert!(plan.nftables.script.contains("ip6 daddr ::/0"));
+    }
+
+    #[test]
+    fn prerouting_orders_divert_and_dns_exclusions_before_catchall_rules() {
+        let source = profile(
+            "ipv6-vif = always\n\
+             hijack-dns = *:5353, [::]:5353\n\
+             tun-included-routes = 203.0.113.53/32, 2001:db8:53::53/128\n\
+             tun-excluded-routes = 203.0.113.0/24, 2001:db8:53::/64",
+        );
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let report = TproxyPlanReport::compile_with_ipv6_availability(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            TproxyConfig {
+                dns_redirect_port: Some(5353),
+                mode: TproxyMode::Managed,
+                ..TproxyConfig::default()
+            },
+            &gateway,
+            1000,
+            true,
+        );
+        assert!(report.ok, "{:?}", report.issues);
+        let script = &report.plan.unwrap().nftables.script;
+        let output_start = script.find("chain output").unwrap();
+        let prerouting = &script[..output_start];
+
+        let divert = prerouting.find("divert-tcp").unwrap();
+        let v4_inc_dns = prerouting.find("dns-capture-tcp:203.0.113.53/32").unwrap();
+        let v4_inc = prerouting.find("capture-tcp:203.0.113.53/32").unwrap();
+        let v4_exc = prerouting.find("exclude:203.0.113.0/24").unwrap();
+        let v4_all_dns = prerouting.find("dns-capture-tcp:0.0.0.0/0").unwrap();
+        let v4_all = prerouting.find("capture-tcp:0.0.0.0/0").unwrap();
+        assert!(divert < v4_inc_dns);
+        assert!(v4_inc_dns < v4_inc);
+        assert!(v4_inc < v4_exc);
+        assert!(v4_exc < v4_all_dns);
+        assert!(v4_all_dns < v4_all);
+
+        let v6_inc_dns = prerouting
+            .find("dns-capture-tcp:2001:db8:53::53/128")
+            .unwrap();
+        let v6_inc = prerouting.find("capture-tcp:2001:db8:53::53/128").unwrap();
+        let v6_exc = prerouting.find("exclude:2001:db8:53::/64").unwrap();
+        let v6_all_dns = prerouting.find("dns-capture-tcp:::/0").unwrap();
+        let v6_all = prerouting.find("capture-tcp:::/0").unwrap();
+        assert!(divert < v6_inc_dns);
+        assert!(v6_inc_dns < v6_inc);
+        assert!(v6_inc < v6_exc);
+        assert!(v6_exc < v6_all_dns);
+        assert!(v6_all_dns < v6_all);
+
+        let output_section = &script[output_start..];
+        assert!(
+            output_section.contains("meta mark set 0x0053504b accept comment")
+                && output_section.contains("include-output:203.0.113.53/32")
+                && output_section.contains("include-output:2001:db8:53::53/128")
         );
     }
 

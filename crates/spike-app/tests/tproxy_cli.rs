@@ -188,7 +188,10 @@ fn tproxy_plan_text_includes_apply_and_exact_rollback_steps() {
 
 #[test]
 fn manual_tproxy_plan_reports_ipv6_listener() {
-    let root = TempRoot::new("ipv6", "[General]\nipv6-vif = auto\n[Rule]\nFINAL,DIRECT\n");
+    let root = TempRoot::new(
+        "ipv6",
+        "[General]\nipv6-vif = always\n[Rule]\nFINAL,DIRECT\n",
+    );
     let output = root
         .command("tproxy-plan")
         .args(["--json", "--file"])
