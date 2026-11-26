@@ -88,20 +88,21 @@ fn is_icmp_permission_anyhow_error(error: &anyhow::Error) -> bool {
 pub(super) fn is_icmp_interface_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
-        io::ErrorKind::AddrNotAvailable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkDown
+        io::ErrorKind::AddrNotAvailable | io::ErrorKind::NetworkDown
     ) || matches!(
         error.raw_os_error(),
-        Some(
-            libc::ENODEV
-                | libc::ENXIO
-                | libc::ENETUNREACH
-                | libc::EHOSTUNREACH
-                | libc::EADDRNOTAVAIL
-                | libc::ENETDOWN
-        )
+        Some(libc::ENODEV | libc::ENXIO | libc::EADDRNOTAVAIL | libc::ENETDOWN)
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn is_icmp_destination_unreachable_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+    ) || matches!(
+        error.raw_os_error(),
+        Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
     )
 }
 
@@ -111,6 +112,14 @@ pub(super) fn is_icmp_binding_invalidation_error(error: &anyhow::Error) -> bool 
         .chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
         .any(is_icmp_interface_error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_icmp_destination_unreachable_anyhow_error(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(is_icmp_destination_unreachable_error)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -260,9 +269,10 @@ impl<T> BoundIcmpSocket<T> {
         }
     }
 
-    /// Invalidates the cached interface binding after a send error so the next
-    /// echo re-applies the binding immediately while preserving awareness that
-    /// the kernel socket was previously bound (for unprivileged `EPERM` reopen).
+    /// Invalidates the cached interface binding after an interface error so the
+    /// next echo re-applies the binding immediately while preserving awareness
+    /// that the kernel socket was previously bound (for unprivileged `EPERM`
+    /// reopen).
     pub(super) fn invalidate_binding(&mut self) {
         if matches!(self.binding, SocketBindingState::Bound { .. }) {
             let SocketBindingState::Bound { interface, .. } =
@@ -273,6 +283,42 @@ impl<T> BoundIcmpSocket<T> {
             self.binding = SocketBindingState::Invalidated {
                 previous_interface: interface,
             };
+        }
+    }
+
+    /// Updates cached interface binding state after an ICMP send error.
+    /// Interface-level errors invalidate immediately, whereas destination
+    /// unreachable errors (`ENETUNREACH` / `EHOSTUNREACH`) only invalidate when
+    /// the bound interface's `ifindex` actually changed or disappeared.
+    pub(super) fn handle_send_error(&mut self, error: &anyhow::Error) {
+        self.handle_send_error_with(error, resolve_interface_index);
+    }
+
+    pub(super) fn handle_send_error_with<Resolve>(
+        &mut self,
+        error: &anyhow::Error,
+        resolve_ifindex: Resolve,
+    ) where
+        Resolve: FnOnce(&str) -> Option<u32>,
+    {
+        if is_icmp_binding_invalidation_error(error) {
+            self.invalidate_binding();
+            return;
+        }
+        if !is_icmp_destination_unreachable_anyhow_error(error) {
+            return;
+        }
+        let should_invalidate = match &self.binding {
+            SocketBindingState::Bound {
+                interface, ifindex, ..
+            } => !matches!(
+                resolve_ifindex(interface),
+                Some(current) if current != 0 && Some(current) == *ifindex
+            ),
+            SocketBindingState::Unbound | SocketBindingState::Invalidated { .. } => false,
+        };
+        if should_invalidate {
+            self.invalidate_binding();
         }
     }
 
@@ -532,9 +578,7 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
                 }
                 tracing::debug!(%source, %destination, sequence = forwarded_sequence, "forwarding TUN ICMP echo request");
                 if let Err(error) = bound_socket.send_echo(destination, &payload).await {
-                    if is_icmp_binding_invalidation_error(&error) {
-                        bound_socket.invalidate_binding();
-                    }
+                    bound_socket.handle_send_error(&error);
                     pending.remove(&(destination, forwarded_sequence));
                     tracing::debug!(%destination, error = %error, "failed to forward TUN ICMP echo request");
                 }

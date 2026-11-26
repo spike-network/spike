@@ -1662,30 +1662,26 @@ fn icmp_socket_binding_rebinds_on_ifindex_change_and_send_error_invalidation() {
     assert!(vanish_err.to_string().contains("ppp0 vanished"));
     assert_eq!((resolve_calls.get(), setsockopt_calls.get()), (4, 3));
 
-    // Send-error classification covers interface/route errors and rejects unrelated ones.
-    for code in [
-        libc::ENODEV,
-        libc::ENXIO,
-        libc::ENETUNREACH,
-        libc::EHOSTUNREACH,
-        libc::EADDRNOTAVAIL,
-        libc::ENETDOWN,
+    // Send-error classification separates interface errors from destination-unreachable errors.
+    let (os, kind) = (io::Error::from_raw_os_error, io::Error::from);
+    for (io_err, is_iface, is_unreach) in [
+        (os(libc::ENODEV), true, false),
+        (os(libc::ENXIO), true, false),
+        (os(libc::EADDRNOTAVAIL), true, false),
+        (os(libc::ENETDOWN), true, false),
+        (kind(io::ErrorKind::AddrNotAvailable), true, false),
+        (kind(io::ErrorKind::NetworkDown), true, false),
+        (os(libc::ENETUNREACH), false, true),
+        (os(libc::EHOSTUNREACH), false, true),
+        (kind(io::ErrorKind::NetworkUnreachable), false, true),
+        (kind(io::ErrorKind::HostUnreachable), false, true),
+        (os(libc::EINVAL), false, false),
+        (os(libc::EAFNOSUPPORT), false, false),
+        (os(libc::EAGAIN), false, false),
     ] {
-        let err = anyhow::Error::new(io::Error::from_raw_os_error(code)).context("send ICMP echo");
-        assert!(is_icmp_binding_invalidation_error(&err));
-    }
-    for kind in [
-        io::ErrorKind::AddrNotAvailable,
-        io::ErrorKind::NetworkUnreachable,
-        io::ErrorKind::HostUnreachable,
-        io::ErrorKind::NetworkDown,
-    ] {
-        let err = anyhow::Error::new(io::Error::from(kind)).context("send ICMP echo");
-        assert!(is_icmp_binding_invalidation_error(&err));
-    }
-    for code in [libc::EINVAL, libc::EAFNOSUPPORT, libc::EAGAIN] {
-        let err = anyhow::Error::new(io::Error::from_raw_os_error(code)).context("send ICMP echo");
-        assert!(!is_icmp_binding_invalidation_error(&err));
+        assert_eq!(is_icmp_destination_unreachable_error(&io_err), is_unreach);
+        let err = anyhow::Error::new(io_err).context("send ICMP echo");
+        assert_eq!(is_icmp_binding_invalidation_error(&err), is_iface);
     }
 
     // `invalidate_binding()` after ENODEV forces an immediate rebind even < 1s later.
@@ -1911,4 +1907,69 @@ fn icmp_socket_rebind_between_interfaces_reopens_on_eperm_without_corrupting_sta
             no_reopen,
         )
         .unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn icmp_destination_unreachable_keeps_healthy_binding_and_rebinds_on_change() {
+    use std::cell::Cell;
+
+    let (base, ifindex) = (Instant::now(), Cell::new(Some(5u32)));
+    let (bind_calls, reopen_calls) = (Cell::new(0usize), Cell::new(0usize));
+    let raw = |code| anyhow::Error::new(io::Error::from_raw_os_error(code)).context("send");
+    let resolve = |_: &str| ifindex.get();
+    let eperm_rebind = |sock: &u32, _: Option<&str>| {
+        bind_calls.set(bind_calls.get() + 1);
+        (*sock != 10)
+            .then_some(())
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EPERM))
+            .context("bound")
+    };
+    let reopen = || {
+        reopen_calls.set(reopen_calls.get() + 1);
+        Ok(20u32)
+    };
+    let mut sock = BoundIcmpSocket::new(10u32);
+    sock.ensure_bound_with(Some("ppp0"), base, resolve, |_, _| Ok(()), reopen)
+        .unwrap();
+    let rebind = |s: &mut BoundIcmpSocket<u32>, ms| {
+        let at = base + Duration::from_millis(ms);
+        s.ensure_bound_with(Some("ppp0"), at, resolve, eperm_rebind, reopen)
+            .unwrap();
+    };
+
+    // Unchanged ifindex: ENETUNREACH / EHOSTUNREACH never invalidate, rebind, or reopen on EPERM.
+    for io_err in [
+        io::Error::from_raw_os_error(libc::ENETUNREACH),
+        io::Error::from_raw_os_error(libc::EHOSTUNREACH),
+        io::Error::from(io::ErrorKind::NetworkUnreachable),
+        io::Error::from(io::ErrorKind::HostUnreachable),
+    ] {
+        sock.handle_send_error_with(&anyhow::Error::new(io_err).context("send"), resolve);
+        assert_eq!(sock.bound_interface(), Some("ppp0"));
+        rebind(&mut sock, 100);
+    }
+    rebind(&mut sock, 1_100);
+    sock.handle_send_error_with(&raw(libc::EINVAL), |_| panic!("EINVAL skips ifindex"));
+    assert_eq!(
+        (*sock.socket(), bind_calls.get(), reopen_calls.get()),
+        (10, 0, 0)
+    );
+
+    // Changed ifindex: ENETUNREACH invalidates and rebinds (reopening on EPERM).
+    ifindex.set(Some(9));
+    sock.handle_send_error_with(&raw(libc::ENETUNREACH), resolve);
+    assert_eq!(sock.bound_interface(), None);
+    rebind(&mut sock, 1_200);
+    assert_eq!((*sock.socket(), sock.bound_interface()), (20, Some("ppp0")));
+    assert_eq!((bind_calls.get(), reopen_calls.get()), (2, 1));
+
+    // Vanished ifindex (None) on EHOSTUNREACH and ENODEV both invalidate immediately.
+    ifindex.set(None);
+    sock.handle_send_error_with(&raw(libc::EHOSTUNREACH), resolve);
+    assert_eq!(sock.bound_interface(), None);
+    ifindex.set(Some(11));
+    rebind(&mut sock, 1_300);
+    sock.handle_send_error_with(&raw(libc::ENODEV), |_| panic!("ENODEV skips ifindex"));
+    assert_eq!(sock.bound_interface(), None);
 }
