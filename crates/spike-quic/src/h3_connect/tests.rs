@@ -1217,3 +1217,206 @@ fn connect_request_brackets_ipv6_authority() {
     let request = tcp_connect_request("[2001:db8::1]", 443, None).unwrap();
     assert_eq!(request.uri().authority().unwrap(), "[2001:db8::1]:443");
 }
+
+#[tokio::test]
+async fn connect_udp_fails_fast_without_rebuilding_when_extended_connect_unsupported() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = test_endpoint();
+        let address = endpoint.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("client did not connect");
+            let connection = incoming.await.expect("QUIC handshake failed");
+            accepted_server.fetch_add(1, Ordering::SeqCst);
+            let mut builder = h3::server::builder();
+            builder.enable_extended_connect(false).enable_datagram(true);
+            let h3: h3::server::Connection<_, Bytes> = builder
+                .build(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .unwrap();
+            let _ = done_rx.await;
+            (endpoint, connection, h3)
+        });
+
+        let config = H3ConnectConfig {
+            server: "127.0.0.1".into(),
+            port: address.port(),
+            username: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 2,
+            alpn: Vec::new(),
+            port_hopping: None,
+        };
+        let err = open_connect_udp(
+            &config,
+            "masque-no-extended-connect-test",
+            "dns.example.test",
+            53,
+            DialOptions::default(),
+        )
+        .await
+        .err()
+        .expect("server without SETTINGS_ENABLE_CONNECT_PROTOCOL must fail");
+        assert!(
+            err.downcast_ref::<UnsupportedCapability>().is_some(),
+            "expected UnsupportedCapability, got {err:#}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "missing capability must not nuke the pool and redial"
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("SETTINGS_ENABLE_CONNECT_PROTOCOL capability test timed out");
+}
+
+#[tokio::test]
+async fn connect_udp_receives_rfc9297_datagram_capsules_on_request_stream() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = test_endpoint();
+        let address = endpoint.local_addr().unwrap();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("client did not connect");
+            let connection = incoming.await.expect("QUIC handshake failed");
+            let mut builder = h3::server::builder();
+            builder.enable_extended_connect(true).enable_datagram(true);
+            let mut h3: h3::server::Connection<_, Bytes> = builder
+                .build(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .unwrap();
+            let resolver = h3
+                .accept()
+                .await
+                .unwrap()
+                .expect("missing CONNECT-UDP request");
+            let (_, mut stream) = resolver.resolve_request().await.unwrap();
+            stream
+                .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                .await
+                .unwrap();
+
+            // Send an unknown capsule followed by a DATAGRAM capsule (context_id = 0)
+            // over the HTTP/3 request stream DATA frame.
+            let mut frame = vec![0x2a, 0x03, b'e', b'x', b't'];
+            frame.extend_from_slice(
+                &crate::connect_udp::encode_datagram_capsule(b"capsule-payload").unwrap(),
+            );
+            stream.send_data(Bytes::from(frame)).await.unwrap();
+            let _ = done_rx.await;
+            (endpoint, connection, h3, stream)
+        });
+
+        let config = H3ConnectConfig {
+            server: "127.0.0.1".into(),
+            port: address.port(),
+            username: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 2,
+            alpn: Vec::new(),
+            port_hopping: None,
+        };
+        let tunnel = open_connect_udp(
+            &config,
+            "masque-capsule-delivery-test",
+            "dns.example.test",
+            53,
+            DialOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_tx, mut rx) = tunnel.split();
+        assert_eq!(rx.recv_datagram().await.unwrap(), b"capsule-payload");
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("CONNECT-UDP capsule delivery test timed out");
+}
+
+#[tokio::test]
+async fn dropping_connect_stream_drains_accepted_writes_before_finishing() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = test_endpoint();
+        let address = endpoint.local_addr().unwrap();
+        let (received_tx, received_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("client did not connect");
+            let connection = incoming.await.expect("QUIC handshake failed");
+            let mut h3: h3::server::Connection<_, Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
+                    .await
+                    .unwrap();
+            let resolver = h3.accept().await.unwrap().expect("missing CONNECT request");
+            let (_, mut stream) = resolver.resolve_request().await.unwrap();
+            stream
+                .send_response(Response::builder().status(StatusCode::OK).body(()).unwrap())
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            while let Some(mut data) = stream.recv_data().await.unwrap() {
+                while data.has_remaining() {
+                    let chunk = data.chunk();
+                    received.extend_from_slice(chunk);
+                    let len = chunk.len();
+                    data.advance(len);
+                }
+            }
+            let _ = received_tx.send(received);
+            (endpoint, connection, h3, stream)
+        });
+
+        let config = H3ConnectConfig {
+            server: "127.0.0.1".into(),
+            port: address.port(),
+            username: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 2,
+            alpn: Vec::new(),
+            port_hopping: None,
+        };
+        let mut stream = open_stream(
+            &config,
+            "h3-drop-drain-test",
+            tcp_connect_request("target.example.test", 443, None).unwrap(),
+            DialOptions::default(),
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"accepted-before-drop").await.unwrap();
+        // Drop without calling flush() or shutdown(); accepted writes must still drain.
+        drop(stream);
+
+        let received = received_rx.await.unwrap();
+        assert_eq!(received, b"accepted-before-drop");
+        server.await.unwrap();
+    })
+    .await
+    .expect("H3ConnectStream drop drain test timed out");
+}

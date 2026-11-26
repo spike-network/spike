@@ -6,7 +6,8 @@
 //! accepted CONNECT response body.
 
 use crate::connect_udp::{
-    DEFAULT_CONTEXT_ID, decode_http_datagram, default_connect_udp_path, encode_http_datagram,
+    CapsuleDecoder, DATAGRAM_CAPSULE_TYPE, DEFAULT_CONTEXT_ID, decode_datagram_value,
+    decode_http_datagram, default_connect_udp_path, encode_http_datagram,
 };
 use crate::ecn_udp::EcnUdpSocket;
 use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
@@ -55,6 +56,7 @@ const MAX_SESSIONS_PER_POOL: usize = 16;
 const DEFAULT_MAX_STREAMS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
+const STREAM_DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
 const DATAGRAM_FLOW_CHANNEL_CAPACITY: usize = 64;
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -94,6 +96,15 @@ type DatagramFlows = Arc<RwLock<HashMap<u64, mpsc::Sender<Result<Bytes, String>>
 #[derive(Debug, thiserror::Error)]
 #[error("HTTP/3 CONNECT failed: {0}")]
 struct ConnectStatusError(http::StatusCode);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct UnsupportedCapability(&'static str);
+
+fn is_non_retryable_connect_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ConnectStatusError>().is_some()
+        || error.downcast_ref::<UnsupportedCapability>().is_some()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// Configuration for an HTTP/3 CONNECT or CONNECT-UDP session.
@@ -394,7 +405,7 @@ impl H3SessionPool {
             .await
         {
             Ok(stream) => Ok(stream),
-            Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
+            Err(error) if is_non_retryable_connect_error(&error) => {
                 if !session.alive() {
                     self.remove(&session).await;
                 }
@@ -413,9 +424,7 @@ impl H3SessionPool {
                 {
                     Ok(stream) => return Ok(stream),
                     Err(replacement_error)
-                        if replacement_error
-                            .downcast_ref::<ConnectStatusError>()
-                            .is_some() =>
+                        if is_non_retryable_connect_error(&replacement_error) =>
                     {
                         if !replacement.alive() {
                             self.remove(&replacement).await;
@@ -447,7 +456,7 @@ impl H3SessionPool {
                     {
                         Ok(stream) => Ok(stream),
                         Err(retry_error) => {
-                            if retry_error.downcast_ref::<ConnectStatusError>().is_none() {
+                            if !is_non_retryable_connect_error(&retry_error) {
                                 self.invalidate_transport_generation(&replacement).await;
                             } else if !replacement.alive() {
                                 self.remove(&replacement).await;
@@ -483,7 +492,7 @@ impl H3SessionPool {
                 {
                     Ok(stream) => Ok(stream),
                     Err(retry_error) => {
-                        if retry_error.downcast_ref::<ConnectStatusError>().is_none() {
+                        if !is_non_retryable_connect_error(&retry_error) {
                             self.invalidate_transport_generation(&retry_session).await;
                         } else if !retry_session.alive() {
                             self.remove(&retry_session).await;
@@ -519,7 +528,7 @@ impl H3SessionPool {
             .await
         {
             Ok(flow) => Ok(flow),
-            Err(error) if error.downcast_ref::<ConnectStatusError>().is_some() => {
+            Err(error) if is_non_retryable_connect_error(&error) => {
                 if !session.alive() {
                     self.remove(&session).await;
                 }
@@ -544,9 +553,7 @@ impl H3SessionPool {
                 {
                     Ok(flow) => Ok(flow),
                     Err(replacement_error)
-                        if replacement_error
-                            .downcast_ref::<ConnectStatusError>()
-                            .is_some() =>
+                        if is_non_retryable_connect_error(&replacement_error) =>
                     {
                         if !replacement.alive() {
                             self.remove(&replacement).await;
@@ -958,6 +965,9 @@ impl H3Session {
         let deadline = tokio::time::Instant::now() + timeout;
         self.apply_request_headers(&mut request)?;
         let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
+        // RFC 9220 Section 3: wait for the server SETTINGS frame before
+        // sending an Extended CONNECT request.
+        self.wait_for_extended_connect_support(deadline).await?;
         let mut sender = self.sender.clone();
         let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT-UDP request", timeout)?;
         let mut request_stream =
@@ -1006,9 +1016,57 @@ impl H3Session {
         }
         self.activate_port_hopping();
         let control_task = spike_transport::tasks::spawn(async move {
+            let mut decoder = CapsuleDecoder::default();
             loop {
                 match request_stream.recv_data().await {
-                    Ok(Some(_)) => {}
+                    Ok(Some(mut data)) => {
+                        while data.has_remaining() {
+                            let chunk = data.chunk();
+                            let length = chunk.len();
+                            if let Err(error) = decoder.push(chunk) {
+                                let _ = datagram_tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                            data.advance(length);
+                            loop {
+                                match decoder.next() {
+                                    Ok(Some(capsule)) => {
+                                        if capsule.capsule_type != DATAGRAM_CAPSULE_TYPE {
+                                            continue;
+                                        }
+                                        let (context_id, payload) =
+                                            match decode_datagram_value(&capsule.value) {
+                                                Ok(decoded) => decoded,
+                                                Err(error) => {
+                                                    let _ = datagram_tx
+                                                        .send(Err(error.to_string()))
+                                                        .await;
+                                                    return;
+                                                }
+                                            };
+                                        if context_id != DEFAULT_CONTEXT_ID {
+                                            debug!(
+                                                context_id,
+                                                "discarding unregistered CONNECT-UDP capsule context"
+                                            );
+                                            continue;
+                                        }
+                                        match datagram_tx
+                                            .try_send(Ok(Bytes::copy_from_slice(payload)))
+                                        {
+                                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(error) => {
+                                        let _ = datagram_tx.send(Err(error.to_string())).await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Ok(None) => {
                         let _ = datagram_tx
                             .send(Err("HTTP/3 CONNECT-UDP stream closed".to_string()))
@@ -1091,11 +1149,43 @@ impl H3Session {
             && self.streams.available_permits() == self.stream_capacity
     }
 
+    async fn wait_for_extended_connect_support(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let wait_deadline = deadline.min(tokio::time::Instant::now() + SETTINGS_WAIT_LIMIT);
+        loop {
+            if let std::borrow::Cow::Borrowed(settings) = self.sender.settings() {
+                if settings.enable_extended_connect() {
+                    return Ok(());
+                }
+                return Err(UnsupportedCapability(
+                    "MASQUE server does not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL",
+                )
+                .into());
+            }
+            if !self.alive() {
+                anyhow::bail!("HTTP/3 connection closed before receiving server SETTINGS");
+            }
+            let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("timed out waiting for HTTP/3 server SETTINGS before CONNECT-UDP");
+            }
+            tokio::time::sleep(SETTINGS_POLL_INTERVAL.min(remaining)).await;
+        }
+    }
+
     async fn wait_for_datagram_support(&self, deadline: tokio::time::Instant) -> Result<()> {
         let wait_deadline = deadline.min(tokio::time::Instant::now() + SETTINGS_WAIT_LIMIT);
         loop {
-            if self.sender.settings().enable_datagram() {
-                return Ok(());
+            if let std::borrow::Cow::Borrowed(settings) = self.sender.settings() {
+                if settings.enable_datagram() {
+                    return Ok(());
+                }
+                return Err(UnsupportedCapability(
+                    "MASQUE server does not advertise H3_DATAGRAM support",
+                )
+                .into());
             }
             if !self.alive() {
                 anyhow::bail!("HTTP/3 connection closed before advertising H3_DATAGRAM");
@@ -1332,10 +1422,9 @@ enum WriteMessage {
 }
 
 struct H3ConnectStream {
-    writer: PollSender<WriteMessage>,
+    writer: Option<PollSender<WriteMessage>>,
     reader: mpsc::Receiver<Result<Bytes, String>>,
     read_buffer: Bytes,
-    write_task: tokio::task::JoinHandle<()>,
     read_task: tokio::task::JoinHandle<()>,
     flush_ack: Option<oneshot::Receiver<Result<(), String>>>,
     shutdown_ack: Option<oneshot::Receiver<Result<(), String>>>,
@@ -1348,25 +1437,49 @@ impl H3ConnectStream {
     fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
         let (mut send, mut recv): (H3SendStream, H3RecvStream) = stream.split();
         let (write_tx, mut write_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let write_task = spike_transport::tasks::spawn(async move {
-            while let Some(message) = write_rx.recv().await {
+        let _write_task = spike_transport::tasks::spawn(async move {
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let message = write_rx.recv().await;
+                if write_rx.is_closed() && drain_deadline.is_none() {
+                    drain_deadline = Some(tokio::time::Instant::now() + STREAM_DROP_DRAIN_TIMEOUT);
+                }
                 match message {
-                    WriteMessage::Data(data) => {
-                        if send.send_data(data).await.is_err() {
+                    Some(WriteMessage::Data(data)) => {
+                        let send_fut = send.send_data(data);
+                        let sent = match drain_deadline {
+                            Some(deadline) => matches!(
+                                tokio::time::timeout_at(deadline, send_fut).await,
+                                Ok(Ok(()))
+                            ),
+                            None => send_fut.await.is_ok(),
+                        };
+                        if !sent {
                             return;
                         }
                     }
-                    WriteMessage::Flush(acknowledge) => {
+                    Some(WriteMessage::Flush(acknowledge)) => {
                         let _ = acknowledge.send(Ok(()));
                     }
-                    WriteMessage::Finish(acknowledge) => {
+                    Some(WriteMessage::Finish(acknowledge)) => {
                         let result = send.finish().await.map_err(|error| error.to_string());
                         let _ = acknowledge.send(result);
                         return;
                     }
+                    None => {
+                        let finish_fut = send.finish();
+                        match drain_deadline {
+                            Some(deadline) => {
+                                let _ = tokio::time::timeout_at(deadline, finish_fut).await;
+                            }
+                            None => {
+                                let _ = finish_fut.await;
+                            }
+                        }
+                        return;
+                    }
                 }
             }
-            let _ = send.finish().await;
         });
         let (read_tx, read_rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let read_task = spike_transport::tasks::spawn(async move {
@@ -1391,10 +1504,9 @@ impl H3ConnectStream {
             }
         });
         Self {
-            writer: PollSender::new(write_tx),
+            writer: Some(PollSender::new(write_tx)),
             reader: read_rx,
             read_buffer: Bytes::new(),
-            write_task,
             read_task,
             flush_ack: None,
             shutdown_ack: None,
@@ -1507,7 +1619,9 @@ fn poll_write_ack(
 
 impl Drop for H3ConnectStream {
     fn drop(&mut self) {
-        self.write_task.abort();
+        // Closing the write channel lets the writer task drain already-accepted
+        // DATA frames and finish cleanly instead of truncating buffered writes.
+        self.writer.take();
         self.read_task.abort();
     }
 }
@@ -1551,7 +1665,13 @@ impl AsyncWrite for H3ConnectStream {
                 "HTTP/3 CONNECT stream is shut down",
             )));
         }
-        poll_buffered_write(&mut self.writer, cx, buffer)
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "HTTP/3 CONNECT writer stopped",
+            )));
+        };
+        poll_buffered_write(writer, cx, buffer)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1569,10 +1689,16 @@ impl AsyncWrite for H3ConnectStream {
             if self.flush_ack.is_some() {
                 return poll_write_ack(&mut self.flush_ack, cx);
             }
-            match self.writer.poll_reserve(cx) {
+            let Some(writer) = self.writer.as_mut() else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "HTTP/3 CONNECT writer stopped",
+                )));
+            };
+            match writer.poll_reserve(cx) {
                 Poll::Ready(Ok(())) => {
                     let (send, receive) = oneshot::channel();
-                    if self.writer.send_item(WriteMessage::Flush(send)).is_err() {
+                    if writer.send_item(WriteMessage::Flush(send)).is_err() {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "HTTP/3 CONNECT writer stopped",
@@ -1602,17 +1728,23 @@ impl AsyncWrite for H3ConnectStream {
             }
             return result;
         }
-        match self.writer.poll_reserve(cx) {
+        let Some(writer) = self.writer.as_mut() else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "HTTP/3 CONNECT writer stopped",
+            )));
+        };
+        match writer.poll_reserve(cx) {
             Poll::Ready(Ok(())) => {
                 let (send, receive) = oneshot::channel();
-                if self.writer.send_item(WriteMessage::Finish(send)).is_err() {
+                if writer.send_item(WriteMessage::Finish(send)).is_err() {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "HTTP/3 CONNECT writer stopped",
                     )));
                 }
                 self.shutdown_ack = Some(receive);
-                self.writer.close();
+                self.writer.take();
                 self.poll_shutdown(cx)
             }
             Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::new(

@@ -43,40 +43,47 @@ impl CapsuleDecoder {
 
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Capsule>> {
-        if self.discard_remaining != 0 {
-            return Ok(None);
-        }
-        let Some((capsule_type, type_len)) = decode_quic_varint(&self.buffer)? else {
-            return Ok(None);
-        };
-        let Some((value_len, length_len)) = decode_quic_varint(&self.buffer[type_len..])? else {
-            return Ok(None);
-        };
-        let header_len = type_len + length_len;
-        if capsule_type == DATAGRAM_CAPSULE_TYPE && value_len > MAX_CAPSULE_VALUE as u64 {
-            bail!("CONNECT-UDP capsule value is too large: {value_len} bytes");
-        }
-        if capsule_type != DATAGRAM_CAPSULE_TYPE && value_len > MAX_CAPSULE_VALUE as u64 {
+        loop {
+            if self.discard_remaining != 0 {
+                return Ok(None);
+            }
+            let Some((capsule_type, type_len)) = decode_quic_varint(&self.buffer)? else {
+                return Ok(None);
+            };
+            let Some((value_len, length_len)) = decode_quic_varint(&self.buffer[type_len..])?
+            else {
+                return Ok(None);
+            };
+            let header_len = type_len + length_len;
+            if capsule_type == DATAGRAM_CAPSULE_TYPE && value_len > MAX_CAPSULE_VALUE as u64 {
+                bail!("CONNECT-UDP capsule value is too large: {value_len} bytes");
+            }
+            if capsule_type != DATAGRAM_CAPSULE_TYPE && value_len > MAX_CAPSULE_VALUE as u64 {
+                self.buffer.advance(header_len);
+                let discarded = usize::try_from(value_len)
+                    .unwrap_or(usize::MAX)
+                    .min(self.buffer.len());
+                self.buffer.advance(discarded);
+                self.discard_remaining = value_len - discarded as u64;
+                if self.discard_remaining == 0 {
+                    continue;
+                }
+                return Ok(None);
+            }
+            let value_len =
+                usize::try_from(value_len).context("capsule length does not fit usize")?;
+            let total_len = header_len
+                .checked_add(value_len)
+                .context("capsule length overflow")?;
+            if self.buffer.len() < total_len {
+                return Ok(None);
+            }
             self.buffer.advance(header_len);
-            let discarded = usize::try_from(value_len)
-                .unwrap_or(usize::MAX)
-                .min(self.buffer.len());
-            self.buffer.advance(discarded);
-            self.discard_remaining = value_len - discarded as u64;
-            return Ok(None);
+            return Ok(Some(Capsule {
+                capsule_type,
+                value: self.buffer.split_to(value_len).freeze(),
+            }));
         }
-        let value_len = usize::try_from(value_len).context("capsule length does not fit usize")?;
-        let total_len = header_len
-            .checked_add(value_len)
-            .context("capsule length overflow")?;
-        if self.buffer.len() < total_len {
-            return Ok(None);
-        }
-        self.buffer.advance(header_len);
-        Ok(Some(Capsule {
-            capsule_type,
-            value: self.buffer.split_to(value_len).freeze(),
-        }))
     }
 }
 
@@ -290,6 +297,30 @@ mod tests {
             decode_datagram_value(&capsule.value).unwrap(),
             (0, b"after-extension".as_slice())
         );
+    }
+
+    #[test]
+    fn decoder_delivers_trailing_capsule_immediately_after_buffered_oversized_unknown() {
+        let unknown_len = (MAX_CAPSULE_VALUE + 100) as u64;
+        let mut combined = Vec::new();
+        encode_quic_varint(0x2a, &mut combined).unwrap();
+        encode_quic_varint(unknown_len, &mut combined).unwrap();
+        combined.resize(combined.len() + unknown_len as usize, 0);
+        let trailing = encode_datagram_capsule(b"buffered-after-oversized").unwrap();
+        combined.extend_from_slice(&trailing);
+
+        let mut decoder = CapsuleDecoder::default();
+        decoder.push(&combined).unwrap();
+        let capsule = decoder
+            .next()
+            .unwrap()
+            .expect("trailing capsule stalled after oversized unknown capsule");
+        assert_eq!(capsule.capsule_type, DATAGRAM_CAPSULE_TYPE);
+        assert_eq!(
+            decode_datagram_value(&capsule.value).unwrap(),
+            (0, b"buffered-after-oversized".as_slice())
+        );
+        assert!(decoder.next().unwrap().is_none());
     }
 
     #[test]

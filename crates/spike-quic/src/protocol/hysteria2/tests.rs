@@ -427,7 +427,7 @@ async fn a_silent_server_fails_the_handshake_after_three_seconds() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(
-        make_client_config(true, None, &[], None, false, None, None).unwrap(),
+        make_client_config(true, None, &[], None, false, None, None, false).unwrap(),
     );
     let started = std::time::Instant::now();
     let error = endpoint
@@ -747,4 +747,98 @@ async fn dial_tcp_enforces_dial_timeout_when_resolver_hangs() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn one_way_udp_lease_does_not_evict_shared_session_and_reuses_session_id() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_ep = hy2_test_endpoint();
+        let addr = server_ep.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (sids_tx, sids_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let conn = server_ep.accept().await.unwrap().await.unwrap();
+            accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let h3_conn = conn.clone();
+            let h3_task = tokio::spawn(async move {
+                let mut h3 = h3::server::Connection::<_, bytes::Bytes>::new(
+                    h3_quinn::Connection::new(h3_conn),
+                )
+                .await
+                .unwrap();
+                let resolver = h3.accept().await.unwrap().unwrap();
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(AUTH_STATUS_OK)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+                h3
+            });
+
+            // Read 3 datagrams: two from lease 1 to different destinations (must share
+            // one session_id), then one from lease 2 (different session_id on same QUIC conn).
+            let mut sids = Vec::new();
+            for _ in 0..3 {
+                let dgram = conn.read_datagram().await.unwrap();
+                let parsed = parse_hy2_udp_message(&dgram).unwrap();
+                sids.push((parsed.session, parsed.address.unwrap()));
+            }
+            let _ = sids_tx.send(sids);
+            let _ = done_rx.await;
+            (server_ep, conn, h3_task.await.unwrap())
+        });
+
+        let client = hy2_test_client();
+        let cfg = hy2_test_config(addr.port());
+        let opts = DialOptions::default();
+
+        // Lease 1 sends one-way datagrams to two destinations without receiving any reply.
+        let mut lease1 = client
+            .lease_udp(&cfg, opts, "hy2-udp-oneway", None)
+            .await
+            .unwrap();
+        lease1.send("192.0.2.1", 53, b"one-way-a").await.unwrap();
+        lease1
+            .send("198.51.100.2", 123, b"one-way-b")
+            .await
+            .unwrap();
+        lease1.release();
+
+        // Lease 2 must reuse the same shared QUIC session instead of evicting it.
+        let mut lease2 = client
+            .lease_udp(&cfg, opts, "hy2-udp-oneway", None)
+            .await
+            .unwrap();
+        lease2.send("203.0.113.3", 53, b"reuse-ok").await.unwrap();
+
+        let sids = sids_rx.await.unwrap();
+        assert_eq!(sids.len(), 3);
+        assert_eq!(
+            sids[0].0, sids[1].0,
+            "one Hy2UdpConn must reuse one session_id across destinations"
+        );
+        assert_ne!(sids[0].0, 0);
+        assert_eq!(sids[0].1, ("192.0.2.1".to_string(), 53));
+        assert_eq!(sids[1].1, ("198.51.100.2".to_string(), 123));
+        assert_eq!(sids[2].1, ("203.0.113.3".to_string(), 53));
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one-way UDP lease must not evict shared QUIC session"
+        );
+        lease2.release();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("hy2 one-way udp reuse test timed out");
 }

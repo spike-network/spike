@@ -20,7 +20,7 @@ use spike_transport::{
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -305,7 +305,10 @@ async fn connect_session(
     resolver: &Resolver,
     deadline: tokio::time::Instant,
 ) -> Result<TuicSession> {
-    let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+    let hopping = cfg
+        .port_hopping
+        .as_ref()
+        .map(PortHoppingConfig::paused_schedule);
     let port = hopping
         .as_ref()
         .map(PortHoppingSchedule::current_port)
@@ -333,7 +336,7 @@ async fn connect_session(
             PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
         socket
     });
-    let mut endpoint = make_endpoint(socket, addr, hopping, dial_opts)?;
+    let mut endpoint = make_endpoint(socket, addr, hopping.clone(), dial_opts)?;
     let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -381,6 +384,9 @@ async fn connect_session(
             dial_opts.timeout.as_millis()
         )
     })??;
+    if let Some(schedule) = &hopping {
+        schedule.activate();
+    }
 
     Ok(TuicSession {
         conn,
@@ -405,6 +411,7 @@ struct TuicUdpSession {
     ver: u8,
     router: Arc<TuicUdpRouter>,
     dissociate_tx: mpsc::Sender<u32>,
+    retired: AtomicBool,
     reader: tokio::task::JoinHandle<()>,
     writer: tokio::task::JoinHandle<()>,
 }
@@ -420,8 +427,6 @@ pub struct TuicUdpLease {
     key: Option<TuicSessionKey>,
     cell: Option<SessionCell<TuicUdpSession>>,
     cache: Weak<SessionCache<TuicSessionKey, TuicUdpSession>>,
-    sent: bool,
-    received: bool,
     failed: bool,
 }
 
@@ -474,8 +479,6 @@ impl TuicClient {
             key: Some(key),
             cell: Some(cell),
             cache: Arc::downgrade(&cache),
-            sent: false,
-            received: false,
             failed: false,
         })
     }
@@ -502,9 +505,8 @@ impl TuicUdpLease {
             .expect("TUIC UDP lease was already released")
             .send(host, port, payload)
             .await;
-        match &result {
-            Ok(()) => self.sent = true,
-            Err(_) => self.failed = true,
+        if result.is_err() {
+            self.failed = true;
         }
         result
     }
@@ -516,9 +518,8 @@ impl TuicUdpLease {
             .expect("TUIC UDP lease was already released")
             .recv()
             .await;
-        match &result {
-            Ok(_) => self.received = true,
-            Err(_) => self.failed = true,
+        if result.is_err() {
+            self.failed = true;
         }
         result
     }
@@ -531,14 +532,13 @@ impl TuicUdpLease {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        let reusable = !self.failed && (!self.sent || self.received) && conn.is_reusable();
+        let reusable = !self.failed && conn.release_reusable();
         if !reusable
             && let (Some(key), Some(cell)) = (self.key.take(), self.cell.take())
             && let Some(cache) = self.cache.upgrade()
         {
             cache.remove_if(&key, &cell);
         }
-        drop(conn);
     }
 }
 
@@ -560,8 +560,10 @@ impl TuicUdpConn {
         }
     }
 
-    fn is_reusable(&self) -> bool {
-        self.session.is_reusable()
+    fn release_reusable(self) -> bool {
+        let session = Arc::clone(&self.session);
+        drop(self);
+        session.is_reusable()
     }
 
     pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
@@ -637,11 +639,27 @@ impl TuicUdpSession {
 
     fn dissociate(&self, assoc_id: u32) {
         self.router.unregister(assoc_id);
-        if let Err(error) = self.dissociate_tx.try_send(assoc_id) {
-            self.conn.close(
-                0_u32.into(),
-                format!("TUIC dissociate queue failed: {error}").as_bytes(),
-            );
+        match self.dissociate_tx.try_send(assoc_id) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                debug!(
+                    assoc_id,
+                    "tuic UDP dissociate queue full; retiring session from new leases"
+                );
+                self.retired.store(true, Ordering::Release);
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let conn = self.conn.clone();
+                    let ver = self.ver;
+                    spike_transport::tasks::spawn(async move {
+                        if let Err(error) = send_dissociate(&conn, ver, assoc_id).await {
+                            debug!(%error, assoc_id, "tuic overflow UDP dissociate failed");
+                        }
+                    });
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.retired.store(true, Ordering::Release);
+            }
         }
     }
     async fn connect(
@@ -651,7 +669,10 @@ impl TuicUdpSession {
         resolver: &Resolver,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
-        let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+        let hopping = cfg
+            .port_hopping
+            .as_ref()
+            .map(PortHoppingConfig::paused_schedule);
         let port = hopping
             .as_ref()
             .map(PortHoppingSchedule::current_port)
@@ -676,7 +697,7 @@ impl TuicUdpSession {
                 PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
             socket
         });
-        let mut endpoint = make_endpoint(socket, addr, hopping, dial_opts)?;
+        let mut endpoint = make_endpoint(socket, addr, hopping.clone(), dial_opts)?;
         let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
             vec![b"h3".to_vec()]
         } else {
@@ -724,6 +745,9 @@ impl TuicUdpSession {
                 dial_opts.timeout.as_millis()
             )
         })??;
+        if let Some(schedule) = &hopping {
+            schedule.activate();
+        }
         let router = Arc::new(TuicUdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
@@ -756,13 +780,15 @@ impl TuicUdpSession {
             ver,
             router,
             dissociate_tx,
+            retired: AtomicBool::new(false),
             reader,
             writer,
         })
     }
 
     fn is_reusable(&self) -> bool {
-        self.conn.close_reason().is_none()
+        !self.retired.load(Ordering::Acquire)
+            && self.conn.close_reason().is_none()
             && !self.reader.is_finished()
             && !self.writer.is_finished()
     }
@@ -1481,5 +1507,112 @@ mod tests {
         })
         .await
         .expect("tuic v4 timeout test timed out");
+    }
+
+    #[tokio::test]
+    async fn one_way_udp_lease_does_not_evict_shared_session() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_server = Arc::clone(&accepted);
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+
+            let server = tokio::spawn(async move {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let _auth = conn.accept_uni().await.unwrap();
+                let d1 = conn.read_datagram().await.unwrap();
+                let d2 = conn.read_datagram().await.unwrap();
+                let _ = seen_tx.send((d1.len(), d2.len()));
+                let _ = done_rx.await;
+                (server_ep, conn)
+            });
+
+            let client = tuic_test_client();
+            let cfg = tuic_v4_test_config(addr.port());
+            let opts = DialOptions::default();
+
+            let mut lease1 = client
+                .lease_udp(&cfg, opts, "tuic-udp-oneway", None)
+                .await
+                .unwrap();
+            lease1.send("192.0.2.1", 53, b"one-way").await.unwrap();
+            lease1.release();
+
+            let mut lease2 = client
+                .lease_udp(&cfg, opts, "tuic-udp-oneway", None)
+                .await
+                .unwrap();
+            lease2.send("198.51.100.1", 53, b"second").await.unwrap();
+
+            let (len1, len2) = seen_rx.await.unwrap();
+            assert!(len1 > 0 && len2 > 0);
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "one-way UDP lease must not evict shared TUIC session"
+            );
+            lease2.release();
+            let _ = done_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic one-way udp reuse test timed out");
+    }
+
+    #[tokio::test]
+    async fn full_dissociate_queue_retires_session_without_closing_active_connection() {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                let _auth = conn.accept_uni().await.unwrap();
+                let _ = done_rx.await;
+                (server_ep, conn)
+            });
+
+            let client = tuic_test_client();
+            let cfg = tuic_v4_test_config(addr.port());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut session = TuicUdpSession::connect(
+                &cfg,
+                DialOptions::default(),
+                None,
+                &client.resolver,
+                deadline,
+            )
+            .await
+            .unwrap();
+
+            // Replace dissociate_tx with a full channel whose receiver is held open
+            // to simulate queue backpressure under burst dissociation.
+            let (full_tx, _hold_rx) = mpsc::channel(1);
+            full_tx.try_send(1).unwrap();
+            session.dissociate_tx = full_tx;
+
+            assert!(session.is_reusable());
+            session.dissociate(2);
+            assert!(
+                !session.is_reusable(),
+                "full dissociate queue must mark session non-reusable for new leases"
+            );
+            assert!(
+                session.conn.close_reason().is_none(),
+                "full dissociate queue must not close active sibling associations"
+            );
+            let _ = done_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic dissociate backpressure test timed out");
     }
 }

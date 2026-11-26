@@ -42,6 +42,7 @@ use tracing::debug;
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
 const MAX_CACHED_SESSIONS: usize = 128;
+const POLICY_QUIC_MTU: u16 = 1200;
 const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
 
 /// Dial options specific to Hysteria2.
@@ -299,17 +300,21 @@ async fn connect_session(
     resolver: &Resolver,
     deadline: tokio::time::Instant,
 ) -> Result<Hy2Session> {
-    let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+    let hopping = cfg
+        .port_hopping
+        .as_ref()
+        .map(PortHoppingConfig::paused_schedule);
     let port = hopping
         .as_ref()
         .map(PortHoppingSchedule::current_port)
         .unwrap_or(cfg.port);
     let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
+    let policy_transport = datagram.is_some();
 
     // A policy-backed datagram resolves the outer endpoint remotely. Use a
     // documentation-only peer identity for domain names so the outer leaf's
     // ip-version cannot leak a redundant local lookup.
-    let addr = if datagram.is_some() {
+    let addr = if policy_transport {
         policy_peer(&cfg.server, port)
     } else {
         let budget = remaining_budget(deadline, "hysteria2 resolve", dial_opts.timeout)?;
@@ -337,7 +342,7 @@ async fn connect_session(
         cfg.gecko.as_deref(),
         socket,
         addr,
-        hopping,
+        hopping.clone(),
         dial_opts,
     )?;
     let client_cfg = make_client_config(
@@ -348,6 +353,7 @@ async fn connect_session(
         disable_sni,
         cfg.server_cert_verify_name.as_deref(),
         cfg.client_identity.as_deref(),
+        policy_transport,
     )?;
     endpoint.set_default_client_config(client_cfg);
 
@@ -379,6 +385,9 @@ async fn connect_session(
             dial_opts.timeout.as_millis()
         )
     })??;
+    if let Some(schedule) = &hopping {
+        schedule.activate();
+    }
 
     Ok(Hy2Session {
         conn,
@@ -392,8 +401,7 @@ pub struct Hy2UdpConn {
     session: Arc<Hy2UdpSession>,
     reply_tx: mpsc::Sender<Hy2UdpPacket>,
     reply_rx: mpsc::Receiver<Hy2UdpPacket>,
-    /// dest -> session id
-    sessions: std::collections::HashMap<(String, u16), u32>,
+    session_id: Option<u32>,
     next_pkt: u16,
 }
 
@@ -417,8 +425,6 @@ pub struct Hy2UdpLease {
     key: Option<Hy2SessionKey>,
     cell: Option<SessionCell<Hy2UdpSession>>,
     cache: Weak<SessionCache<Hy2SessionKey, Hy2UdpSession>>,
-    sent: bool,
-    received: bool,
     failed: bool,
 }
 
@@ -473,8 +479,6 @@ impl Hy2Client {
             key: Some(key),
             cell: Some(cell),
             cache: Arc::downgrade(&cache),
-            sent: false,
-            received: false,
             failed: false,
         })
     }
@@ -496,9 +500,8 @@ impl Hy2UdpLease {
             .expect("Hysteria2 UDP lease was already released")
             .send(host, port, payload)
             .await;
-        match &result {
-            Ok(()) => self.sent = true,
-            Err(_) => self.failed = true,
+        if result.is_err() {
+            self.failed = true;
         }
         result
     }
@@ -510,9 +513,8 @@ impl Hy2UdpLease {
             .expect("Hysteria2 UDP lease was already released")
             .recv()
             .await;
-        match &result {
-            Ok(_) => self.received = true,
-            Err(_) => self.failed = true,
+        if result.is_err() {
+            self.failed = true;
         }
         result
     }
@@ -525,14 +527,13 @@ impl Hy2UdpLease {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        let reusable = !self.failed && (!self.sent || self.received) && conn.is_reusable();
+        let reusable = !self.failed && conn.release_reusable();
         if !reusable
             && let (Some(key), Some(cell)) = (self.key.take(), self.cell.take())
             && let Some(cache) = self.cache.upgrade()
         {
             cache.remove_if(&key, &cell);
         }
-        drop(conn);
     }
 }
 
@@ -549,23 +550,25 @@ impl Hy2UdpConn {
             session,
             reply_tx,
             reply_rx,
-            sessions: std::collections::HashMap::new(),
+            session_id: None,
             next_pkt: 1,
         }
     }
 
-    fn is_reusable(&self) -> bool {
-        self.session.is_reusable()
+    fn release_reusable(self) -> bool {
+        let session = Arc::clone(&self.session);
+        drop(self);
+        session.is_reusable()
     }
 
     pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
-        let key = (host.to_string(), port);
-        let sid = if let Some(session_id) = self.sessions.get(&key) {
-            *session_id
-        } else {
-            let session_id = self.session.register_flow(self.reply_tx.clone());
-            self.sessions.insert(key, session_id);
-            session_id
+        let sid = match self.session_id {
+            Some(session_id) => session_id,
+            None => {
+                let session_id = self.session.register_flow(self.reply_tx.clone());
+                self.session_id = Some(session_id);
+                session_id
+            }
         };
         let pkt_id = self.next_pkt;
         self.next_pkt = self.next_pkt.wrapping_add(1);
@@ -583,8 +586,8 @@ impl Hy2UdpConn {
 
 impl Drop for Hy2UdpConn {
     fn drop(&mut self) {
-        for session_id in self.sessions.values() {
-            self.session.unregister_flow(*session_id);
+        if let Some(session_id) = self.session_id.take() {
+            self.session.unregister_flow(session_id);
         }
     }
 }
@@ -624,13 +627,17 @@ impl Hy2UdpSession {
         resolver: &Resolver,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
-        let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
+        let hopping = cfg
+            .port_hopping
+            .as_ref()
+            .map(PortHoppingConfig::paused_schedule);
         let port = hopping
             .as_ref()
             .map(PortHoppingSchedule::current_port)
             .unwrap_or(cfg.port);
         let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
-        let addr = if datagram.is_some() {
+        let policy_transport = datagram.is_some();
+        let addr = if policy_transport {
             policy_peer(&cfg.server, port)
         } else {
             let budget = remaining_budget(deadline, "hysteria2-udp resolve", dial_opts.timeout)?;
@@ -656,7 +663,7 @@ impl Hy2UdpSession {
             cfg.gecko.as_deref(),
             socket,
             addr,
-            hopping,
+            hopping.clone(),
             dial_opts,
         )?;
         endpoint.set_default_client_config(make_client_config(
@@ -667,6 +674,7 @@ impl Hy2UdpSession {
             disable_sni,
             cfg.server_cert_verify_name.as_deref(),
             cfg.client_identity.as_deref(),
+            policy_transport,
         )?);
         let connecting = endpoint
             .connect(addr, server_name)
@@ -694,6 +702,9 @@ impl Hy2UdpSession {
                 dial_opts.timeout.as_millis()
             )
         })??;
+        if let Some(schedule) = &hopping {
+            schedule.activate();
+        }
         let router = Arc::new(Hy2UdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
@@ -750,7 +761,10 @@ impl Hy2UdpRouter {
     fn register(&self, sender: mpsc::Sender<Hy2UdpPacket>) -> u32 {
         let mut routes = self.routes.lock().unwrap();
         loop {
-            let session_id = rand::rng().random();
+            let session_id: u32 = rand::rng().random();
+            if session_id == 0 {
+                continue;
+            }
             if let std::collections::hash_map::Entry::Vacant(entry) = routes.entry(session_id) {
                 entry.insert(sender);
                 return session_id;
@@ -917,6 +931,7 @@ fn make_endpoint(
     dial_opts: DialOptions,
 ) -> Result<Endpoint> {
     let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
+    let policy_transport = transport.is_some();
     let obfs_enabled = gecko.is_some() || salamander.is_some();
     let inner = match transport {
         Some(transport) => transport,
@@ -961,11 +976,14 @@ fn make_endpoint(
         inner
     };
 
-    let mut endpoint =
-        Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), None, socket, runtime)
-            .context("create quinn endpoint")?;
-    let _ = &mut endpoint;
-    Ok(endpoint)
+    let mut endpoint_config = quinn::EndpointConfig::default();
+    if policy_transport {
+        endpoint_config
+            .max_udp_payload_size(POLICY_QUIC_MTU)
+            .context("configure hysteria2 policy datagram receive MTU")?;
+    }
+    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
+        .context("create quinn endpoint")
 }
 
 #[cfg(target_os = "linux")]
@@ -1307,6 +1325,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_client_config(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -1315,6 +1334,7 @@ fn make_client_config(
     disable_sni: bool,
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
+    policy_transport: bool,
 ) -> Result<ClientConfig> {
     let alpn = if configured_alpn.is_empty() {
         vec![b"h3".to_vec()]
@@ -1338,6 +1358,12 @@ fn make_client_config(
     let mut client = ClientConfig::new(Arc::new(quic_tls));
     let mut transport = quinn::TransportConfig::default();
     crate::session::apply_liveness(&mut transport);
+    if policy_transport {
+        transport
+            .initial_mtu(POLICY_QUIC_MTU)
+            .min_mtu(POLICY_QUIC_MTU)
+            .mtu_discovery_config(None);
+    }
     if let Some(bps) = upload_bps {
         transport.congestion_controller_factory(Arc::new(crate::brutal::BrutalFactory { bps }));
     }
