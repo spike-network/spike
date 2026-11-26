@@ -16,6 +16,18 @@ use tokio::net::TcpStream;
 /// Coarse refresh interval for lazily cached physical interface counters.
 const COUNTER_CACHE_TTL: Duration = Duration::from_secs(5);
 
+/// Outcome of attempting to resolve a reusable counter handle for a stream.
+#[derive(Debug, Clone)]
+pub enum CounterResolution {
+    /// Observer does not expose static counter handles; invoke dynamic `received`/`sent`.
+    Dynamic,
+    /// Observer attempted resolution and found a physical interface counter handle.
+    Resolved(Arc<PhysicalTrafficCounters>),
+    /// Observer attempted resolution and found no physical interface (cache negative
+    /// result for TTL and skip dynamic fallback).
+    Unresolved,
+}
+
 /// The owning engine supplies attribution; the stream reports successful I/O
 /// while still borrowing the physical socket, below TLS and proxy framing.
 pub trait StreamTrafficObserver<T>: Send + Sync {
@@ -23,10 +35,12 @@ pub trait StreamTrafficObserver<T>: Send + Sync {
     fn sent(&self, stream: &T, bytes: usize);
 
     /// Optionally resolve a reusable counter handle for `stream`.
-    /// When `Some`, [`MeteredStream`] caches the handle across steady-state I/O
-    /// instead of invoking `received` / `sent` on every poll.
-    fn resolve_counters(&self, _stream: &T) -> Option<Arc<PhysicalTrafficCounters>> {
-        None
+    /// When [`CounterResolution::Resolved`], [`MeteredStream`] caches the handle
+    /// across steady-state I/O instead of invoking `received` / `sent` on every poll.
+    /// When [`CounterResolution::Unresolved`], [`MeteredStream`] caches the negative
+    /// result for the TTL window and skips `received` / `sent` until expiry.
+    fn resolve_counters(&self, _stream: &T) -> CounterResolution {
+        CounterResolution::Dynamic
     }
 }
 
@@ -199,7 +213,7 @@ fn add_bytes(counter: &AtomicU64, bytes: u64) {
 }
 
 struct CachedCounters {
-    counters: Arc<PhysicalTrafficCounters>,
+    counters: Option<Arc<PhysicalTrafficCounters>>,
     resolved_at: Instant,
 }
 
@@ -243,54 +257,57 @@ impl<T> MeteredStream<T> {
     /// Account successful kernel-side reads that bypass poll_read.
     #[cfg(target_os = "linux")]
     pub fn record_received(&self, bytes: usize) {
-        self.received_shared(bytes);
+        self.record_io_shared(bytes, true);
     }
 
     /// Account successful kernel-side writes that bypass poll_write.
     #[cfg(target_os = "linux")]
     pub fn record_sent(&self, bytes: usize) {
-        self.sent_shared(bytes);
+        self.record_io_shared(bytes, false);
     }
 
     #[cfg(target_os = "linux")]
-    fn received_shared(&self, bytes: usize) {
+    fn record_io_shared(&self, bytes: usize, received: bool) {
         if bytes == 0 {
             return;
         }
         if let Some(cached) = &self.cached
             && Instant::now().saturating_duration_since(cached.resolved_at) < COUNTER_CACHE_TTL
         {
-            cached.counters.received(bytes);
+            if let Some(counters) = &cached.counters {
+                if received {
+                    counters.received(bytes);
+                } else {
+                    counters.sent(bytes);
+                }
+            }
             return;
         }
         match &self.observer {
-            Some(StreamObserver::Counters(counters)) => counters.received(bytes),
-            Some(StreamObserver::Dynamic(observer)) => observer.received(&self.inner, bytes),
+            Some(StreamObserver::Counters(counters)) => {
+                if received {
+                    counters.received(bytes);
+                } else {
+                    counters.sent(bytes);
+                }
+            }
+            Some(StreamObserver::Dynamic(observer)) => {
+                if received {
+                    observer.received(&self.inner, bytes);
+                } else {
+                    observer.sent(&self.inner, bytes);
+                }
+            }
             None => {}
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn sent_shared(&self, bytes: usize) {
+    fn record_io(&mut self, bytes: usize, received: bool) {
         if bytes == 0 {
             return;
         }
-        if let Some(cached) = &self.cached
-            && Instant::now().saturating_duration_since(cached.resolved_at) < COUNTER_CACHE_TTL
-        {
-            cached.counters.sent(bytes);
-            return;
-        }
-        match &self.observer {
-            Some(StreamObserver::Counters(counters)) => counters.sent(bytes),
-            Some(StreamObserver::Dynamic(observer)) => observer.sent(&self.inner, bytes),
-            None => {}
-        }
-    }
-
-    fn resolve_cached_counters(&mut self) -> Option<&PhysicalTrafficCounters> {
-        match &self.observer {
-            None => None,
+        let counters = match &self.observer {
+            None => return,
             Some(StreamObserver::Counters(counters)) => Some(counters.as_ref()),
             Some(StreamObserver::Dynamic(observer)) => {
                 let now = Instant::now();
@@ -298,43 +315,51 @@ impl<T> MeteredStream<T> {
                     now.saturating_duration_since(cached.resolved_at) >= COUNTER_CACHE_TTL
                 });
                 if needs_refresh {
-                    self.cached =
-                        observer
-                            .resolve_counters(&self.inner)
-                            .map(|counters| CachedCounters {
-                                counters,
-                                resolved_at: now,
-                            });
+                    self.cached = match observer.resolve_counters(&self.inner) {
+                        CounterResolution::Dynamic => None,
+                        CounterResolution::Resolved(counters) => Some(CachedCounters {
+                            counters: Some(counters),
+                            resolved_at: now,
+                        }),
+                        CounterResolution::Unresolved => Some(CachedCounters {
+                            counters: None,
+                            resolved_at: now,
+                        }),
+                    };
                 }
-                self.cached.as_ref().map(|cached| cached.counters.as_ref())
+                match self.cached.as_ref() {
+                    Some(CachedCounters {
+                        counters: Some(counters),
+                        ..
+                    }) => Some(counters.as_ref()),
+                    Some(CachedCounters { counters: None, .. }) => return,
+                    None => None,
+                }
+            }
+        };
+        if let Some(counters) = counters {
+            if received {
+                counters.received(bytes);
+            } else {
+                counters.sent(bytes);
+            }
+            return;
+        }
+        if let Some(StreamObserver::Dynamic(observer)) = &self.observer {
+            if received {
+                observer.received(&self.inner, bytes);
+            } else {
+                observer.sent(&self.inner, bytes);
             }
         }
     }
 
     fn received(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(counters) = self.resolve_cached_counters() {
-            counters.received(bytes);
-            return;
-        }
-        if let Some(StreamObserver::Dynamic(observer)) = &self.observer {
-            observer.received(&self.inner, bytes);
-        }
+        self.record_io(bytes, true);
     }
 
     fn sent(&mut self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(counters) = self.resolve_cached_counters() {
-            counters.sent(bytes);
-            return;
-        }
-        if let Some(StreamObserver::Dynamic(observer)) = &self.observer {
-            observer.sent(&self.inner, bytes);
-        }
+        self.record_io(bytes, false);
     }
 }
 
@@ -869,52 +894,53 @@ mod tests {
         );
     }
 
+    struct CachingObserver {
+        resolution: std::sync::Mutex<CounterResolution>,
+        fallback: PhysicalTrafficCounters,
+        resolve_calls: std::sync::atomic::AtomicUsize,
+        fallback_received: std::sync::atomic::AtomicUsize,
+        fallback_sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CachingObserver {
+        fn new(initial: CounterResolution) -> Self {
+            Self {
+                resolution: std::sync::Mutex::new(initial),
+                fallback: PhysicalTrafficCounters::default(),
+                resolve_calls: std::sync::atomic::AtomicUsize::new(0),
+                fallback_received: std::sync::atomic::AtomicUsize::new(0),
+                fallback_sent: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_resolution(&self, resolution: CounterResolution) {
+            *self.resolution.lock().unwrap() = resolution;
+        }
+    }
+
+    impl StreamTrafficObserver<TcpStream> for CachingObserver {
+        fn received(&self, _: &TcpStream, bytes: usize) {
+            self.fallback_received.fetch_add(1, Ordering::Relaxed);
+            self.fallback.received(bytes);
+        }
+
+        fn sent(&self, _: &TcpStream, bytes: usize) {
+            self.fallback_sent.fetch_add(1, Ordering::Relaxed);
+            self.fallback.sent(bytes);
+        }
+
+        fn resolve_counters(&self, _: &TcpStream) -> CounterResolution {
+            self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+            self.resolution.lock().unwrap().clone()
+        }
+    }
+
     #[tokio::test]
     async fn metered_stream_caches_resolved_counters_across_steady_state_io() {
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicUsize;
-
-        struct CachingObserver {
-            resolved: Mutex<Option<Arc<PhysicalTrafficCounters>>>,
-            fallback: PhysicalTrafficCounters,
-            resolve_calls: AtomicUsize,
-            fallback_received: AtomicUsize,
-            fallback_sent: AtomicUsize,
-        }
-
-        impl CachingObserver {
-            fn new(initial: Option<Arc<PhysicalTrafficCounters>>) -> Self {
-                Self {
-                    resolved: Mutex::new(initial),
-                    fallback: PhysicalTrafficCounters::default(),
-                    resolve_calls: AtomicUsize::new(0),
-                    fallback_received: AtomicUsize::new(0),
-                    fallback_sent: AtomicUsize::new(0),
-                }
-            }
-        }
-
-        impl StreamTrafficObserver<TcpStream> for CachingObserver {
-            fn received(&self, _: &TcpStream, bytes: usize) {
-                self.fallback_received.fetch_add(1, Ordering::Relaxed);
-                self.fallback.received(bytes);
-            }
-
-            fn sent(&self, _: &TcpStream, bytes: usize) {
-                self.fallback_sent.fetch_add(1, Ordering::Relaxed);
-                self.fallback.sent(bytes);
-            }
-
-            fn resolve_counters(&self, _: &TcpStream) -> Option<Arc<PhysicalTrafficCounters>> {
-                self.resolve_calls.fetch_add(1, Ordering::Relaxed);
-                self.resolved.lock().unwrap().clone()
-            }
-        }
-
         tokio::time::timeout(Duration::from_secs(5), async {
             // Part 1: MeteredStream<TcpStream> lazily resolves, caches steady-state I/O,
             // and refreshes only after COUNTER_CACHE_TTL elapses.
-            let observer = Arc::new(CachingObserver::new(None));
+            let observer = Arc::new(CachingObserver::new(CounterResolution::Dynamic));
             let context = TcpTrafficContext::new(Arc::clone(&observer) as Arc<_>);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -922,7 +948,7 @@ mod tests {
             let (mut peer, _) = listener.accept().await.unwrap();
             let mut stream = context.meter(socket);
 
-            // Unresolved initially: attempts resolve once and falls back to observer.sent.
+            // Dynamic initially: resolves as Dynamic and falls back to observer.sent.
             stream.write_all(b"ab").await.unwrap();
             let mut buf = [0; 2];
             peer.read_exact(&mut buf).await.unwrap();
@@ -933,7 +959,7 @@ mod tests {
 
             // Once resolved, steady-state writes/vectored writes/reads reuse cached handle.
             let first = Arc::new(PhysicalTrafficCounters::default());
-            *observer.resolved.lock().unwrap() = Some(Arc::clone(&first));
+            observer.set_resolution(CounterResolution::Resolved(Arc::clone(&first)));
 
             stream.write_all(b"cde").await.unwrap();
             let vectored_written = stream
@@ -965,7 +991,7 @@ mod tests {
 
             // Aging past COUNTER_CACHE_TTL triggers a single lazy refresh.
             let second = Arc::new(PhysicalTrafficCounters::default());
-            *observer.resolved.lock().unwrap() = Some(Arc::clone(&second));
+            observer.set_resolution(CounterResolution::Resolved(Arc::clone(&second)));
             stream.cached.as_mut().unwrap().resolved_at =
                 Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
 
@@ -990,7 +1016,9 @@ mod tests {
 
             // Part 2: MeteredStream<TcpConnection> forwards resolve_counters and caches too.
             let conn_counters = Arc::new(PhysicalTrafficCounters::default());
-            let conn_observer = Arc::new(CachingObserver::new(Some(Arc::clone(&conn_counters))));
+            let conn_observer = Arc::new(CachingObserver::new(CounterResolution::Resolved(
+                Arc::clone(&conn_counters),
+            )));
             let conn_context = TcpTrafficContext::new(Arc::clone(&conn_observer) as Arc<_>);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -1022,6 +1050,172 @@ mod tests {
                 conn_counters.snapshot(),
                 PhysicalTrafficSnapshot {
                     sent_bytes: 9,
+                    received_bytes: 9,
+                }
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn metered_stream_caches_unresolved_resolution_and_retries_after_ttl() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let observer = Arc::new(CachingObserver::new(CounterResolution::Unresolved));
+            let context = TcpTrafficContext::new(Arc::clone(&observer) as Arc<_>);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let socket = TcpStream::connect(address).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut stream = context.meter(socket);
+
+            // Multiple writes (including vectored) and reads during TTL invoke
+            // resolve_counters exactly once and never call received/sent fallback.
+            stream.write_all(b"ab").await.unwrap();
+            let vectored = stream
+                .write_vectored(&[IoSlice::new(b"cd"), IoSlice::new(b"ef")])
+                .await
+                .unwrap();
+            assert_eq!(vectored, 4);
+            let mut buf = [0; 6];
+            peer.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"abcdef");
+
+            for reply in [b"one".as_slice(), b"two"] {
+                peer.write_all(reply).await.unwrap();
+                let mut rx = [0; 3];
+                stream.read_exact(&mut rx).await.unwrap();
+                assert_eq!(&rx, reply);
+            }
+
+            assert_eq!(observer.resolve_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(observer.fallback_sent.load(Ordering::Relaxed), 0);
+            assert_eq!(observer.fallback_received.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                observer.fallback.snapshot(),
+                PhysicalTrafficSnapshot::default()
+            );
+            assert!(
+                stream
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cached| cached.counters.is_none())
+            );
+
+            // Aging past COUNTER_CACHE_TTL retries resolution; still Unresolved caches again.
+            stream.cached.as_mut().unwrap().resolved_at =
+                Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
+            stream.write_all(b"gh").await.unwrap();
+            let mut two = [0; 2];
+            peer.read_exact(&mut two).await.unwrap();
+            assert_eq!(&two, b"gh");
+            peer.write_all(b"ij").await.unwrap();
+            stream.read_exact(&mut two).await.unwrap();
+            assert_eq!(&two, b"ij");
+
+            assert_eq!(observer.resolve_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(observer.fallback_sent.load(Ordering::Relaxed), 0);
+            assert_eq!(observer.fallback_received.load(Ordering::Relaxed), 0);
+
+            // After another TTL expiry, transitioning to Resolved starts counting directly.
+            let recovered = Arc::new(PhysicalTrafficCounters::default());
+            observer.set_resolution(CounterResolution::Resolved(Arc::clone(&recovered)));
+            stream.cached.as_mut().unwrap().resolved_at =
+                Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
+
+            stream.write_all(b"klm").await.unwrap();
+            let mut three = [0; 3];
+            peer.read_exact(&mut three).await.unwrap();
+            assert_eq!(&three, b"klm");
+            peer.write_all(b"nop").await.unwrap();
+            stream.read_exact(&mut three).await.unwrap();
+            assert_eq!(&three, b"nop");
+
+            assert_eq!(observer.resolve_calls.load(Ordering::Relaxed), 3);
+            assert_eq!(observer.fallback_sent.load(Ordering::Relaxed), 0);
+            assert_eq!(observer.fallback_received.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                recovered.snapshot(),
+                PhysicalTrafficSnapshot {
+                    sent_bytes: 3,
+                    received_bytes: 3,
+                }
+            );
+
+            // MeteredStream<TcpConnection> also caches Unresolved without fallback.
+            let conn_observer = Arc::new(CachingObserver::new(CounterResolution::Unresolved));
+            let conn_context = TcpTrafficContext::new(Arc::clone(&conn_observer) as Arc<_>);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connection = crate::connect_candidates(
+                "loopback.example.test",
+                address.port(),
+                vec![address],
+                crate::DialOptions::default(),
+            )
+            .await
+            .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut metered = conn_context.meter_connection(connection);
+
+            for chunk in [b"11".as_slice(), b"22"] {
+                metered.write_all(chunk).await.unwrap();
+                peer.read_exact(&mut two).await.unwrap();
+                assert_eq!(&two, chunk);
+                peer.write_all(chunk).await.unwrap();
+                metered.read_exact(&mut two).await.unwrap();
+                assert_eq!(&two, chunk);
+            }
+
+            assert_eq!(conn_observer.resolve_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(conn_observer.fallback_sent.load(Ordering::Relaxed), 0);
+            assert_eq!(conn_observer.fallback_received.load(Ordering::Relaxed), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn metered_stream_invokes_dynamic_observer_on_every_io() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let observer = Arc::new(CachingObserver::new(CounterResolution::Dynamic));
+            let context = TcpTrafficContext::new(Arc::clone(&observer) as Arc<_>);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let socket = TcpStream::connect(address).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut stream = context.meter(socket);
+
+            for chunk in [b"aa".as_slice(), b"bb"] {
+                stream.write_all(chunk).await.unwrap();
+                let mut rx = [0; 2];
+                peer.read_exact(&mut rx).await.unwrap();
+                assert_eq!(&rx, chunk);
+            }
+            let vectored = stream
+                .write_vectored(&[IoSlice::new(b"cc"), IoSlice::new(b"dd")])
+                .await
+                .unwrap();
+            assert_eq!(vectored, 4);
+            let mut four = [0; 4];
+            peer.read_exact(&mut four).await.unwrap();
+            assert_eq!(&four, b"ccdd");
+
+            for reply in [b"111".as_slice(), b"222", b"333"] {
+                peer.write_all(reply).await.unwrap();
+                let mut rx = [0; 3];
+                stream.read_exact(&mut rx).await.unwrap();
+                assert_eq!(&rx, reply);
+            }
+
+            assert!(stream.cached.is_none());
+            assert_eq!(observer.resolve_calls.load(Ordering::Relaxed), 6);
+            assert_eq!(observer.fallback_sent.load(Ordering::Relaxed), 3);
+            assert_eq!(observer.fallback_received.load(Ordering::Relaxed), 3);
+            assert_eq!(
+                observer.fallback.snapshot(),
+                PhysicalTrafficSnapshot {
+                    sent_bytes: 8,
                     received_bytes: 9,
                 }
             );

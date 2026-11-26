@@ -81,8 +81,8 @@ pub use tls::{
     wrap_tls_stream_proxy_configured_with_identity,
 };
 pub use traffic::{
-    MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
-    TcpTrafficContext,
+    CounterResolution, MeteredStream, PhysicalTrafficCounters, PhysicalTrafficSnapshot,
+    StreamTrafficObserver, TcpTrafficContext,
 };
 #[cfg(any(unix, windows))]
 pub use udp_interface::{ReceivedUdpPacket, UdpInterfaceReceiver};

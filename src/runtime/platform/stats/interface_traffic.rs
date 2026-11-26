@@ -1,4 +1,6 @@
-use spike_transport::{PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver};
+use spike_transport::{
+    CounterResolution, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
+};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpStream;
@@ -11,7 +13,7 @@ const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
 #[derive(Debug, Default)]
 pub(super) struct InterfaceTraffic {
     interfaces: Mutex<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
-    unattributed: PhysicalTrafficCounters,
+    unattributed: Arc<PhysicalTrafficCounters>,
     udp_unattributed: PhysicalTrafficCounters,
 }
 
@@ -89,23 +91,27 @@ impl InterfaceTraffic {
         }
     }
 
-    fn resolve_tcp_counters(&self, stream: &TcpStream) -> Option<Arc<PhysicalTrafficCounters>> {
+    fn resolve_tcp_counters(&self, stream: &TcpStream) -> CounterResolution {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::fd::AsFd;
-            let interface = socket_interface(stream.as_fd(), None)?;
-            self.counters_for_interface(&interface)
+            let counters = socket_interface(stream.as_fd(), None)
+                .and_then(|interface| self.counters_for_interface(&interface))
+                .unwrap_or_else(|| Arc::clone(&self.unattributed));
+            CounterResolution::Resolved(counters)
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsSocket;
-            let interface = socket_interface(stream.as_socket(), None)?;
-            self.counters_for_interface(&interface)
+            let counters = socket_interface(stream.as_socket(), None)
+                .and_then(|interface| self.counters_for_interface(&interface))
+                .unwrap_or_else(|| Arc::clone(&self.unattributed));
+            CounterResolution::Resolved(counters)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = stream;
-            None
+            CounterResolution::Unresolved
         }
     }
 
@@ -138,7 +144,7 @@ impl StreamTrafficObserver<TcpStream> for InterfaceTraffic {
         self.observe(stream, bytes, false);
     }
 
-    fn resolve_counters(&self, stream: &TcpStream) -> Option<Arc<PhysicalTrafficCounters>> {
+    fn resolve_counters(&self, stream: &TcpStream) -> CounterResolution {
         self.resolve_tcp_counters(stream)
     }
 }
@@ -233,12 +239,12 @@ mod tests {
             let raw = TcpStream::connect(address).await.unwrap();
             let (mut peer, _) = listener.accept().await.unwrap();
 
-            let first = traffic
-                .resolve_counters(&raw)
-                .expect("loopback TCP socket resolves an interface counter handle");
-            let second = traffic
-                .resolve_counters(&raw)
-                .expect("repeated lookup returns the same interface counter handle");
+            let CounterResolution::Resolved(first) = traffic.resolve_counters(&raw) else {
+                panic!("loopback TCP socket resolves an interface counter handle");
+            };
+            let CounterResolution::Resolved(second) = traffic.resolve_counters(&raw) else {
+                panic!("repeated lookup returns the same interface counter handle");
+            };
             assert!(Arc::ptr_eq(&first, &second));
 
             let context = spike_transport::TcpTrafficContext::new(Arc::clone(&traffic) as Arc<_>);
@@ -317,5 +323,52 @@ mod tests {
             )]
         );
         assert_eq!(observed.unattributed, PhysicalTrafficSnapshot::default());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn resolve_counters_caches_unattributed_handle_when_interface_labels_overflow() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let traffic = Arc::new(InterfaceTraffic::default());
+            for index in 0..MAX_INTERFACE_TRAFFIC_KEYS {
+                let name = format!("mock{index}");
+                traffic.record(Some(&name), 1, false);
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let raw = TcpStream::connect(address).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+
+            let CounterResolution::Resolved(resolved) = traffic.resolve_counters(&raw) else {
+                panic!("label overflow must resolve to the shared unattributed counter handle");
+            };
+            assert!(Arc::ptr_eq(&resolved, &traffic.unattributed));
+
+            let context = spike_transport::TcpTrafficContext::new(Arc::clone(&traffic) as Arc<_>);
+            let mut metered = context.meter(raw);
+            for chunk in [b"one".as_slice(), b"two"] {
+                metered.write_all(chunk).await.unwrap();
+                let mut echoed = [0; 3];
+                peer.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(&echoed, chunk);
+                peer.write_all(chunk).await.unwrap();
+                metered.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(&echoed, chunk);
+            }
+
+            let observed = traffic.snapshot();
+            assert_eq!(observed.interfaces.len(), MAX_INTERFACE_TRAFFIC_KEYS);
+            assert_eq!(
+                observed.unattributed,
+                PhysicalTrafficSnapshot {
+                    received_bytes: 6,
+                    sent_bytes: 6,
+                }
+            );
+        })
+        .await
+        .unwrap();
     }
 }

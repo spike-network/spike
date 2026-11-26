@@ -62,7 +62,7 @@ impl TcpConnection {
     fn observe_counters(
         &self,
         observer: &dyn crate::StreamTrafficObserver<TcpStream>,
-    ) -> Option<std::sync::Arc<crate::PhysicalTrafficCounters>> {
+    ) -> crate::CounterResolution {
         observer.resolve_counters(&self.inner)
     }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -182,10 +182,7 @@ impl crate::StreamTrafficObserver<TcpConnection> for ConnectionObserver {
         stream.observe_sent(self.0.as_ref(), bytes);
     }
 
-    fn resolve_counters(
-        &self,
-        stream: &TcpConnection,
-    ) -> Option<std::sync::Arc<crate::PhysicalTrafficCounters>> {
+    fn resolve_counters(&self, stream: &TcpConnection) -> crate::CounterResolution {
         stream.observe_counters(self.0.as_ref())
     }
 }
