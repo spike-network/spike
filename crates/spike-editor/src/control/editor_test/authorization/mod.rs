@@ -18,7 +18,8 @@ pub use super::authorization_receipts::{
     EditorTailscaleCopyFileReceipt, EditorTailscaleCopySavePreview, EditorTailscaleFileReceipt,
     EditorTailscaleRestoreReceipt, EditorTailscaleSavePreview, EditorTailscaleSaveRejection,
 };
-use super::authorization_runtime::{self, ProductionCandidate, verify_until};
+mod runtime;
+use runtime::{ProductionCandidate, verify_until};
 
 #[doc(hidden)]
 pub struct EditorTailscaleAuthorizationRequest {
@@ -137,17 +138,15 @@ impl EditorTailscaleAuthorizationSession {
         self.saved_intent.is_some()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_current(
         &mut self,
         control: DraftControl<'_>,
         guard: &crate::runtime::control::EditorActivationGuard<'_>,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
+        ids: (&str, &str, &str),
         intent: &str,
         timed_check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
+        let (preview_id, publication_id, token) = ids;
         self.verify_production_candidate(control)?;
         let current = control.read_editor_test_runtime_snapshot(
             &self.draft.as_ref().expect("verified draft").inputs,
@@ -172,20 +171,9 @@ impl EditorTailscaleAuthorizationSession {
             gate.acquire_owned().await?.forget();
         }
         let candidate = self.production_candidate.take().expect("owned candidate");
-        let saved = authorization_runtime::finalize_and_activate_production_candidate(
-            control,
-            guard,
-            current,
-            self.publication.as_mut().expect("decided journal"),
-            self.registration.as_mut().expect("verified registration"),
-            candidate,
-            &self.draft.as_ref().expect("owned draft").inputs,
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-            #[cfg(test)]
-            self.activation_receipt_gate.take(),
-        )
-        .await?;
+        let saved = self
+            .finalize_and_activate_production_candidate(control, guard, current, candidate)
+            .await?;
         #[cfg(test)]
         if let Some((started, gate)) = self.activation_complete_gate.take() {
             started.notify_one();
@@ -228,34 +216,29 @@ impl EditorTailscaleAuthorizationSession {
             self.active_preview_id() == Some(preview_id),
             "Current activation preview changed"
         );
-        let publication = self.publication.as_mut().expect("verified journal");
+        let publication = self.publication.as_ref().expect("verified journal");
         ensure!(
             publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
             "Current activation intent changed"
         );
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
         let current = control.read_editor_test_runtime_snapshot(inputs)?;
-        let runtime_check = || -> Result<()> {
-            timed_check()?;
-            control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
-        };
-        runtime_check()?;
+        timed_check()?;
+        control.read_editor_test_runtime_snapshot(inputs)?;
         self.phase = Phase::CommitDecided;
-        let registration = self.registration.as_mut().expect("verified registration");
-        let result = authorization_runtime::decide_runtime_activation_files(
-            publication,
-            registration,
-            candidate.previous_selection(),
+        let result = self.decide_runtime_activation_files(
+            control,
             (&current.profile_path, current.revision),
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-            &runtime_check,
+            timed_check,
         );
 
-        if result.is_err() && !publication.has_save_decision() {
+        if result.is_err()
+            && !self
+                .publication
+                .as_ref()
+                .expect("verified journal")
+                .has_save_decision()
+        {
             self.phase = Phase::Publishing;
         }
         result
@@ -279,50 +262,35 @@ impl EditorTailscaleAuthorizationSession {
             .production_candidate
             .as_ref()
             .expect("verified production candidate");
-        let ProductionSavePlan::SaveOnly {
-            original_profile,
-            original_revision,
-            ..
-        } = &candidate.save_plan()
-        else {
+        let ProductionSavePlan::SaveOnly { .. } = &candidate.save_plan() else {
             return Err(anyhow!("Current profile requires a runtime commit"));
         };
         ensure!(
             self.active_preview_id() == Some(preview_id),
             "Inactive save preview changed"
         );
-        let publication = self.publication.as_mut().expect("verified journal");
+        let publication = self.publication.as_ref().expect("verified journal");
         ensure!(
             publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
             "Inactive save intent changed"
         );
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
-        let runtime_check = || -> Result<()> {
-            timed_check()?;
-            control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
-        };
-        runtime_check()?;
+        timed_check()?;
+        control.read_editor_test_runtime_snapshot(inputs)?;
         // Any uncertain append is retained for recovery, never interpreted as
         // cancellation authority to restore files or delete registered state.
         self.phase = Phase::CommitDecided;
-        let registration = self.registration.as_mut().expect("verified registration");
-        let result = authorization_runtime::commit_save_only_files(
-            publication,
-            registration,
-            candidate.previous_selection(),
-            (original_profile, *original_revision),
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-            &runtime_check,
-        );
+        let result = self.commit_save_only_files(control, timed_check);
 
         let saved = match result {
             Ok(saved) => saved,
             Err(error) => {
-                if !publication.has_save_decision() {
+                if !self
+                    .publication
+                    .as_ref()
+                    .expect("verified journal")
+                    .has_save_decision()
+                {
                     self.phase = Phase::Publishing;
                 }
                 return Err(error);
@@ -441,12 +409,7 @@ impl EditorTailscaleAuthorizationSession {
             .restore_receipt
             .as_ref()
             .ok_or_else(|| anyhow!("Restore receipt missing"))?;
-        authorization_runtime::verify_ordinary_publishing_sources(
-            publication.id()?,
-            candidate,
-            restore,
-        )
-        .await
+        runtime::verify_ordinary_publishing_sources(publication.id()?, candidate, restore).await
     }
 
     pub(super) fn begin_file_publication(
@@ -682,32 +645,6 @@ impl EditorTailscaleAuthorizationSession {
         self.verify_candidate_snapshot(state_root, candidate)
     }
 
-    fn verify_candidate_snapshot(
-        &self,
-        state_root: &std::path::Path,
-        candidate: &crate::runtime::snapshot::RuntimeSnapshot,
-    ) -> Result<()> {
-        authorization_runtime::verify_candidate_snapshot(
-            self.draft.as_ref(),
-            self.prepared_identity.as_ref(),
-            state_root,
-            candidate,
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-        )
-    }
-
-    fn verify_candidate_files(&self) -> Result<()> {
-        authorization_runtime::verify_candidate_files(
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-        )
-    }
-
     pub(super) fn prepare_runtime_commit(
         &mut self,
         state_root: &std::path::Path,
@@ -732,48 +669,15 @@ impl EditorTailscaleAuthorizationSession {
             .runtime_revision();
         let publication = self
             .publication
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| anyhow!("Runtime commit journal missing"))?;
         ensure!(
             publication.id()? == publication_id,
             "Runtime commit journal changed"
         );
-        let registration = self
-            .registration
-            .as_ref()
-            .ok_or_else(|| anyhow!("Runtime commit registration missing"))?;
-        let candidate_profile = self
-            .candidate_runtime
-            .as_ref()
-            .expect("verified candidate")
-            .profile
-            .as_ref();
-        let intent = authorization_runtime::prepare_runtime_commit_intent(
-            publication,
-            registration,
-            candidate_profile,
-            revision,
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-        )?;
+        let intent = self.prepare_runtime_commit_intent(revision)?;
         self.verify_candidate_runtime(state_root)?;
         Ok(intent)
-    }
-
-    fn verify_production_candidate(&self, control: DraftControl<'_>) -> Result<()> {
-        authorization_runtime::verify_production_candidate(
-            control,
-            self.draft.as_ref(),
-            self.prepared_identity.as_ref(),
-            self.publication.as_ref(),
-            self.production_candidate.as_ref(),
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-        )
     }
 
     pub(super) fn exchange_registration_selection(
@@ -797,37 +701,13 @@ impl EditorTailscaleAuthorizationSession {
         );
         let publication = self
             .publication
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| anyhow!("Selection journal missing"))?;
         ensure!(
             publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
             "Selection intent changed"
         );
-        let inputs = &self.draft.as_ref().expect("verified draft").inputs;
-        let runtime_check = || -> Result<()> {
-            timed_check()?;
-            control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
-        };
-        let registration = self
-            .registration
-            .as_mut()
-            .ok_or_else(|| anyhow!("Selection registration missing"))?;
-        let handoff = &self
-            .production_candidate
-            .as_ref()
-            .expect("verified production candidate")
-            .previous_selection();
-        let receipt = authorization_runtime::exchange_registration_selection_files(
-            publication,
-            registration,
-            handoff,
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            self.copy_file_receipt.as_ref(),
-            self.file_receipt.as_ref(),
-            &runtime_check,
-        )?;
+        let receipt = self.exchange_registration_selection_files(control, timed_check)?;
         self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         self.verify_production_candidate(control)?;
         Ok(receipt)
@@ -869,17 +749,9 @@ impl EditorTailscaleAuthorizationSession {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
-            let draft = self.draft.as_ref().expect("verified draft");
-            let candidate = authorization_runtime::build_production_candidate(
-                control,
-                draft,
-                self.prepared_identity.as_ref().expect("verified identity"),
-                previous_selection,
-                self.copy_save_preview.as_ref(),
-                self.save_preview.as_ref(),
-                intent,
-            )
-            .await?;
+            let candidate = self
+                .build_production_candidate(control, previous_selection, intent)
+                .await?;
             self.production_candidate = Some(candidate);
         }
 
@@ -922,19 +794,7 @@ impl EditorTailscaleAuthorizationSession {
                 started.notify_one();
                 gate.acquire_owned().await?.forget();
             }
-            let draft = self
-                .draft
-                .as_ref()
-                .ok_or_else(|| anyhow!("Candidate authorization missing"))?;
-            let candidate = authorization_runtime::build_candidate_editor_graph(
-                control,
-                draft,
-                &self.storage,
-                binding,
-                self.copy_save_preview.as_ref(),
-                self.save_preview.as_ref(),
-            )
-            .await?;
+            let candidate = self.build_candidate_editor_graph(control).await?;
             self.candidate_runtime = Some(candidate);
         }
 
@@ -1327,16 +1187,9 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Identity is not staged"))?
             .id()?;
-        let draft = self.draft.as_ref().expect("authorized draft");
-        let preview = authorization_runtime::prepare_copy_save_preview_plan(
-            draft,
-            self.login.as_ref().expect("authorized login"),
-            self.identity.as_ref().expect("authorized identity"),
-            node,
-            keystore,
-            acknowledge_shared_references,
-        )
-        .await?;
+        let preview = self
+            .prepare_copy_save_preview_plan(node, keystore, acknowledge_shared_references)
+            .await?;
 
         self.save_preview.take();
         self.copy_save_preview = Some(preview.clone());
@@ -1363,16 +1216,9 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Identity is not staged"))?
             .id()?;
-        let draft = self.draft.as_ref().expect("authorized draft");
-        let preview = authorization_runtime::prepare_save_preview_plan(
-            draft,
-            self.login.as_ref().expect("authorized login"),
-            self.identity.as_ref().expect("authorized identity"),
-            node,
-            keystore,
-            acknowledge_shared_references,
-        )
-        .await?;
+        let preview = self
+            .prepare_save_preview_plan(node, keystore, acknowledge_shared_references)
+            .await?;
 
         self.save_preview = Some(preview.clone());
         self.copy_save_preview.take();
@@ -1863,23 +1709,6 @@ impl EditorTailscaleAuthorizationSession {
         self.production_candidate
             .as_ref()
             .map(|candidate| candidate.save_plan())
-    }
-
-    #[cfg(all(test, unix))]
-    fn candidate_profile_path(&self) -> Result<&std::path::Path> {
-        authorization_runtime::candidate_profile_path(
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-        )
-    }
-
-    #[cfg(all(test, unix))]
-    fn matches_candidate_profile(&self, profile: &crate::profile::Profile) -> Result<bool> {
-        authorization_runtime::matches_candidate_profile(
-            self.copy_save_preview.as_ref(),
-            self.save_preview.as_ref(),
-            profile,
-        )
     }
 
     #[cfg(all(test, unix))]

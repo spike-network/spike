@@ -12,7 +12,6 @@ use std::sync::{Arc, Weak};
 
 mod authorization;
 mod authorization_receipts;
-mod authorization_runtime;
 mod session;
 pub use crate::runtime::outbound::tailscale::authorization::{
     EditorTailscaleAuthorizationProgress, EditorTailscaleAuthorizationStage,

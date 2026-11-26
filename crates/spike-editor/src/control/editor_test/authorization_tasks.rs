@@ -416,9 +416,7 @@ impl EditorTailscaleAuthorizationTasks {
                 runtime.block_on(session.commit_current(
                     DraftControl::new(&worker_plane),
                     &guard,
-                    &owned[0],
-                    &owned[1],
-                    &owned[2],
+                    (&owned[0], &owned[1], &owned[2]),
                     &owned[3],
                     check,
                 ))
