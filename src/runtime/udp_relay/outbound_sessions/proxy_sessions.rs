@@ -928,29 +928,26 @@ pub(super) async fn session_trojan(
         }
         None => crate::runtime::outbound::trojan::open_udp_tunnel(endpoint, opts).await?,
     };
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = crate::runtime::outbound::trojan::TrojanUdpReader::new(rd);
 
     let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                if let Err(e) = crate::runtime::outbound::trojan::write_udp_packet(
+                crate::runtime::outbound::trojan::write_udp_packet(
                     &mut wr, &host, port, &payload
-                ).await {
-                    debug!(error = %e, "trojan udp write");
-                    break;
-                }
+                )
+                .await
+                .context("trojan udp write")?;
             }
-            r = crate::runtime::outbound::trojan::read_udp_packet(&mut rd) => {
-                match r {
-                    Ok((h, p, data)) => {
+            r = reader.read_packet() => {
+                match r.context("trojan udp read")? {
+                    Some((h, p, data)) => {
                         reply_sink.send_owned(h, p, data).await?;
                     }
-                    Err(e) => {
-                        debug!(error = %e, "trojan udp read");
-                        break;
-                    }
+                    None => break,
                 }
             }
             _ = idle.restart() => {

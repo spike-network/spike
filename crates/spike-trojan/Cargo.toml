@@ -10,6 +10,7 @@ repository = "https://github.com/spike-network/spike"
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 hex = "0.4"
 sha2 = "0.11"
 spike-transport = { path = "../spike-transport" }

@@ -4588,6 +4588,7 @@ name = "spike-trojan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "hex",
  "sha2",
  "spike-transport",

@@ -242,6 +242,7 @@ enum Response {
     Prefix { bytes: [u8; 2], filled: usize },
     Addons { remaining: usize },
     Done,
+    Failed(u8),
 }
 
 /// The tunnel once the request is sent; reads skip the response header.
@@ -255,6 +256,13 @@ impl VlessStream {
         loop {
             match &mut self.response {
                 Response::Done => return Poll::Ready(Ok(())),
+                Response::Failed(version) => {
+                    let version = *version;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("unexpected VLESS response version: {version}"),
+                    )));
+                }
                 Response::Prefix { bytes, filled } => {
                     let mut buf = ReadBuf::new(&mut bytes[*filled..]);
                     ready!(Pin::new(&mut self.inner).poll_read(cx, &mut buf))?;
@@ -268,9 +276,11 @@ impl VlessStream {
                     *filled += read;
                     if *filled == bytes.len() {
                         if bytes[0] != VERSION {
+                            let version = bytes[0];
+                            self.response = Response::Failed(version);
                             return Poll::Ready(Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
-                                format!("unexpected VLESS response version: {}", bytes[0]),
+                                format!("unexpected VLESS response version: {version}"),
                             )));
                         }
                         self.response = match bytes[1] {
@@ -308,6 +318,9 @@ impl AsyncRead for VlessStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         ready!(this.poll_response(cx))?;
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -409,8 +422,13 @@ mod tests {
             .await
             .unwrap();
         server.write_all(&[1, 0, b'x']).await.unwrap();
+        // Zero-length read is a no-op before response inspection.
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
         let error = stream.read(&mut [0u8; 8]).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        // Invalid version must remain sticky as InvalidData on re-poll.
+        let retry = stream.read(&mut [0u8; 8]).await.unwrap_err();
+        assert_eq!(retry.kind(), std::io::ErrorKind::InvalidData);
 
         let (client, server) = tokio::io::duplex(4096);
         let mut stream = dial_over(AnyStream::new(client), &id, "example.test", 80)

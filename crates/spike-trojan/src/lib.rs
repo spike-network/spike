@@ -7,9 +7,10 @@
 //! ```
 
 use anyhow::{Context, Result, bail};
+use bytes::{Buf, BytesMut};
 use sha2::{Digest, Sha224};
 use spike_transport::AnyStream;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
@@ -23,6 +24,7 @@ pub async fn dial_trojan_over(
 ) -> Result<AnyStream> {
     let header = request_header(password, CONNECT, target_host, target_port)?;
     stream.write_all(&header).await?;
+    stream.flush().await?;
     Ok(stream)
 }
 
@@ -33,6 +35,7 @@ pub async fn dial_trojan_over(
 pub async fn open_udp_association(mut stream: AnyStream, password: &str) -> Result<AnyStream> {
     let header = request_header(password, UDP_ASSOCIATE, "0.0.0.0", 0)?;
     stream.write_all(&header).await?;
+    stream.flush().await?;
     Ok(stream)
 }
 
@@ -66,7 +69,110 @@ pub async fn write_udp_packet(
     pkt.extend_from_slice(b"\r\n");
     pkt.extend_from_slice(payload);
     stream.write_all(&pkt).await?;
+    stream.flush().await?;
     Ok(())
+}
+
+/// Cancel-safe buffered reader for Trojan UDP-over-stream frames.
+///
+/// Partial reads remain buffered across `tokio::select!` cancellation, and
+/// multiple datagrams coalesced in one transport read are parsed in memory.
+pub struct TrojanUdpReader<R> {
+    reader: R,
+    buf: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> TrojanUdpReader<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(4096),
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// Read the next Trojan UDP frame. Returns `Ok(None)` on clean EOF between
+    /// frames, and an error on malformed framing or EOF mid-frame.
+    pub async fn read_packet(&mut self) -> Result<Option<(String, u16, Vec<u8>)>> {
+        loop {
+            if let Some(frame) = try_parse_udp_frame(&mut self.buf)? {
+                return Ok(Some(frame));
+            }
+            if self.buf.capacity() - self.buf.len() < 2048 {
+                self.buf.reserve(4096);
+            }
+            let n = self
+                .reader
+                .read_buf(&mut self.buf)
+                .await
+                .context("trojan-udp read")?;
+            if n == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                bail!("trojan-udp truncated frame at EOF");
+            }
+        }
+    }
+}
+
+fn try_parse_udp_frame(buf: &mut BytesMut) -> Result<Option<(String, u16, Vec<u8>)>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let atyp = buf[0];
+    let (host_end, host) = match atyp {
+        0x01 => {
+            if buf.len() < 1 + 4 {
+                return Ok(None);
+            }
+            (5, format!("{}.{}.{}.{}", buf[1], buf[2], buf[3], buf[4]))
+        }
+        0x03 => {
+            if buf.len() < 2 {
+                return Ok(None);
+            }
+            let domain_len = usize::from(buf[1]);
+            if domain_len == 0 {
+                bail!("trojan-udp empty domain");
+            }
+            if buf.len() < 2 + domain_len {
+                return Ok(None);
+            }
+            (
+                2 + domain_len,
+                String::from_utf8_lossy(&buf[2..2 + domain_len]).into_owned(),
+            )
+        }
+        0x04 => {
+            if buf.len() < 1 + 16 {
+                return Ok(None);
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[1..17]);
+            (17, std::net::Ipv6Addr::from(octets).to_string())
+        }
+        _ => bail!("trojan-udp bad atyp {atyp}"),
+    };
+    let header_end = host_end + 2 + 2 + 2;
+    if buf.len() < header_end {
+        return Ok(None);
+    }
+    let port = u16::from_be_bytes([buf[host_end], buf[host_end + 1]]);
+    let payload_len = u16::from_be_bytes([buf[host_end + 2], buf[host_end + 3]]) as usize;
+    if &buf[host_end + 4..header_end] != b"\r\n" {
+        bail!("trojan-udp bad crlf");
+    }
+    let frame_end = header_end + payload_len;
+    if buf.len() < frame_end {
+        return Ok(None);
+    }
+    let payload = buf[header_end..frame_end].to_vec();
+    buf.advance(frame_end);
+    Ok(Some((host, port, payload)))
 }
 
 /// Read one Trojan UDP frame and return `(host, port, payload)`.
@@ -122,6 +228,9 @@ async fn read_socks_addr_body(
         0x03 => {
             let mut len = [0u8; 1];
             stream.read_exact(&mut len).await?;
+            if len[0] == 0 {
+                bail!("trojan-udp empty domain");
+            }
             let mut name = vec![0u8; len[0] as usize];
             stream.read_exact(&mut name).await?;
             let mut p = [0u8; 2];
@@ -146,14 +255,21 @@ async fn read_socks_addr_body(
 }
 
 fn append_socks_addr(out: &mut Vec<u8>, host: &str, port: u16) -> Result<()> {
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
         out.push(0x01);
         out.extend_from_slice(&ip.octets());
-    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+    } else if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
         out.push(0x04);
         out.extend_from_slice(&ip.octets());
     } else {
-        let hb = host.as_bytes();
+        let hb = bare.as_bytes();
+        if hb.is_empty() {
+            bail!("empty hostname");
+        }
         if hb.len() > 255 {
             bail!("hostname too long");
         }
@@ -290,5 +406,156 @@ mod tests {
             reply,
             ("origin.example.test".to_string(), 53, b"pong".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn udp_reader_is_cancel_safe_across_fragmented_select() {
+        let (mut writer, reader_io) = tokio::io::duplex(4096);
+        let mut reader = TrojanUdpReader::new(reader_io);
+
+        // Build two frames: first fragmented byte-by-byte across select! cancellations,
+        // second written in a single coalesced write.
+        let mut frame1 = Vec::new();
+        append_socks_addr(&mut frame1, "origin.example.test", 5353).unwrap();
+        let payload1 = b"mock-fragmented-payload";
+        frame1.extend_from_slice(&(payload1.len() as u16).to_be_bytes());
+        frame1.extend_from_slice(b"\r\n");
+        frame1.extend_from_slice(payload1);
+
+        let mut frame2 = Vec::new();
+        append_socks_addr(&mut frame2, "[2001:db8::1]", 53).unwrap();
+        let payload2 = b"mock-second";
+        frame2.extend_from_slice(&(payload2.len() as u16).to_be_bytes());
+        frame2.extend_from_slice(b"\r\n");
+        frame2.extend_from_slice(payload2);
+
+        let (tick_tx, mut tick_rx) = tokio::sync::mpsc::channel::<()>(64);
+        let producer = tokio::spawn(async move {
+            // Drip frame1 in small fragments, sending a select! cancellation tick
+            // after every fragment before finishing the frame.
+            for chunk in frame1.chunks(3) {
+                writer.write_all(chunk).await.unwrap();
+                tick_tx.send(()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            writer.write_all(&frame2).await.unwrap();
+            drop(writer);
+        });
+
+        let mut ticks = 0usize;
+        let mut frames = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some(()) = tick_rx.recv() => {
+                    ticks += 1;
+                }
+                packet = reader.read_packet() => {
+                    match packet.unwrap() {
+                        Some(frame) => frames.push(frame),
+                        None => break,
+                    }
+                }
+            }
+        }
+        producer.await.unwrap();
+        assert!(ticks > 0, "select! must interrupt read_packet mid-frame");
+        assert_eq!(
+            frames,
+            vec![
+                ("origin.example.test".to_string(), 5353, payload1.to_vec(),),
+                ("2001:db8::1".to_string(), 53, payload2.to_vec()),
+            ]
+        );
+
+        // Truncated EOF mid-frame returns an error.
+        let mut truncated = TrojanUdpReader::new(&[0x03, 0x01, b'a', 0x00, 0x35, 0x00, 0x02][..]);
+        let err = truncated.read_packet().await.unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn dial_association_and_udp_write_flush_transport() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncWrite, ReadBuf};
+
+        struct FlushCounter(Arc<Mutex<usize>>);
+
+        impl AsyncRead for FlushCounter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for FlushCounter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                *self.0.lock().unwrap() += 1;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let flushes = Arc::new(Mutex::new(0));
+        let _ = dial_trojan_over(
+            AnyStream::new(FlushCounter(Arc::clone(&flushes))),
+            "mock-pass",
+            "origin.example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*flushes.lock().unwrap(), 1);
+
+        let mut udp = open_udp_association(
+            AnyStream::new(FlushCounter(Arc::clone(&flushes))),
+            "mock-pass",
+        )
+        .await
+        .unwrap();
+        assert_eq!(*flushes.lock().unwrap(), 2);
+
+        write_udp_packet(&mut udp, "192.0.2.1", 53, b"mock")
+            .await
+            .unwrap();
+        assert_eq!(*flushes.lock().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn socks_addr_strips_ipv6_brackets_and_rejects_empty_host() {
+        let mut encoded = Vec::new();
+        append_socks_addr(&mut encoded, "[2001:db8::1]", 443).unwrap();
+        assert_eq!(encoded[0], 0x04);
+        assert_eq!(encoded.len(), 19);
+
+        assert!(append_socks_addr(&mut Vec::new(), "", 443).is_err());
+        assert!(append_socks_addr(&mut Vec::new(), "[]", 443).is_err());
+
+        let empty_domain = [0x03, 0x00, 0x00, 0x35, 0x00, 0x00, b'\r', b'\n'];
+        assert!(read_udp_packet(&mut &empty_domain[..]).await.is_err());
+        let mut reader = TrojanUdpReader::new(&empty_domain[..]);
+        assert!(reader.read_packet().await.is_err());
     }
 }
