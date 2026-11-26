@@ -63,7 +63,6 @@ impl DirectDohClient {
                 .post(url)
                 .header(hyper::header::CONTENT_TYPE, "application/dns-message")
                 .header(hyper::header::ACCEPT, "application/dns-message")
-                .body(query.to_vec())
                 .build()
                 .context("build direct DoH request")?;
             request.url_mut().set_fragment(None);

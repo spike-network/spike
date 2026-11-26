@@ -96,8 +96,7 @@ pub struct DnsResolver {
     http: arc_swap::ArcSwap<DirectDohClient>,
     tcp_pool: PlainTcpPool,
     dot_pool: DotPool,
-    doq_pool: SessionCache<DoqSessionKey, DoqSession>,
-    doh3_pool: SessionCache<Doh3SessionKey, Doh3Session>,
+    quic_pools: Arc<upstream::QuicDnsPools>,
     outbound_dns_pool: OutboundDnsConnPool,
     /// Last authoritative bootstrap result per encrypted endpoint, so the
     /// bootstrap-free pool lookup routes IP rules the same way as the
@@ -644,14 +643,7 @@ impl DnsResolver {
             )),
             tcp_pool: PlainTcpPool::default(),
             dot_pool: DotPool::default(),
-            doq_pool: SessionCache::new(
-                DOQ_POOL_CAPACITY,
-                crate::runtime::stats::pool_metrics::telemetry("dns-doq"),
-            ),
-            doh3_pool: SessionCache::new(
-                DOH3_POOL_CAPACITY,
-                crate::runtime::stats::pool_metrics::telemetry("dns-doh3"),
-            ),
+            quic_pools: upstream::QuicDnsPools::new(),
             outbound_dns_pool: OutboundDnsConnPool::default(),
             bootstrap_addresses: std::sync::Mutex::new(HashMap::new()),
             outbound,
@@ -1213,8 +1205,7 @@ impl DnsResolver {
             .clear();
         self.tcp_pool.clear();
         self.dot_pool.clear();
-        self.doq_pool.retain(|_| false);
-        self.doh3_pool.retain(|_| false);
+        self.quic_pools.clear();
         self.outbound_dns_pool.clear();
         self.http.store(Arc::new(Self::build_direct_doh_client(
             self.weak_self.clone(),

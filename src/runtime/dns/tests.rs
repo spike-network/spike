@@ -6295,3 +6295,282 @@ async fn outbound_pooled_doq_and_doh3_evict_blackholed_sessions_and_redial() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let doq_test = async {
+            let endpoint = encrypted_quic_test_endpoint("mock-doq-idle.example.test", b"doq");
+            let port = endpoint.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_connections = Arc::clone(&connections);
+            let conn1_closed = Arc::new(tokio::sync::Notify::new());
+            let server_conn1_closed = Arc::clone(&conn1_closed);
+
+            let server = tokio::spawn(async move {
+                let incoming1 = endpoint.accept().await.expect("first DoQ client");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn1 = incoming1.await.expect("first DoQ handshake");
+                for _ in 0..2 {
+                    let (mut send, mut recv) = conn1.accept_bi().await.unwrap();
+                    let len = recv.read_u16().await.unwrap() as usize;
+                    let mut q = vec![0; len];
+                    recv.read_exact(&mut q).await.unwrap();
+                    let resp = a_response(&q, Ipv4Addr::new(192, 0, 2, 11));
+                    send.write_all(&(resp.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
+                    send.write_all(&resp).await.unwrap();
+                    send.finish().unwrap();
+                    let _ = send.stopped().await;
+                }
+                // Wait for the client's idle reaper to close conn1 with no further queries.
+                let close_err = conn1.closed().await;
+                assert!(
+                    matches!(
+                        close_err,
+                        quinn::ConnectionError::ApplicationClosed(ref frame)
+                            if frame.reason.as_ref() == b"idle"
+                    ),
+                    "expected idle close on DoQ conn1, got {close_err:?}"
+                );
+                server_conn1_closed.notify_one();
+
+                let incoming2 = endpoint.accept().await.expect("second DoQ client");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn2 = incoming2.await.expect("second DoQ handshake");
+                let (mut send, mut recv) = conn2.accept_bi().await.unwrap();
+                let len = recv.read_u16().await.unwrap() as usize;
+                let mut q = vec![0; len];
+                recv.read_exact(&mut q).await.unwrap();
+                let resp = a_response(&q, Ipv4Addr::new(192, 0, 2, 12));
+                send.write_all(&(resp.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&resp).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+                // Dropping the resolver must also close conn2 promptly.
+                let _ = conn2.closed().await;
+                endpoint
+            });
+
+            let upstream = EncryptedUpstream::Doq {
+                host: "mock-doq-idle.example.test".into(),
+                port,
+            };
+            let resolver = DnsResolver::new(DnsConfig {
+                encrypted: vec![upstream.clone()],
+                skip_cert_verify: true,
+                read_etc_hosts: false,
+                static_hosts: HashMap::from([(
+                    "mock-doq-idle.example.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            });
+            assert_eq!(resolver.quic_pool_idle_ttl(), Duration::from_secs(90));
+            resolver.set_quic_pool_idle_ttl(Duration::from_millis(80));
+
+            let q1 = build_query("doq-idle-1.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q1, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 11])]
+            );
+            assert_eq!(resolver.quic_pool_tracked_counts(), (1, 0));
+
+            // A query before the idle TTL refreshes last_used and reuses conn1.
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let q2 = build_query("doq-idle-2.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q2, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 11])]
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+            // With no further queries, the active reaper closes and evicts conn1.
+            conn1_closed.notified().await;
+            while resolver.quic_pool_tracked_counts().0 != 0 || resolver.quic_pool_reaper_running()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // A new query after idle eviction dials a fresh DoQ connection.
+            resolver.set_quic_pool_idle_ttl(Duration::from_secs(90));
+            let q3 = build_query("doq-idle-3.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q3, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 12])]
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+            assert_eq!(Arc::strong_count(&resolver), 1);
+            drop(resolver);
+            let _ep = server.await.unwrap();
+        };
+
+        let doh3_test = async {
+            let endpoint = encrypted_quic_test_endpoint("mock-doh3-idle.example.test", b"h3");
+            let port = endpoint.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_connections = Arc::clone(&connections);
+            let conn1_closed = Arc::new(tokio::sync::Notify::new());
+            let server_conn1_closed = Arc::clone(&conn1_closed);
+
+            let server = tokio::spawn(async move {
+                let incoming1 = endpoint.accept().await.expect("first DoH3 client");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn1 = incoming1.await.expect("first DoH3 handshake");
+                let conn1_guard = conn1.clone();
+                let mut h3_1 = h3::server::Connection::new(h3_quinn::Connection::new(conn1))
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    let req = h3_1.accept().await.unwrap().expect("DoH3 request");
+                    let (_r, mut stream) = req.resolve_request().await.unwrap();
+                    let mut q = Vec::new();
+                    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                        while chunk.has_remaining() {
+                            let bytes = chunk.chunk();
+                            q.extend_from_slice(bytes);
+                            let len = bytes.len();
+                            chunk.advance(len);
+                        }
+                    }
+                    let resp = a_response(&q, Ipv4Addr::new(192, 0, 2, 21));
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.send_data(Bytes::from(resp)).await.unwrap();
+                    stream.finish().await.unwrap();
+                }
+                let close_err = conn1_guard.closed().await;
+                assert!(
+                    matches!(
+                        close_err,
+                        quinn::ConnectionError::ApplicationClosed(ref frame)
+                            if frame.reason.as_ref() == b"idle"
+                    ),
+                    "expected idle close on DoH3 conn1, got {close_err:?}"
+                );
+                server_conn1_closed.notify_one();
+
+                let incoming2 = endpoint.accept().await.expect("second DoH3 client");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn2 = incoming2.await.expect("second DoH3 handshake");
+                let conn2_guard = conn2.clone();
+                let mut h3_2 = h3::server::Connection::new(h3_quinn::Connection::new(conn2))
+                    .await
+                    .unwrap();
+                let req = h3_2.accept().await.unwrap().expect("second DoH3 request");
+                let (_r, mut stream) = req.resolve_request().await.unwrap();
+                let mut q = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let bytes = chunk.chunk();
+                        q.extend_from_slice(bytes);
+                        let len = bytes.len();
+                        chunk.advance(len);
+                    }
+                }
+                let resp = a_response(&q, Ipv4Addr::new(192, 0, 2, 22));
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.send_data(Bytes::from(resp)).await.unwrap();
+                stream.finish().await.unwrap();
+                let _ = conn2_guard.closed().await;
+                (endpoint, h3_1, h3_2)
+            });
+
+            let upstream = EncryptedUpstream::Doh3 {
+                url: format!("h3://mock-doh3-idle.example.test:{port}/dns-query"),
+            };
+            let resolver = DnsResolver::new(DnsConfig {
+                encrypted: vec![upstream.clone()],
+                skip_cert_verify: true,
+                read_etc_hosts: false,
+                static_hosts: HashMap::from([(
+                    "mock-doh3-idle.example.test".into(),
+                    vec![Ipv4Addr::LOCALHOST.into()],
+                )]),
+                ..Default::default()
+            });
+            assert_eq!(resolver.quic_pool_idle_ttl(), Duration::from_secs(90));
+            resolver.set_quic_pool_idle_ttl(Duration::from_millis(80));
+
+            let q1 = build_query("doh3-idle-1.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q1, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 21])]
+            );
+            assert_eq!(resolver.quic_pool_tracked_counts(), (0, 1));
+
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let q2 = build_query("doh3-idle-2.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q2, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 21])]
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+            conn1_closed.notified().await;
+            while resolver.quic_pool_tracked_counts().1 != 0 || resolver.quic_pool_reaper_running()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            resolver.set_quic_pool_idle_ttl(Duration::from_secs(90));
+            let q3 = build_query("doh3-idle-3.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q3, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([192, 0, 2, 22])]
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+            assert_eq!(Arc::strong_count(&resolver), 1);
+            drop(resolver);
+            let _keep = server.await.unwrap();
+        };
+
+        tokio::join!(doq_test, doh3_test);
+    })
+    .await
+    .unwrap();
+}
