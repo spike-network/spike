@@ -13,8 +13,12 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(any(windows, test))]
 pub(crate) mod packet_pipe;
+#[cfg(any(target_os = "linux", test))]
+mod vnet;
 
 pub const DEFAULT_TUN_NAME: &str = "spike0";
 pub const DEFAULT_TUN_MTU: u32 = 1500;
@@ -548,6 +552,8 @@ pub struct TunDevice {
     file: std::fs::File,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     created: bool,
+    #[cfg(target_os = "linux")]
+    vnet_rx: Option<std::sync::Mutex<vnet::VnetRxBuffer>>,
     #[cfg(windows)]
     pipe: packet_pipe::PacketPipe,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -561,7 +567,8 @@ impl TunDevice {
         config.validate().map_err(anyhow::Error::msg)?;
         #[cfg(target_os = "linux")]
         {
-            let (file, created) = linux::open_named_tun(&config.name)?;
+            let (file, created, vnet_hdr, vnet_offload) =
+                linux::open_named_tun(&config.name)?.into_parts();
             let link = linux::LinuxLinkOps;
             prepare_link(&link, &config, created).with_context(|| {
                 if created {
@@ -576,12 +583,15 @@ impl TunDevice {
                 ipv4_address = %config.ipv4_address,
                 ipv6_address = config.ipv6_address.map(|address| address.to_string()),
                 created,
+                vnet_hdr,
+                vnet_offload = format_args!("{vnet_offload:#x}"),
                 "Linux TUN device ready"
             );
             Ok(Self {
                 config,
                 file,
                 created,
+                vnet_rx: vnet_hdr.then(|| std::sync::Mutex::new(vnet::VnetRxBuffer::new())),
                 framing: TunPacketFraming::RawIp,
                 platform: "Linux",
             })
@@ -770,6 +780,8 @@ impl TunDevice {
             config,
             file: std::fs::File::from(std::os::fd::OwnedFd::from(queue)),
             created: false,
+            #[cfg(target_os = "linux")]
+            vnet_rx: None,
             framing: TunPacketFraming::RawIp,
             platform: "socket pair",
         };
@@ -826,15 +838,16 @@ impl TunDevice {
     pub(crate) fn read_frame(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
-        // SAFETY: the mutable slice is valid for `buffer.len()` bytes, and the
-        // descriptor remains owned by `self` for the duration of the call.
-        let read =
-            unsafe { libc::read(self.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
-        if read < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(read as usize)
+        let fd = self.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        if let Some(vnet_rx) = &self.vnet_rx {
+            let mut state = vnet_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return state.read_packet(buffer, |raw| read_raw_fd(fd, raw));
         }
+
+        read_raw_fd(fd, buffer)
     }
 
     /// Writes `packet` as one frame, sending the framing header from a
@@ -847,39 +860,23 @@ impl TunDevice {
     ) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
-        let (header, header_len) = framing.header(packet)?;
-        let buffers = [
-            libc::iovec {
-                iov_base: header.as_ptr().cast_mut().cast(),
-                iov_len: header_len,
-            },
-            libc::iovec {
-                iov_base: packet.as_ptr().cast_mut().cast(),
-                iov_len: packet.len(),
-            },
-        ];
-        let buffers = &buffers[usize::from(header_len == 0)..];
-        // SAFETY: both iovecs point into live slices of the stated lengths,
-        // and the kernel only reads them. The descriptor remains owned by
-        // `self` for the duration of the call.
-        let written = unsafe {
-            libc::writev(
+        #[cfg(target_os = "linux")]
+        if self.vnet_rx.is_some() {
+            let slices = vnet::prepend_vnet_tx(packet);
+            return write_iovec_slices(
                 self.as_raw_fd(),
-                buffers.as_ptr(),
-                buffers.len() as libc::c_int,
-            )
-        };
-        if written < 0 {
-            return Err(std::io::Error::last_os_error());
+                &slices,
+                vnet::VIRTIO_NET_HDR_LEN + packet.len(),
+            );
         }
-        let expected = header_len + packet.len();
-        if written as usize != expected {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                format!("short TUN frame write: wrote {written} of {expected} bytes"),
-            ));
-        }
-        Ok(())
+
+        let (header, header_len) = framing.header(packet)?;
+        let slices = [
+            std::io::IoSlice::new(&header[..header_len]),
+            std::io::IoSlice::new(packet),
+        ];
+        let slices = &slices[usize::from(header_len == 0)..];
+        write_iovec_slices(self.as_raw_fd(), slices, header_len + packet.len())
     }
 
     #[cfg(windows)]
@@ -913,6 +910,46 @@ impl Drop for TunDevice {
             "releasing TUN device"
         );
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_raw_fd(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: the mutable slice is valid for `buffer.len()` bytes, and `fd`
+    // remains owned by the caller's `TunDevice` for the duration of the call.
+    let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if read < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(read as usize)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_iovec_slices(
+    fd: std::os::fd::RawFd,
+    slices: &[std::io::IoSlice<'_>],
+    expected: usize,
+) -> std::io::Result<()> {
+    // SAFETY: `IoSlice` has the same ABI layout as `libc::iovec` on Unix, all
+    // slices remain live for the duration of the call, and the kernel only
+    // reads from them.
+    let written = unsafe {
+        libc::writev(
+            fd,
+            slices.as_ptr().cast::<libc::iovec>(),
+            slices.len() as libc::c_int,
+        )
+    };
+    if written < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if written as usize != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            format!("short TUN frame write: wrote {written} of {expected} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1336,320 +1373,6 @@ mod macos {
             String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]).trim()
         );
         Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use super::*;
-    use std::ffi::CStr;
-    use std::fs::OpenOptions;
-    use std::io;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::PathBuf;
-    use std::process::Command;
-
-    pub(super) struct LinuxLinkOps;
-
-    impl LinkOps for LinuxLinkOps {
-        fn snapshot(&self, name: &str) -> Result<LinkSnapshot> {
-            let root = PathBuf::from("/sys/class/net").join(name);
-            let mtu = std::fs::read_to_string(root.join("mtu"))
-                .with_context(|| format!("read MTU for {name}"))?
-                .trim()
-                .parse::<u32>()
-                .with_context(|| format!("parse MTU for {name}"))?;
-            let flags = std::fs::read_to_string(root.join("flags"))
-                .with_context(|| format!("read flags for {name}"))?;
-            let flags = flags.trim().trim_start_matches("0x");
-            let flags = u32::from_str_radix(flags, 16)
-                .with_context(|| format!("parse link flags for {name}"))?;
-            let mut ipv4_addresses = ipv4_addresses(name)?;
-            ipv4_addresses.sort_unstable();
-            ipv4_addresses.dedup();
-            let mut ipv6_addresses = ipv6_addresses(name)?;
-            ipv6_addresses.sort_unstable();
-            ipv6_addresses.dedup();
-            Ok(LinkSnapshot {
-                mtu,
-                up: flags & libc::IFF_UP as u32 != 0,
-                ipv4_addresses,
-                ipv6_addresses,
-            })
-        }
-
-        fn set_mtu(&self, name: &str, mtu: u32) -> Result<()> {
-            let socket = control_socket()?;
-            let mut request = named_ifreq(name);
-            request.ifr_ifru.ifru_mtu = mtu as libc::c_int;
-            ioctl_ifreq(
-                socket.as_raw_fd(),
-                libc::SIOCSIFMTU as libc::c_ulong,
-                &mut request,
-            )
-            .with_context(|| format!("SIOCSIFMTU {name} {mtu}"))
-        }
-
-        fn set_ipv4_address(&self, name: &str, address: TunIpv4Address) -> Result<()> {
-            let socket = control_socket()?;
-            set_sockaddr(
-                socket.as_raw_fd(),
-                name,
-                libc::SIOCSIFADDR as libc::c_ulong,
-                address.address(),
-            )
-            .with_context(|| format!("SIOCSIFADDR {name} {address}"))?;
-            set_sockaddr(
-                socket.as_raw_fd(),
-                name,
-                libc::SIOCSIFNETMASK as libc::c_ulong,
-                address.netmask(),
-            )
-            .with_context(|| format!("SIOCSIFNETMASK {name} {address}"))
-        }
-
-        fn set_ipv6_address(&self, name: &str, address: TunIpv6Address) -> Result<()> {
-            let output = Command::new("ip")
-                .env("LC_ALL", "C")
-                .args(["-6", "address", "add", &address.to_string(), "dev", name])
-                .output()
-                .with_context(|| {
-                    format!("run ip -6 address add {address} dev {name} (install iproute2)")
-                })?;
-            ensure!(
-                output.status.success(),
-                "ip -6 address add {address} dev {name} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)]).trim()
-            );
-            Ok(())
-        }
-
-        fn set_up(&self, name: &str) -> Result<()> {
-            let socket = control_socket()?;
-            let mut request = named_ifreq(name);
-            ioctl_ifreq(
-                socket.as_raw_fd(),
-                libc::SIOCGIFFLAGS as libc::c_ulong,
-                &mut request,
-            )
-            .with_context(|| format!("SIOCGIFFLAGS {name}"))?;
-            let flags = unsafe { request.ifr_ifru.ifru_flags };
-            request.ifr_ifru.ifru_flags = flags | libc::IFF_UP as libc::c_short;
-            ioctl_ifreq(
-                socket.as_raw_fd(),
-                libc::SIOCSIFFLAGS as libc::c_ulong,
-                &mut request,
-            )
-            .with_context(|| format!("SIOCSIFFLAGS {name} UP"))
-        }
-    }
-
-    pub(super) fn open_named_tun(name: &str) -> Result<(std::fs::File, bool)> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open("/dev/net/tun")
-            .context(
-                "open /dev/net/tun (expose the device and grant the process read/write access)",
-            )?;
-        let create_flags = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL;
-        match set_tun_interface(&file, name, create_flags) {
-            Ok(actual_name) => {
-                ensure!(actual_name == name, "kernel created unexpected TUN {actual_name}");
-                Ok((file, true))
-            }
-            Err(error)
-                if matches!(
-                    error.raw_os_error(),
-                    Some(libc::EBUSY) | Some(libc::EEXIST)
-                ) =>
-            {
-                let actual_name = set_tun_interface(&file, name, libc::IFF_TUN | libc::IFF_NO_PI)
-                    .with_context(|| {
-                        format!(
-                            "attach existing TUN {name} (it must be persistent, unattached, and accessible to this process)"
-                        )
-                    })?;
-                ensure!(actual_name == name, "kernel attached unexpected TUN {actual_name}");
-                Ok((file, false))
-            }
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "create TUN {name} with TUNSETIFF (CAP_NET_ADMIN is required in this network namespace)"
-                )
-            }),
-        }
-    }
-
-    fn set_tun_interface(
-        file: &std::fs::File,
-        name: &str,
-        flags: libc::c_int,
-    ) -> io::Result<String> {
-        let mut request = named_ifreq(name);
-        request.ifr_ifru.ifru_flags = flags as libc::c_short;
-        let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let actual = unsafe { CStr::from_ptr(request.ifr_name.as_ptr()) };
-        actual.to_str().map(str::to_string).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "kernel returned non-UTF-8 TUN name",
-            )
-        })
-    }
-
-    fn control_socket() -> Result<OwnedFd> {
-        let descriptor =
-            unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-        if descriptor < 0 {
-            return Err(io::Error::last_os_error()).context("open network control socket");
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
-    }
-
-    fn named_ifreq(name: &str) -> libc::ifreq {
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        for (target, source) in request.ifr_name.iter_mut().zip(name.bytes()) {
-            *target = source as libc::c_char;
-        }
-        request
-    }
-
-    fn ioctl_ifreq(
-        descriptor: libc::c_int,
-        operation: libc::c_ulong,
-        request: &mut libc::ifreq,
-    ) -> io::Result<()> {
-        #[cfg(target_env = "musl")]
-        let operation = libc::c_int::try_from(operation).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "network interface ioctl request exceeds musl c_int",
-            )
-        })?;
-        let result = unsafe { libc::ioctl(descriptor, operation, request) };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    fn set_sockaddr(
-        descriptor: libc::c_int,
-        name: &str,
-        operation: libc::c_ulong,
-        address: Ipv4Addr,
-    ) -> io::Result<()> {
-        let mut request = named_ifreq(name);
-        let mut socket_address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        socket_address.sin_family = libc::AF_INET as libc::sa_family_t;
-        socket_address.sin_addr = libc::in_addr {
-            s_addr: u32::from_ne_bytes(address.octets()),
-        };
-        let socket_address =
-            unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(socket_address) };
-        request.ifr_ifru.ifru_addr = socket_address;
-        ioctl_ifreq(descriptor, operation, &mut request)
-    }
-
-    fn ipv4_addresses(name: &str) -> Result<Vec<TunIpv4Address>> {
-        let mut head = std::ptr::null_mut();
-        if unsafe { libc::getifaddrs(&mut head) } != 0 {
-            return Err(io::Error::last_os_error()).context("getifaddrs");
-        }
-        let addresses = IfAddrs(head);
-        let mut output = Vec::new();
-        let mut current = addresses.0;
-        while !current.is_null() {
-            let entry = unsafe { &*current };
-            let matches_name = !entry.ifa_name.is_null()
-                && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes();
-            if matches_name
-                && !entry.ifa_addr.is_null()
-                && unsafe { (*entry.ifa_addr).sa_family as libc::c_int } == libc::AF_INET
-                && !entry.ifa_netmask.is_null()
-            {
-                let address = unsafe { &*(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
-                let netmask = unsafe { &*(entry.ifa_netmask.cast::<libc::sockaddr_in>()) };
-                let address = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
-                let mask = u32::from(Ipv4Addr::from(netmask.sin_addr.s_addr.to_ne_bytes()));
-                let prefix = contiguous_prefix(mask)
-                    .with_context(|| format!("non-contiguous netmask on {name}"))?;
-                output.push(
-                    TunIpv4Address::new(address, prefix)
-                        .map_err(anyhow::Error::msg)
-                        .with_context(|| format!("invalid IPv4 address reported for {name}"))?,
-                );
-            }
-            current = entry.ifa_next;
-        }
-        Ok(output)
-    }
-
-    fn ipv6_addresses(name: &str) -> Result<Vec<TunIpv6Address>> {
-        let mut head = std::ptr::null_mut();
-        if unsafe { libc::getifaddrs(&mut head) } != 0 {
-            return Err(io::Error::last_os_error()).context("getifaddrs");
-        }
-        let addresses = IfAddrs(head);
-        let mut output = Vec::new();
-        let mut current = addresses.0;
-        while !current.is_null() {
-            let entry = unsafe { &*current };
-            let matches_name = !entry.ifa_name.is_null()
-                && unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes() == name.as_bytes();
-            if matches_name
-                && !entry.ifa_addr.is_null()
-                && unsafe { (*entry.ifa_addr).sa_family as libc::c_int } == libc::AF_INET6
-                && !entry.ifa_netmask.is_null()
-            {
-                let address = unsafe { &*(entry.ifa_addr.cast::<libc::sockaddr_in6>()) };
-                let netmask = unsafe { &*(entry.ifa_netmask.cast::<libc::sockaddr_in6>()) };
-                let address = Ipv6Addr::from(address.sin6_addr.s6_addr);
-                let mask = u128::from_be_bytes(netmask.sin6_addr.s6_addr);
-                let prefix = contiguous_ipv6_prefix(mask)
-                    .with_context(|| format!("non-contiguous IPv6 netmask on {name}"))?;
-                output.push(
-                    TunIpv6Address::new(address, prefix)
-                        .map_err(anyhow::Error::msg)
-                        .with_context(|| format!("invalid IPv6 address reported for {name}"))?,
-                );
-            }
-            current = entry.ifa_next;
-        }
-        Ok(output)
-    }
-
-    struct IfAddrs(*mut libc::ifaddrs);
-
-    impl Drop for IfAddrs {
-        fn drop(&mut self) {
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-
-    fn contiguous_prefix(mask: u32) -> Result<u8> {
-        let prefix = mask.leading_ones() as u8;
-        ensure!(mask == prefix_mask(prefix), "netmask is not contiguous");
-        Ok(prefix)
-    }
-
-    fn contiguous_ipv6_prefix(mask: u128) -> Result<u8> {
-        let prefix = mask.leading_ones() as u8;
-        let expected = if prefix == 0 {
-            0
-        } else {
-            u128::MAX << (128 - prefix)
-        };
-        ensure!(mask == expected, "IPv6 netmask is not contiguous");
-        Ok(prefix)
     }
 }
 
