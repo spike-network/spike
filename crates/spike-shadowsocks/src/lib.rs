@@ -196,6 +196,7 @@ async fn dial_ss_aead2017_over(
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     }))
 }
 
@@ -524,6 +525,7 @@ async fn dial_ss2022_over(
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     }))
 }
 
@@ -636,6 +638,10 @@ struct SsStream {
     tx_pos: usize,
     /// Plaintext whose ciphertext may already be partially written.
     tx_plain: Option<Vec<u8>>,
+    /// Plaintext already drained to the transport by `poll_flush` after a
+    /// `Pending` write, retained so retrying the same buffer succeeds once
+    /// without re-encrypting while a different buffer proceeds cleanly.
+    tx_flushed_plain: Option<Vec<u8>>,
 }
 
 enum SsDecryptor {
@@ -947,6 +953,12 @@ impl AsyncWrite for SsStream {
             return Poll::Ready(Ok(0));
         }
 
+        if let Some(flushed) = self.tx_flushed_plain.take()
+            && buf.starts_with(&flushed)
+        {
+            return Poll::Ready(Ok(flushed.len()));
+        }
+
         let mut offset = 0;
         let maxp = self.max_payload;
         let this = self.as_mut().get_mut();
@@ -978,9 +990,15 @@ impl AsyncWrite for SsStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        // Move `tx_plain` into `tx_flushed_plain` when draining ciphertext
+        // started by a previously `Pending` write so retrying the same buffer
+        // returns its acceptance count without duplicating frames while a
+        // different buffer proceeds cleanly.
         match self.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => {
-                self.tx_plain = None;
+                if let Some(plain) = self.tx_plain.take() {
+                    self.tx_flushed_plain = Some(plain);
+                }
                 Pin::new(&mut self.stream).poll_flush(cx)
             }
             other => other,
@@ -989,7 +1007,10 @@ impl AsyncWrite for SsStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.as_mut().poll_flush(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.stream).poll_shutdown(cx),
+            Poll::Ready(Ok(())) => {
+                self.tx_flushed_plain = None;
+                Pin::new(&mut self.stream).poll_shutdown(cx)
+            }
             other => other,
         }
     }
@@ -1403,7 +1424,9 @@ impl Ss2022UdpSession {
             bail!("ss2022 udp server session limit exceeded");
         }
         let mut replay = Ss2022UdpReplayWindow::default();
-        debug_assert!(replay.accept(packet_id));
+        if !replay.accept(packet_id) {
+            bail!("ss2022 udp replayed or stale packet");
+        }
         self.server_sessions.push(Ss2022UdpServerSession {
             session_id,
             cipher: new_cipher,
@@ -1650,6 +1673,7 @@ pub mod bench {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_plain: None,
+            tx_flushed_plain: None,
         };
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -1681,6 +1705,7 @@ pub mod bench {
             tx_cipher: Vec::new(),
             tx_pos: 0,
             tx_plain: None,
+            tx_flushed_plain: None,
         };
         let mut total = 0;
         for chunk in ciphertext.chunks(16 * 1024) {

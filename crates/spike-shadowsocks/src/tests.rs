@@ -330,6 +330,7 @@ fn aead2017_response_uses_server_salt() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
 
     stream.pump_decrypt().unwrap();
@@ -379,6 +380,7 @@ fn ss2022_response_initializes_lazily_after_client_write() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
 
     stream.pump_decrypt().unwrap();
@@ -402,6 +404,7 @@ async fn write_waits_until_ciphertext_reaches_the_transport() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let writer = tokio::spawn(async move {
         stream.write_all(b"x").await.unwrap();
@@ -434,6 +437,7 @@ async fn read_decrypts_payload_frames_in_the_receive_buffer() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
     let ct = encrypt_chunk(&mut enc, b"payload-bytes", MAX_PAYLOAD).unwrap();
@@ -467,6 +471,7 @@ async fn read_reassembles_frames_split_across_polls() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
     let mut ct = encrypt_chunk(&mut enc, b"first-frame", MAX_PAYLOAD).unwrap();
@@ -504,6 +509,7 @@ async fn read_skips_empty_payload_frames() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
     let mut ct = encrypt_chunk(&mut enc, b"before", MAX_PAYLOAD).unwrap();
@@ -1013,6 +1019,7 @@ async fn aead_stream_rejects_truncated_eof_and_preserves_valid_frame_before_corr
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
     let ct = encrypt_chunk(&mut enc, b"hello-world", MAX_PAYLOAD).unwrap();
@@ -1040,6 +1047,7 @@ async fn aead_stream_rejects_truncated_eof_and_preserves_valid_frame_before_corr
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     peer.write_all(&[0x22u8; 8]).await.unwrap();
     drop(peer);
@@ -1061,6 +1069,7 @@ async fn aead_stream_rejects_truncated_eof_and_preserves_valid_frame_before_corr
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut enc = AeadCipher::new(method, &[0u8; 16]).unwrap();
     let frame1 = encrypt_chunk(&mut enc, b"valid", MAX_PAYLOAD).unwrap();
@@ -1155,7 +1164,7 @@ async fn dial_coalesces_and_flushes_initial_handshake() {
 }
 
 #[test]
-fn aead_stream_clears_pending_plaintext_after_poll_flush() {
+fn aead_stream_preserves_pending_plaintext_across_poll_flush_without_duplicating() {
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
@@ -1217,6 +1226,7 @@ fn aead_stream_clears_pending_plaintext_after_poll_flush() {
         tx_cipher: Vec::new(),
         tx_pos: 0,
         tx_plain: None,
+        tx_flushed_plain: None,
     };
     let mut cx = TaskContext::from_waker(Waker::noop());
     assert!(
@@ -1226,17 +1236,42 @@ fn aead_stream_clears_pending_plaintext_after_poll_flush() {
     );
     assert!(stream.tx_plain.is_some());
 
-    // Flush finishes draining the pending frame and clears tx_plain.
+    // Flush finishes draining the pending frame while preserving the acceptance record.
     *allow.lock().unwrap() = usize::MAX;
     assert!(matches!(
         Pin::new(&mut stream).poll_flush(&mut cx),
         Poll::Ready(Ok(()))
     ));
     assert!(stream.tx_plain.is_none());
+    assert!(stream.tx_flushed_plain.is_some());
 
-    // Subsequent write with different bytes must succeed rather than failing on stale tx_plain.
+    // Retrying the same buffer reports acceptance without re-encrypting duplicate data.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"first"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(stream.tx_flushed_plain.is_none());
+
+    // Subsequent write sends the next frame normally.
     assert!(matches!(
         Pin::new(&mut stream).poll_write(&mut cx, b"second"),
+        Poll::Ready(Ok(6))
+    ));
+
+    // A different buffer after `Pending -> poll_flush` also succeeds cleanly.
+    *allow.lock().unwrap() = 4;
+    assert!(
+        Pin::new(&mut stream)
+            .poll_write(&mut cx, b"third")
+            .is_pending()
+    );
+    *allow.lock().unwrap() = usize::MAX;
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"fourth"),
         Poll::Ready(Ok(6))
     ));
 
@@ -1258,7 +1293,15 @@ fn aead_stream_clears_pending_plaintext_after_poll_flush() {
         );
         offset += plen + TAG_LEN;
     }
-    assert_eq!(frames, vec![b"first".to_vec(), b"second".to_vec()]);
+    assert_eq!(
+        frames,
+        vec![
+            b"first".to_vec(),
+            b"second".to_vec(),
+            b"third".to_vec(),
+            b"fourth".to_vec(),
+        ]
+    );
 }
 
 #[test]
@@ -1274,4 +1317,104 @@ fn write_addr_and_parse_addr_handle_bracketed_ipv6_and_reject_empty_domain() {
     assert!(encode_addr("", 443).is_err());
     assert!(encode_addr("[]", 443).is_err());
     assert!(parse_addr(&[0x03, 0x00, 0x00, 0x35]).is_err());
+}
+
+#[test]
+fn ss2022_udp_first_packet_seeds_replay_window_and_rejects_duplicate() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    // AES-128-GCM initial server session packet must populate the replay window
+    // unconditionally (outside debug_assert!) and reject replays and stale IDs.
+    let mut aes_client =
+        Ss2022UdpSession::new(SsMethod::Blake3Aes128Gcm, "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+    let aes_psk = aes_client.psk.clone();
+    let aes_client_sid = aes_client.session_id;
+    let ecb = AesEcb::new(&aes_psk).unwrap();
+    let make_aes_packet = |server_sid: [u8; 8], pid: u64| {
+        let subkey = blake3_session_subkey(&aes_psk, &server_sid);
+        let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Aes128Gcm, &subkey).unwrap();
+        let mut sep = [0u8; 16];
+        sep[..8].copy_from_slice(&server_sid);
+        sep[8..].copy_from_slice(&pid.to_be_bytes());
+        let mut body = Vec::new();
+        body.push(1u8);
+        body.extend_from_slice(&now.to_be_bytes());
+        body.extend_from_slice(&aes_client_sid);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+        body.extend_from_slice(b"mock-pong");
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&sep[4..16]);
+        let mut out = ecb.encrypt_block(&sep).to_vec();
+        out.extend_from_slice(&cipher.seal(&nonce, &body).unwrap());
+        out
+    };
+    let sid_aes = [0x12; 8];
+    let first_aes = make_aes_packet(sid_aes, 2048);
+    aes_client.open(&first_aes).unwrap();
+    assert_eq!(aes_client.server_sessions.len(), 1);
+    assert_eq!(
+        aes_client.server_sessions[0].replay.highest_packet_id,
+        Some(2048)
+    );
+    assert_eq!(aes_client.server_sessions[0].replay.seen[0], 1);
+    let dup_err = aes_client.open(&first_aes).unwrap_err();
+    assert!(
+        dup_err.to_string().contains("replayed or stale"),
+        "{dup_err:#}"
+    );
+    let stale_err = aes_client.open(&make_aes_packet(sid_aes, 0)).unwrap_err();
+    assert!(
+        stale_err.to_string().contains("replayed or stale"),
+        "{stale_err:#}"
+    );
+
+    // XChaCha20-Poly1305 shares accept_server_packet and must seed the window too.
+    let mut chacha_client = Ss2022UdpSession::new(
+        SsMethod::Blake3Chacha20Poly1305,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    .unwrap();
+    let chacha_psk = chacha_client.psk.clone();
+    let chacha_client_sid = chacha_client.session_id;
+    let chacha_cipher =
+        Ss2022UdpCipher::new(SsMethod::Blake3Chacha20Poly1305, &chacha_psk).unwrap();
+    let make_chacha_packet = |server_sid: [u8; 8], pid: u64, nonce_tag: u8| {
+        let mut nonce = [nonce_tag; 24];
+        nonce[..8].copy_from_slice(&server_sid);
+        let mut body = Vec::new();
+        body.extend_from_slice(&server_sid);
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.push(1u8);
+        body.extend_from_slice(&now.to_be_bytes());
+        body.extend_from_slice(&chacha_client_sid);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&encode_addr("203.0.113.10", 53).unwrap());
+        body.extend_from_slice(b"mock-pong");
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&chacha_cipher.seal(&nonce, &body).unwrap());
+        out
+    };
+    let sid_chacha = [0x34; 8];
+    let first_chacha = make_chacha_packet(sid_chacha, 2048, 1);
+    chacha_client.open(&first_chacha).unwrap();
+    assert_eq!(
+        chacha_client.server_sessions[0].replay.highest_packet_id,
+        Some(2048)
+    );
+    let dup_err = chacha_client.open(&first_chacha).unwrap_err();
+    assert!(
+        dup_err.to_string().contains("replayed or stale"),
+        "{dup_err:#}"
+    );
+    let stale_err = chacha_client
+        .open(&make_chacha_packet(sid_chacha, 0, 2))
+        .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("replayed or stale"),
+        "{stale_err:#}"
+    );
 }
