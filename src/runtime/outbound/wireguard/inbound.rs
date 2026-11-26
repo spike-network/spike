@@ -27,7 +27,6 @@ use ts_netstack_smoltcp::{
     CreateSocket, Netstack, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender,
 };
 
-pub(super) const NETSTACK_INBOUND_TCP_BUFFER_SIZE: usize = 64 * 1024;
 pub(super) const NETSTACK_INBOUND_TCP_LISTEN_BACKLOG: usize = 16;
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
@@ -133,10 +132,12 @@ struct ForwardPacket {
     listen: Option<u16>,
 }
 
-pub(super) fn inbound_netstack_config() -> ts_netstack_smoltcp::netcore::Config {
+pub(super) fn inbound_netstack_config(
+    tcp_buffer_size: usize,
+) -> ts_netstack_smoltcp::netcore::Config {
     ts_netstack_smoltcp::netcore::Config {
         mtu: NETSTACK_MTU,
-        tcp_buffer_size: NETSTACK_INBOUND_TCP_BUFFER_SIZE,
+        tcp_buffer_size,
         tcp_listen_backlog: NETSTACK_INBOUND_TCP_LISTEN_BACKLOG,
         command_channel_capacity: Some(256),
         ..Default::default()
@@ -148,7 +149,7 @@ pub(super) async fn start(
     slot: PeerInboundSlot,
     tcp_buffer_budget: WireGuardTcpBufferBudget,
 ) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
-    let netstack_config = inbound_netstack_config();
+    let netstack_config = inbound_netstack_config(tcp_buffer_budget.inbound_tcp_buffer_size());
     let (stack_pipe, network_pipe) =
         WakingPipe::ingress_bounded(NETWORK_PACKET_QUEUE, NETSTACK_INGRESS_BYTES);
     let stack = Netstack::new(
@@ -540,7 +541,7 @@ async fn accept_connections(
         };
         let source = stream.remote_addr();
         let destination = stream.local_addr();
-        let budget_permit = match tcp_buffer_budget.try_acquire(NETSTACK_INBOUND_TCP_BUFFER_SIZE) {
+        let budget_permit = match tcp_buffer_budget.try_acquire_inbound() {
             Ok(permit) => permit,
             Err(error) => {
                 tracing::debug!(

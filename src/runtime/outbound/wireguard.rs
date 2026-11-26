@@ -5,6 +5,7 @@
 //! No host interface or route is installed.
 
 use crate::profile::{Entry, Profile};
+mod budget;
 mod config;
 mod dns_flight;
 mod driver;
@@ -14,6 +15,7 @@ mod listen;
 #[cfg(test)]
 mod tests;
 
+use budget::*;
 pub(crate) use inbound::{PeerInboundHandler, PeerInboundIo, PeerInboundSlot, PeerTcpConnection};
 
 use crate::runtime::dns::{
@@ -42,7 +44,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
 use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
@@ -52,13 +54,6 @@ const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
 const NETSTACK_MTU: usize = 65_535;
-const NETSTACK_OUTBOUND_TCP_BUFFER_SIZE: usize = 128 * 1024;
-const MIN_WIREGUARD_TCP_BUFFER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WIREGUARD_TCP_BUFFER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-const MAX_WIREGUARD_TCP_BUFFER_BUDGET_BYTES: usize = 256 * 1024 * 1024;
-const WIREGUARD_TCP_BUFFER_BUDGET_RAM_DIVISOR: u64 = 16;
-const TCP_BUFFER_BUDGET_UNIT_BYTES: usize = 1024;
-const TCP_BUFFER_BUDGET_WARN_INTERVAL: Duration = Duration::from_secs(60);
 const NETWORK_PACKET_QUEUE: usize = 256;
 const NETSTACK_INGRESS_BYTES: usize = NETWORK_PACKET_QUEUE * 4096;
 const PEER_CONTROL_QUEUE: usize = 32;
@@ -440,7 +435,7 @@ impl WireGuardSession {
             mtu: NETSTACK_MTU,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
-            tcp_buffer_size: NETSTACK_OUTBOUND_TCP_BUFFER_SIZE,
+            tcp_buffer_size: tcp_buffer_budget.outbound_tcp_buffer_size(),
             command_channel_capacity: Some(256),
             ..Default::default()
         };
@@ -679,21 +674,24 @@ impl WireGuardSession {
         remote: SocketAddr,
         timeout: Duration,
     ) -> Result<OwnedWireGuardStream> {
-        self.connect_ip_until(remote, tokio::time::Instant::now() + timeout, timeout)
+        let deadline = tokio::time::Instant::now() + timeout;
+        self.route_for(remote.ip())?;
+        let budget_permit = self.tcp_buffer_budget.acquire_outbound(deadline).await?;
+        self.connect_ip_with_permit(remote, deadline, timeout, budget_permit)
             .await
+            .map_err(|(error, _permit)| error)
     }
 
-    async fn connect_ip_until(
+    async fn connect_ip_with_permit(
         self: &Arc<Self>,
         remote: SocketAddr,
         deadline: tokio::time::Instant,
         timeout: Duration,
-    ) -> Result<OwnedWireGuardStream> {
-        self.route_for(remote.ip())?;
-        let budget_permit = self
-            .tcp_buffer_budget
-            .acquire_outbound(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE, deadline)
-            .await?;
+        budget_permit: OwnedSemaphorePermit,
+    ) -> std::result::Result<OwnedWireGuardStream, (anyhow::Error, OwnedSemaphorePermit)> {
+        if let Err(error) = self.route_for(remote.ip()) {
+            return Err((error, budget_permit));
+        }
         let local_ip = self
             .config
             .local_ip_for(remote.ip())
@@ -701,7 +699,12 @@ impl WireGuardSession {
         let mut last_error = None;
         for _ in 0..MAX_SOCKET_BIND_ATTEMPTS {
             if tokio::time::Instant::now() >= deadline {
-                bail!("WireGuard TCP connect to {remote} timed out after {timeout:?}");
+                return Err((
+                    anyhow::anyhow!(
+                        "WireGuard TCP connect to {remote} timed out after {timeout:?}"
+                    ),
+                    budget_permit,
+                ));
             }
             let local = SocketAddr::new(local_ip, self.allocate_port());
             match tokio::time::timeout_at(deadline, self.command.tcp_connect(local, remote)).await {
@@ -722,18 +725,28 @@ impl WireGuardSession {
                     )),
                 )) => {
                     tracing::debug!(%remote, %error, "WireGuard TCP connect refused");
-                    return Err(anyhow::Error::new(std::io::Error::new(
+                    let error = anyhow::Error::new(std::io::Error::new(
                         std::io::ErrorKind::ConnectionRefused,
                         "Connection refused",
-                    )))
-                    .with_context(|| format!("WireGuard TCP connect to {remote}"));
+                    ))
+                    .context(format!("WireGuard TCP connect to {remote}"));
+                    return Err((error, budget_permit));
                 }
                 Ok(Err(error)) => last_error = Some(anyhow::anyhow!(error)),
-                Err(_) => bail!("WireGuard TCP connect to {remote} timed out after {timeout:?}"),
+                Err(_) => {
+                    return Err((
+                        anyhow::anyhow!(
+                            "WireGuard TCP connect to {remote} timed out after {timeout:?}"
+                        ),
+                        budget_permit,
+                    ));
+                }
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no WireGuard local TCP port available")))
-            .with_context(|| format!("WireGuard TCP connect to {remote}"))
+        let error = last_error
+            .unwrap_or_else(|| anyhow::anyhow!("no WireGuard local TCP port available"))
+            .context(format!("WireGuard TCP connect to {remote}"));
+        Err((error, budget_permit))
     }
 
     pub(crate) async fn connect(
@@ -745,11 +758,25 @@ impl WireGuardSession {
         let deadline = tokio::time::Instant::now() + timeout;
         let operation = async {
             let addresses = self.resolve_target(host).await?;
+            if addresses.is_empty() {
+                bail!("WireGuard resolved `{host}` to no usable addresses");
+            }
+            if !addresses
+                .iter()
+                .any(|address| self.route_for(*address).is_ok())
+            {
+                return Err(self
+                    .route_for(addresses[0])
+                    .expect_err("all resolved candidates failed route_for"));
+            }
+            // Acquire the outbound buffer permit once across all candidate IPs so
+            // multi-address fallback keeps its FIFO slot without re-queuing.
+            let mut budget_permit = self.tcp_buffer_budget.acquire_outbound(deadline).await?;
             let mut last_error = None;
             let candidate_count = addresses.len();
             for (index, address) in addresses.into_iter().enumerate() {
                 // Preserve resolver order while reserving time for the remaining
-                // addresses. This deadline also bounds budget waits and local bind retries.
+                // addresses. This deadline also bounds local bind retries.
                 let now = tokio::time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
                 let candidates = u32::try_from(candidate_count - index).unwrap_or(u32::MAX);
@@ -764,13 +791,17 @@ impl WireGuardSession {
                 };
                 let remote = SocketAddr::new(address, port);
                 match self
-                    .connect_ip_until(remote, address_deadline, budget)
+                    .connect_ip_with_permit(remote, address_deadline, budget, budget_permit)
                     .await
                 {
                     Ok(stream) => return Ok(AnyStream::new(stream)),
-                    Err(error) => last_error = Some(error),
+                    Err((error, permit)) => {
+                        budget_permit = permit;
+                        last_error = Some(error);
+                    }
                 }
             }
+            drop(budget_permit);
             Err(last_error.unwrap_or_else(|| {
                 anyhow::anyhow!("WireGuard resolved `{host}` to no usable addresses")
             }))
@@ -818,276 +849,6 @@ impl WireGuardSession {
             .context("WireGuard native peer handshake timed out")?
             .context("WireGuard session driver stopped during native probe")?
             .map_err(anyhow::Error::msg)
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_proc_meminfo_total_bytes(contents: &str) -> Option<u64> {
-    for line in contents.lines() {
-        let Some(rest) = line.strip_prefix("MemTotal:") else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let value = parts.next()?.parse::<u64>().ok()?;
-        let multiplier = match parts.next() {
-            Some("kB") | None => 1024,
-            Some("mB") => 1024 * 1024,
-            Some("gB") => 1024 * 1024 * 1024,
-            Some("B") => 1,
-            Some(_) => return None,
-        };
-        return value.checked_mul(multiplier).filter(|&bytes| bytes > 0);
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn detect_total_memory_bytes() -> Option<u64> {
-    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_proc_meminfo_total_bytes(&contents)
-}
-
-#[cfg(target_os = "macos")]
-fn detect_total_memory_bytes() -> Option<u64> {
-    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
-    let mut total_bytes: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    // `mib` has length 2 and `total_bytes` is sized to receive `HW_MEMSIZE` (`u64`).
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&mut total_bytes as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (rc == 0 && len == std::mem::size_of::<u64>() && total_bytes > 0).then_some(total_bytes)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn detect_total_memory_bytes() -> Option<u64> {
-    None
-}
-
-fn derive_budget_bytes(total_memory_bytes: Option<u64>) -> usize {
-    let Some(total_memory_bytes) = total_memory_bytes else {
-        return DEFAULT_WIREGUARD_TCP_BUFFER_BUDGET_BYTES;
-    };
-    let target = total_memory_bytes / WIREGUARD_TCP_BUFFER_BUDGET_RAM_DIVISOR;
-    target.clamp(
-        MIN_WIREGUARD_TCP_BUFFER_BUDGET_BYTES as u64,
-        MAX_WIREGUARD_TCP_BUFFER_BUDGET_BYTES as u64,
-    ) as usize
-}
-
-fn tcp_socket_budget_permits(tcp_buffer_size: usize) -> Result<u32> {
-    let total_bytes = tcp_buffer_size
-        .checked_mul(2)
-        .context("WireGuard TCP socket buffer size overflow")?;
-    let permits = total_bytes.div_ceil(TCP_BUFFER_BUDGET_UNIT_BYTES).max(1);
-    u32::try_from(permits)
-        .context("WireGuard active TCP stream buffer budget permit count overflow")
-}
-
-#[derive(Debug, Default)]
-struct BudgetWarnLimiter {
-    last_warned: Option<Instant>,
-    suppressed: usize,
-}
-
-impl BudgetWarnLimiter {
-    fn record(&mut self, now: Instant) -> Option<usize> {
-        match self.last_warned {
-            Some(last) if now.saturating_duration_since(last) < TCP_BUFFER_BUDGET_WARN_INTERVAL => {
-                self.suppressed = self.suppressed.saturating_add(1);
-                None
-            }
-            _ => {
-                let suppressed = std::mem::replace(&mut self.suppressed, 0);
-                self.last_warned = Some(now);
-                Some(suppressed)
-            }
-        }
-    }
-}
-
-/// Process-wide buffer budget for active open WireGuard TCP streams across all
-/// outbound and inbound netstacks.
-///
-/// Each permit represents 1 KiB of `rx + tx` TCP socket buffer capacity held
-/// while a [`BudgetedWireGuardTcpStream`] is open. `geiserx_ts_netstack_smoltcp`
-/// does not expose a socket-reap callback or live socket count, so permits are
-/// released when the stream handle is dropped; closed sockets lingering in
-/// smoltcp teardown states (such as `FIN_WAIT` or `TIME_WAIT`) release their
-/// underlying netstack buffers asynchronously once smoltcp transitions them to
-/// `Closed`.
-#[derive(Clone, Debug)]
-pub(super) struct WireGuardTcpBufferBudget {
-    permits: Arc<Semaphore>,
-    budget_bytes: usize,
-    warn_limiter: Arc<Mutex<BudgetWarnLimiter>>,
-}
-
-static WIREGUARD_TCP_BUFFER_BUDGET: OnceLock<WireGuardTcpBufferBudget> = OnceLock::new();
-
-impl WireGuardTcpBufferBudget {
-    pub(super) fn global() -> &'static Self {
-        WIREGUARD_TCP_BUFFER_BUDGET
-            .get_or_init(|| Self::new(derive_budget_bytes(detect_total_memory_bytes())))
-    }
-
-    pub(super) fn new(budget_bytes: usize) -> Self {
-        Self {
-            permits: Arc::new(Semaphore::new(budget_bytes / TCP_BUFFER_BUDGET_UNIT_BYTES)),
-            budget_bytes,
-            warn_limiter: Arc::new(Mutex::new(BudgetWarnLimiter::default())),
-        }
-    }
-
-    fn warn_pressure(&self, direction: &'static str, tcp_buffer_size: usize) {
-        let suppressed = self
-            .warn_limiter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record(Instant::now());
-        if let Some(suppressed) = suppressed {
-            tracing::warn!(
-                direction,
-                budget_bytes = self.budget_bytes,
-                requested_bytes = tcp_buffer_size.saturating_mul(2),
-                available_bytes = self
-                    .permits
-                    .available_permits()
-                    .saturating_mul(TCP_BUFFER_BUDGET_UNIT_BYTES),
-                suppressed,
-                "WireGuard active TCP stream buffer budget contended or exhausted; closed sockets in smoltcp TIME_WAIT release netstack buffers asynchronously once Closed"
-            );
-        }
-    }
-
-    /// Non-blocking permit acquisition for inbound accepts so the listener loop
-    /// never stalls accepting other ready work.
-    pub(super) fn try_acquire(&self, tcp_buffer_size: usize) -> Result<OwnedSemaphorePermit> {
-        let permits = tcp_socket_budget_permits(tcp_buffer_size)?;
-        Arc::clone(&self.permits)
-            .try_acquire_many_owned(permits)
-            .map_err(|_| {
-                self.warn_pressure("inbound", tcp_buffer_size);
-                anyhow::anyhow!("WireGuard active TCP stream buffer budget exhausted")
-            })
-    }
-
-    /// Outbound permit acquisition that waits up to `deadline` for an active
-    /// stream to close before failing.
-    pub(super) async fn acquire_outbound(
-        &self,
-        tcp_buffer_size: usize,
-        deadline: tokio::time::Instant,
-    ) -> Result<OwnedSemaphorePermit> {
-        let permits = tcp_socket_budget_permits(tcp_buffer_size)?;
-        match Arc::clone(&self.permits).try_acquire_many_owned(permits) {
-            Ok(permit) => return Ok(permit),
-            Err(tokio::sync::TryAcquireError::Closed) => {
-                bail!("WireGuard active TCP stream buffer budget closed");
-            }
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                self.warn_pressure("outbound", tcp_buffer_size);
-            }
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("WireGuard active TCP stream buffer budget exhausted");
-        }
-        match tokio::time::timeout_at(
-            deadline,
-            Arc::clone(&self.permits).acquire_many_owned(permits),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) => bail!("WireGuard active TCP stream buffer budget closed"),
-            Err(_) => bail!(
-                "WireGuard active TCP stream buffer budget exhausted after waiting {remaining:?}"
-            ),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn available_permits(&self) -> usize {
-        self.permits.available_permits()
-    }
-}
-
-/// An active WireGuard netstack TCP stream holding its active-stream TCP buffer
-/// budget permits until dropped.
-///
-/// Dropping the stream releases its budget permits immediately while smoltcp
-/// reaps the underlying socket buffers asynchronously once it reaches `Closed`.
-pub(crate) struct BudgetedWireGuardTcpStream<S = ts_netstack_smoltcp::netsock::TcpStream> {
-    inner: S,
-    _budget_permit: OwnedSemaphorePermit,
-}
-
-impl<S> BudgetedWireGuardTcpStream<S> {
-    pub(super) fn new(inner: S, budget_permit: OwnedSemaphorePermit) -> Self {
-        Self {
-            inner,
-            _budget_permit: budget_permit,
-        }
-    }
-}
-
-impl<S: fmt::Debug> fmt::Debug for BudgetedWireGuardTcpStream<S> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("BudgetedWireGuardTcpStream")
-            .field("inner", &self.inner)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for BudgetedWireGuardTcpStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(context, buffer)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for BudgetedWireGuardTcpStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(context, buffer)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffers: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(context, buffers)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(context)
     }
 }
 

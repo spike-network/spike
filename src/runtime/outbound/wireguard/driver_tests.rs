@@ -805,22 +805,39 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
 
 #[test]
 fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
-    assert_eq!(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE, 128 * 1024);
-    assert_eq!(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE, 64 * 1024);
-    assert_eq!(inbound::MAX_FORWARD_LISTENERS, 64);
-    let inbound_config = inbound::inbound_netstack_config();
-    assert_eq!(inbound_config.tcp_buffer_size, 64 * 1024);
-    assert_eq!(inbound_config.tcp_listen_backlog, 16);
     assert_eq!(
-        tcp_socket_budget_permits(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE).unwrap(),
+        derive_tcp_buffer_sizes(MIN_WIREGUARD_TCP_BUFFER_BUDGET_BYTES),
+        (128 * 1024, 64 * 1024)
+    );
+    assert_eq!(
+        derive_tcp_buffer_sizes(TIERED_TCP_BUFFER_BUDGET_THRESHOLD_BYTES),
+        (256 * 1024, 128 * 1024)
+    );
+    assert_eq!(inbound::MAX_FORWARD_LISTENERS, 64);
+    let compact_inbound = inbound::inbound_netstack_config(COMPACT_INBOUND_TCP_BUFFER_SIZE);
+    assert_eq!(compact_inbound.tcp_buffer_size, 64 * 1024);
+    assert_eq!(compact_inbound.tcp_listen_backlog, 16);
+    let large_inbound = inbound::inbound_netstack_config(LARGE_INBOUND_TCP_BUFFER_SIZE);
+    assert_eq!(large_inbound.tcp_buffer_size, 128 * 1024);
+    assert_eq!(large_inbound.tcp_listen_backlog, 16);
+    assert_eq!(
+        tcp_socket_budget_permits(COMPACT_OUTBOUND_TCP_BUFFER_SIZE).unwrap(),
         256
     );
     assert_eq!(
-        tcp_socket_budget_permits(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE).unwrap(),
+        tcp_socket_budget_permits(COMPACT_INBOUND_TCP_BUFFER_SIZE).unwrap(),
         128
     );
+    assert_eq!(
+        tcp_socket_budget_permits(LARGE_OUTBOUND_TCP_BUFFER_SIZE).unwrap(),
+        512
+    );
+    assert_eq!(
+        tcp_socket_budget_permits(LARGE_INBOUND_TCP_BUFFER_SIZE).unwrap(),
+        256
+    );
 
-    // Budget scales with host physical RAM (RAM / 16 clamped to [32 MiB, 256 MiB], fallback 64 MiB).
+    // Budget scales with effective RAM (RAM / 16 clamped to [32 MiB, 256 MiB], fallback 64 MiB).
     assert_eq!(
         derive_budget_bytes(Some(256 * 1024 * 1024)),
         32 * 1024 * 1024
@@ -842,7 +859,7 @@ fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
         parse_proc_meminfo_total_bytes("MemTotal:       16384256 kB\nMemFree: 1000 kB\n"),
         Some(16_384_256 * 1024)
     );
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     assert!(detect_total_memory_bytes().is_some_and(|bytes| bytes > 0));
 
     let mut warn_limiter = BudgetWarnLimiter::default();
@@ -1318,34 +1335,26 @@ impl AsyncWrite for RecordingVectoredWriter {
 #[tokio::test]
 async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_on_drop() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        // 512 KiB budget = 512 KiB permits = 1 outbound (256 KiB) + 2 inbound (128 KiB each).
-        let budget = WireGuardTcpBufferBudget::new(512 * 1024);
-        assert_eq!(budget.available_permits(), 512);
+        // 256 KiB outbound (1 compact outbound socket) + 256 KiB inbound (2 compact inbound sockets).
+        let budget = WireGuardTcpBufferBudget::with_split_budgets(256 * 1024, 256 * 1024);
+        assert_eq!(budget.outbound_available_permits(), 256);
+        assert_eq!(budget.inbound_available_permits(), 256);
 
-        let outbound_permit = budget
-            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
-            .unwrap();
-        assert_eq!(budget.available_permits(), 256);
+        let outbound_permit = budget.try_acquire_outbound().unwrap();
+        assert_eq!(budget.outbound_available_permits(), 0);
+        assert_eq!(budget.inbound_available_permits(), 256);
 
-        let inbound_permit_1 = budget
-            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
-            .unwrap();
-        let inbound_permit_2 = budget
-            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
-            .unwrap();
-        assert_eq!(budget.available_permits(), 0);
+        let inbound_permit_1 = budget.try_acquire_inbound().unwrap();
+        let inbound_permit_2 = budget.try_acquire_inbound().unwrap();
+        assert_eq!(budget.inbound_available_permits(), 0);
 
-        let outbound_err = budget
-            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
-            .unwrap_err();
+        let outbound_err = budget.try_acquire_outbound().unwrap_err();
         assert!(
             format!("{outbound_err:#}")
                 .contains("WireGuard active TCP stream buffer budget exhausted"),
             "{outbound_err:#}"
         );
-        let inbound_err = budget
-            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
-            .unwrap_err();
+        let inbound_err = budget.try_acquire_inbound().unwrap_err();
         assert!(
             format!("{inbound_err:#}")
                 .contains("WireGuard active TCP stream buffer budget exhausted"),
@@ -1389,32 +1398,28 @@ async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_
             assert!(recorded.shutdown);
         }
 
-        // Dropping one inbound stream releases 128 KiB permits immediately.
+        // Dropping one inbound stream releases 128 KiB permits on the inbound pool only.
         drop(vectored);
-        assert_eq!(budget.available_permits(), 128);
+        assert_eq!(budget.inbound_available_permits(), 128);
+        assert_eq!(budget.outbound_available_permits(), 0);
         assert!(
-            budget
-                .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
-                .is_err(),
-            "128 KiB free must still reject 256 KiB outbound socket"
+            budget.try_acquire_outbound().is_err(),
+            "freeing inbound reserve must not affect saturated outbound semaphore"
         );
-        let inbound_permit_3 = budget
-            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
-            .unwrap();
-        assert_eq!(budget.available_permits(), 0);
+        let inbound_permit_3 = budget.try_acquire_inbound().unwrap();
+        assert_eq!(budget.inbound_available_permits(), 0);
 
-        // Dropping the outbound stream releases 256 KiB permits immediately.
+        // Dropping the outbound stream releases 256 KiB permits on the outbound pool immediately.
         drop(duplex_stream);
-        assert_eq!(budget.available_permits(), 256);
-        let outbound_permit_2 = budget
-            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
-            .unwrap();
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.outbound_available_permits(), 256);
+        let outbound_permit_2 = budget.try_acquire_outbound().unwrap();
+        assert_eq!(budget.outbound_available_permits(), 0);
 
         drop(outbound_permit_2);
         drop(inbound_permit_2);
         drop(inbound_permit_3);
-        assert_eq!(budget.available_permits(), 512);
+        assert_eq!(budget.outbound_available_permits(), 256);
+        assert_eq!(budget.inbound_available_permits(), 256);
     })
     .await
     .unwrap();
@@ -1489,8 +1494,12 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
             }
         });
 
-        // 512 KiB budget = room for exactly 2 outbound TCP sockets (2 * 128 KiB = 256 KiB each).
-        let budget = WireGuardTcpBufferBudget::new(2 * 2 * NETSTACK_OUTBOUND_TCP_BUFFER_SIZE);
+        // 512 KiB outbound budget = room for exactly 2 compact outbound TCP sockets (256 KiB each),
+        // with an independent 256 KiB inbound reserve.
+        let budget = WireGuardTcpBufferBudget::with_split_budgets(
+            2 * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
+            2 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
+        );
         let transports =
             prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
                 .await
@@ -1514,7 +1523,8 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
             .connect("192.0.2.1", 8081, Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.outbound_available_permits(), 0);
+        assert_eq!(budget.inbound_available_permits(), 256);
         assert_eq!(session.active_tcp.load(Ordering::Acquire), 2);
         let syns_before = syn_count.load(Ordering::Acquire);
 
@@ -1575,6 +1585,10 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
             syns_before,
             "blocked connect_ip must not emit a TCP SYN before acquiring permits"
         );
+        // Inbound reserve remains immediately acquirable even while outbound is queued.
+        let inbound_probe = budget.try_acquire_inbound().unwrap();
+        assert_eq!(budget.inbound_available_permits(), 128);
+        drop(inbound_probe);
 
         let dropped_at = Instant::now();
         drop(stream_1);
@@ -1587,13 +1601,14 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
             "waiting connect_ip took too long after stream drop: {:?}",
             dropped_at.elapsed()
         );
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.outbound_available_permits(), 0);
         assert_eq!(session.active_tcp.load(Ordering::Acquire), 2);
         assert_eq!(syn_count.load(Ordering::Acquire), syns_before + 1);
 
         drop(stream_2);
         drop(stream_3);
-        assert_eq!(budget.available_permits(), 512);
+        assert_eq!(budget.outbound_available_permits(), 512);
+        assert_eq!(budget.inbound_available_permits(), 256);
         assert_eq!(session.active_tcp.load(Ordering::Acquire), 0);
         peer.abort();
         drop(session);
@@ -1703,9 +1718,11 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
             Arc::new(CaptureInbound(Mutex::new(Some(attached))));
         let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
 
-        // 256 KiB budget = room for exactly 2 inbound TCP sockets (2 * 64 KiB = 128 KiB each).
-        let budget =
-            WireGuardTcpBufferBudget::new(2 * 2 * inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE);
+        // 256 KiB inbound reserve = room for exactly 2 compact inbound TCP sockets (128 KiB each).
+        let budget = WireGuardTcpBufferBudget::with_split_budgets(
+            2 * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
+            2 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
+        );
         let transports =
             prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
                 .await
@@ -1734,12 +1751,12 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
         assert!(!dial_inbound(40_001).await);
         let conn_1 = io.tcp.recv().await.unwrap();
         assert_eq!(conn_1.source, "192.0.2.1:40001".parse().unwrap());
-        assert_eq!(budget.available_permits(), 128);
+        assert_eq!(budget.inbound_available_permits(), 128);
 
         assert!(!dial_inbound(40_002).await);
         let conn_2 = io.tcp.recv().await.unwrap();
         assert_eq!(conn_2.source, "192.0.2.1:40002".parse().unwrap());
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.inbound_available_permits(), 0);
 
         // 3rd inbound connection exceeds the budget and must be dropped immediately without
         // forwarding to the peer handler.
@@ -1751,21 +1768,196 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
             io.tcp.try_recv().is_err(),
             "exhausted budget must not forward a 3rd inbound connection"
         );
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.inbound_available_permits(), 0);
 
         // Dropping one accepted connection releases its 128 KiB permits immediately so the
         // listener accepts the next connection cleanly.
         drop(conn_1);
-        assert_eq!(budget.available_permits(), 128);
+        assert_eq!(budget.inbound_available_permits(), 128);
         assert!(!dial_inbound(40_004).await);
         let conn_4 = io.tcp.recv().await.unwrap();
         assert_eq!(conn_4.source, "192.0.2.1:40004".parse().unwrap());
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.inbound_available_permits(), 0);
 
         drop(conn_2);
         drop(conn_4);
-        assert_eq!(budget.available_permits(), 256);
+        assert_eq!(budget.inbound_available_permits(), 256);
         drop(open_tx);
+        peer.abort();
+        drop(session);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wireguard_connect_acquires_single_budget_permit_across_multi_address_fallback() {
+    use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([31_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([32_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+
+        let (first_syn_tx, first_syn_rx) = oneshot::channel::<()>();
+        let (release_rst_tx, release_rst_rx) = oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 94, None);
+            let mut received = vec![0_u8; 2048];
+            let mut output = vec![0_u8; 2048];
+            let mut sealed = vec![0_u8; 2048];
+            let mut first_syn_tx = Some(first_syn_tx);
+            let mut release_rst_rx = Some(release_rst_rx);
+            loop {
+                let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+                let mut input = &received[..length];
+                loop {
+                    let result = tunnel.decapsulate(Some(client.ip()), input, &mut output);
+                    input = &[];
+                    match result {
+                        TunnResult::Done => break,
+                        TunnResult::WriteToNetwork(data) => {
+                            server_socket.send_to(data, client).await.unwrap();
+                        }
+                        TunnResult::WriteToTunnelV4(packet, _) => {
+                            let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                            if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                                && tcp.syn()
+                                && !tcp.ack()
+                            {
+                                let dst = ip.dst_addr();
+                                let from = std::net::SocketAddrV4::new(dst, tcp.dst_port());
+                                let to = std::net::SocketAddrV4::new(ip.src_addr(), tcp.src_port());
+                                let ack_num = (tcp.seq_number().0 as u32).wrapping_add(1);
+                                let reply = if dst == Ipv4Addr::new(192, 0, 2, 10)
+                                    || dst == Ipv4Addr::new(192, 0, 2, 12)
+                                {
+                                    if let Some(tx) = first_syn_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if let Some(rx) = release_rst_rx.take() {
+                                        let _ = rx.await;
+                                    }
+                                    tcp_segment(from, to, TcpControl::Rst, 0, Some(ack_num))
+                                } else {
+                                    tcp_segment(from, to, TcpControl::Syn, 6_000, Some(ack_num))
+                                };
+                                if let TunnResult::WriteToNetwork(data) =
+                                    tunnel.encapsulate(&reply, &mut sealed)
+                                {
+                                    server_socket.send_to(data, client).await.unwrap();
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        // Room for exactly 1 compact outbound TCP socket (256 KiB).
+        let budget = WireGuardTcpBufferBudget::with_split_budgets(
+            2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
+            2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
+        );
+        let transports =
+            prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+                .await
+                .unwrap();
+        let session = WireGuardSession::start_with_tcp_budget(
+            config,
+            transports,
+            EcnMode::Off,
+            None,
+            budget.clone(),
+        )
+        .await
+        .unwrap();
+        session.native_probe(Duration::from_secs(2)).await.unwrap();
+        {
+            let mut cache = session.dns_cache.write().await;
+            cache.insert(
+                "fallback.example.test".into(),
+                DnsCacheEntry {
+                    addresses: vec![
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+                    ],
+                    expires: Instant::now() + Duration::from_secs(60),
+                },
+            );
+            cache.insert(
+                "all-fail.example.test".into(),
+                DnsCacheEntry {
+                    addresses: vec![
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 12)),
+                    ],
+                    expires: Instant::now() + Duration::from_secs(60),
+                },
+            );
+        }
+
+        // Caller A acquires the sole permit before attempting candidate 1 (192.0.2.10).
+        let session_a = Arc::clone(&session);
+        let caller_a = tokio::spawn(async move {
+            session_a
+                .connect("fallback.example.test", 8080, Duration::from_secs(2))
+                .await
+        });
+        first_syn_rx.await.unwrap();
+        assert_eq!(budget.outbound_available_permits(), 0);
+
+        // Queue Caller B on the saturated outbound semaphore before candidate 1 fails with RST.
+        let session_b = Arc::clone(&session);
+        let caller_b = tokio::spawn(async move {
+            session_b
+                .connect_ip("192.0.2.11:9090".parse().unwrap(), Duration::from_secs(2))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!caller_b.is_finished());
+
+        // Candidate 1 fails with RST -> Caller A falls back to candidate 2 (192.0.2.11) keeping
+        // the same permit without losing its FIFO slot to Caller B.
+        let _ = release_rst_tx.send(());
+        let stream_a = caller_a
+            .await
+            .unwrap()
+            .expect("multi-address fallback must succeed without re-queuing its permit");
+        assert!(!caller_b.is_finished());
+        assert_eq!(budget.outbound_available_permits(), 0);
+
+        // Dropping Caller A's stream unblocks Caller B.
+        drop(stream_a);
+        let stream_b = caller_b
+            .await
+            .unwrap()
+            .expect("queued caller must proceed once Caller A drops its stream");
+        drop(stream_b);
+        assert_eq!(budget.outbound_available_permits(), 256);
+
+        // When every candidate fails, the single acquired permit releases automatically.
+        let err = session
+            .connect("all-fail.example.test", 8080, Duration::from_secs(2))
+            .await
+            .err()
+            .expect("all-RST candidates must fail");
+        assert!(format!("{err:#}").contains("192.0.2.12:8080"), "{err:#}");
+        assert_eq!(budget.outbound_available_permits(), 256);
+
         peer.abort();
         drop(session);
     })
