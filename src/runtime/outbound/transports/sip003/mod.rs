@@ -40,8 +40,13 @@ struct PluginKey {
     bridged: bool,
 }
 
+struct BridgedStream {
+    stream: AnyStream,
+    owner: Weak<()>,
+}
+
 struct PluginBridge {
-    streams: mpsc::Sender<AnyStream>,
+    streams: mpsc::Sender<BridgedStream>,
     task: JoinHandle<()>,
 }
 
@@ -79,6 +84,7 @@ impl Drop for PluginInstance {
 struct PluginStream {
     stream: spike_transport::MeteredStream<TcpStream>,
     _instance: Arc<PluginInstance>,
+    _bridge_owner: Option<Arc<()>>,
 }
 
 impl AsyncRead for PluginStream {
@@ -142,22 +148,42 @@ pub(crate) async fn connect(
         let instance = plugin_instance(&key).await?;
         match connect_local(&instance, deadline).await {
             Ok(stream) => {
+                let mut bridge_owner = None;
                 if let Some(remote) = underlying.take() {
                     let bridge = instance
                         .bridge
                         .as_ref()
                         .context("SIP003 chained plugin has no stream bridge")?;
-                    if let Err(error) = bridge.streams.send(remote).await {
-                        underlying = Some(error.0);
-                        last_error = Some(anyhow::anyhow!("SIP003 stream bridge stopped"));
-                        evict(&key, &instance).await;
-                        drop(stream);
-                        continue;
+                    let owner = Arc::new(());
+                    match send_bridged_stream(
+                        &bridge.streams,
+                        remote,
+                        Arc::downgrade(&owner),
+                        deadline,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            bridge_owner = Some(owner);
+                        }
+                        Err(BridgedSendError::Closed(remote)) => {
+                            underlying = Some(remote);
+                            last_error = Some(anyhow::anyhow!("SIP003 stream bridge stopped"));
+                            evict(&key, &instance).await;
+                            drop(stream);
+                            continue;
+                        }
+                        Err(BridgedSendError::TimedOut) => {
+                            evict(&key, &instance).await;
+                            drop(stream);
+                            bail!("SIP003 stream bridge send timed out");
+                        }
                     }
                 }
                 return Ok(AnyStream::new(PluginStream {
                     stream: spike_transport::TcpTrafficContext::capture().meter(stream),
                     _instance: instance,
+                    _bridge_owner: bridge_owner,
                 }));
             }
             Err(error) => {
@@ -170,7 +196,32 @@ pub(crate) async fn connect(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("SIP003 plugin startup failed")))
 }
 
+enum BridgedSendError {
+    Closed(AnyStream),
+    TimedOut,
+}
+
+async fn send_bridged_stream(
+    sender: &mpsc::Sender<BridgedStream>,
+    stream: AnyStream,
+    owner: Weak<()>,
+    deadline: Instant,
+) -> std::result::Result<(), BridgedSendError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, sender.send(BridgedStream { stream, owner })).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(BridgedSendError::Closed(error.0.stream)),
+        Err(_) => Err(BridgedSendError::TimedOut),
+    }
+}
+
 async fn plugin_instance(key: &PluginKey) -> Result<Arc<PluginInstance>> {
+    if key.bridged {
+        // Isolate bridged (underlying-proxy) requests in a dedicated plugin
+        // instance so concurrent or dropped requests can never cross-pair
+        // preconnected underlying streams on a shared bridge port.
+        return Ok(Arc::new(start_plugin(key).await?));
+    }
     let mut plugins = PLUGINS.lock().await;
     plugins.retain(|_, instance| instance.strong_count() > 0);
     if let Some(instance) = plugins.get(key).and_then(Weak::upgrade) {
@@ -249,22 +300,32 @@ fn reserve_loopback_port() -> Result<u16> {
 
 async fn connect_local(instance: &PluginInstance, deadline: Instant) -> Result<TcpStream> {
     loop {
-        match TcpStream::connect(instance.local_addr).await {
-            Ok(stream) => return Ok(stream),
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let connected = tokio::time::timeout(remaining, TcpStream::connect(instance.local_addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("SIP003 plugin listener startup timed out"))?;
+        match connected {
+            Ok(stream) => {
+                if let Some(status) = instance.exited()? {
+                    bail!("SIP003 plugin exited before accepting connections: {status}");
+                }
+                return Ok(stream);
+            }
             Err(error) => {
                 if let Some(status) = instance.exited()? {
                     bail!("SIP003 plugin exited before accepting connections: {status}");
                 }
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(error).context("SIP003 plugin listener startup timed out");
                 }
-                tokio::time::sleep(START_RETRY_INTERVAL).await;
+                tokio::time::sleep(START_RETRY_INTERVAL.min(remaining)).await;
             }
         }
     }
 }
 
-async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream>) {
+async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<BridgedStream>) {
     loop {
         let (plugin, _) = match listener.accept().await {
             Ok(connection) => connection,
@@ -273,7 +334,7 @@ async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream
                 return;
             }
         };
-        let Some(mut underlying) = streams.recv().await else {
+        let Some(mut underlying) = recv_live_bridged_stream(&mut streams).await else {
             return;
         };
         let mut plugin = spike_transport::TcpTrafficContext::capture().meter(plugin);
@@ -283,6 +344,17 @@ async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<AnyStream
             }
         });
     }
+}
+
+async fn recv_live_bridged_stream(
+    streams: &mut mpsc::Receiver<BridgedStream>,
+) -> Option<AnyStream> {
+    while let Some(entry) = streams.recv().await {
+        if entry.owner.strong_count() > 0 {
+            return Some(entry.stream);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -305,7 +377,14 @@ mod tests {
             })
             .await;
         let (underlying, mut peer) = tokio::io::duplex(4096);
-        streams.send(AnyStream::new(underlying)).await.unwrap();
+        let owner = Arc::new(());
+        streams
+            .send(BridgedStream {
+                stream: AnyStream::new(underlying),
+                owner: Arc::downgrade(&owner),
+            })
+            .await
+            .unwrap();
         let mut plugin = TcpStream::connect(address).await.unwrap();
         plugin.write_all(b"mock").await.unwrap();
         let mut received = [0_u8; 4];
@@ -331,5 +410,113 @@ mod tests {
             0
         );
         assert!(streams.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_local_rejects_exited_plugin_even_when_port_accepts() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let unrelated_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = unrelated_listener.local_addr().unwrap();
+            let mut command = Command::new("true");
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut child = ManagedChild::spawn(&mut command, false).unwrap();
+            // Wait until the child has definitely exited before calling connect_local.
+            let _ = child.wait().await.unwrap();
+            let instance = PluginInstance {
+                local_addr: addr,
+                child: StdMutex::new(Some(child)),
+                bridge: None,
+            };
+            let err = connect_local(&instance, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("exited before accepting"),
+                "{err:#}"
+            );
+        })
+        .await
+        .expect("connect_local exited-child test timed out");
+    }
+
+    #[tokio::test]
+    async fn run_bridge_skips_dropped_stale_requests_and_pairs_live_stream() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (streams, receiver) = mpsc::channel(BRIDGE_QUEUE_CAPACITY);
+            let worker = tokio::spawn(run_bridge(listener, receiver));
+
+            // Queue a stale request whose owner has already been dropped.
+            let (stale_underlying, _stale_peer) = tokio::io::duplex(4096);
+            let stale_owner = Arc::new(());
+            let stale_weak = Arc::downgrade(&stale_owner);
+            drop(stale_owner);
+            streams
+                .send(BridgedStream {
+                    stream: AnyStream::new(stale_underlying),
+                    owner: stale_weak,
+                })
+                .await
+                .unwrap();
+
+            // Queue a live request.
+            let (live_underlying, mut live_peer) = tokio::io::duplex(4096);
+            let live_owner = Arc::new(());
+            streams
+                .send(BridgedStream {
+                    stream: AnyStream::new(live_underlying),
+                    owner: Arc::downgrade(&live_owner),
+                })
+                .await
+                .unwrap();
+
+            let mut plugin = TcpStream::connect(address).await.unwrap();
+            plugin.write_all(b"live").await.unwrap();
+            let mut received = [0u8; 4];
+            live_peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"live");
+
+            worker.abort();
+            let _ = worker.await;
+        })
+        .await
+        .expect("stale bridge skip test timed out");
+    }
+
+    #[tokio::test]
+    async fn send_bridged_stream_times_out_when_queue_is_full() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (tx, _rx) = mpsc::channel(1);
+            let owner1 = Arc::new(());
+            let (s1, _p1) = tokio::io::duplex(64);
+            send_bridged_stream(
+                &tx,
+                AnyStream::new(s1),
+                Arc::downgrade(&owner1),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .ok()
+            .unwrap();
+
+            let owner2 = Arc::new(());
+            let (s2, _p2) = tokio::io::duplex(64);
+            let res = send_bridged_stream(
+                &tx,
+                AnyStream::new(s2),
+                Arc::downgrade(&owner2),
+                Instant::now() + Duration::from_millis(25),
+            )
+            .await;
+            assert!(matches!(res, Err(BridgedSendError::TimedOut)));
+        })
+        .await
+        .expect("bounded bridge send test timed out");
     }
 }

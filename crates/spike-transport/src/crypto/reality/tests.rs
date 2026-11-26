@@ -326,3 +326,34 @@ async fn authenticated_tls_roundtrip_survives_fragmentation_and_rejects_ordinary
         }
     }
 }
+
+#[test]
+fn chrome_grease_cipher_suite_is_independent_of_grease_ech_enc() {
+    use rustls::client::ClientHelloRewriter;
+
+    let (mut tls, _) = client_config(&config()).unwrap();
+    let tls_mut = Arc::make_mut(&mut tls);
+    tls_mut.client_hello_rewriter = None;
+    tls_mut.session_id_hook = None;
+    let mut conn =
+        rustls::ClientConnection::new(tls, ServerName::try_from("cover.example.test").unwrap())
+            .unwrap();
+    let mut record = Vec::new();
+    conn.write_tls(&mut record).unwrap();
+    let raw = &record[5..];
+
+    let mut entropy = [0u8; 512];
+    entropy[6] = 0x01; // GREASE ECH enc[0]
+    entropy[38] = 0x05; // GREASE cipher suite
+    let rewriter = chrome::Chrome::from_entropy_for_test(entropy, Arc::new(State::default()));
+    let rewritten = rewriter.rewrite(raw, false).unwrap();
+
+    let cipher_offset = 39 + usize::from(rewritten[38]) + 2;
+    let first_cipher = u16::from_be_bytes([rewritten[cipher_offset], rewritten[cipher_offset + 1]]);
+    let exts = chrome::extensions(&rewritten).unwrap();
+    let ech = &exts.iter().find(|(id, _)| *id == 0xfe0d).unwrap().1;
+    let ech_enc_first = ech[8];
+
+    assert_eq!(ech_enc_first, 0x01);
+    assert_eq!(first_cipher, 0x0a0a + 0x05 * 0x1010);
+}

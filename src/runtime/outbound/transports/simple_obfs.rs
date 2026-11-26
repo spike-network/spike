@@ -61,61 +61,55 @@ pub async fn wrap_obfs(
 fn poll_pending_write(
     inner: &mut AnyStream,
     pending: &mut Vec<u8>,
+    pending_pos: &mut usize,
     cx: &mut TaskContext<'_>,
 ) -> Poll<io::Result<()>> {
-    while !pending.is_empty() {
-        let wire = std::mem::take(pending);
-        match Pin::new(&mut *inner).poll_write(cx, &wire) {
+    while *pending_pos < pending.len() {
+        match Pin::new(&mut *inner).poll_write(cx, &pending[*pending_pos..]) {
             Poll::Ready(Ok(0)) => {
-                *pending = wire;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "simple-obfs write zero",
                 )));
             }
             Poll::Ready(Ok(written)) => {
-                if written < wire.len() {
-                    pending.extend_from_slice(&wire[written..]);
-                }
+                *pending_pos += written;
             }
-            Poll::Ready(Err(error)) => {
-                *pending = wire;
-                return Poll::Ready(Err(error));
-            }
-            Poll::Pending => {
-                *pending = wire;
-                return Poll::Pending;
-            }
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Pending => return Poll::Pending,
         }
     }
+    pending.clear();
+    *pending_pos = 0;
     Poll::Ready(Ok(()))
 }
 
 struct HttpObfs {
     inner: AnyStream,
-    host: String,
-    port: u16,
+    host_hdr: String,
     uri: String,
     first_write: bool,
     first_read: bool,
     write_pending: Vec<u8>,
-    write_accepted: usize,
+    write_pending_pos: usize,
+    write_plain: Option<Vec<u8>>,
     read_pending: Vec<u8>,
     read_pos: usize,
 }
 
 impl HttpObfs {
     fn new(inner: AnyStream, host: &str, port: u16, uri: Option<&str>) -> Result<Self> {
+        let host_hdr = format_http_host_header(host, port)?;
         let uri = normalize_http_uri(uri)?;
         Ok(Self {
             inner,
-            host: host.to_string(),
-            port,
+            host_hdr,
             uri,
             first_write: true,
             first_read: true,
             write_pending: Vec::new(),
-            write_accepted: 0,
+            write_pending_pos: 0,
+            write_plain: None,
             read_pending: Vec::new(),
             read_pos: 0,
         })
@@ -129,10 +123,19 @@ impl AsyncWrite for HttpObfs {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
             Poll::Ready(Ok(())) => {
-                if this.write_accepted != 0 {
-                    return Poll::Ready(Ok(std::mem::take(&mut this.write_accepted)));
+                if this.write_plain.is_some() {
+                    return Poll::Ready(spike_transport::finish_pending_write(
+                        &mut this.write_plain,
+                        buf,
+                        "obfs-http",
+                    ));
                 }
             }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -149,16 +152,11 @@ impl AsyncWrite for HttpObfs {
         let mut key = [0u8; 16];
         rand::rng().fill_bytes(&mut key);
         let key_b64 = b64_encode(&key);
-        let host_hdr = if this.port == 80 {
-            this.host.clone()
-        } else {
-            format!("{}:{}", this.host, this.port)
-        };
         let ua_minor = rand::random::<u8>() % 54;
         let ua_patch = rand::random::<u8>() % 2;
         let request = format!(
             "GET {} HTTP/1.1\r\n\
-Host: {host_hdr}\r\n\
+Host: {}\r\n\
 User-Agent: curl/7.{ua_minor}.{ua_patch}\r\n\
 Upgrade: websocket\r\n\
 Connection: Upgrade\r\n\
@@ -166,16 +164,27 @@ Sec-WebSocket-Key: {key_b64}\r\n\
 Content-Length: {}\r\n\
 \r\n",
             this.uri,
+            this.host_hdr,
             buf.len()
         );
+        this.write_pending.clear();
+        this.write_pending_pos = 0;
         this.write_pending.reserve(request.len() + buf.len());
         this.write_pending.extend_from_slice(request.as_bytes());
         this.write_pending.extend_from_slice(buf);
-        this.write_accepted = buf.len();
+        this.write_plain = Some(buf.to_vec());
         this.first_write = false;
 
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(std::mem::take(&mut this.write_accepted))),
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
+            Poll::Ready(Ok(())) => {
+                this.write_plain = None;
+                Poll::Ready(Ok(buf.len()))
+            }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
         }
@@ -183,15 +192,53 @@ Content-Length: {}\r\n\
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
+            Poll::Ready(Ok(())) => {
+                this.write_plain = None;
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
             other => other,
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
+}
+
+fn format_http_host_header(host: &str, port: u16) -> Result<String> {
+    let host = host.trim();
+    if host.is_empty() {
+        bail!("obfs-host must not be empty");
+    }
+    if host
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        bail!("obfs-host contains whitespace or control bytes");
+    }
+    let authority = if host.starts_with('[') && host.ends_with(']') {
+        host.to_string()
+    } else if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let header = if port == 80 {
+        authority
+    } else {
+        format!("{authority}:{port}")
+    };
+    http::HeaderValue::from_str(&header).context("invalid obfs-host header")?;
+    Ok(header)
 }
 
 fn normalize_http_uri(uri: Option<&str>) -> Result<String> {
@@ -280,7 +327,8 @@ struct TlsObfs {
     first_read: bool,
     remain: usize,
     write_pending: Vec<u8>,
-    write_accepted: usize,
+    write_pending_pos: usize,
+    write_plain: Option<Vec<u8>>,
     read_header: Vec<u8>,
 }
 
@@ -293,7 +341,8 @@ impl TlsObfs {
             first_read: true,
             remain: 0,
             write_pending: Vec::new(),
-            write_accepted: 0,
+            write_pending_pos: 0,
+            write_plain: None,
             read_header: Vec::new(),
         }
     }
@@ -306,10 +355,19 @@ impl AsyncWrite for TlsObfs {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
             Poll::Ready(Ok(())) => {
-                if this.write_accepted != 0 {
-                    return Poll::Ready(Ok(std::mem::take(&mut this.write_accepted)));
+                if this.write_plain.is_some() {
+                    return Poll::Ready(spike_transport::finish_pending_write(
+                        &mut this.write_plain,
+                        buf,
+                        "obfs-tls",
+                    ));
                 }
             }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -319,23 +377,40 @@ impl AsyncWrite for TlsObfs {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if this.first_write {
-            this.write_pending = match make_client_hello(buf, &this.server) {
+        let accepted = if this.first_write {
+            let max_first = TLS_CHUNK.min(
+                (u16::MAX as usize).saturating_sub(212usize.saturating_add(this.server.len())),
+            );
+            let accepted = buf.len().min(max_first.max(1));
+            this.write_pending = match make_client_hello(&buf[..accepted], &this.server) {
                 Ok(client_hello) => client_hello,
                 Err(error) => return Poll::Ready(Err(error)),
             };
+            this.write_pending_pos = 0;
             this.first_write = false;
+            accepted
         } else {
-            for chunk in buf.chunks(TLS_CHUNK) {
-                this.write_pending.extend_from_slice(&[0x17, 0x03, 0x03]);
-                this.write_pending
-                    .extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-                this.write_pending.extend_from_slice(chunk);
+            let accepted = buf.len().min(TLS_CHUNK);
+            this.write_pending.clear();
+            this.write_pending_pos = 0;
+            this.write_pending.reserve(TLS_RECORD_HEADER_LEN + accepted);
+            this.write_pending.extend_from_slice(&[0x17, 0x03, 0x03]);
+            this.write_pending
+                .extend_from_slice(&(accepted as u16).to_be_bytes());
+            this.write_pending.extend_from_slice(&buf[..accepted]);
+            accepted
+        };
+        this.write_plain = Some(buf[..accepted].to_vec());
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
+            Poll::Ready(Ok(())) => {
+                this.write_plain = None;
+                Poll::Ready(Ok(accepted))
             }
-        }
-        this.write_accepted = buf.len();
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(std::mem::take(&mut this.write_accepted))),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
         }
@@ -343,14 +418,25 @@ impl AsyncWrite for TlsObfs {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match poll_pending_write(&mut this.inner, &mut this.write_pending, cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+        match poll_pending_write(
+            &mut this.inner,
+            &mut this.write_pending,
+            &mut this.write_pending_pos,
+            cx,
+        ) {
+            Poll::Ready(Ok(())) => {
+                this.write_plain = None;
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
             other => other,
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match self.as_mut().poll_flush(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            other => other,
+        }
     }
 }
 
@@ -397,6 +483,9 @@ impl AsyncRead for TlsObfs {
                 let mut read_buf = ReadBuf::new(&mut tmp[..want]);
                 match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
+                        if !self.first_read && self.read_header.is_empty() {
+                            return Poll::Ready(Ok(()));
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "obfs-tls EOF in record header",
@@ -643,5 +732,126 @@ mod tests {
         prefix[105..107].copy_from_slice(&37u16.to_be_bytes());
 
         assert_eq!(parse_tls_server_prefix(&prefix).unwrap(), 37);
+    }
+
+    #[test]
+    fn http_obfs_host_brackets_ipv6_and_rejects_header_injection() {
+        assert_eq!(
+            format_http_host_header("2001:db8::1", 80).unwrap(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            format_http_host_header("2001:db8::1", 8080).unwrap(),
+            "[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            format_http_host_header("[2001:db8::1]", 443).unwrap(),
+            "[2001:db8::1]:443"
+        );
+        assert!(format_http_host_header("cover.example.test\r\nEvil: 1", 80).is_err());
+        assert!(format_http_host_header("", 80).is_err());
+    }
+
+    #[tokio::test]
+    async fn tls_obfs_clean_eof_large_first_write_and_shutdown_drain() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (transport, mut peer) = tokio::io::duplex(256);
+            let mut obfs = TlsObfs::new(AnyStream::new(transport), "cover.example.test");
+            let payload = vec![0x5au8; 70 * 1024];
+            let expected = payload.clone();
+
+            let server = tokio::spawn(async move {
+                // Read first ClientHello record and verify its size fits u16.
+                let mut header = [0u8; 5];
+                peer.read_exact(&mut header).await.unwrap();
+                assert_eq!(&header[..3], &[0x16, 0x03, 0x01]);
+                let ch_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                let mut ch_body = vec![0u8; ch_len];
+                peer.read_exact(&mut ch_body).await.unwrap();
+                let mut total = ch_len - 212 - "cover.example.test".len();
+
+                // Read subsequent application data records until client EOF.
+                loop {
+                    match peer.read_exact(&mut header).await {
+                        Ok(_) => {
+                            assert_eq!(&header[..3], &[0x17, 0x03, 0x03]);
+                            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                            let mut chunk = vec![0u8; len];
+                            peer.read_exact(&mut chunk).await.unwrap();
+                            assert!(chunk.iter().all(|b| *b == 0x5a));
+                            total += len;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+                        Err(err) => panic!("unexpected server read error: {err}"),
+                    }
+                }
+                assert_eq!(total, expected.len());
+
+                // Send server prefix carrying "hello", then one app-data record "world", then clean EOF.
+                let mut prefix = vec![0u8; TLS_SERVER_PREFIX_LEN];
+                prefix[..3].copy_from_slice(&[0x16, 0x03, 0x01]);
+                prefix[5] = 0x02;
+                prefix[96..102].copy_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+                prefix[102..105].copy_from_slice(&[0x16, 0x03, 0x03]);
+                prefix[105..107].copy_from_slice(&5u16.to_be_bytes());
+                peer.write_all(&prefix).await.unwrap();
+                peer.write_all(b"hello").await.unwrap();
+                peer.write_all(&[0x17, 0x03, 0x03, 0x00, 0x05])
+                    .await
+                    .unwrap();
+                peer.write_all(b"world").await.unwrap();
+                peer.shutdown().await.unwrap();
+            });
+
+            obfs.write_all(&payload).await.unwrap();
+            obfs.shutdown().await.unwrap();
+
+            let mut reply = Vec::new();
+            obfs.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"helloworld");
+            server.await.unwrap();
+        })
+        .await
+        .expect("tls_obfs test timed out");
+    }
+
+    #[tokio::test]
+    async fn obfs_flush_after_cancelled_pending_write_clears_stale_accepted_len() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (transport, mut peer) = tokio::io::duplex(16);
+            let mut obfs = HttpObfs::new(
+                AnyStream::new(transport),
+                "cover.example.test",
+                80,
+                Some("/obfs"),
+            )
+            .unwrap();
+            let waker = Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+
+            // First write exceeds duplex buffer and returns Pending.
+            assert!(
+                Pin::new(&mut obfs)
+                    .poll_write(&mut cx, b"first-payload-exceeding-buffer")
+                    .is_pending()
+            );
+
+            // Drain peer concurrently while flushing and then issuing a smaller write_all.
+            let drain = tokio::spawn(async move {
+                let mut all = Vec::new();
+                peer.read_to_end(&mut all).await.unwrap();
+                all
+            });
+
+            obfs.flush().await.unwrap();
+            // Without clearing write_plain on flush, a shorter write_all would panic or drop data.
+            obfs.write_all(b"hi").await.unwrap();
+            obfs.shutdown().await.unwrap();
+
+            let received = drain.await.unwrap();
+            assert!(received.ends_with(b"first-payload-exceeding-bufferhi"));
+        })
+        .await
+        .expect("obfs flush pending state test timed out");
     }
 }

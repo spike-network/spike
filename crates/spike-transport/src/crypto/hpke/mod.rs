@@ -139,30 +139,33 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
-    fn nonce(&mut self) -> Result<aead::Nonce, Error> {
+    fn compute_nonce(&self) -> aead::Nonce {
         let mut nonce = self.nonce;
         for (byte, sequence) in nonce[4..].iter_mut().zip(self.sequence.to_be_bytes()) {
             *byte ^= sequence;
         }
-        self.sequence = self.sequence.checked_add(1).ok_or_else(error)?;
-        Ok(aead::Nonce::assume_unique_for_key(nonce))
+        aead::Nonce::assume_unique_for_key(nonce)
     }
 }
 
 impl HpkeSealer for Context {
     fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        let nonce = self.nonce()?;
-        let mut ciphertext = plaintext.to_vec();
+        let next_sequence = self.sequence.checked_add(1).ok_or_else(error)?;
+        let nonce = self.compute_nonce();
+        let mut ciphertext = Vec::with_capacity(plaintext.len() + self.key.algorithm().tag_len());
+        ciphertext.extend_from_slice(plaintext);
         self.key
             .seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut ciphertext)
             .map_err(|_| error())?;
+        self.sequence = next_sequence;
         Ok(ciphertext)
     }
 }
 
 impl HpkeOpener for Context {
     fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
-        let nonce = self.nonce()?;
+        let next_sequence = self.sequence.checked_add(1).ok_or_else(error)?;
+        let nonce = self.compute_nonce();
         let mut plaintext = ciphertext.to_vec();
         let size = self
             .key
@@ -170,6 +173,7 @@ impl HpkeOpener for Context {
             .map_err(|_| error())?
             .len();
         plaintext.truncate(size);
+        self.sequence = next_sequence;
         Ok(plaintext)
     }
 }

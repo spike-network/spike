@@ -120,7 +120,14 @@ async fn bridge_counts_its_socket_and_does_not_remeter_the_underlying() {
             )
             .await;
         let bridge = workers.spawn(run_bridge(plugin_listener, receiver));
-        streams.send(underlying).await.unwrap();
+        let bridge_owner = Arc::new(());
+        streams
+            .send(BridgedStream {
+                stream: underlying,
+                owner: Arc::downgrade(&bridge_owner),
+            })
+            .await
+            .unwrap();
         let remote = tokio::spawn(async move {
             let (mut socket, _) = remote_listener.accept().await.unwrap();
             let mut body = Vec::new();

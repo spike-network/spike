@@ -12,7 +12,7 @@ pub struct TcpConnection {
     inner: TcpStream,
     #[cfg(target_os = "macos")]
     fast_open: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     resume_on_read: bool,
 }
 
@@ -22,17 +22,18 @@ impl From<TcpStream> for TcpConnection {
             inner,
             #[cfg(target_os = "macos")]
             fast_open: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
             resume_on_read: false,
         }
     }
 }
 
 impl TcpConnection {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     pub(crate) fn deferred_fast_open(inner: TcpStream) -> Self {
         Self {
             inner,
+            #[cfg(target_os = "macos")]
             fast_open: true,
             resume_on_read: true,
         }
@@ -88,6 +89,37 @@ impl TcpConnection {
                 (&mut byte as *mut u8).cast(),
                 1,
                 libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock
+                && error.raw_os_error() != Some(libc::EINPROGRESS)
+            {
+                return Err(error);
+            }
+        }
+        self.resume_on_read = false;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn resume_for_read(&mut self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        if !self.resume_on_read {
+            return Ok(());
+        }
+        // With TCP_FASTOPEN_CONNECT, connect() defers SYN until the first
+        // send(). Trigger the handshake with a zero-byte send so server-first
+        // protocols do not stall in poll_read().
+        let byte = 0_u8;
+        // SAFETY: the live nonblocking socket and zero-length pointer are valid for the call.
+        let result = unsafe {
+            libc::send(
+                self.inner.as_raw_fd(),
+                (&byte as *const u8).cast(),
+                0,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
             )
         };
         if result < 0 {
@@ -158,7 +190,7 @@ impl AsyncRead for TcpConnection {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
         this.resume_for_read()?;
         Pin::new(&mut this.inner).poll_read(cx, buffer)
     }
@@ -222,6 +254,15 @@ impl AsyncWrite for TcpConnection {
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let result = Pin::new(&mut this.inner).poll_write(cx, buffer);
+            if !buffer.is_empty() && matches!(result, Poll::Ready(_)) {
+                this.resume_on_read = false;
+            }
+            result
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         Pin::new(&mut this.inner).poll_write(cx, buffer)
     }
 
@@ -240,7 +281,17 @@ impl AsyncWrite for TcpConnection {
                     .map_or(&[], |buffer| &**buffer),
             );
         }
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, buffers)
+        let this = self.get_mut();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let result = Pin::new(&mut this.inner).poll_write_vectored(cx, buffers);
+            if buffers.iter().any(|buf| !buf.is_empty()) && matches!(result, Poll::Ready(_)) {
+                this.resume_on_read = false;
+            }
+            result
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Pin::new(&mut this.inner).poll_write_vectored(cx, buffers)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -264,6 +315,8 @@ impl AsyncWrite for TcpConnection {
             std::task::ready!(this.poll_connected(cx))?;
             this.fast_open = false;
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        this.resume_for_read()?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }

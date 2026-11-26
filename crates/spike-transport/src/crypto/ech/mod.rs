@@ -45,46 +45,73 @@ impl EchClient {
         let name =
             ServerName::try_from(name.to_owned()).context("invalid ECH inner server name")?;
         let tls = self
-            .retry(|offer| {
-                // Stock rustls mirrors this ALPN in ClientHelloOuter. Keep the
-                // configuration centralized here until an outer-ALPN API is available.
-                let config = cached_ech_config(&offer, ALPN, skip_verify, fingerprint);
-                let raw = dial();
-                let name = name.clone();
-                async move {
-                    let config = config.map_err(std::io::Error::other)?;
-                    let raw = raw.await.map_err(std::io::Error::other)?;
-                    TlsConnector::from(config).connect(name, raw).await
-                }
-            })
+            .retry(
+                !skip_verify,
+                |offer| {
+                    // Stock rustls mirrors this ALPN in ClientHelloOuter. Keep the
+                    // configuration centralized here until an outer-ALPN API is available.
+                    let config = cached_ech_config(&offer, ALPN, skip_verify, fingerprint);
+                    let raw = dial();
+                    let name = name.clone();
+                    async move {
+                        let config = config.map_err(std::io::Error::other)?;
+                        let raw = raw.await.map_err(std::io::Error::other)?;
+                        TlsConnector::from(config).connect(name, raw).await
+                    }
+                },
+                |tls| {
+                    let connection = tls.get_ref().1;
+                    verify_negotiation(
+                        connection.ech_status(),
+                        connection.protocol_version(),
+                        connection.alpn_protocol(),
+                    )
+                },
+            )
             .await?;
         let connection = tls.get_ref().1;
-        verify_negotiation(
-            connection.ech_status(),
-            connection.protocol_version(),
-            connection.alpn_protocol(),
-        )?;
         let exporter = connection
             .export_keying_material([0; 32], EXPORTER_LABEL, None)
             .context("export ECH-TLS identity material")?;
         Ok((AnyStream::new(tls), exporter))
     }
 
-    async fn retry<T, F, Fut>(&self, mut handshake: F) -> Result<T>
+    async fn retry<T, F, Fut, V>(
+        &self,
+        allow_retry: bool,
+        mut handshake: F,
+        mut verify: V,
+    ) -> Result<T>
     where
         F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = std::io::Result<T>>,
+        V: FnMut(&T) -> Result<()>,
     {
-        let mut offer = self.config.lock().unwrap().clone();
+        let mut offer = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut retried = false;
         for attempt in 0..=1 {
             match handshake(offer.clone()).await {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    verify(&value)?;
+                    if retried {
+                        *self
+                            .config
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = offer;
+                    }
+                    return Ok(value);
+                }
                 Err(error) => {
                     if attempt == 0
+                        && allow_retry
                         && let Some(retry) = retry_config(&error)
                     {
                         offer = retry;
-                        *self.config.lock().unwrap() = offer.clone();
+                        retried = true;
                         continue;
                     }
                     return Err(error).context("ECH-TLS handshake failed");

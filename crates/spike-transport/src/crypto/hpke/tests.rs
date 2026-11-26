@@ -98,3 +98,26 @@ fn every_suite_authenticates_context_data_and_rejects_low_order_keys() {
         );
     }
 }
+
+#[test]
+fn failed_open_preserves_sequence_number_per_rfc9180() {
+    for suite in SUITES {
+        let (public, private) = suite.generate_key_pair().unwrap();
+        let (enc, mut sender) = suite.setup_sealer(b"mock-info", &public).unwrap();
+        let mut receiver = suite.setup_opener(&enc, b"mock-info", &private).unwrap();
+
+        let ct0 = sender.seal(b"aad-0", b"msg-0").unwrap();
+        let ct1 = sender.seal(b"aad-1", b"msg-1").unwrap();
+
+        // Wrong AAD and corrupted ciphertext must fail without advancing sequence.
+        assert!(receiver.open(b"wrong-aad", &ct0).is_err());
+        let mut corrupt = ct0.clone();
+        corrupt[0] ^= 0xff;
+        assert!(receiver.open(b"aad-0", &corrupt).is_err());
+
+        // Subsequent valid opens at sequence 0 and 1 must still succeed.
+        assert_eq!(receiver.open(b"aad-0", &ct0).unwrap(), b"msg-0");
+        assert!(receiver.open(b"wrong-aad", &ct1).is_err());
+        assert_eq!(receiver.open(b"aad-1", &ct1).unwrap(), b"msg-1");
+    }
+}

@@ -139,18 +139,22 @@ async fn authenticated_rejection_retries_once_and_keeps_the_replacement_in_memor
     };
     let count = AtomicUsize::new(0);
     let result = client
-        .retry(|offer| {
-            let attempt = count.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(
-                offer,
-                if attempt == 0 {
-                    original.clone()
-                } else {
-                    replacement.clone()
-                }
-            );
-            std::future::ready(if attempt == 0 { Err(rejected()) } else { Ok(7) })
-        })
+        .retry(
+            true,
+            |offer| {
+                let attempt = count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    offer,
+                    if attempt == 0 {
+                        original.clone()
+                    } else {
+                        replacement.clone()
+                    }
+                );
+                std::future::ready(if attempt == 0 { Err(rejected()) } else { Ok(7) })
+            },
+            |_| Ok(()),
+        )
         .await
         .unwrap();
     assert_eq!(result, 7);
@@ -159,10 +163,14 @@ async fn authenticated_rejection_retries_once_and_keeps_the_replacement_in_memor
     let count = AtomicUsize::new(0);
     assert!(
         client
-            .retry(|_| {
-                count.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(Err::<(), _>(rejected()))
-            })
+            .retry(
+                true,
+                |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err::<(), _>(rejected()))
+                },
+                |_| Ok(()),
+            )
             .await
             .is_err()
     );
@@ -170,14 +178,114 @@ async fn authenticated_rejection_retries_once_and_keeps_the_replacement_in_memor
     let count = AtomicUsize::new(0);
     assert!(
         client
-            .retry(|_| {
-                count.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(Err::<(), _>(std::io::Error::other("mock TLS error")))
-            })
+            .retry(
+                true,
+                |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err::<(), _>(std::io::Error::other("mock TLS error")))
+                },
+                |_| Ok(()),
+            )
             .await
             .is_err()
     );
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unauthenticated_or_unverified_retry_never_replaces_stored_config() {
+    use rustls::internal::msgs::{codec::Reader, handshake::EchConfigPayload};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (original, _) = fixture();
+        let (replacement, _) = fixture();
+        let rejected = || {
+            let configs = Vec::<EchConfigPayload>::read(&mut Reader::init(&replacement)).unwrap();
+            std::io::Error::other(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs)),
+            ))
+        };
+
+        // skip_verify == true (allow_retry == false) must reject retry adoption completely.
+        let client = EchClient {
+            config: Mutex::new(original.clone()),
+        };
+        let attempts = AtomicUsize::new(0);
+        assert!(
+            client
+                .retry(
+                    false,
+                    |offer| {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(offer, original);
+                        std::future::ready(Err::<(), _>(rejected()))
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(*client.config.lock().unwrap(), original);
+
+        // Failed attempt 1 must not commit the retry config.
+        let attempts = AtomicUsize::new(0);
+        assert!(
+            client
+                .retry(
+                    true,
+                    |offer| {
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(
+                            &offer,
+                            if attempt == 0 {
+                                &original
+                            } else {
+                                &replacement
+                            }
+                        );
+                        std::future::ready(Err::<(), _>(if attempt == 0 {
+                            rejected()
+                        } else {
+                            std::io::Error::other("mock retry failure")
+                        }))
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(*client.config.lock().unwrap(), original);
+
+        // Attempt 1 failing verify_negotiation must not commit the retry config.
+        let attempts = AtomicUsize::new(0);
+        assert!(
+            client
+                .retry(
+                    true,
+                    |offer| {
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(
+                            &offer,
+                            if attempt == 0 {
+                                &original
+                            } else {
+                                &replacement
+                            }
+                        );
+                        std::future::ready(if attempt == 0 { Err(rejected()) } else { Ok(1) })
+                    },
+                    |_| bail!("mock negotiation verification failure"),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(*client.config.lock().unwrap(), original);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

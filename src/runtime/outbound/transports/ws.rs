@@ -105,6 +105,7 @@ pub async fn upgrade_websocket(
         read_control: Vec::new(),
         read_closed: false,
         write_pending: Vec::new(),
+        write_pending_pos: 0,
         close_sent: false,
         fragmented: false,
         control_flush_pending: false,
@@ -263,6 +264,7 @@ struct WsStream {
     read_control: Vec<u8>,
     read_closed: bool,
     write_pending: Vec<u8>,
+    write_pending_pos: usize,
     close_sent: bool,
     fragmented: bool,
     control_flush_pending: bool,
@@ -278,30 +280,29 @@ struct ReadFrame {
 
 impl WsStream {
     fn poll_write_pending(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        while !self.write_pending.is_empty() {
-            let frame = std::mem::take(&mut self.write_pending);
-            match Pin::new(&mut self.inner).poll_write(cx, &frame) {
+        while self.write_pending_pos < self.write_pending.len() {
+            match Pin::new(&mut self.inner)
+                .poll_write(cx, &self.write_pending[self.write_pending_pos..])
+            {
                 Poll::Ready(Ok(0)) => {
-                    self.write_pending = frame;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "websocket write zero",
                     )));
                 }
                 Poll::Ready(Ok(written)) => {
-                    if written < frame.len() {
-                        self.write_pending.extend_from_slice(&frame[written..]);
-                    }
+                    self.write_pending_pos += written;
                 }
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(error));
                 }
                 Poll::Pending => {
-                    self.write_pending = frame;
                     return Poll::Pending;
                 }
             }
         }
+        self.write_pending.clear();
+        self.write_pending_pos = 0;
         Poll::Ready(Ok(()))
     }
 
@@ -494,9 +495,21 @@ impl AsyncWrite for WsStream {
 
         let accepted = buf.len().min(WRITE_FRAME_SIZE);
         self.write_pending = encode_client_frame(0x02, &buf[..accepted]);
+        self.write_pending_pos = 0;
         match self.poll_write_pending(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(accepted)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    if self.write_pending_pos == 0 {
+                        self.write_pending.clear();
+                        Poll::Ready(Err(error))
+                    } else {
+                        Poll::Ready(Ok(accepted))
+                    }
+                } else {
+                    Poll::Ready(Err(error))
+                }
+            }
         }
     }
 
@@ -514,6 +527,7 @@ impl AsyncWrite for WsStream {
         }
         if !self.close_sent {
             self.write_pending = encode_client_frame(0x08, &[]);
+            self.write_pending_pos = 0;
             self.close_sent = true;
             match self.poll_write_pending(cx) {
                 Poll::Ready(Ok(())) => {}
@@ -594,9 +608,11 @@ impl AsyncRead for WsStream {
                     }
                     0x09 => {
                         let payload = std::mem::take(&mut self.read_control);
-                        self.write_pending
-                            .extend_from_slice(&encode_client_frame(0x0a, &payload));
-                        self.control_flush_pending = true;
+                        if !self.close_sent {
+                            self.write_pending
+                                .extend_from_slice(&encode_client_frame(0x0a, &payload));
+                            self.control_flush_pending = true;
+                        }
                     }
                     0x0a => self.read_control.clear(),
                     _ => self.read_control.clear(),
@@ -698,6 +714,7 @@ mod tests {
             read_control: Vec::new(),
             read_closed: false,
             write_pending: Vec::new(),
+            write_pending_pos: 0,
             close_sent: false,
             fragmented: false,
             control_flush_pending: false,
@@ -1259,5 +1276,108 @@ mod tests {
         task.abort();
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         assert_eq!(server.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn ping_after_local_shutdown_is_ignored_without_broken_pipe() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(256);
+            let mut stream = websocket_stream(AnyStream::new(client));
+
+            // Client initiates half-close (sends Close frame and shuts down inner writer).
+            stream.shutdown().await.unwrap();
+            let mut close = [0u8; 6];
+            server.read_exact(&mut close).await.unwrap();
+            assert_eq!(close[0], 0x88);
+
+            // Server sends a Ping, remaining binary data, then Close.
+            server
+                .write_all(b"\x89\x02hi\x82\x02ok\x88\x00")
+                .await
+                .unwrap();
+            server.shutdown().await.unwrap();
+
+            let mut received = Vec::new();
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"ok");
+        })
+        .await
+        .expect("ws post-shutdown ping test timed out");
+    }
+
+    #[tokio::test]
+    async fn eintr_mid_frame_preserves_remaining_bytes_without_corrupting_frame() {
+        struct EintrMidFrame {
+            inner: tokio::io::DuplexStream,
+            allow_before_eintr: usize,
+            injected: bool,
+        }
+        impl AsyncRead for EintrMidFrame {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for EintrMidFrame {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.injected {
+                    if self.allow_before_eintr == 0 {
+                        self.injected = true;
+                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+                    }
+                    let limit = buf.len().min(self.allow_before_eintr);
+                    let res = Pin::new(&mut self.inner).poll_write(cx, &buf[..limit]);
+                    if let Poll::Ready(Ok(n)) = res {
+                        self.allow_before_eintr -= n;
+                    }
+                    return res;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, mut server) = tokio::io::duplex(256);
+            let mut stream = websocket_stream(AnyStream::new(EintrMidFrame {
+                inner: client,
+                allow_before_eintr: 4,
+                injected: false,
+            }));
+
+            stream.write_all(b"payload").await.unwrap();
+            stream.flush().await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut frame = [0u8; 13];
+            server.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame[0], 0x82);
+            assert_eq!(frame[1], 0x80 | 7);
+            let mask: [u8; 4] = frame[2..6].try_into().unwrap();
+            for (index, byte) in frame[6..].iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+            assert_eq!(&frame[6..], b"payload");
+        })
+        .await
+        .expect("ws EINTR frame preservation test timed out");
     }
 }

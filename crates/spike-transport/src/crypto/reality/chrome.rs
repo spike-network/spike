@@ -22,6 +22,11 @@ impl Chrome {
         getrandom::fill(&mut entropy).context("Chrome ClientHello entropy unavailable")?;
         Ok(Self { entropy, state })
     }
+
+    #[cfg(test)]
+    pub(super) fn from_entropy_for_test(entropy: [u8; 512], state: Arc<super::State>) -> Self {
+        Self { entropy, state }
+    }
 }
 pub(super) fn extensions(raw: &[u8]) -> Option<Vec<(u16, Vec<u8>)>> {
     if raw.first() != Some(&1) || raw.len() < 39 {
@@ -130,7 +135,7 @@ impl ClientHelloRewriter for Chrome {
         exts.insert(0, (first, vec![]));
         exts.push((last, vec![0]));
         let mut body = raw.get(4..39 + usize::from(raw[38]))?.to_vec();
-        let mut ciphers = vec![grease(self.entropy[6])];
+        let mut ciphers = vec![grease(self.entropy[38])];
         ciphers.extend_from_slice(CIPHERS);
         body.extend_from_slice(&list(&ciphers));
         body.extend_from_slice(&[1, 0]);

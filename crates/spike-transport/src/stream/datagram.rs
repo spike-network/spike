@@ -38,7 +38,7 @@ impl Drop for PolicyDatagramTask {
 pub struct PolicyDatagram {
     tx: mpsc::Sender<UdpSessionPacket>,
     rx: mpsc::Receiver<UdpSessionPacket>,
-    done: oneshot::Receiver<Result<()>>,
+    done: Option<oneshot::Receiver<Result<()>>>,
     task: PolicyDatagramTask,
     observer: Option<Box<dyn DatagramObserver>>,
 }
@@ -53,7 +53,7 @@ pub struct PolicyDatagramSender {
 /// Receiving half of a split [`PolicyDatagram`].
 pub struct PolicyDatagramReceiver {
     rx: mpsc::Receiver<UdpSessionPacket>,
-    done: oneshot::Receiver<Result<()>>,
+    done: Option<oneshot::Receiver<Result<()>>>,
     observer: SharedObserver,
     _task: Arc<PolicyDatagramTask>,
 }
@@ -70,7 +70,7 @@ impl PolicyDatagram {
         Self {
             tx,
             rx,
-            done,
+            done: Some(done),
             task: PolicyDatagramTask(task),
             observer: None,
         }
@@ -183,7 +183,15 @@ impl PolicyDatagram {
             }
             break;
         }
-        match (&mut self.done).await {
+        let outcome = match self.done.as_mut() {
+            Some(done) => {
+                let outcome = done.await;
+                self.done = None;
+                outcome
+            }
+            None => bail!("policy datagram transport closed"),
+        };
+        match outcome {
             // Every policy layer owns the same idle timeout. A clean inner
             // timeout must remain quiescent until the caller's timeout wins;
             // translating it into an error makes nested sessions race and
@@ -259,7 +267,15 @@ impl PolicyDatagramReceiver {
             }
             break;
         }
-        match (&mut self.done).await {
+        let outcome = match self.done.as_mut() {
+            Some(done) => {
+                let outcome = done.await;
+                self.done = None;
+                outcome
+            }
+            None => bail!("policy datagram transport closed"),
+        };
+        match outcome {
             Ok(Ok(())) => std::future::pending().await,
             Ok(Err(error)) => {
                 report_shared_failure(&self.observer).await;
@@ -416,5 +432,65 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recalling_recv_after_completion_returns_error_without_panicking() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Unsplit PolicyDatagram
+            let Fixture {
+                mut datagram,
+                replies,
+                completion,
+                ..
+            } = fixture();
+            drop(replies);
+            // Cancelling while `done` is still pending must preserve the completion error.
+            let mut pending = Box::pin(datagram.recv());
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            drop(pending);
+            completion
+                .send(Err(anyhow::anyhow!("mock first failure")))
+                .unwrap();
+            assert_eq!(
+                datagram.recv().await.unwrap_err().to_string(),
+                "mock first failure"
+            );
+            assert!(
+                datagram
+                    .recv()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("closed")
+            );
+
+            // Split PolicyDatagramReceiver
+            let Fixture {
+                datagram,
+                replies,
+                completion,
+                ..
+            } = fixture();
+            let (_sender, mut receiver) = datagram.split();
+            drop(replies);
+            completion
+                .send(Err(anyhow::anyhow!("mock split failure")))
+                .unwrap();
+            assert_eq!(
+                receiver.recv().await.unwrap_err().to_string(),
+                "mock split failure"
+            );
+            assert!(
+                receiver
+                    .recv()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("closed")
+            );
+        })
+        .await
+        .unwrap();
     }
 }

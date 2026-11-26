@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 
 const TLS_HEADER_LEN: usize = 5;
 const TLS_MAX_RECORD_PAYLOAD: usize = u16::MAX as usize;
+const TLS_CHANGE_CIPHER_SPEC: u8 = 0x14;
 const TLS_APPLICATION_DATA: u8 = 0x17;
 const TLS_ALERT: u8 = 0x15;
 const TLS_HANDSHAKE: u8 = 0x16;
@@ -33,6 +34,11 @@ const SUPPORTED_VERSIONS_EXTENSION: u16 = 43;
 const V2_SIGNATURE_LEN: usize = 8;
 const V3_SIGNATURE_LEN: usize = 4;
 const MAX_TLS_APPLICATION_DATA: usize = 16 * 1024;
+/// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -308,15 +314,61 @@ async fn handshake_v3(
             break;
         }
     }
+    let original_session_id = extract_hello_session_id(&client_flight, CLIENT_HELLO)?;
     let signed_client_hello = sign_client_hello(&client_flight, config.password.as_bytes())?;
+    let signed_session_id = extract_hello_session_id(&signed_client_hello, CLIENT_HELLO)?;
     tokio::io::AsyncWriteExt::write_all(&mut stream, &signed_client_hello)
         .await
         .context("write ShadowTLS v3 ClientHello")?;
     tokio::io::AsyncWriteExt::flush(&mut stream).await?;
 
-    let server_hello = read_tls_record(&mut stream).await?;
-    let server_random = parse_tls13_server_random(&server_hello)?;
-    feed_tls_record(&mut session, &server_hello).context("process ShadowTLS v3 ServerHello")?;
+    let mut saw_hrr = false;
+    let server_random = loop {
+        let record = read_tls_record(&mut stream).await?;
+        match record.first().copied() {
+            Some(TLS_CHANGE_CIPHER_SPEC) if saw_hrr => {
+                feed_tls_record(&mut session, &record)
+                    .context("process ShadowTLS v3 HelloRetryRequest ChangeCipherSpec")?;
+            }
+            Some(TLS_ALERT) => bail!("ShadowTLS v3 camouflage server sent a TLS alert"),
+            Some(TLS_HANDSHAKE) => match parse_tls13_server_random(&record)? {
+                ParsedServerHello::HelloRetryRequest => {
+                    if saw_hrr {
+                        bail!("ShadowTLS v3 received unexpected second HelloRetryRequest");
+                    }
+                    saw_hrr = true;
+                    let hrr_for_session =
+                        rewrite_hello_session_id(&record, SERVER_HELLO, &original_session_id)?;
+                    feed_tls_record(&mut session, &hrr_for_session)
+                        .context("process ShadowTLS v3 HelloRetryRequest")?;
+                    let mut retry_flight = Vec::with_capacity(1024);
+                    while session.wants_write() {
+                        let written = session
+                            .write_tls(&mut retry_flight)
+                            .context("serialize ShadowTLS v3 retry ClientHello")?;
+                        if written == 0 {
+                            break;
+                        }
+                    }
+                    if retry_flight.is_empty() {
+                        bail!("ShadowTLS v3 TLS client did not produce a retry ClientHello");
+                    }
+                    let retry_wire =
+                        rewrite_client_hello_records(&retry_flight, &signed_session_id)?;
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, &retry_wire)
+                        .await
+                        .context("write ShadowTLS v3 retry ClientHello")?;
+                    tokio::io::AsyncWriteExt::flush(&mut stream).await?;
+                }
+                ParsedServerHello::ServerHello(random) => {
+                    feed_tls_record(&mut session, &record)
+                        .context("process ShadowTLS v3 ServerHello")?;
+                    break random;
+                }
+            },
+            _ => bail!("ShadowTLS v3 expected ServerHello during handshake"),
+        }
+    };
 
     let mut handshake_hmac =
         ShadowHmac::with_initial(config.password.as_bytes(), &[server_random.as_slice()]);
@@ -472,7 +524,111 @@ fn sign_client_hello(original: &[u8], password: &[u8]) -> Result<Vec<u8>> {
     Ok(signed)
 }
 
-fn parse_tls13_server_random(record: &[u8]) -> Result<[u8; 32]> {
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedServerHello {
+    HelloRetryRequest,
+    ServerHello([u8; 32]),
+}
+
+fn extract_hello_session_id(record: &[u8], expected_type: u8) -> Result<Vec<u8>> {
+    if record.first().copied() != Some(TLS_HANDSHAKE) {
+        bail!("ShadowTLS v3 expected a TLS handshake record");
+    }
+    let payload = tls_record_payload(record)?;
+    if payload.len() < 4 + 2 + 32 + 1 || payload[0] != expected_type {
+        bail!("ShadowTLS v3 malformed handshake hello");
+    }
+    let handshake_len =
+        ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | payload[3] as usize;
+    if handshake_len + 4 != payload.len() {
+        bail!("ShadowTLS v3 handshake length mismatch");
+    }
+    let session_len = payload[38] as usize;
+    let session_end = 39usize
+        .checked_add(session_len)
+        .context("ShadowTLS v3 Session ID overflow")?;
+    if session_end > payload.len() {
+        bail!("ShadowTLS v3 Session ID is truncated");
+    }
+    Ok(payload[39..session_end].to_vec())
+}
+
+fn rewrite_hello_session_id(
+    record: &[u8],
+    expected_type: u8,
+    replacement: &[u8],
+) -> Result<Vec<u8>> {
+    if replacement.len() > 32 {
+        bail!("ShadowTLS v3 replacement Session ID exceeds 32 bytes");
+    }
+    if record.first().copied() != Some(TLS_HANDSHAKE) {
+        bail!("ShadowTLS v3 expected a TLS handshake record");
+    }
+    let payload = tls_record_payload(record)?;
+    if payload.len() < 4 + 2 + 32 + 1 || payload[0] != expected_type {
+        bail!("ShadowTLS v3 malformed handshake hello");
+    }
+    let handshake_len =
+        ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | payload[3] as usize;
+    if handshake_len + 4 != payload.len() {
+        bail!("ShadowTLS v3 handshake length mismatch");
+    }
+    let original_len = payload[38] as usize;
+    let session_end = 39usize
+        .checked_add(original_len)
+        .context("ShadowTLS v3 Session ID overflow")?;
+    if session_end > payload.len() {
+        bail!("ShadowTLS v3 Session ID is truncated");
+    }
+    let new_handshake_len = handshake_len + replacement.len() - original_len;
+    let new_record_len = new_handshake_len + 4;
+    if new_record_len > u16::MAX as usize {
+        bail!("ShadowTLS v3 rewritten handshake record is too large");
+    }
+    let mut out = Vec::with_capacity(TLS_HEADER_LEN + new_record_len);
+    out.extend_from_slice(&record[..3]);
+    out.extend_from_slice(&(new_record_len as u16).to_be_bytes());
+    out.push(expected_type);
+    out.extend_from_slice(&(new_handshake_len as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(&payload[4..38]);
+    out.push(replacement.len() as u8);
+    out.extend_from_slice(replacement);
+    out.extend_from_slice(&payload[session_end..]);
+    Ok(out)
+}
+
+fn rewrite_client_hello_records(flight: &[u8], session_id: &[u8]) -> Result<Vec<u8>> {
+    let mut offset = 0;
+    let mut out = Vec::with_capacity(flight.len());
+    let mut rewrote_hello = false;
+    while offset < flight.len() {
+        if offset + TLS_HEADER_LEN > flight.len() {
+            bail!("ShadowTLS v3 truncated retry TLS record header");
+        }
+        let payload_len = u16::from_be_bytes([flight[offset + 3], flight[offset + 4]]) as usize;
+        let end = offset
+            .checked_add(TLS_HEADER_LEN)
+            .and_then(|v| v.checked_add(payload_len))
+            .context("ShadowTLS v3 retry TLS record length overflow")?;
+        if end > flight.len() {
+            bail!("ShadowTLS v3 truncated retry TLS record payload");
+        }
+        let record = &flight[offset..end];
+        if record[0] == TLS_HANDSHAKE && record.get(TLS_HEADER_LEN) == Some(&CLIENT_HELLO) {
+            out.extend_from_slice(&rewrite_hello_session_id(record, CLIENT_HELLO, session_id)?);
+            rewrote_hello = true;
+        } else {
+            out.extend_from_slice(record);
+        }
+        offset = end;
+    }
+    if !rewrote_hello {
+        bail!("ShadowTLS v3 retry flight did not contain a ClientHello record");
+    }
+    Ok(out)
+}
+
+fn parse_tls13_server_random(record: &[u8]) -> Result<ParsedServerHello> {
     if record.first().copied() != Some(TLS_HANDSHAKE) {
         bail!("ShadowTLS v3 expected ServerHello as the first server record");
     }
@@ -529,7 +685,10 @@ fn parse_tls13_server_random(record: &[u8]) -> Result<[u8; 32]> {
     if !tls13 {
         bail!("ShadowTLS v3 strict mode requires a TLS 1.3 handshake server");
     }
-    Ok(random)
+    if random == HELLO_RETRY_REQUEST_RANDOM {
+        return Ok(ParsedServerHello::HelloRetryRequest);
+    }
+    Ok(ParsedServerHello::ServerHello(random))
 }
 
 enum ReadMode {
@@ -562,7 +721,7 @@ struct ShadowTlsStream {
     plain_read_offset: usize,
     wire_write: Vec<u8>,
     wire_write_offset: usize,
-    pending_plain_write: Option<usize>,
+    pending_plain_write: Option<Vec<u8>>,
     eof: bool,
     read_failure: Option<io::Error>,
     failure_alert_queued: bool,
@@ -874,8 +1033,12 @@ impl AsyncWrite for ShadowTlsStream {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
-                if let Some(consumed) = self.pending_plain_write.take() {
-                    return Poll::Ready(Ok(consumed));
+                if self.pending_plain_write.is_some() {
+                    return Poll::Ready(spike_transport::finish_pending_write(
+                        &mut self.pending_plain_write,
+                        buffer,
+                        "ShadowTLS",
+                    ));
                 }
             }
         }
@@ -883,13 +1046,14 @@ impl AsyncWrite for ShadowTlsStream {
             return Poll::Ready(Ok(0));
         }
         let consumed = self.encode_write(buffer);
+        self.pending_plain_write = Some(buffer[..consumed].to_vec());
         match self.poll_drain_write(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(consumed)),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => {
-                self.pending_plain_write = Some(consumed);
-                Poll::Pending
+            Poll::Ready(Ok(())) => {
+                self.pending_plain_write = None;
+                Poll::Ready(Ok(consumed))
             }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -897,7 +1061,10 @@ impl AsyncWrite for ShadowTlsStream {
         match self.poll_drain_write(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+            Poll::Ready(Ok(())) => {
+                self.pending_plain_write = None;
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
         }
     }
 
@@ -1033,5 +1200,312 @@ mod tests {
         writer.await.unwrap();
         assert_eq!(&tls_record_payload(&first).unwrap()[..8], &[0x5a; 8]);
         assert_eq!(&tls_record_payload(&first).unwrap()[8..], b"one");
+    }
+
+    struct EintrOnceWriter {
+        inner: tokio::io::DuplexStream,
+        remaining_before_eintr: usize,
+        injected: bool,
+    }
+
+    impl AsyncRead for EintrOnceWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for EintrOnceWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if !self.injected {
+                if self.remaining_before_eintr == 0 {
+                    self.injected = true;
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted)));
+                }
+                let limit = buf.len().min(self.remaining_before_eintr);
+                let result = Pin::new(&mut self.inner).poll_write(cx, &buf[..limit]);
+                if let Poll::Ready(Ok(written)) = result {
+                    self.remaining_before_eintr -= written;
+                }
+                return result;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_poll_write_eintr_does_not_duplicate_record_or_desync_hmac() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = b"mock-shadow-secret";
+            let server_random = [0x33; 32];
+            let (transport, peer) = tokio::io::duplex(4096);
+            let flaky = EintrOnceWriter {
+                inner: transport,
+                remaining_before_eintr: 4,
+                injected: false,
+            };
+            let mut stream = ShadowTlsStream::v3(
+                AnyStream::new(flaky),
+                ShadowHmac::with_initial(password, &[&server_random, b"S"]),
+                ShadowHmac::with_initial(password, &[&server_random, b"C"]),
+                ShadowHmac::with_initial(password, &[&server_random]),
+            );
+
+            stream.write_all(b"first-msg").await.unwrap();
+            stream.write_all(b"second").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let mut peer = AnyStream::new(peer);
+            let mut expected_hmac = ShadowHmac::with_initial(password, &[&server_random, b"C"]);
+            for expected_body in [b"first-msg".as_slice(), b"second".as_slice()] {
+                let frame = read_tls_record(&mut peer).await.unwrap();
+                let payload = tls_record_payload(&frame).unwrap();
+                let (tag, body) = payload.split_at(V3_SIGNATURE_LEN);
+                assert_eq!(body, expected_body);
+                expected_hmac.update(body);
+                assert!(expected_hmac.verifies(tag));
+                let digest = expected_hmac.truncated::<V3_SIGNATURE_LEN>();
+                expected_hmac.update(&digest);
+            }
+            let mut trailing = [0u8; 1];
+            assert_eq!(peer.read(&mut trailing).await.unwrap(), 0);
+        })
+        .await
+        .expect("v3 EINTR test timed out");
+    }
+
+    #[tokio::test]
+    async fn v3_flush_after_cancelled_pending_write_clears_pending_plain_write() {
+        use std::task::Waker;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = b"mock-shadow-secret";
+            let server_random = [0x77; 32];
+            let (transport, peer) = tokio::io::duplex(8);
+            let mut stream = ShadowTlsStream::v3(
+                AnyStream::new(transport),
+                ShadowHmac::with_initial(password, &[&server_random, b"S"]),
+                ShadowHmac::with_initial(password, &[&server_random, b"C"]),
+                ShadowHmac::with_initial(password, &[&server_random]),
+            );
+
+            let waker = Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut cx, b"first-message-larger-than-duplex")
+                    .is_pending()
+            );
+
+            let reader = tokio::spawn(async move {
+                let mut peer = AnyStream::new(peer);
+                let first = read_tls_record(&mut peer).await.unwrap();
+                let second = read_tls_record(&mut peer).await.unwrap();
+                (first, second)
+            });
+
+            stream.flush().await.unwrap();
+            // Smaller write_all must not panic or drop data after flush drained the pending frame.
+            stream.write_all(b"ok").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let (first, second) = reader.await.unwrap();
+            assert_eq!(
+                &tls_record_payload(&first).unwrap()[V3_SIGNATURE_LEN..],
+                b"first-message-larger-than-duplex"
+            );
+            assert_eq!(
+                &tls_record_payload(&second).unwrap()[V3_SIGNATURE_LEN..],
+                b"ok"
+            );
+        })
+        .await
+        .expect("v3 flush pending test timed out");
+    }
+
+    #[tokio::test]
+    async fn v3_handshake_completes_hello_retry_request_before_deriving_hmac_keys() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = "mock-hrr-password";
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["camouflage.example.test".into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            // Force a real RFC 8446 HelloRetryRequest by restricting the server
+            // key-exchange group to SECP256R1 while the client offers X25519 first.
+            let mut provider = rustls::crypto::ring::default_provider();
+            provider.kx_groups = vec![rustls::crypto::ring::kx_group::SECP256R1];
+            let server_config = Arc::new(
+                rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![CertificateDer::from(cert.der().to_vec())],
+                        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                    )
+                    .unwrap(),
+            );
+
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut peer = AnyStream::new(server_io);
+                let mut tls_server = rustls::ServerConnection::new(server_config).unwrap();
+
+                // Receive ClientHello #1 and feed to real TLS 1.3 server -> produces HRR (+ CCS).
+                let ch1 = read_tls_record(&mut peer).await.unwrap();
+                let ch1_sid = extract_hello_session_id(&ch1, CLIENT_HELLO).unwrap();
+                let mut cursor = Cursor::new(&ch1);
+                assert_eq!(tls_server.read_tls(&mut cursor).unwrap(), ch1.len());
+                tls_server.process_new_packets().unwrap();
+
+                let mut hrr_flight = Vec::new();
+                while tls_server.wants_write() {
+                    if tls_server.write_tls(&mut hrr_flight).unwrap() == 0 {
+                        break;
+                    }
+                }
+                // Confirm the server genuinely emitted a HelloRetryRequest.
+                let first_len =
+                    TLS_HEADER_LEN + u16::from_be_bytes([hrr_flight[3], hrr_flight[4]]) as usize;
+                assert_eq!(
+                    parse_tls13_server_random(&hrr_flight[..first_len]).unwrap(),
+                    ParsedServerHello::HelloRetryRequest
+                );
+                peer.write_all(&hrr_flight).await.unwrap();
+                peer.flush().await.unwrap();
+
+                // Read client retry flight (optional CCS + ClientHello #2 carrying ch1_sid).
+                loop {
+                    let rec = read_tls_record(&mut peer).await.unwrap();
+                    let is_ch2 = rec[0] == TLS_HANDSHAKE && rec[TLS_HEADER_LEN] == CLIENT_HELLO;
+                    if is_ch2 {
+                        assert_eq!(
+                            extract_hello_session_id(&rec, CLIENT_HELLO).unwrap(),
+                            ch1_sid
+                        );
+                    }
+                    let mut cursor = Cursor::new(&rec);
+                    assert_eq!(tls_server.read_tls(&mut cursor).unwrap(), rec.len());
+                    tls_server.process_new_packets().unwrap();
+                    if is_ch2 {
+                        break;
+                    }
+                }
+
+                // Real TLS 1.3 server now emits real ServerHello (random != HRR sentinel) + encrypted records.
+                let mut sh_flight = Vec::new();
+                while tls_server.wants_write() {
+                    if tls_server.write_tls(&mut sh_flight).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let mut offset = 0;
+                let mut real_server_random = None;
+                let mut handshake_hmac = None;
+                while offset < sh_flight.len() {
+                    let len =
+                        u16::from_be_bytes([sh_flight[offset + 3], sh_flight[offset + 4]]) as usize;
+                    let rec = &sh_flight[offset..offset + TLS_HEADER_LEN + len];
+                    offset += TLS_HEADER_LEN + len;
+                    if rec[0] == TLS_HANDSHAKE {
+                        let ParsedServerHello::ServerHello(random) =
+                            parse_tls13_server_random(rec).unwrap()
+                        else {
+                            panic!("expected real ServerHello after HRR");
+                        };
+                        assert_ne!(random, HELLO_RETRY_REQUEST_RANDOM);
+                        real_server_random = Some(random);
+                        handshake_hmac = Some(ShadowHmac::with_initial(
+                            password.as_bytes(),
+                            &[random.as_slice()],
+                        ));
+                        peer.write_all(rec).await.unwrap();
+                    } else if rec[0] == TLS_APPLICATION_DATA {
+                        let body = tls_record_payload(rec).unwrap();
+                        let hmac = handshake_hmac.as_mut().unwrap();
+                        hmac.update(body);
+                        let tag = hmac.truncated::<V3_SIGNATURE_LEN>();
+                        let mut tagged = vec![TLS_APPLICATION_DATA, 0x03, 0x03];
+                        tagged.extend_from_slice(&((tag.len() + body.len()) as u16).to_be_bytes());
+                        tagged.extend_from_slice(&tag);
+                        tagged.extend_from_slice(body);
+                        peer.write_all(&tagged).await.unwrap();
+                        break;
+                    } else {
+                        peer.write_all(rec).await.unwrap();
+                    }
+                }
+                peer.flush().await.unwrap();
+
+                // Verify client app-data frame uses real_server_random (not HRR sentinel).
+                let random = real_server_random.unwrap();
+                let mut client_hmac =
+                    ShadowHmac::with_initial(password.as_bytes(), &[random.as_slice(), b"C"]);
+                let req = read_tls_record(&mut peer).await.unwrap();
+                let payload = tls_record_payload(&req).unwrap();
+                let (tag, body) = payload.split_at(V3_SIGNATURE_LEN);
+                assert_eq!(body, b"ping-hrr");
+                client_hmac.update(body);
+                assert!(client_hmac.verifies(tag));
+
+                // Send authenticated server app-data frame using real_server_random.
+                let mut server_hmac =
+                    ShadowHmac::with_initial(password.as_bytes(), &[random.as_slice(), b"S"]);
+                server_hmac.update(b"pong-hrr");
+                let tag = server_hmac.truncated::<V3_SIGNATURE_LEN>();
+                let mut reply = vec![TLS_APPLICATION_DATA, 0x03, 0x03, 0, 12];
+                reply.extend_from_slice(&tag);
+                reply.extend_from_slice(b"pong-hrr");
+                peer.write_all(&reply).await.unwrap();
+                peer.flush().await.unwrap();
+            });
+
+            let config = ShadowTlsConfig::new(
+                password.into(),
+                Some("camouflage.example.test".into()),
+                ShadowTlsVersion::V3,
+                true,
+                None,
+                Vec::new(),
+                None,
+            );
+            let mut stream = handshake_v3(
+                AnyStream::new(client_io),
+                "camouflage.example.test",
+                &config,
+            )
+            .await
+            .unwrap();
+            stream.write_all(b"ping-hrr").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 8];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong-hrr");
+            server.await.unwrap();
+        })
+        .await
+        .expect("v3 HRR handshake test timed out");
     }
 }

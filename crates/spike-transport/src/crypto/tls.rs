@@ -240,15 +240,13 @@ fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
-fn root_cert_store() -> rustls::RootCertStore {
-    static ROOTS: OnceLock<rustls::RootCertStore> = OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            roots
-        })
-        .clone()
+fn root_cert_store() -> Arc<rustls::RootCertStore> {
+    static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+    Arc::clone(ROOTS.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    }))
 }
 
 pub fn cached_tls_config_alpn(
@@ -339,11 +337,21 @@ fn get_tls_config(
     key: TlsConfigKey,
     client_identity: Option<&TlsClientIdentity>,
 ) -> Result<Arc<ClientConfig>> {
-    let mut cache = tls_config_cache().lock().unwrap();
-    if let Some(config) = cache.get(&key) {
-        return Ok(Arc::clone(config));
+    {
+        let cache = tls_config_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(config) = cache.get(&key) {
+            return Ok(Arc::clone(config));
+        }
     }
     let config = Arc::new(build_tls_config(&key, client_identity)?);
+    let mut cache = tls_config_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = cache.get(&key) {
+        return Ok(Arc::clone(existing));
+    }
     if cache.len() >= MAX_CACHED_TLS_CONFIGS
         && let Some(evicted) = cache.keys().next().cloned()
     {
@@ -359,13 +367,13 @@ fn build_tls_config(
 ) -> Result<ClientConfig> {
     let provider = tls_provider();
     let builder = if let Some(bytes) = &key.ech {
-        ClientConfig::builder_with_provider(provider)
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_ech(rustls::client::EchMode::Enable(parse_ech_config_list(
                 bytes,
             )?))
             .context("configure ECH TLS 1.3")?
     } else {
-        ClientConfig::builder_with_provider(provider)
+        ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .context("TLS versions")?
     };
@@ -381,9 +389,12 @@ fn build_tls_config(
         TlsVerifierKey::VerifyName(verify_name) => {
             // Full X.509 validation, but against `server-cert-verify-name`
             // instead of the SNI value.
-            let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_cert_store()))
-                .build()
-                .map_err(|e| anyhow::anyhow!("tls verifier: {e}"))?;
+            let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                root_cert_store(),
+                provider,
+            )
+            .build()
+            .map_err(|e| anyhow::anyhow!("tls verifier: {e}"))?;
             let verify_name = ServerName::try_from(verify_name.clone()).map_err(|e| {
                 anyhow::anyhow!("invalid server-cert-verify-name `{verify_name}`: {e}")
             })?;
@@ -656,5 +667,10 @@ mod tests {
             .to_string()
             .contains("fingerprint mismatch")
         );
+    }
+
+    #[test]
+    fn root_cert_store_shares_single_arc_across_calls() {
+        assert!(Arc::ptr_eq(&root_cert_store(), &root_cert_store()));
     }
 }
