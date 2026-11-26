@@ -885,3 +885,197 @@ async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn probe_liveness_stays_alive_when_inbound_data_arrives_without_heart_resp() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let (heart_seen_tx, heart_seen_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut auth = [0u8; 64];
+            server.read_exact(&mut auth).await.unwrap();
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_SETTINGS);
+            server
+                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
+                .await
+                .unwrap();
+
+            let (cmd, sibling_sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_SYN);
+            let (cmd, addr_sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!((cmd, addr_sid), (CMD_PSH, sibling_sid));
+            server
+                .write_all(&build_frame(CMD_SYNACK, sibling_sid, &[]))
+                .await
+                .unwrap();
+
+            // Observe CMD_HEART_REQ but withhold CMD_HEART_RESP (simulating
+            // queued control response behind heavy downlink traffic). Sending
+            // inbound CMD_PSH frames on the sibling stream during the probe
+            // window must keep the session alive.
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_HEART_REQ);
+            let _ = heart_seen_tx.send(());
+            server
+                .write_all(&build_frame(CMD_PSH, sibling_sid, b"downlink-chunk-1"))
+                .await
+                .unwrap();
+
+            // Continue echoing sibling traffic after probe_liveness finishes.
+            let (cmd, echo_sid, payload) = read_frame(&mut server).await.unwrap();
+            assert_eq!((cmd, echo_sid), (CMD_PSH, sibling_sid));
+            server
+                .write_all(&build_frame(CMD_PSH, sibling_sid, &payload))
+                .await
+                .unwrap();
+            server
+                .write_all(&build_frame(CMD_FIN, sibling_sid, &[]))
+                .await
+                .unwrap();
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+            .await
+            .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
+        let mut sibling = session
+            .open_stream(
+                "downlink.example.test",
+                443,
+                Duration::from_secs(2),
+                reservation,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            session.probe_liveness(Duration::from_millis(80)).await,
+            "active inbound downlink frames during probe window must keep session alive"
+        );
+        heart_seen_rx.await.unwrap();
+        assert!(session.alive());
+        assert_eq!(session.stream_count(), 1);
+
+        // Sibling stream must receive both the in-probe downlink chunk and
+        // subsequent bidirectional traffic cleanly.
+        let mut first_chunk = [0u8; 16];
+        sibling.read_exact(&mut first_chunk).await.unwrap();
+        assert_eq!(&first_chunk, b"downlink-chunk-1");
+
+        sibling.write_all(b"sibling-echo-ok").await.unwrap();
+        let mut rest = Vec::new();
+        sibling.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"sibling-echo-ok");
+
+        drop(sibling);
+        drop(session);
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn probe_liveness_retires_silent_session_after_earlier_inbound_traffic() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut server) = tokio::io::duplex(8192);
+        let (heart_seen_tx, heart_seen_rx) = oneshot::channel();
+        let server_task = tokio::spawn(async move {
+            let mut auth = [0u8; 64];
+            server.read_exact(&mut auth).await.unwrap();
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_SETTINGS);
+            server
+                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
+                .await
+                .unwrap();
+
+            let (cmd, sibling_sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_SYN);
+            let (cmd, addr_sid, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!((cmd, addr_sid), (CMD_PSH, sibling_sid));
+            server
+                .write_all(&build_frame(CMD_SYNACK, sibling_sid, &[]))
+                .await
+                .unwrap();
+            // Deliver inbound traffic BEFORE the liveness probe starts.
+            server
+                .write_all(&build_frame(CMD_PSH, sibling_sid, b"prior-frame"))
+                .await
+                .unwrap();
+
+            // Once CMD_HEART_REQ arrives, stall completely (zero inbound frames).
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_HEART_REQ);
+            let _ = heart_seen_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+            .await
+            .unwrap();
+        let reservation = session.try_reserve_stream().unwrap();
+        let mut sibling = session
+            .open_stream(
+                "stalled.example.test",
+                443,
+                Duration::from_secs(2),
+                reservation,
+            )
+            .await
+            .unwrap();
+
+        let mut prior = [0u8; 11];
+        sibling.read_exact(&mut prior).await.unwrap();
+        assert_eq!(&prior, b"prior-frame");
+
+        assert!(
+            !session.probe_liveness(Duration::from_millis(60)).await,
+            "silent session with zero inbound frames during probe window must fail liveness"
+        );
+        heart_seen_rx.await.unwrap();
+        assert!(!session.alive());
+
+        let write_err = sibling.write_all(b"after-death").await.unwrap_err();
+        assert_eq!(write_err.kind(), io::ErrorKind::BrokenPipe);
+
+        drop(sibling);
+        drop(session);
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn probe_liveness_does_not_treat_cmd_alert_as_liveness() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut auth = [0u8; 64];
+            server.read_exact(&mut auth).await.unwrap();
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_SETTINGS);
+            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
+            assert_eq!(cmd, CMD_HEART_REQ);
+            server
+                .write_all(&build_frame(CMD_ALERT, 0, b"mock-probe-alert"))
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
+            .await
+            .unwrap();
+        assert!(
+            !session.probe_liveness(Duration::from_secs(1)).await,
+            "CMD_ALERT during liveness probe must mark session dead"
+        );
+        assert!(!session.alive());
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+}

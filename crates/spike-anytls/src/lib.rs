@@ -9,7 +9,7 @@ use spike_transport::AnyStream;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -210,6 +210,7 @@ pub struct Session {
     next_sid: AtomicU32,
     active: Arc<AtomicUsize>,
     last_used: Arc<Mutex<Instant>>,
+    rx_frames: Arc<AtomicU64>,
     dead: Arc<AtomicBool>,
     peer_v2: Arc<AtomicBool>,
     streams: Arc<Mutex<HashMap<u32, StreamEntry>>>,
@@ -283,6 +284,7 @@ impl Session {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let last_used = Arc::new(Mutex::new(Instant::now()));
+        let rx_frames = Arc::new(AtomicU64::new(0));
         let read_permits = Arc::new(Semaphore::new(READ_QUEUE_FRAMES_PER_SESSION));
         let dead = Arc::new(AtomicBool::new(false));
         let peer_v2 = Arc::new(AtomicBool::new(false));
@@ -290,6 +292,7 @@ impl Session {
         let streams_r = streams.clone();
         let pending_r = pending.clone();
         let heartbeats_r = Arc::clone(&heartbeats);
+        let rx_frames_r = Arc::clone(&rx_frames);
         let read_permits_r = read_permits.clone();
         let dead_r = dead.clone();
         let peer_v2_r = peer_v2.clone();
@@ -307,17 +310,22 @@ impl Session {
             };
             loop {
                 match read_frame(&mut rd).await {
-                    Ok((cmd, sid, data)) => match dispatch(cmd, sid, data, &dispatch_state).await {
-                        Ok(DispatchOutcome::Continue) => {}
-                        Ok(DispatchOutcome::Alert(msg)) => {
-                            debug!(alert = %msg, "anytls server alert");
-                            break;
+                    Ok((cmd, sid, data)) => {
+                        if cmd != CMD_ALERT {
+                            rx_frames_r.fetch_add(1, Ordering::Release);
                         }
-                        Err(e) => {
-                            debug!(error = %e, "anytls dispatch");
-                            break;
+                        match dispatch(cmd, sid, data, &dispatch_state).await {
+                            Ok(DispatchOutcome::Continue) => {}
+                            Ok(DispatchOutcome::Alert(msg)) => {
+                                debug!(alert = %msg, "anytls server alert");
+                                break;
+                            }
+                            Err(e) => {
+                                debug!(error = %e, "anytls dispatch");
+                                break;
+                            }
                         }
-                    },
+                    }
                     Err(e) => {
                         debug!(error = %e, "anytls reader stop");
                         break;
@@ -354,6 +362,7 @@ impl Session {
             next_sid: AtomicU32::new(1),
             active,
             last_used,
+            rx_frames,
             dead,
             peer_v2,
             streams,
@@ -382,13 +391,16 @@ impl Session {
     /// Probe session liveness via `CMD_HEART_REQ` and wait up to `timeout` for
     /// `CMD_HEART_RESP`.
     ///
-    /// Returns `true` when the peer responds, preserving sibling streams.
-    /// Marks the session dead and returns `false` if the transport is closed or
-    /// the peer does not answer within `timeout`.
+    /// Returns `true` when the peer answers the heartbeat or delivers any
+    /// non-alert inbound frame during the probe window, preserving sibling
+    /// streams under heavy downlink traffic where `CMD_HEART_RESP` may queue
+    /// behind data frames. Marks the session dead and returns `false` if the
+    /// transport is closed or zero inbound frames arrive before `timeout`.
     pub async fn probe_liveness(&self, timeout: Duration) -> bool {
         if !self.alive() {
             return false;
         }
+        let start_rx_frames = self.rx_frames.load(Ordering::Acquire);
         let (tx, mut rx) = oneshot::channel();
         {
             let mut waiters = self.heartbeats.lock().unwrap();
@@ -396,6 +408,7 @@ impl Session {
             waiters.push(tx);
         }
         if !self.alive() {
+            drop(rx);
             self.heartbeats
                 .lock()
                 .unwrap()
@@ -407,6 +420,7 @@ impl Session {
             .send_control_frame(CMD_HEART_REQ, 0, &[])
             .is_err()
         {
+            drop(rx);
             self.mark_dead();
             return false;
         }
@@ -416,13 +430,24 @@ impl Session {
                 self.mark_dead();
                 false
             }
-            Err(_) => {
-                if matches!(rx.try_recv(), Ok(true)) {
-                    return true;
+            Err(_) => match rx.try_recv() {
+                Ok(true) => true,
+                Ok(false) | Err(oneshot::error::TryRecvError::Closed) => {
+                    self.mark_dead();
+                    false
                 }
-                self.mark_dead();
-                false
-            }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    drop(rx);
+                    if let Ok(mut waiters) = self.heartbeats.lock() {
+                        waiters.retain(|waiter| !waiter.is_closed());
+                    }
+                    if self.alive() && self.rx_frames.load(Ordering::Acquire) != start_rx_frames {
+                        return true;
+                    }
+                    self.mark_dead();
+                    false
+                }
+            },
         }
     }
 
