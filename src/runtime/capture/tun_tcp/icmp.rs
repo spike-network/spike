@@ -149,18 +149,45 @@ pub(super) fn open_icmp_socket(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct IcmpForwarderDrops {
+    pub(super) disabled: usize,
+    pub(super) unsupported: usize,
+    pub(super) no_gateway: usize,
+    pub(super) unauthorized: usize,
+    pub(super) no_ipv4_socket: usize,
+    pub(super) no_ipv6_socket: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
-    mut incoming: mpsc::Receiver<TunIcmpPacket>,
+    incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
     state: Arc<ArcSwap<S>>,
     mtu: usize,
     ipv4_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
     ipv6_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
 ) -> Result<()> {
+    run_icmp_forwarder_inner(incoming, outbound, state, mtu, ipv4_socket, ipv6_socket)
+        .await
+        .map(|_| ())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
+    mut incoming: mpsc::Receiver<TunIcmpPacket>,
+    outbound: mpsc::Sender<Vec<u8>>,
+    state: Arc<ArcSwap<S>>,
+    mtu: usize,
+    ipv4_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+    ipv6_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+) -> Result<IcmpForwarderDrops> {
     let mut ipv4_buffer = vec![0u8; u16::MAX as usize];
     let mut ipv6_buffer = vec![0u8; u16::MAX as usize];
     let mut pending = HashMap::<(IpAddr, u16), PendingIcmpEcho>::new();
     let mut next_sequence = rand::random::<u16>();
+    let mut drops = IcmpForwarderDrops::default();
     let families = match (ipv4_socket.is_some(), ipv6_socket.is_some()) {
         (true, true) => "IPv4+IPv6",
         (true, false) => "IPv4",
@@ -174,6 +201,7 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
                 let Some(packet) = packet else { break };
                 let snapshot = state.load();
                 if !snapshot.general().icmp_forwarding {
+                    drops.disabled += 1;
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because forwarding is disabled");
                     continue;
                 }
@@ -184,10 +212,12 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
                         && packet.message_type() == 128
                         && packet.message_code() == 0);
                 if !supported {
+                    drops.unsupported += 1;
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping unsupported TUN ICMP message");
                     continue;
                 }
                 let Some(gateway) = snapshot.gateway() else {
+                    drops.no_gateway += 1;
                     tracing::error!(
                         source = %packet.source(),
                         destination = %packet.destination(),
@@ -203,11 +233,13 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
                     )
                     .is_err()
                 {
+                    drops.unauthorized += 1;
                     continue;
                 }
                 let socket = match packet.destination() {
                     IpAddr::V4(_) => {
                         let Some(socket) = ipv4_socket.as_ref() else {
+                            drops.no_ipv4_socket += 1;
                             tracing::debug!(destination = %packet.destination(), "dropping TUN ICMP packet because the IPv4 ping socket is unavailable");
                             continue;
                         };
@@ -215,6 +247,7 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
                     }
                     IpAddr::V6(_) => {
                         let Some(socket) = ipv6_socket.as_ref() else {
+                            drops.no_ipv6_socket += 1;
                             tracing::debug!(destination = %packet.destination(), "dropping TUN ICMPv6 packet because the IPv6 ping socket is unavailable");
                             continue;
                         };
@@ -309,7 +342,7 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
         }
     }
     tracing::info!("TUN ICMP forwarding stopped");
-    Ok(())
+    Ok(drops)
 }
 
 #[cfg(target_os = "linux")]
@@ -322,7 +355,20 @@ pub(super) fn bind_icmp_socket(
     use std::os::fd::AsRawFd;
 
     let Some(interface) = interface else {
-        return Ok(());
+        let result = unsafe {
+            libc::setsockopt(
+                socket.get_ref().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                b"".as_ptr().cast(),
+                0,
+            )
+        };
+        return if result < 0 {
+            Err(io::Error::last_os_error()).context("clear ICMP socket physical interface binding")
+        } else {
+            Ok(())
+        };
     };
     let name = CString::new(interface.name()).context("encode ICMP interface name")?;
     let bytes = name.as_bytes_with_nul();

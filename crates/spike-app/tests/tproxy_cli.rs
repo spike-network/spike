@@ -206,6 +206,61 @@ fn manual_tproxy_plan_reports_ipv6_listener() {
 }
 
 #[test]
+fn auto_ipv6_tproxy_plan_follows_kernel_ipv6_capability() {
+    let root = TempRoot::new(
+        "ipv6-auto",
+        "[General]\nipv6-vif = auto\n[Rule]\nFINAL,DIRECT\n",
+    );
+    let output = root
+        .command("tproxy-plan")
+        .args(["--json", "--file"])
+        .arg(root.profile())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+
+    let expected_ipv6 = {
+        #[cfg(target_os = "linux")]
+        let sysctl_disabled = [
+            "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+            "/proc/sys/net/ipv6/conf/lo/disable_ipv6",
+        ]
+        .into_iter()
+        .any(|path| {
+            fs::read_to_string(path)
+                .ok()
+                .is_some_and(|v| v.trim() == "1")
+        });
+        #[cfg(not(target_os = "linux"))]
+        let sysctl_disabled = false;
+        !sysctl_disabled && std::net::UdpSocket::bind("[::]:0").is_ok()
+    };
+
+    assert_eq!(report["plan"]["ipv6_enabled"], expected_ipv6);
+    if expected_ipv6 {
+        assert_eq!(report["plan"]["nftables"]["family"], "inet");
+        assert_eq!(
+            report["plan"]["policy_routing"]["apply_commands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+    } else {
+        assert_eq!(report["plan"]["nftables"]["family"], "ip");
+        assert_eq!(
+            report["plan"]["policy_routing"]["apply_commands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
 fn run_tproxy_options_require_a_port_and_conflict_with_tun() {
     let root = TempRoot::new("args", profile());
     let missing_port = root

@@ -941,9 +941,9 @@ async fn icmp_forwarder_drops_ipv6_echo_without_socket_and_checks_gateway() {
         Arc::get_mut(&mut snapshot).unwrap().gateway = Some(Arc::new(gateway));
         let state = Arc::new(ArcSwap::from(snapshot));
 
-        let (icmp_tx, icmp_rx) = mpsc::channel(4);
+        let (icmp_tx, icmp_rx) = mpsc::channel(8);
         let (outbound_tx, mut outbound_rx) = mpsc::channel(4);
-        let task = tokio::spawn(run_icmp_forwarder(
+        let task = tokio::spawn(run_icmp_forwarder_inner(
             icmp_rx,
             outbound_tx,
             state,
@@ -952,17 +952,27 @@ async fn icmp_forwarder_drops_ipv6_echo_without_socket_and_checks_gateway() {
             None,
         ));
         let TunIcmpPacket::Ipv6 {
+            source: forwarded_v6,
             destination,
             mut payload,
-            ..
         } = parse_ipv6_icmp_packet(&icmpv6_echo_packet(b"mock"))
             .unwrap()
             .unwrap()
         else {
             panic!("expected ICMPv6 echo");
         };
+        let TunIcmpPacket::Ipv4 {
+            source: forwarded_v4,
+            destination: destination_v4,
+            payload: payload_v4,
+        } = parse_ipv4_icmp_packet(&icmp_echo_packet(b"mock"))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected ICMPv4 echo");
+        };
         let local_v6 = Ipv6Addr::LOCALHOST;
-        // Non-zero code echo request and missing IPv6 socket both drop cleanly without panicking.
+        // 1. Non-zero code echo request drops as unsupported before gateway authorization.
         payload[1] = 1;
         icmp_tx
             .send(TunIcmpPacket::Ipv6 {
@@ -972,26 +982,56 @@ async fn icmp_forwarder_drops_ipv6_echo_without_socket_and_checks_gateway() {
             })
             .await
             .unwrap();
+        // 2. Authorized local IPv6 passes gateway.authorize and reaches IPv6 socket lookup.
         payload[1] = 0;
         icmp_tx
             .send(TunIcmpPacket::Ipv6 {
                 source: local_v6,
                 destination,
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+        // 3. Unauthorized forwarded IPv6 source is rejected by gateway.authorize before socket lookup.
+        icmp_tx
+            .send(TunIcmpPacket::Ipv6 {
+                source: forwarded_v6,
+                destination,
                 payload,
             })
             .await
             .unwrap();
-        // Unauthorized forwarded IPv4 source is dropped by gateway.authorize.
+        // 4. Unauthorized forwarded IPv4 source is rejected by gateway.authorize before socket lookup.
         icmp_tx
-            .send(
-                parse_ipv4_icmp_packet(&icmp_echo_packet(b"mock"))
-                    .unwrap()
-                    .unwrap(),
-            )
+            .send(TunIcmpPacket::Ipv4 {
+                source: forwarded_v4,
+                destination: destination_v4,
+                payload: payload_v4.clone(),
+            })
+            .await
+            .unwrap();
+        // 5. Authorized local IPv4 passes gateway.authorize and reaches IPv4 socket lookup.
+        icmp_tx
+            .send(TunIcmpPacket::Ipv4 {
+                source: Ipv4Addr::LOCALHOST,
+                destination: destination_v4,
+                payload: payload_v4,
+            })
             .await
             .unwrap();
         drop(icmp_tx);
-        task.await.unwrap().unwrap();
+        let drops = task.await.unwrap().unwrap();
+        assert_eq!(
+            drops,
+            IcmpForwarderDrops {
+                disabled: 0,
+                unsupported: 1,
+                no_gateway: 0,
+                unauthorized: 2,
+                no_ipv4_socket: 1,
+                no_ipv6_socket: 1,
+            }
+        );
         assert!(outbound_rx.try_recv().is_err());
 
         assert!(is_icmp_permission_error(&io::Error::from_raw_os_error(

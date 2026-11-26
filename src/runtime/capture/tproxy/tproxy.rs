@@ -10,11 +10,9 @@ use anyhow::bail;
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 #[cfg(target_os = "linux")]
-use std::net::SocketAddr;
-use std::net::{Ipv4Addr, Ipv6Addr};
-#[cfg(target_os = "linux")]
-use std::net::{SocketAddrV4, SocketAddrV6};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tokio::net::{TcpListener, UdpSocket};
@@ -156,14 +154,14 @@ impl TproxyPlanReport {
         gateway: &GatewayPlan,
         effective_uid: u32,
     ) -> Self {
-        let host_has_usable_ipv6 = crate::runtime::capture::tun::host_has_usable_ipv6("");
+        let kernel_supports_ipv6 = tproxy_kernel_supports_ipv6();
         Self::compile_with_ipv6_availability(
             profile,
             profile_path,
             config,
             gateway,
             effective_uid,
-            host_has_usable_ipv6,
+            kernel_supports_ipv6,
         )
     }
 
@@ -173,7 +171,7 @@ impl TproxyPlanReport {
         config: TproxyConfig,
         gateway: &GatewayPlan,
         effective_uid: u32,
-        host_has_usable_ipv6: bool,
+        kernel_supports_ipv6: bool,
     ) -> Self {
         let mut issues = Vec::new();
         if let Err(error) = config.validate() {
@@ -194,10 +192,10 @@ impl TproxyPlanReport {
                 issues,
             };
         };
-        let ipv6_enabled = resolve_tproxy_ipv6_enabled(capture.ipv6.mode, host_has_usable_ipv6);
+        let ipv6_enabled = resolve_tproxy_ipv6_enabled(capture.ipv6.mode, kernel_supports_ipv6);
         if capture.ipv6.mode == CaptureIpv6Mode::Auto && !ipv6_enabled {
             tracing::info!(
-                "ipv6-vif=auto left TPROXY IPv6 disabled because the host has no usable IPv6 default route"
+                "ipv6-vif=auto left TPROXY IPv6 disabled because the kernel does not support IPv6"
             );
         }
         if let Some(port) = config.dns_redirect_port {
@@ -317,12 +315,62 @@ impl TproxyPlanReport {
     }
 }
 
-fn resolve_tproxy_ipv6_enabled(mode: CaptureIpv6Mode, host_has_usable_ipv6: bool) -> bool {
+fn resolve_tproxy_ipv6_enabled(mode: CaptureIpv6Mode, kernel_supports_ipv6: bool) -> bool {
     match mode {
         CaptureIpv6Mode::Off => false,
         CaptureIpv6Mode::Always => true,
-        CaptureIpv6Mode::Auto => host_has_usable_ipv6,
+        CaptureIpv6Mode::Auto => kernel_supports_ipv6,
     }
+}
+
+fn ipv6_udp_socket_bindable() -> bool {
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None) else {
+        return false;
+    };
+    if socket.set_only_v6(true).is_err() {
+        return false;
+    }
+    let address = socket2::SockAddr::from(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+    socket.bind(&address).is_ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_ipv6_disabled_sysctl(contents: Option<&str>) -> bool {
+    contents.is_some_and(|value| value.trim() == "1")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn kernel_supports_ipv6_with(
+    all_disable_ipv6: Option<&str>,
+    lo_disable_ipv6: Option<&str>,
+    can_bind_ipv6_socket: impl FnOnce() -> bool,
+) -> bool {
+    if parse_ipv6_disabled_sysctl(all_disable_ipv6) || parse_ipv6_disabled_sysctl(lo_disable_ipv6) {
+        return false;
+    }
+    can_bind_ipv6_socket()
+}
+
+/// Probes whether the kernel supports IPv6 sockets and loopback IPv6 policy
+/// routing, independent of whether a global IPv6 default route is already up.
+///
+/// Routers often start TPROXY before PPPoE or DHCPv6-PD brings up a WAN IPv6
+/// default route; probing kernel capability instead of `::/0` route presence
+/// ensures `ipv6-vif=auto` installs IPv6 TPROXY rules at boot.
+#[cfg(target_os = "linux")]
+pub(crate) fn tproxy_kernel_supports_ipv6() -> bool {
+    let all_disable = std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/disable_ipv6").ok();
+    let lo_disable = std::fs::read_to_string("/proc/sys/net/ipv6/conf/lo/disable_ipv6").ok();
+    kernel_supports_ipv6_with(
+        all_disable.as_deref(),
+        lo_disable.as_deref(),
+        ipv6_udp_socket_bindable,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tproxy_kernel_supports_ipv6() -> bool {
+    ipv6_udp_socket_bindable()
 }
 
 impl TproxyPlan {
@@ -1110,7 +1158,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_ipv6_mode_probes_host_ipv6_availability() {
+    fn auto_ipv6_mode_probes_kernel_ipv6_capability() {
+        // Kernel supports IPv6 even when no global IPv6 default route exists yet
+        // (e.g., router boot before PPPoE / DHCPv6-PD).
+        assert!(kernel_supports_ipv6_with(Some("0\n"), Some("0\n"), || true));
+        assert!(kernel_supports_ipv6_with(None, None, || true));
+        // Kernel IPv6 disabled via sysctl or unbindable AF_INET6 socket.
+        assert!(!kernel_supports_ipv6_with(Some("1\n"), Some("0\n"), || {
+            true
+        }));
+        assert!(!kernel_supports_ipv6_with(Some("0\n"), Some("1\n"), || {
+            true
+        }));
+        assert!(!kernel_supports_ipv6_with(Some("0\n"), Some("0\n"), || {
+            false
+        }));
+        assert!(!kernel_supports_ipv6_with(None, None, || false));
+
         let source = profile("ipv6-vif = auto\nhijack-dns = *:5353");
         let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
         let config = TproxyConfig {
@@ -1119,13 +1183,14 @@ mod tests {
             ..TproxyConfig::default()
         };
 
+        let kernel_disabled = kernel_supports_ipv6_with(Some("1\n"), Some("0\n"), || true);
         let ipv4_only = TproxyPlanReport::compile_with_ipv6_availability(
             &source,
             Path::new("/etc/spike/Profile.conf"),
             config,
             &gateway,
             1000,
-            false,
+            kernel_disabled,
         );
         assert!(ipv4_only.ok, "{:?}", ipv4_only.issues);
         let plan = ipv4_only.plan.unwrap();
@@ -1134,13 +1199,14 @@ mod tests {
         assert_eq!(plan.policy_routing.apply_commands.len(), 2);
         assert!(!plan.nftables.script.contains("ip6 daddr"));
 
+        let kernel_capable = kernel_supports_ipv6_with(Some("0\n"), Some("0\n"), || true);
         let missing_v6_listener = TproxyPlanReport::compile_with_ipv6_availability(
             &source,
             Path::new("/etc/spike/Profile.conf"),
             config,
             &gateway,
             1000,
-            true,
+            kernel_capable,
         );
         assert!(!missing_v6_listener.ok);
         assert!(
@@ -1157,7 +1223,7 @@ mod tests {
             config,
             &gateway,
             1000,
-            true,
+            kernel_capable,
         );
         assert!(dual_stack.ok, "{:?}", dual_stack.issues);
         let plan = dual_stack.plan.unwrap();

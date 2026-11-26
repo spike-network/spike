@@ -248,6 +248,15 @@ impl TunDeviceConfig {
     }
 
     fn resolve_ipv6_mode(&mut self, mode: CaptureIpv6Mode, host_has_usable_ipv6: bool) {
+        if mode == CaptureIpv6Mode::Auto && self.mtu < MIN_IPV6_TUN_MTU {
+            tracing::warn!(
+                interface = %self.name,
+                mtu = self.mtu,
+                min_ipv6_mtu = MIN_IPV6_TUN_MTU,
+                "ipv6-vif=auto left TUN IPv6 disabled because TUN MTU is below the IPv6 minimum"
+            );
+            return;
+        }
         let enabled = match mode {
             CaptureIpv6Mode::Off => false,
             CaptureIpv6Mode::Always => true,
@@ -1830,6 +1839,46 @@ mod tests {
                 .ipv6_address,
             Some(explicit)
         );
+    }
+
+    #[test]
+    fn auto_ipv6_disables_itself_when_mtu_is_below_ipv6_minimum() {
+        let mut auto_low_mtu = TunDeviceConfig {
+            mtu: MIN_IPV6_TUN_MTU - 1,
+            ..TunDeviceConfig::default()
+        };
+        auto_low_mtu.resolve_ipv6_mode(CaptureIpv6Mode::Auto, true);
+        assert_eq!(auto_low_mtu.ipv6_address, None);
+        assert!(auto_low_mtu.validate().is_ok());
+
+        let mut auto_min_mtu = TunDeviceConfig {
+            mtu: MIN_IPV6_TUN_MTU,
+            ..TunDeviceConfig::default()
+        };
+        auto_min_mtu.resolve_ipv6_mode(CaptureIpv6Mode::Auto, true);
+        assert_eq!(
+            auto_min_mtu.ipv6_address,
+            Some(DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap())
+        );
+        assert!(auto_min_mtu.validate().is_ok());
+
+        let mut always_low_mtu = TunDeviceConfig {
+            mtu: MIN_IPV6_TUN_MTU - 1,
+            ..TunDeviceConfig::default()
+        };
+        always_low_mtu.resolve_ipv6_mode(CaptureIpv6Mode::Always, true);
+        assert!(always_low_mtu.ipv6_address.is_some());
+        assert!(always_low_mtu.validate().unwrap_err().contains("1280"));
+
+        let explicit_low_mtu = TunDeviceConfig {
+            mtu: MIN_IPV6_TUN_MTU - 1,
+            ipv6_address: Some(DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap()),
+            ..TunDeviceConfig::default()
+        }
+        .resolve_profile_ipv6(&profile("ipv6-vif=auto"))
+        .unwrap();
+        assert!(explicit_low_mtu.ipv6_address.is_some());
+        assert!(explicit_low_mtu.validate().unwrap_err().contains("1280"));
     }
 
     #[test]

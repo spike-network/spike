@@ -190,11 +190,16 @@ impl ManagedSession {
     }
 }
 
+struct PendingHello {
+    assembler: QuicHelloAssembler,
+    context: EstablishContext,
+}
+
 struct PendingFlow {
     queued: Vec<Vec<u8>>,
     started: Instant,
     /// A QUIC ClientHello still arriving; routing waits for the rest of it.
-    hello: Option<QuicHelloAssembler>,
+    hello: Option<PendingHello>,
 }
 
 impl PendingFlow {
@@ -214,13 +219,12 @@ impl PendingFlow {
         Ok(())
     }
 
+    fn hello_timed_out(&self) -> bool {
+        self.hello.is_some() && self.started.elapsed() >= QUIC_HELLO_ASSEMBLY_TIMEOUT
+    }
+
     fn is_expired(&self) -> bool {
-        let limit = if self.hello.is_some() {
-            QUIC_HELLO_ASSEMBLY_TIMEOUT
-        } else {
-            PENDING_FLOW_MAX_AGE
-        };
-        self.started.elapsed() >= limit
+        self.hello.is_none() && self.started.elapsed() >= PENDING_FLOW_MAX_AGE
     }
 }
 
@@ -235,12 +239,16 @@ enum EstablishOutcome {
         TransparentUdpRouteState,
         UdpSessionHandle,
         Option<JoinHandle<()>>,
+        Option<String>,
     ),
 }
 
 pub(crate) struct TransparentUdpSessionTable {
     capture: TransparentUdpCapture,
     sessions: HashMap<TransparentUdpFlow, ManagedSession>,
+    /// Preserved QUIC ClientHello SNI for active flows so route refreshes probe
+    /// the original SNI instead of falling back to a literal destination IP.
+    session_quic_snis: HashMap<TransparentUdpFlow, String>,
     pending: HashMap<TransparentUdpFlow, PendingFlow>,
     establishing: JoinSet<(TransparentUdpFlow, Result<EstablishOutcome>)>,
     reapers: JoinSet<()>,
@@ -251,6 +259,7 @@ impl TransparentUdpSessionTable {
         Self {
             capture,
             sessions: HashMap::new(),
+            session_quic_snis: HashMap::new(),
             pending: HashMap::new(),
             establishing: JoinSet::new(),
             reapers: JoinSet::new(),
@@ -266,6 +275,9 @@ impl TransparentUdpSessionTable {
         prune_closed_sessions(&mut self.sessions, ManagedSession::is_closed, |session| {
             retire_session(reapers, session);
         });
+        self.session_quic_snis
+            .retain(|flow, _| self.sessions.contains_key(flow));
+        self.flush_expired_hellos();
         self.pending.retain(|_, flow| !flow.is_expired());
     }
 
@@ -281,12 +293,14 @@ impl TransparentUdpSessionTable {
     ) -> Result<()> {
         let snapshot = &context.snapshot;
         let reapers = &mut self.reapers;
-        retire_closed_flow(
+        if retire_closed_flow(
             &mut self.sessions,
             &flow,
             ManagedSession::is_closed,
             |session| retire_session(reapers, session),
-        );
+        ) {
+            self.session_quic_snis.remove(&flow);
+        }
         let port = flow.destination.port();
         if let Some(session) = self.sessions.get(&flow) {
             let route = &session.route;
@@ -304,19 +318,26 @@ impl TransparentUdpSessionTable {
                     protocol: previous.protocol,
                     previous: Some(previous),
                     first_payload: Vec::new(),
-                    quic_sni: None,
+                    quic_sni: self.session_quic_snis.get(&flow).cloned(),
                 };
                 let _ = self.spawn_establish(flow, context, request);
             }
             return self.send_packet(flow, host, port, payload);
         }
         if let Some(pending) = self.pending.get_mut(&flow) {
-            let hello = pending.hello.as_mut().map(|hello| hello.push(&payload));
-            let hello_timed_out =
-                pending.hello.is_some() && pending.started.elapsed() >= QUIC_HELLO_ASSEMBLY_TIMEOUT;
+            let hello = pending
+                .hello
+                .as_mut()
+                .map(|hello| hello.assembler.push(&payload));
+            let hello_timed_out = pending.hello_timed_out();
             pending.queue(payload)?;
             let completed = match hello {
-                Some(QuicHello::Incomplete) if !hello_timed_out => return Ok(()),
+                Some(QuicHello::Incomplete) if !hello_timed_out => {
+                    if let Some(pending_hello) = pending.hello.as_mut() {
+                        pending_hello.context = context.into_establish();
+                    }
+                    return Ok(());
+                }
                 Some(hello) => hello,
                 None => return Ok(()),
             };
@@ -344,14 +365,17 @@ impl TransparentUdpSessionTable {
         let protocol = classify_udp_protocol(&payload, port);
         let mut quic_sni = None;
         if protocol == "QUIC" && crate::runtime::udp_relay::is_quic_initial(&payload) {
-            let mut hello = QuicHelloAssembler::default();
-            match hello.push(&payload) {
+            let mut assembler = QuicHelloAssembler::default();
+            match assembler.push(&payload) {
                 QuicHello::Incomplete => {
                     // A ClientHello spanning several Initial packets is
                     // gathered before routing, so decisions see its SNI.
                     ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
                     let mut pending = PendingFlow::new();
-                    pending.hello = Some(hello);
+                    pending.hello = Some(PendingHello {
+                        assembler,
+                        context: context.into_establish(),
+                    });
                     pending.queue(payload)?;
                     self.pending.insert(flow, pending);
                     return Ok(());
@@ -372,22 +396,59 @@ impl TransparentUdpSessionTable {
             .queue(payload)
     }
 
+    fn flush_expired_hellos(&mut self) {
+        let expired: Vec<_> = self
+            .pending
+            .extract_if(|_, flow| flow.hello_timed_out())
+            .collect();
+        for (flow, gathered) in expired {
+            let Some(hello) = gathered.hello else {
+                continue;
+            };
+            let Some(first_payload) = gathered.queued.first().cloned() else {
+                continue;
+            };
+            let port = flow.destination.port();
+            let request = EstablishRequest {
+                protocol: classify_udp_protocol(&first_payload, port),
+                previous: None,
+                first_payload,
+                quic_sni: None,
+            };
+            if let Err(error) = self.spawn_establish_with_context(flow, hello.context, request) {
+                tracing::debug!(
+                    capture = self.capture.label(),
+                    source = %flow.source,
+                    destination = %flow.destination,
+                    error = %error,
+                    "dropping timed-out QUIC ClientHello flow"
+                );
+                continue;
+            }
+            if let Some(pending) = self.pending.get_mut(&flow) {
+                pending.queued = gathered.queued;
+            }
+        }
+    }
+
     fn spawn_establish(
         &mut self,
         flow: TransparentUdpFlow,
         context: UdpDatagramContext<'_>,
         request: EstablishRequest,
     ) -> Result<()> {
+        self.spawn_establish_with_context(flow, context.into_establish(), request)
+    }
+
+    fn spawn_establish_with_context(
+        &mut self,
+        flow: TransparentUdpFlow,
+        context: EstablishContext,
+        request: EstablishRequest,
+    ) -> Result<()> {
         ensure_establish_capacity(self.pending.len(), self.establishing.len())?;
         self.pending.insert(flow, PendingFlow::new());
         let capture = self.capture.clone();
-        let context = EstablishContext {
-            snapshot: context.snapshot,
-            conn_log: Arc::clone(context.conn_log),
-            semaphore: Arc::clone(context.semaphore),
-            idle_timeout: context.idle_timeout,
-            client_scope: context.client_scope,
-        };
         self.establishing.spawn(async move {
             let outcome = operation_with_timeout(
                 PENDING_FLOW_MAX_AGE,
@@ -427,6 +488,7 @@ impl TransparentUdpSessionTable {
                 if let Some(session) = self.sessions.remove(&flow) {
                     retire_session(&mut self.reapers, session);
                 }
+                self.session_quic_snis.remove(&flow);
                 Err(error)
             }
         }
@@ -466,6 +528,7 @@ impl TransparentUdpSessionTable {
                 )
                 .await;
             }, if hello_timeout.is_some() => {
+                self.flush_expired_hellos();
                 self.pending.retain(|_, flow| !flow.is_expired());
             }
             else => std::future::pending::<()>().await,
@@ -496,6 +559,7 @@ impl TransparentUdpSessionTable {
                 if let Some(session) = self.sessions.remove(&flow) {
                     retire_session(&mut self.reapers, session);
                 }
+                self.session_quic_snis.remove(&flow);
                 return;
             }
             EstablishOutcome::Refresh { policy_key, host } => {
@@ -512,9 +576,14 @@ impl TransparentUdpSessionTable {
                 };
                 session.route = route;
             }
-            EstablishOutcome::Session(route, outbound, replies) => {
+            EstablishOutcome::Session(route, outbound, replies, quic_sni) => {
                 if let Some(replaced) = self.sessions.remove(&flow) {
                     retire_session(&mut self.reapers, replaced);
+                }
+                if let Some(sni) = quic_sni {
+                    self.session_quic_snis.insert(flow, sni);
+                } else {
+                    self.session_quic_snis.remove(&flow);
                 }
                 self.sessions.insert(
                     flow,
@@ -543,6 +612,7 @@ impl TransparentUdpSessionTable {
 
     pub(crate) async fn shutdown(mut self) {
         self.establishing.shutdown().await;
+        self.session_quic_snis.clear();
         for (_, session) in self.sessions.drain() {
             retire_session(&mut self.reapers, session);
         }
@@ -593,6 +663,18 @@ pub(crate) struct UdpDatagramContext<'a> {
     pub(crate) semaphore: &'a Arc<Semaphore>,
     pub(crate) idle_timeout: Duration,
     pub(crate) client_scope: crate::runtime::capture::gateway::GatewayClientScope,
+}
+
+impl UdpDatagramContext<'_> {
+    fn into_establish(self) -> EstablishContext {
+        EstablishContext {
+            snapshot: self.snapshot,
+            conn_log: Arc::clone(self.conn_log),
+            semaphore: Arc::clone(self.semaphore),
+            idle_timeout: self.idle_timeout,
+            client_scope: self.client_scope,
+        }
+    }
 }
 
 /// The owned form of [`UdpDatagramContext`] an establish task carries.
@@ -747,13 +829,25 @@ async fn establish_session(
             return Ok(EstablishOutcome::Blocked);
         }
         crate::runtime::general::QuicAction::Adaptive => {
+            let is_refresh = previous.is_some();
             let handshake = crate::runtime::udp_relay::is_quic_initial(&first_payload);
-            let probe_host = handshake
+            let probe_host = (handshake || is_refresh)
                 .then(|| quic_sni.clone())
                 .flatten()
                 .unwrap_or_else(|| host.clone());
             let verdict = crate::runtime::adaptive_quic::detector().decide(&probe_host, handshake);
-            if verdict.blocks() {
+            let blocked = if is_refresh {
+                // On route refresh of an active session, `first_payload` is
+                // empty so `decide(..., false)` returns `NotHandshake` whenever
+                // the probe entry is absent or evicted from the LRU. Only block
+                // on an explicit `Block` verdict (or unconditional
+                // `QuicAction::Block` / `REJECT` handled above), never on
+                // `NotHandshake` or `Probing`.
+                verdict == crate::runtime::adaptive_quic::AdaptiveQuicVerdict::Block
+            } else {
+                verdict.blocks()
+            };
+            if blocked {
                 tracing::debug!(
                     capture = capture.label(),
                     policy = %route.policy,
@@ -861,7 +955,12 @@ async fn establish_session(
             return Err(error);
         }
     };
-    Ok(EstablishOutcome::Session(session_route, outbound, replies))
+    Ok(EstablishOutcome::Session(
+        session_route,
+        outbound,
+        replies,
+        quic_sni,
+    ))
 }
 
 pub(crate) const CLOSED_SESSION_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1348,7 +1447,8 @@ mod tests {
             let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", gated_scan).await;
             assert!(!runtime.snapshot.router.observes_process());
             let conn_log = ConnectionLog::new(16);
-            let EstablishOutcome::Session(_, session, replies) = runtime.establish(&conn_log).await
+            let EstablishOutcome::Session(_, session, replies, _) =
+                runtime.establish(&conn_log).await
             else {
                 panic!("a DIRECT flow must open a session");
             };
@@ -1582,29 +1682,79 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn incomplete_quic_client_hello_uses_short_assembly_timeout() {
+        async fn adaptive_quic_refresh_preserves_active_session_and_reject_retires_it() {
             tokio::time::timeout(Duration::from_secs(5), async {
-                let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+                let adaptive_runtime = ScriptedRuntime::new(
+                    "[Proxy]\nAdaptive = direct, block-quic=adaptive\n[Rule]\nFINAL,Adaptive\n",
+                    immediate_scan,
+                )
+                .await;
+                let strict_block_runtime = ScriptedRuntime::new(
+                    "[Proxy]\nStrict = direct, block-quic=on\n[Rule]\nFINAL,Strict\n",
+                    immediate_scan,
+                )
+                .await;
+                let reject_runtime =
+                    ScriptedRuntime::new("[Rule]\nFINAL,REJECT\n", immediate_scan).await;
                 let conn_log = ConnectionLog::new(16);
                 let semaphore = Arc::new(Semaphore::new(4));
-                let (sink, _written) = TunPacketSink::for_test(1500);
-                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
-                let quic_flow = TransparentUdpFlow {
-                    source: "192.0.2.10:40012".parse().unwrap(),
-                    destination: "198.51.100.3:443".parse().unwrap(),
+                let flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40020".parse().unwrap(),
+                    destination: "198.51.100.77:443".parse().unwrap(),
                 };
-                let normal_flow = TransparentUdpFlow {
-                    source: "192.0.2.10:40013".parse().unwrap(),
-                    destination: "198.51.100.4:53".parse().unwrap(),
+                // Record an explicit adaptive block against the literal IP host
+                // while leaving the session's SNI absent (simulating LRU
+                // eviction / host != sni). Refresh must probe the preserved SNI
+                // and treat `NotHandshake` as allow rather than killing the live flow.
+                crate::runtime::adaptive_quic::detector().note_tcp("198.51.100.77");
+                assert_eq!(
+                    crate::runtime::adaptive_quic::detector().decide("198.51.100.77", true),
+                    crate::runtime::adaptive_quic::AdaptiveQuicVerdict::Block
+                );
+                let sni = "media-adaptive-refresh.example.test";
+                let policy_key = policy_identity_key("Adaptive");
+                let leaf_gen = adaptive_runtime
+                    .snapshot
+                    .engine
+                    .policy_generation("Adaptive")
+                    .unwrap();
+                let mut route = TransparentUdpRouteState {
+                    identity: TransparentUdpRouteIdentity {
+                        revision: adaptive_runtime.snapshot.revision,
+                        policy: policy_key,
+                        leaf_name: "Adaptive".into(),
+                        leaf_generation: leaf_gen,
+                        smart_group: None,
+                        smart_target_host: None,
+                    },
+                    // Force a policy generation mismatch so establish_session
+                    // skips the leaf_is_current fast path and runs QuicAction::Adaptive.
+                    root_generation: leaf_gen.wrapping_sub(1),
+                    group_choices: Vec::new(),
+                    host: "198.51.100.77".into(),
+                    protocol: "QUIC",
+                    resolved_at: Instant::now() - UDP_ROUTE_CACHE_TTL,
                 };
-                let (first, _second) =
-                    crate::runtime::http_inspect::quic_test_packets::split_initials(1);
+                let (tx, mut packets) = mpsc::channel(8);
+                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+                table.sessions.insert(
+                    flow,
+                    ManagedSession {
+                        route: route.clone(),
+                        outbound: UdpSessionHandle::detached(tx),
+                        replies: None,
+                    },
+                );
+                table.session_quic_snis.insert(flow, sni.into());
+
+                // 1. Adaptive QUIC refresh with host != sni and NotHandshake must keep session alive.
                 table
                     .handle_datagram(
-                        quic_flow,
-                        first,
+                        flow,
+                        b"active-quic-frame".to_vec(),
                         UdpDatagramContext {
-                            snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
+                            snapshot: Arc::clone(&adaptive_runtime.snapshot)
+                                as Arc<dyn CaptureSnapshot>,
                             conn_log: &conn_log,
                             semaphore: &semaphore,
                             idle_timeout: Duration::from_secs(30),
@@ -1612,20 +1762,167 @@ mod tests {
                         },
                     )
                     .unwrap();
+                let (completed, outcome) = table.establishing.join_next().await.unwrap().unwrap();
+                assert!(
+                    matches!(outcome, Ok(EstablishOutcome::Route(_))),
+                    "adaptive QUIC refresh must keep the active session alive"
+                );
+                table.apply_establish_outcome(completed, outcome);
+                assert!(table.sessions.contains_key(&flow));
+                assert_eq!(
+                    table.session_quic_snis.get(&flow).map(String::as_str),
+                    Some(sni)
+                );
+                assert_eq!(packets.try_recv().unwrap().2, b"active-quic-frame");
+
+                // 2. Refresh to unconditional `block-quic=on` must retire the active session.
+                table.sessions.get_mut(&flow).unwrap().route.resolved_at =
+                    Instant::now() - UDP_ROUTE_CACHE_TTL;
+                table
+                    .handle_datagram(
+                        flow,
+                        b"trigger-strict-block".to_vec(),
+                        UdpDatagramContext {
+                            snapshot: Arc::clone(&strict_block_runtime.snapshot)
+                                as Arc<dyn CaptureSnapshot>,
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
+                    )
+                    .unwrap();
+                let (completed, outcome) = table.establishing.join_next().await.unwrap().unwrap();
+                assert!(matches!(outcome, Ok(EstablishOutcome::Blocked)));
+                table.apply_establish_outcome(completed, outcome);
+                assert!(!table.sessions.contains_key(&flow));
+                assert!(!table.session_quic_snis.contains_key(&flow));
+
+                // 3. Re-insert active session and verify explicit REJECT refresh still retires it.
+                let (tx2, _packets2) = mpsc::channel(4);
+                route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+                table.sessions.insert(
+                    flow,
+                    ManagedSession {
+                        route,
+                        outbound: UdpSessionHandle::detached(tx2),
+                        replies: None,
+                    },
+                );
+                table.session_quic_snis.insert(flow, sni.into());
+                table
+                    .handle_datagram(
+                        flow,
+                        b"trigger-reject".to_vec(),
+                        UdpDatagramContext {
+                            snapshot: Arc::clone(&reject_runtime.snapshot)
+                                as Arc<dyn CaptureSnapshot>,
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
+                    )
+                    .unwrap();
+                let (completed, outcome) = table.establishing.join_next().await.unwrap().unwrap();
+                assert!(matches!(outcome, Ok(EstablishOutcome::Blocked)));
+                table.apply_establish_outcome(completed, outcome);
+                assert!(
+                    !table.sessions.contains_key(&flow),
+                    "explicit REJECT refresh must retire the active QUIC session"
+                );
+                assert!(!table.session_quic_snis.contains_key(&flow));
+
+                table.shutdown().await;
+                adaptive_runtime.close().await;
+                strict_block_runtime.close().await;
+                reject_runtime.close().await;
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn incomplete_quic_client_hello_uses_short_assembly_timeout() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+                let conn_log = ConnectionLog::new(16);
+                let semaphore = Arc::new(Semaphore::new(4));
+                let (sink, _written) = TunPacketSink::for_test(1500);
+                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
+                let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let quic_flow = TransparentUdpFlow {
+                    source: "127.0.0.1:40012".parse().unwrap(),
+                    destination: target.local_addr().unwrap(),
+                };
+                let maintain_target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let maintain_flow = TransparentUdpFlow {
+                    source: "127.0.0.1:40014".parse().unwrap(),
+                    destination: maintain_target.local_addr().unwrap(),
+                };
+                let normal_flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40013".parse().unwrap(),
+                    destination: "198.51.100.4:53".parse().unwrap(),
+                };
+                let (first, _second) =
+                    crate::runtime::http_inspect::quic_test_packets::split_initials(1);
+                let ctx = || UdpDatagramContext {
+                    snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
+                    conn_log: &conn_log,
+                    semaphore: &semaphore,
+                    idle_timeout: Duration::from_secs(30),
+                    client_scope: GatewayClientScope::Local,
+                };
+                table
+                    .handle_datagram(quic_flow, first.clone(), ctx())
+                    .unwrap();
+                assert!(table.establishing.is_empty());
+                assert!(table.pending[&quic_flow].hello.is_some());
                 table.pending.insert(normal_flow, PendingFlow::new());
                 let aged = Instant::now() - QUIC_HELLO_ASSEMBLY_TIMEOUT - Duration::from_millis(50);
                 table.pending.get_mut(&quic_flow).unwrap().started = aged;
                 table.pending.get_mut(&normal_flow).unwrap().started = aged;
 
-                table.maintain();
-                assert!(
-                    !table.pending.contains_key(&quic_flow),
-                    "incomplete QUIC ClientHello must expire after QUIC_HELLO_ASSEMBLY_TIMEOUT"
+                // run_next_background fires the hello timeout branch and spawns
+                // establishment with quic_sni: None instead of dropping the flow.
+                table.run_next_background().await;
+                assert_eq!(
+                    table.establishing.len(),
+                    1,
+                    "expired incomplete QUIC ClientHello must spawn establishment"
+                );
+                assert!(table.pending[&quic_flow].hello.is_none());
+                assert_eq!(
+                    table.pending[&quic_flow].queued,
+                    std::slice::from_ref(&first)
                 );
                 assert!(
                     table.pending.contains_key(&normal_flow),
                     "non-hello pending flow must keep PENDING_FLOW_MAX_AGE"
                 );
+
+                // Completing establishment opens the session without SNI and forwards
+                // the queued Initial packet to the destination.
+                table.run_next_background().await;
+                assert!(table.sessions.contains_key(&quic_flow));
+                assert!(!table.session_quic_snis.contains_key(&quic_flow));
+                let mut received = vec![0_u8; first.len() + 64];
+                let len = target.recv(&mut received).await.unwrap();
+                assert_eq!(&received[..len], first.as_slice());
+
+                // maintain() must also flush timed-out incomplete hello flows into establishing.
+                table
+                    .handle_datagram(maintain_flow, first.clone(), ctx())
+                    .unwrap();
+                table.pending.get_mut(&maintain_flow).unwrap().started = aged;
+                table.maintain();
+                assert_eq!(table.establishing.len(), 1);
+                assert!(table.pending[&maintain_flow].hello.is_none());
+                table.run_next_background().await;
+                assert!(table.sessions.contains_key(&maintain_flow));
+                let len = maintain_target.recv(&mut received).await.unwrap();
+                assert_eq!(&received[..len], first.as_slice());
+
                 table.shutdown().await;
                 runtime.close().await;
             })
