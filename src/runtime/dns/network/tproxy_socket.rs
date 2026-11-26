@@ -63,6 +63,8 @@ pub(crate) struct TproxyUdpReplySocket {
     client: SocketAddr,
     #[cfg(target_os = "linux")]
     traffic: spike_transport::UdpTrafficContext,
+    #[cfg(target_os = "linux")]
+    ingress_interface: u32,
     #[cfg(not(target_os = "linux"))]
     _private: (),
 }
@@ -74,31 +76,6 @@ struct TproxyUdpSourceSocket {
 }
 
 impl TproxyUdpReplySocket {
-    /// Successful replies are counted on the kernel route back to `client`.
-    pub(crate) fn bind(
-        source: SocketAddr,
-        client: SocketAddr,
-        traffic: spike_transport::UdpTrafficContext,
-    ) -> Result<Self> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (source, client, traffic);
-            bail!("TPROXY UDP is supported only on Linux");
-        }
-        #[cfg(target_os = "linux")]
-        {
-            ensure!(
-                source.is_ipv4() == client.is_ipv4(),
-                "transparent UDP reply source and client address families differ"
-            );
-            Ok(Self {
-                socket: Arc::new(TproxyUdpSourceSocket::bind(source)?),
-                client,
-                traffic,
-            })
-        }
-    }
-
     pub(crate) fn try_send(&self, payload: &[u8]) -> Result<bool> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -109,8 +86,12 @@ impl TproxyUdpReplySocket {
         {
             let sent = self.socket.socket.try_send_to(payload, self.client);
             if let Ok(written) = sent {
-                self.traffic
-                    .sent(&self.socket.socket, Some(self.client), written);
+                if self.ingress_interface != 0 {
+                    self.traffic.sent_on_index(self.ingress_interface, written);
+                } else {
+                    self.traffic
+                        .sent(&self.socket.socket, Some(self.client), written);
+                }
             }
             match sent {
                 Ok(written) if written == payload.len() => Ok(true),
@@ -194,6 +175,66 @@ struct CachedTproxyUdpReplySocket {
 }
 
 impl TproxyUdpReplyPool {
+    #[cfg(target_os = "linux")]
+    fn get_or_bind_socket(&self, source: SocketAddr) -> Result<Arc<TproxyUdpSourceSocket>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sequence = state.sequence.saturating_add(1);
+        let sequence = state.sequence;
+        if let Some(cached) = state.sockets.get_mut(&source) {
+            cached.last_used = sequence;
+            return Ok(Arc::clone(&cached.socket));
+        }
+        if state.sockets.len() >= MAX_TPROXY_UDP_REPLY_SOURCES
+            && let Some(oldest) = state
+                .sockets
+                .iter()
+                .min_by_key(|(_, cached)| cached.last_used)
+                .map(|(source, _)| *source)
+        {
+            state.sockets.remove(&oldest);
+        }
+        let socket = Arc::new(TproxyUdpSourceSocket::bind(source)?);
+        state.sockets.insert(
+            source,
+            CachedTproxyUdpReplySocket {
+                socket: Arc::clone(&socket),
+                last_used: sequence,
+            },
+        );
+        Ok(socket)
+    }
+
+    pub(crate) fn reply_socket(
+        &self,
+        source: SocketAddr,
+        client: SocketAddr,
+        traffic: spike_transport::UdpTrafficContext,
+        ingress_interface: u32,
+    ) -> Result<TproxyUdpReplySocket> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, client, traffic, ingress_interface);
+            bail!("TPROXY UDP is supported only on Linux");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            ensure!(
+                source.is_ipv4() == client.is_ipv4(),
+                "transparent UDP reply source and client address families differ"
+            );
+            let socket = self.get_or_bind_socket(source)?;
+            Ok(TproxyUdpReplySocket {
+                socket,
+                client,
+                traffic,
+                ingress_interface,
+            })
+        }
+    }
+
     pub(crate) async fn send(
         &self,
         source: SocketAddr,
@@ -211,37 +252,7 @@ impl TproxyUdpReplyPool {
                 source.is_ipv4() == client.is_ipv4(),
                 "transparent UDP reply source and client address families differ"
             );
-            let socket = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.sequence = state.sequence.saturating_add(1);
-                let sequence = state.sequence;
-                if let Some(cached) = state.sockets.get_mut(&source) {
-                    cached.last_used = sequence;
-                    Arc::clone(&cached.socket)
-                } else {
-                    if state.sockets.len() >= MAX_TPROXY_UDP_REPLY_SOURCES
-                        && let Some(oldest) = state
-                            .sockets
-                            .iter()
-                            .min_by_key(|(_, cached)| cached.last_used)
-                            .map(|(source, _)| *source)
-                    {
-                        state.sockets.remove(&oldest);
-                    }
-                    let socket = Arc::new(TproxyUdpSourceSocket::bind(source)?);
-                    state.sockets.insert(
-                        source,
-                        CachedTproxyUdpReplySocket {
-                            socket: Arc::clone(&socket),
-                            last_used: sequence,
-                        },
-                    );
-                    socket
-                }
-            };
+            let socket = self.get_or_bind_socket(source)?;
             socket.send_to(client, payload).await
         }
     }

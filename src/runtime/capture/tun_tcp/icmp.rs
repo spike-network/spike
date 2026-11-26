@@ -175,6 +175,94 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) struct BoundIcmpSocket<T = tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    socket: T,
+    bound_interface: Option<String>,
+    warned_unbind_eperm: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<T> BoundIcmpSocket<T> {
+    pub(super) fn new(socket: T) -> Self {
+        Self {
+            socket,
+            bound_interface: None,
+            warned_unbind_eperm: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn socket(&self) -> &T {
+        &self.socket
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_interface(&self) -> Option<&str> {
+        self.bound_interface.as_deref()
+    }
+
+    /// Synchronizes the socket's physical interface binding only when the
+    /// requested interface differs from the currently applied one.
+    pub(super) fn ensure_bound<Bind, Reopen>(
+        &mut self,
+        target: Option<&str>,
+        apply_bind: Bind,
+        reopen: Reopen,
+    ) -> Result<()>
+    where
+        Bind: FnOnce(&T, Option<&str>) -> Result<()>,
+        Reopen: FnOnce() -> Result<T>,
+    {
+        if self.bound_interface.as_deref() == target {
+            return Ok(());
+        }
+        match apply_bind(&self.socket, target) {
+            Ok(()) => {
+                self.bound_interface = target.map(str::to_owned);
+                Ok(())
+            }
+            Err(error)
+                if target.is_none()
+                    && self.bound_interface.is_some()
+                    && error
+                        .chain()
+                        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                        .any(is_icmp_permission_error) =>
+            {
+                let replacement = reopen().with_context(|| {
+                    format!(
+                        "recreate unbound ICMP socket after unbind permission error ({error:#})"
+                    )
+                })?;
+                if !self.warned_unbind_eperm {
+                    self.warned_unbind_eperm = true;
+                    tracing::warn!(
+                        previous_interface = ?self.bound_interface,
+                        error = %error,
+                        "clearing ICMP socket interface binding failed with EPERM; replaced with a fresh unbound socket"
+                    );
+                }
+                self.socket = replacement;
+                self.bound_interface = None;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl BoundIcmpSocket<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    async fn send_echo(&self, destination: IpAddr, payload: &[u8]) -> Result<()> {
+        send_icmp_echo(&self.socket, destination, payload).await
+    }
+
+    async fn receive_echo(&self, buffer: &mut [u8], ipv6: bool) -> Result<(IpAddr, Vec<u8>)> {
+        receive_icmp_echo(&self.socket, buffer, ipv6).await
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
     mut incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
@@ -183,6 +271,8 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
     ipv4_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
     ipv6_socket: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
 ) -> Result<IcmpForwarderDrops> {
+    let mut ipv4_socket = ipv4_socket.map(BoundIcmpSocket::new);
+    let mut ipv6_socket = ipv6_socket.map(BoundIcmpSocket::new);
     let mut ipv4_buffer = vec![0u8; u16::MAX as usize];
     let mut ipv6_buffer = vec![0u8; u16::MAX as usize];
     let mut pending = HashMap::<(IpAddr, u16), PendingIcmpEcho>::new();
@@ -236,22 +326,22 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
                     drops.unauthorized += 1;
                     continue;
                 }
-                let socket = match packet.destination() {
+                let (bound_socket, domain, protocol, description) = match packet.destination() {
                     IpAddr::V4(_) => {
-                        let Some(socket) = ipv4_socket.as_ref() else {
+                        let Some(socket) = ipv4_socket.as_mut() else {
                             drops.no_ipv4_socket += 1;
                             tracing::debug!(destination = %packet.destination(), "dropping TUN ICMP packet because the IPv4 ping socket is unavailable");
                             continue;
                         };
-                        socket
+                        (socket, libc::AF_INET, libc::IPPROTO_ICMP, "ICMP")
                     }
                     IpAddr::V6(_) => {
-                        let Some(socket) = ipv6_socket.as_ref() else {
+                        let Some(socket) = ipv6_socket.as_mut() else {
                             drops.no_ipv6_socket += 1;
                             tracing::debug!(destination = %packet.destination(), "dropping TUN ICMPv6 packet because the IPv6 ping socket is unavailable");
                             continue;
                         };
-                        socket
+                        (socket, libc::AF_INET6, libc::IPPROTO_ICMPV6, "ICMPv6")
                     }
                 };
                 pending.retain(|_, echo| echo.created_at.elapsed() < IPV4_FRAGMENT_TIMEOUT);
@@ -284,23 +374,28 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
                     },
                 );
                 let interface = snapshot.engine().dial_options().interface;
-                if let Err(error) = bind_icmp_socket(socket, destination, interface) {
+                let target_interface = interface.as_ref().map(|binding| binding.name());
+                if let Err(error) = bound_socket.ensure_bound(
+                    target_interface,
+                    |socket, name| bind_icmp_socket_name(socket, destination, name),
+                    || open_icmp_socket(domain, protocol, description),
+                ) {
                     pending.remove(&(destination, forwarded_sequence));
                     tracing::debug!(%destination, error = %error, "failed to bind TUN ICMP echo request to its physical path");
                     continue;
                 }
                 tracing::debug!(%source, %destination, sequence = forwarded_sequence, "forwarding TUN ICMP echo request");
-                if let Err(error) = send_icmp_echo(socket, destination, &payload).await {
+                if let Err(error) = bound_socket.send_echo(destination, &payload).await {
                     pending.remove(&(destination, forwarded_sequence));
                     tracing::debug!(%destination, error = %error, "failed to forward TUN ICMP echo request");
                 }
             }
             reply = async {
-                receive_icmp_echo(
-                    ipv4_socket.as_ref().expect("enabled select branch has an IPv4 socket"),
-                    &mut ipv4_buffer,
-                    false,
-                ).await
+                ipv4_socket
+                    .as_ref()
+                    .expect("enabled select branch has an IPv4 socket")
+                    .receive_echo(&mut ipv4_buffer, false)
+                    .await
             }, if ipv4_socket.is_some() => {
                 match reply {
                     Ok((source, payload)) => {
@@ -318,11 +413,11 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
                 }
             }
             reply = async {
-                receive_icmp_echo(
-                    ipv6_socket.as_ref().expect("enabled select branch has an IPv6 socket"),
-                    &mut ipv6_buffer,
-                    true,
-                ).await
+                ipv6_socket
+                    .as_ref()
+                    .expect("enabled select branch has an IPv6 socket")
+                    .receive_echo(&mut ipv6_buffer, true)
+                    .await
             }, if ipv6_socket.is_some() => {
                 match reply {
                     Ok((source, payload)) => {
@@ -345,16 +440,30 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
     Ok(drops)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn bind_icmp_socket(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
-    _destination: IpAddr,
+    destination: IpAddr,
     interface: Option<crate::runtime::outbound::InterfaceBinding>,
+) -> Result<()> {
+    bind_icmp_socket_name(
+        socket,
+        destination,
+        interface.as_ref().map(|binding| binding.name()),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn bind_icmp_socket_name(
+    socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    _destination: IpAddr,
+    interface: Option<&str>,
 ) -> Result<()> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
 
-    let Some(interface) = interface else {
+    let Some(interface_name) = interface else {
         let result = unsafe {
             libc::setsockopt(
                 socket.get_ref().as_raw_fd(),
@@ -370,12 +479,11 @@ pub(super) fn bind_icmp_socket(
             Ok(())
         };
     };
-    let name = CString::new(interface.name()).context("encode ICMP interface name")?;
+    let name = CString::new(interface_name).context("encode ICMP interface name")?;
     let bytes = name.as_bytes_with_nul();
     anyhow::ensure!(
         bytes.len() <= libc::IFNAMSIZ,
-        "ICMP physical interface `{}` exceeds IFNAMSIZ",
-        interface.name()
+        "ICMP physical interface `{interface_name}` exceeds IFNAMSIZ",
     );
     let result = unsafe {
         libc::setsockopt(
@@ -387,34 +495,29 @@ pub(super) fn bind_icmp_socket(
         )
     };
     if result < 0 {
-        Err(io::Error::last_os_error()).with_context(|| {
-            format!(
-                "bind ICMP socket to physical interface `{}`",
-                interface.name()
-            )
-        })
+        Err(io::Error::last_os_error())
+            .with_context(|| format!("bind ICMP socket to physical interface `{interface_name}`"))
     } else {
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn bind_icmp_socket(
+pub(super) fn bind_icmp_socket_name(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     destination: IpAddr,
-    interface: Option<crate::runtime::outbound::InterfaceBinding>,
+    interface: Option<&str>,
 ) -> Result<()> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
 
     let index = match interface {
-        Some(interface) => {
-            let name = CString::new(interface.name()).context("encode ICMP interface name")?;
+        Some(interface_name) => {
+            let name = CString::new(interface_name).context("encode ICMP interface name")?;
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             anyhow::ensure!(
                 index != 0,
-                "ICMP physical interface `{}` does not exist",
-                interface.name()
+                "ICMP physical interface `{interface_name}` does not exist",
             );
             index
         }

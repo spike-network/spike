@@ -879,7 +879,7 @@ fn dual_stack_smoltcp_interface_accepts_ipv6_transparent_listener() {
 #[test]
 fn receive_window_widens_within_a_bounded_budget() {
     let shared = Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap());
-    let wide = TCP_WIDE_RECEIVE_BUDGET / TCP_WIDE_RECEIVE_BUFFER_SIZE;
+    let wide = TCP_WIDE_RECEIVE_BUDGET / TCP_WIDE_FLOW_BUFFER_BYTES;
     let semaphore = Arc::new(Semaphore::new(wide + 1));
     let flow = |port: u16| FlowKey {
         source: SocketAddr::from(([192, 0, 2, 10], port)),
@@ -890,10 +890,21 @@ fn receive_window_widens_within_a_bounded_budget() {
         let permit = Arc::clone(&semaphore).try_acquire_owned().unwrap();
         state.add_listener(flow(40_000 + port), permit).unwrap();
     }
-    let capacity =
+    let rx_capacity =
         |state: &StackState, port: u16| state.flows[&flow(40_000 + port)].socket().recv_capacity();
-    assert_eq!(capacity(&state, 0), TCP_WIDE_RECEIVE_BUFFER_SIZE);
-    assert_eq!(capacity(&state, wide as u16), TCP_BUFFER_SIZE);
+    let tx_capacity =
+        |state: &StackState, port: u16| state.flows[&flow(40_000 + port)].socket().send_capacity();
+    assert_eq!(rx_capacity(&state, 0), TCP_WIDE_RECEIVE_BUFFER_SIZE);
+    assert_eq!(tx_capacity(&state, 0), TCP_WIDE_RECEIVE_BUFFER_SIZE);
+    assert_eq!(state.flows[&flow(40_000)].socket().ack_delay(), None);
+    assert_eq!(rx_capacity(&state, wide as u16), TCP_BUFFER_SIZE);
+    assert_eq!(tx_capacity(&state, wide as u16), TCP_BUFFER_SIZE);
+    assert_eq!(
+        state.flows[&flow(40_000 + wide as u16)]
+            .socket()
+            .ack_delay(),
+        None
+    );
     assert_eq!(state.wide_receive_bytes, TCP_WIDE_RECEIVE_BUDGET);
 
     // A closed flow returns its share to the budget.
@@ -910,7 +921,7 @@ fn receive_window_widens_within_a_bounded_budget() {
     assert!(!state.flows.contains_key(&flow(40_000)));
     assert_eq!(
         state.wide_receive_bytes,
-        TCP_WIDE_RECEIVE_BUDGET - TCP_WIDE_RECEIVE_BUFFER_SIZE
+        TCP_WIDE_RECEIVE_BUDGET - TCP_WIDE_FLOW_BUFFER_BYTES
     );
 }
 

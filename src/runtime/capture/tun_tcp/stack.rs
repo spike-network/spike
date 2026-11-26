@@ -97,6 +97,10 @@ pub(super) struct StackState {
     pub(super) started: Instant,
 }
 
+/// Combined RX + TX buffer bytes counted for one flow within the wide-buffer
+/// budget, keeping total memory capped at `TCP_WIDE_RECEIVE_BUDGET`.
+pub(super) const TCP_WIDE_FLOW_BUFFER_BYTES: usize = TCP_WIDE_RECEIVE_BUFFER_SIZE * 2;
+
 impl StackState {
     pub(super) fn new(config: &TunDeviceConfig) -> Result<Self> {
         let mut device = QueueDevice::new(config.mtu as usize);
@@ -154,16 +158,17 @@ impl StackState {
         permit: OwnedSemaphorePermit,
     ) -> Result<()> {
         let wide_receive =
-            self.wide_receive_bytes + TCP_WIDE_RECEIVE_BUFFER_SIZE <= TCP_WIDE_RECEIVE_BUDGET;
-        let rx_size = if wide_receive {
+            self.wide_receive_bytes + TCP_WIDE_FLOW_BUFFER_BYTES <= TCP_WIDE_RECEIVE_BUDGET;
+        let buffer_size = if wide_receive {
             TCP_WIDE_RECEIVE_BUFFER_SIZE
         } else {
             TCP_BUFFER_SIZE
         };
-        let rx_buffer = tcp::SocketBuffer::new(vec![0; rx_size]);
-        let tx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
+        let rx_buffer = tcp::SocketBuffer::new(vec![0; buffer_size]);
+        let tx_buffer = tcp::SocketBuffer::new(vec![0; buffer_size]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
+        socket.set_ack_delay(None);
         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
         let endpoint = IpEndpoint::new(
@@ -194,7 +199,7 @@ impl StackState {
             },
         );
         if wide_receive {
-            self.wide_receive_bytes += TCP_WIDE_RECEIVE_BUFFER_SIZE;
+            self.wide_receive_bytes += TCP_WIDE_FLOW_BUFFER_BYTES;
         }
         Ok(())
     }
@@ -378,12 +383,12 @@ impl StackState {
         self.timers
             .first()
             .map_or(MAX_DRIVER_SLEEP, |&(deadline, _)| {
-                let millis = if deadline > now {
-                    (deadline - now).total_millis()
+                if deadline <= now {
+                    Duration::ZERO
                 } else {
-                    0
-                };
-                Duration::from_millis(millis.clamp(1, 1_000))
+                    let millis = (deadline - now).total_millis();
+                    Duration::from_millis(millis.clamp(1, 1_000))
+                }
             })
     }
 
@@ -849,7 +854,7 @@ fn remove_flow(
         *lingering -= 1;
     }
     if record.wide_receive {
-        *wide_receive_bytes -= TCP_WIDE_RECEIVE_BUFFER_SIZE;
+        *wide_receive_bytes -= TCP_WIDE_FLOW_BUFFER_BYTES;
     }
 }
 

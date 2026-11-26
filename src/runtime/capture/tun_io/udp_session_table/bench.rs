@@ -104,7 +104,9 @@ impl EstablishedFlowFixture {
             destination: "198.51.100.1:443".parse().expect("benchmark destination"),
         };
         let (tx, packets) = mpsc::channel(UDP_SESSION_QUEUE_SIZE);
-        let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+        let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy(Arc::new(
+            TproxyUdpReplyPool::default(),
+        )));
         table.sessions.insert(
             flow,
             ManagedSession {

@@ -1168,6 +1168,9 @@ fn tcp_syn_validation_rejects_invalid_flags_bad_checksums_and_reaps_idle_listene
         let mut state = stack.shared.lock().unwrap();
         state.add_listener(flow, permit).unwrap();
         let socket = state.flows[&flow].socket();
+        assert_eq!(socket.recv_capacity(), TCP_WIDE_RECEIVE_BUFFER_SIZE);
+        assert_eq!(socket.send_capacity(), TCP_WIDE_RECEIVE_BUFFER_SIZE);
+        assert_eq!(socket.ack_delay(), None);
         assert_eq!(
             socket.timeout(),
             Some(smoltcp::time::Duration::from_secs(60))
@@ -1427,4 +1430,145 @@ fn udp_packet_validation_enforces_checksums_and_icmp_error_size_caps() {
     )
     .unwrap();
     assert_eq!(v6_err.len(), 1280);
+}
+
+#[test]
+fn poll_delay_returns_zero_for_immediately_due_timers() {
+    let mut state = StackState::new(&TunDeviceConfig::default()).unwrap();
+    let flow = FlowKey {
+        source: "192.0.2.10:41000".parse().unwrap(),
+        destination: "198.51.100.2:443".parse().unwrap(),
+    };
+    let now = SmolInstant::from_millis(500);
+
+    // No timers -> MAX_DRIVER_SLEEP.
+    assert_eq!(state.poll_delay(now), MAX_DRIVER_SLEEP);
+
+    // Due now (`deadline == now`) -> Duration::ZERO, never clamped to 1ms.
+    state.timers.insert((now, flow));
+    assert_eq!(state.poll_delay(now), Duration::ZERO);
+
+    // Overdue (`deadline < now`, e.g. smoltcp PollAt::Now / ZERO) -> Duration::ZERO.
+    state.timers.clear();
+    state.timers.insert((SmolInstant::ZERO, flow));
+    assert_eq!(state.poll_delay(now), Duration::ZERO);
+
+    // Future timer -> exact milliseconds up to 1_000ms.
+    state.timers.clear();
+    state.timers.insert((SmolInstant::from_millis(525), flow));
+    assert_eq!(state.poll_delay(now), Duration::from_millis(25));
+
+    // Distant future timer -> clamped to 1_000ms.
+    state.timers.clear();
+    state.timers.insert((SmolInstant::from_millis(5_000), flow));
+    assert_eq!(state.poll_delay(now), Duration::from_millis(1_000));
+
+    // Sub-millisecond future timer -> 1ms so integer-ms clock does not busy-spin.
+    state.timers.clear();
+    state
+        .timers
+        .insert((SmolInstant::from_micros(500_500), flow));
+    assert_eq!(state.poll_delay(now), Duration::from_millis(1));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn icmp_socket_binding_skips_redundant_setsockopt_and_reopens_on_unbind_eperm() {
+    use std::cell::Cell;
+
+    let setsockopt_calls = Cell::new(0usize);
+    let reopen_calls = Cell::new(0usize);
+    let mut socket = BoundIcmpSocket::new(10u32);
+
+    // Repeated `None` bindings on an initially unbound socket must invoke 0 setsockopt calls.
+    for _ in 0..5 {
+        socket
+            .ensure_bound(
+                None,
+                |_sock, _iface| {
+                    setsockopt_calls.set(setsockopt_calls.get() + 1);
+                    Ok(())
+                },
+                || {
+                    reopen_calls.set(reopen_calls.get() + 1);
+                    Ok(99u32)
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(setsockopt_calls.get(), 0);
+    assert_eq!(reopen_calls.get(), 0);
+    assert_eq!(socket.bound_interface(), None);
+    assert_eq!(*socket.socket(), 10);
+
+    // Binding None -> Some("eth0") calls setsockopt once; repeating Some("eth0") calls it 0 more times.
+    for _ in 0..4 {
+        socket
+            .ensure_bound(
+                Some("eth0"),
+                |sock, iface| {
+                    assert_eq!(*sock, 10);
+                    assert_eq!(iface, Some("eth0"));
+                    setsockopt_calls.set(setsockopt_calls.get() + 1);
+                    Ok(())
+                },
+                || panic!("reopen must not run when binding to a named interface"),
+            )
+            .unwrap();
+    }
+    assert_eq!(setsockopt_calls.get(), 1);
+    assert_eq!(socket.bound_interface(), Some("eth0"));
+
+    // Failed rebind to another interface does not overwrite the tracked binding.
+    let err = socket
+        .ensure_bound(
+            Some("eth1"),
+            |_sock, iface| {
+                assert_eq!(iface, Some("eth1"));
+                setsockopt_calls.set(setsockopt_calls.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EPERM)).context("mock bind denied")
+            },
+            || panic!("reopen must not run when binding Some(old) -> Some(new)"),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("mock bind denied"));
+    assert_eq!(setsockopt_calls.get(), 2);
+    assert_eq!(socket.bound_interface(), Some("eth0"));
+
+    // Unbinding Some("eth0") -> None returning EPERM recreates an unbound socket and clears state.
+    socket
+        .ensure_bound(
+            None,
+            |sock, iface| {
+                assert_eq!(*sock, 10);
+                assert_eq!(iface, None);
+                setsockopt_calls.set(setsockopt_calls.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EPERM)).context("mock unbind denied")
+            },
+            || {
+                reopen_calls.set(reopen_calls.get() + 1);
+                Ok(20u32)
+            },
+        )
+        .unwrap();
+    assert_eq!(setsockopt_calls.get(), 3);
+    assert_eq!(reopen_calls.get(), 1);
+    assert_eq!(*socket.socket(), 20);
+    assert_eq!(socket.bound_interface(), None);
+
+    // Subsequent `None` requests on the reopened unbound socket invoke 0 additional setsockopt calls.
+    for _ in 0..3 {
+        socket
+            .ensure_bound(
+                None,
+                |_sock, _iface| {
+                    setsockopt_calls.set(setsockopt_calls.get() + 1);
+                    Ok(())
+                },
+                || panic!("reopen must not run when already unbound"),
+            )
+            .unwrap();
+    }
+    assert_eq!(setsockopt_calls.get(), 3);
+    assert_eq!(reopen_calls.get(), 1);
 }

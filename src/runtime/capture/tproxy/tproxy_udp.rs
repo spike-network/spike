@@ -116,9 +116,10 @@ async fn run_manager<S: CaptureSnapshot>(
     idle_timeout: Duration,
     mut commands: mpsc::UnboundedReceiver<ManagerCommand>,
 ) -> Result<()> {
-    let mut sessions = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+    let reply_pool = Arc::new(TproxyUdpReplyPool::default());
+    let mut sessions =
+        TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy(Arc::clone(&reply_pool)));
     let dns_permits = Arc::new(Semaphore::new(crate::runtime::dns::MAX_HIJACK_INFLIGHT));
-    let dns_reply_pool = Arc::new(TproxyUdpReplyPool::default());
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
@@ -216,7 +217,7 @@ async fn run_manager<S: CaptureSnapshot>(
                         }
                     };
                     let resolver = Arc::clone(snapshot.dns());
-                    let reply_pool = Arc::clone(&dns_reply_pool);
+                    let reply_pool = Arc::clone(&reply_pool);
                     #[cfg(target_os = "linux")]
                     let traffic = traffic.clone();
                     sessions.spawn_auxiliary(async move {
@@ -257,8 +258,23 @@ async fn run_manager<S: CaptureSnapshot>(
                     source: datagram.source,
                     destination: datagram.destination,
                 };
+                #[cfg(target_os = "linux")]
+                let ingress_interface = datagram.ingress_interface;
+                #[cfg(not(target_os = "linux"))]
+                let ingress_interface = 0;
                 let snapshot: Arc<dyn CaptureSnapshot> = snapshot;
-                if let Err(error) = sessions.handle_datagram(flow, datagram.payload, crate::runtime::capture::udp_session_table::UdpDatagramContext { snapshot, conn_log: &conn_log, semaphore: &semaphore, idle_timeout, client_scope }) {
+                if let Err(error) = sessions.handle_tproxy_datagram(
+                    flow,
+                    datagram.payload,
+                    ingress_interface,
+                    crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                        snapshot,
+                        conn_log: &conn_log,
+                        semaphore: &semaphore,
+                        idle_timeout,
+                        client_scope,
+                    },
+                ) {
                     tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
                 }
             }

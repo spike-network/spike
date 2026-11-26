@@ -261,6 +261,57 @@ fn auto_ipv6_tproxy_plan_follows_kernel_ipv6_capability() {
 }
 
 #[test]
+fn auto_ipv6_dns_redirect_allows_ipv4_only_hijack_listener_while_always_errors() {
+    let auto_root = TempRoot::new(
+        "ipv6-auto-dns-v4-only",
+        "[General]\nipv6-vif = auto\nhijack-dns = *:5353\n[Rule]\nFINAL,DIRECT\n",
+    );
+    let output = auto_root
+        .command("tproxy-plan")
+        .args(["--json", "--dns-redirect-port", "5353", "--file"])
+        .arg(auto_root.profile())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["plan"]["dns_redirect_port"], 5353);
+    let script = report["plan"]["nftables"]["script"].as_str().unwrap();
+    assert!(script.contains("dns-capture-udp:0.0.0.0/0"));
+    if report["plan"]["ipv6_enabled"] == true {
+        assert!(script.contains("capture-udp:::/0"));
+        assert!(!script.contains("dns-capture-udp:::/0"));
+        assert!(script.contains("dns-output-skip-ipv6"));
+    }
+
+    let always_root = TempRoot::new(
+        "ipv6-always-dns-v4-only",
+        "[General]\nipv6-vif = always\nhijack-dns = *:5353\n[Rule]\nFINAL,DIRECT\n",
+    );
+    let output = always_root
+        .command("tproxy-plan")
+        .args(["--json", "--dns-redirect-port", "5353", "--file"])
+        .arg(always_root.profile())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["issues"][0]["key"], "hijack-dns");
+    assert!(
+        report["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("[::]:5353")
+    );
+}
+
+#[test]
 fn run_tproxy_options_require_a_port_and_conflict_with_tun() {
     let root = TempRoot::new("args", profile());
     let missing_port = root

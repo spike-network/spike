@@ -198,9 +198,14 @@ impl TproxyPlanReport {
                 "ipv6-vif=auto left TPROXY IPv6 disabled because the kernel does not support IPv6"
             );
         }
+        let mut ipv6_dns_redirect_enabled = ipv6_enabled && config.dns_redirect_port.is_some();
         if let Some(port) = config.dns_redirect_port {
             let general = GeneralSettings::from_profile(profile);
-            if !has_wildcard_hijack_binds(general.hijack_dns.as_deref(), port, ipv6_enabled) {
+            let has_ipv4_hijack =
+                has_wildcard_hijack_binds(general.hijack_dns.as_deref(), port, false);
+            let has_dual_hijack =
+                has_wildcard_hijack_binds(general.hijack_dns.as_deref(), port, true);
+            if !has_ipv4_hijack {
                 issues.push(CapturePlanIssue {
                     key: "hijack-dns".into(),
                     line: 0,
@@ -215,6 +220,23 @@ impl TproxyPlanReport {
                         )
                     },
                 });
+            } else if ipv6_enabled && !has_dual_hijack {
+                if capture.ipv6.mode == CaptureIpv6Mode::Auto {
+                    tracing::warn!(
+                        port,
+                        "ipv6-vif=auto detected kernel IPv6 support, but hijack-dns has no wildcard [::]:{port} listener; skipping IPv6 DNS redirect rules while keeping IPv6 TPROXY active (add `[::]:{port}` to hijack-dns to enable IPv6 DNS redirect)"
+                    );
+                    ipv6_dns_redirect_enabled = false;
+                } else {
+                    issues.push(CapturePlanIssue {
+                        key: "hijack-dns".into(),
+                        line: 0,
+                        value: format!("redirect to :{port}"),
+                        message: format!(
+                            "managed TPROXY DNS redirect requires wildcard hijack listeners on 0.0.0.0:{port} and [::]:{port}"
+                        ),
+                    });
+                }
             }
         }
         if !issues.is_empty() {
@@ -242,6 +264,7 @@ impl TproxyPlanReport {
                     capture.ipv6.included_routes.as_slice(),
                     capture.ipv6.excluded_routes.as_slice(),
                 )),
+                ipv6_dns_redirect: ipv6_dns_redirect_enabled,
             },
         );
         let mark = format_mark(config.mark);
@@ -445,9 +468,7 @@ impl TproxyListeners {
     }
 }
 
-pub(crate) use crate::runtime::dns::tproxy_socket::{
-    TproxyUdpReplyPool, TproxyUdpReplySocket, recv_tproxy_udp,
-};
+pub(crate) use crate::runtime::dns::tproxy_socket::{TproxyUdpReplyPool, recv_tproxy_udp};
 #[cfg(target_os = "linux")]
 use crate::runtime::dns::tproxy_socket::{bind_transparent_tcp, bind_transparent_udp};
 
@@ -489,6 +510,7 @@ struct TproxyCaptureRoutes<'a> {
     ipv4_included: &'a [String],
     ipv4_excluded: &'a [String],
     ipv6: Option<(&'a [String], &'a [String])>,
+    ipv6_dns_redirect: bool,
 }
 
 fn render_nft_script(
@@ -503,7 +525,11 @@ fn render_nft_script(
         ipv4_included,
         ipv4_excluded,
         ipv6,
+        ipv6_dns_redirect,
     } = routes;
+    let ipv6_dns_redirect_port = ipv6_dns_redirect
+        .then_some(config.dns_redirect_port)
+        .flatten();
     let mark = format_mark(config.mark);
     let mut ipv4_specific = ipv4_included
         .iter()
@@ -585,7 +611,7 @@ fn render_nft_script(
     if let Some(specific) = &ipv6_specific {
         for (prefix, include) in specific {
             if *include {
-                if let Some(port) = config.dns_redirect_port {
+                if let Some(port) = ipv6_dns_redirect_port {
                     render_dns_tproxy_rules(&mut lines, owner, &prefix.to_string(), port, &mark);
                 }
                 render_tproxy_rules(&mut lines, owner, &prefix.to_string(), config.port, &mark);
@@ -595,7 +621,7 @@ fn render_nft_script(
                 ));
             }
         }
-        if let Some(port) = config.dns_redirect_port {
+        if let Some(port) = ipv6_dns_redirect_port {
             render_dns_tproxy_rules(&mut lines, owner, "::/0", port, &mark);
         }
         render_tproxy_rules(&mut lines, owner, "::/0", config.port, &mark);
@@ -609,9 +635,14 @@ fn render_nft_script(
     ]);
     render_safe_destination_returns(&mut lines, owner, "output", ipv6.is_some());
     if config.dns_redirect_port.is_some() {
+        let family_guard = if ipv6.is_some() && !ipv6_dns_redirect {
+            "meta nfproto ipv4 "
+        } else {
+            ""
+        };
         for protocol in ["tcp", "udp"] {
             lines.push(format!(
-                "        {protocol} dport 53 return comment \"{owner}:dns-bypass-output-tproxy-{protocol}\""
+                "        {family_guard}{protocol} dport 53 return comment \"{owner}:dns-bypass-output-tproxy-{protocol}\""
             ));
         }
     }
@@ -658,7 +689,12 @@ fn render_nft_script(
                 "        meta skuid {effective_uid} return comment \"{owner}:dns-output-exclude-owner-uid\""
             ),
         ]);
-        render_safe_destination_returns(&mut lines, owner, "dns-output", ipv6.is_some());
+        if ipv6.is_some() && !ipv6_dns_redirect {
+            lines.push(format!(
+                "        meta nfproto ipv6 return comment \"{owner}:dns-output-skip-ipv6\""
+            ));
+        }
+        render_safe_destination_returns(&mut lines, owner, "dns-output", ipv6_dns_redirect);
         for (prefix, include) in &ipv4_specific {
             if *include {
                 for protocol in ["tcp", "udp"] {
@@ -672,7 +708,7 @@ fn render_nft_script(
                 ));
             }
         }
-        if let Some(specific) = &ipv6_specific {
+        if ipv6_dns_redirect && let Some(specific) = &ipv6_specific {
             for (prefix, include) in specific {
                 if *include {
                     for protocol in ["tcp", "udp"] {
@@ -1200,7 +1236,7 @@ mod tests {
         assert!(!plan.nftables.script.contains("ip6 daddr"));
 
         let kernel_capable = kernel_supports_ipv6_with(Some("0\n"), Some("0\n"), || true);
-        let missing_v6_listener = TproxyPlanReport::compile_with_ipv6_availability(
+        let ipv4_only_dns_auto = TproxyPlanReport::compile_with_ipv6_availability(
             &source,
             Path::new("/etc/spike/Profile.conf"),
             config,
@@ -1208,12 +1244,25 @@ mod tests {
             1000,
             kernel_capable,
         );
-        assert!(!missing_v6_listener.ok);
+        assert!(ipv4_only_dns_auto.ok, "{:?}", ipv4_only_dns_auto.issues);
+        let plan = ipv4_only_dns_auto.plan.unwrap();
+        assert!(plan.ipv6_enabled);
+        assert_eq!(plan.nftables.family, "inet");
+        assert_eq!(plan.policy_routing.apply_commands.len(), 4);
+        assert!(plan.nftables.script.contains("dns-capture-udp:0.0.0.0/0"));
+        assert!(!plan.nftables.script.contains("dns-capture-udp:::/0"));
+        assert!(!plan.nftables.script.contains("dns-capture-tcp:::/0"));
+        assert!(plan.nftables.script.contains("capture-udp:::/0"));
+        assert!(plan.nftables.script.contains("capture-tcp:::/0"));
         assert!(
-            missing_v6_listener
-                .issues
-                .iter()
-                .any(|issue| issue.key == "hijack-dns" && issue.message.contains("[::]:5353"))
+            plan.nftables
+                .script
+                .contains("meta nfproto ipv4 udp dport 53 return")
+        );
+        assert!(
+            plan.nftables
+                .script
+                .contains("meta nfproto ipv6 return comment")
         );
 
         let dual_source = profile("ipv6-vif = auto\nhijack-dns = *:5353, [::]:5353");
@@ -1231,6 +1280,54 @@ mod tests {
         assert_eq!(plan.nftables.family, "inet");
         assert_eq!(plan.policy_routing.apply_commands.len(), 4);
         assert!(plan.nftables.script.contains("ip6 daddr ::/0"));
+        assert!(plan.nftables.script.contains("dns-capture-udp:::/0"));
+    }
+
+    #[test]
+    fn auto_ipv6_skips_only_ipv6_dns_redirect_when_hijack_listener_is_ipv4_only() {
+        let source = profile(
+            "ipv6-vif = auto\n\
+             hijack-dns = *:5353\n\
+             tun-included-routes = 203.0.113.53/32, 2001:db8:53::53/128\n\
+             tun-excluded-routes = 203.0.113.0/24, 2001:db8:53::/64",
+        );
+        let gateway = GatewayPlan::compile(&source, &GatewayConfig::default()).unwrap();
+        let config = TproxyConfig {
+            dns_redirect_port: Some(5353),
+            mode: TproxyMode::Managed,
+            ..TproxyConfig::default()
+        };
+        let report = TproxyPlanReport::compile_with_ipv6_availability(
+            &source,
+            Path::new("/etc/spike/Profile.conf"),
+            config,
+            &gateway,
+            1000,
+            true,
+        );
+        assert!(report.ok, "{:?}", report.issues);
+        let plan = report.plan.unwrap();
+        assert!(plan.ipv6_enabled);
+        assert_eq!(plan.dns_redirect_port, Some(5353));
+        let script = &plan.nftables.script;
+        // IPv4 DNS redirect rules stay active.
+        assert!(script.contains("dns-capture-udp:203.0.113.53/32"));
+        assert!(script.contains("dns-capture-udp:0.0.0.0/0"));
+        assert!(script.contains("dns-output-include-udp:203.0.113.53/32"));
+        // IPv6 DNS redirect rules are skipped, while IPv6 TCP/UDP TPROXY stays active.
+        assert!(!script.contains("dns-capture-tcp:2001:db8:53::53/128"));
+        assert!(!script.contains("dns-capture-udp:2001:db8:53::53/128"));
+        assert!(!script.contains("dns-capture-tcp:::/0"));
+        assert!(!script.contains("dns-capture-udp:::/0"));
+        assert!(!script.contains("dns-output-include-udp:2001:db8:53::53/128"));
+        assert!(!script.contains("dns-output-exclude:2001:db8:53::/64"));
+        assert!(script.contains("capture-tcp:2001:db8:53::53/128"));
+        assert!(script.contains("capture-udp:2001:db8:53::53/128"));
+        assert!(script.contains("capture-tcp:::/0"));
+        assert!(script.contains("capture-udp:::/0"));
+        assert!(script.contains("dns-output-skip-ipv6"));
+        assert!(script.contains("meta nfproto ipv4 tcp dport 53 return"));
+        assert!(script.contains("meta nfproto ipv4 udp dport 53 return"));
     }
 
     #[test]
