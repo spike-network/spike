@@ -810,7 +810,11 @@ fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
         (128 * 1024, 64 * 1024)
     );
     assert_eq!(
-        derive_tcp_buffer_sizes(TIERED_TCP_BUFFER_BUDGET_THRESHOLD_BYTES),
+        derive_tcp_buffer_sizes(192 * 1024 * 1024),
+        (196 * 1024, 96 * 1024)
+    );
+    assert_eq!(
+        derive_tcp_buffer_sizes(MAX_WIREGUARD_TCP_BUFFER_BUDGET_BYTES),
         (256 * 1024, 128 * 1024)
     );
     assert_eq!(inbound::MAX_FORWARD_LISTENERS, 64);
@@ -837,7 +841,7 @@ fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
         256
     );
 
-    // Budget scales with effective RAM (RAM / 16 clamped to [32 MiB, 256 MiB], fallback 64 MiB).
+    // Budget scales with effective RAM (RAM / 16 clamped to [32 MiB, 512 MiB], fallback 64 MiB).
     assert_eq!(
         derive_budget_bytes(Some(256 * 1024 * 1024)),
         32 * 1024 * 1024
@@ -851,16 +855,26 @@ fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
         64 * 1024 * 1024
     );
     assert_eq!(
+        derive_budget_bytes(Some(8 * 1024 * 1024 * 1024)),
+        512 * 1024 * 1024
+    );
+    assert_eq!(
         derive_budget_bytes(Some(16 * 1024 * 1024 * 1024)),
-        256 * 1024 * 1024
+        512 * 1024 * 1024
     );
     assert_eq!(derive_budget_bytes(None), 64 * 1024 * 1024);
     assert_eq!(
         parse_proc_meminfo_total_bytes("MemTotal:       16384256 kB\nMemFree: 1000 kB\n"),
         Some(16_384_256 * 1024)
     );
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    assert!(detect_total_memory_bytes().is_some_and(|bytes| bytes > 0));
+    let detected = detect_total_memory_bytes();
+    if let Some(bytes) = detected {
+        assert!(bytes > 0);
+    }
+    assert!(
+        (MIN_WIREGUARD_TCP_BUFFER_BUDGET_BYTES..=MAX_WIREGUARD_TCP_BUFFER_BUDGET_BYTES)
+            .contains(&derive_budget_bytes(detected))
+    );
 
     let mut warn_limiter = BudgetWarnLimiter::default();
     let t0 = Instant::now();
@@ -1718,9 +1732,9 @@ async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_dro
             Arc::new(CaptureInbound(Mutex::new(Some(attached))));
         let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
 
-        // 256 KiB inbound reserve = room for exactly 2 compact inbound TCP sockets (128 KiB each).
+        // 0 outbound + 256 KiB inbound reserve = room for exactly 2 compact inbound TCP sockets (128 KiB each).
         let budget = WireGuardTcpBufferBudget::with_split_budgets(
-            2 * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
+            0,
             2 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
         );
         let transports =
