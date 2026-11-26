@@ -58,6 +58,13 @@ impl TcpConnection {
     fn observe_sent(&self, observer: &dyn crate::StreamTrafficObserver<TcpStream>, bytes: usize) {
         observer.sent(&self.inner, bytes);
     }
+
+    fn observe_counters(
+        &self,
+        observer: &dyn crate::StreamTrafficObserver<TcpStream>,
+    ) -> Option<std::sync::Arc<crate::PhysicalTrafficCounters>> {
+        observer.resolve_counters(&self.inner)
+    }
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
@@ -154,7 +161,11 @@ impl TcpConnection {
             });
             match result {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
+                Ok(()) => {
+                    self.fast_open = false;
+                    return Poll::Ready(Ok(()));
+                }
+                Err(error) => return Poll::Ready(Err(error)),
             }
         }
     }
@@ -169,6 +180,13 @@ impl crate::StreamTrafficObserver<TcpConnection> for ConnectionObserver {
 
     fn sent(&self, stream: &TcpConnection, bytes: usize) {
         stream.observe_sent(self.0.as_ref(), bytes);
+    }
+
+    fn resolve_counters(
+        &self,
+        stream: &TcpConnection,
+    ) -> Option<std::sync::Arc<crate::PhysicalTrafficCounters>> {
+        stream.observe_counters(self.0.as_ref())
     }
 }
 
@@ -192,7 +210,12 @@ impl AsyncRead for TcpConnection {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
         this.resume_for_read()?;
-        Pin::new(&mut this.inner).poll_read(cx, buffer)
+        let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
+        #[cfg(target_os = "macos")]
+        if matches!(result, Poll::Ready(Ok(()))) {
+            this.fast_open = false;
+        }
+        result
     }
 }
 
@@ -250,7 +273,13 @@ impl AsyncWrite for TcpConnection {
                     {
                         continue;
                     }
-                    result => return Poll::Ready(result),
+                    Ok(written) => {
+                        if this.inner.peer_addr().is_ok() {
+                            this.fast_open = false;
+                        }
+                        return Poll::Ready(Ok(written));
+                    }
+                    Err(error) => return Poll::Ready(Err(error)),
                 }
             }
         }

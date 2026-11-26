@@ -504,6 +504,32 @@ async fn connect_tcp_candidate_blocking(
     })
 }
 
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "emscripten",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "visionos",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "windows",
+    target_os = "cygwin",
+    target_os = "nuttx",
+))]
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Best-effort outbound UDP socket buffer size (4 MiB, falling back to 2 MiB
+/// on kernels with tighter `maxsockbuf` limits).
+const UDP_SOCKET_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+const UDP_SOCKET_BUFFER_FALLBACK: usize = 2 * 1024 * 1024;
+
 fn apply_tcp_socket_settings(
     socket: &socket2::Socket,
     ipv6: bool,
@@ -521,6 +547,7 @@ fn apply_tcp_socket_settings(
         })?;
     }
     apply_tcp_ecn(socket, opts.ecn);
+    apply_tcp_keepalive(socket);
     if opts.effective_tfo() {
         enable_tcp_fast_open(socket, opts.tfo_override == Some(true)).map_err(|error| {
             std::io::Error::new(
@@ -530,6 +557,36 @@ fn apply_tcp_socket_settings(
         })?;
     }
     Ok(())
+}
+
+fn apply_tcp_keepalive(socket: &socket2::Socket) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "windows",
+        target_os = "cygwin",
+        target_os = "nuttx",
+    ))]
+    let keepalive = keepalive.with_interval(TCP_KEEPALIVE_INTERVAL);
+
+    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%error, "set TCP keepalive parameters");
+        if let Err(fallback_error) = socket.set_keepalive(true) {
+            tracing::debug!(error = %fallback_error, "enable TCP SO_KEEPALIVE");
+        }
+    }
 }
 
 /// `TCP_ENABLE_ECN` from the macOS SDK `<netinet/tcp.h>`.
@@ -719,10 +776,51 @@ fn bind_udp_socket_std_at(bind: SocketAddr, opts: DialOptions) -> Result<std::ne
             )
         })?;
     }
+    enlarge_udp_socket_buffers(&socket);
     socket
         .bind(&bind.into())
         .with_context(|| format!("bind UDP socket {bind}"))?;
     Ok(socket.into())
+}
+
+fn enlarge_udp_socket_buffers(socket: &socket2::Socket) {
+    enlarge_socket_buffer(
+        socket.recv_buffer_size(),
+        |size| socket.set_recv_buffer_size(size),
+        "SO_RCVBUF",
+    );
+    enlarge_socket_buffer(
+        socket.send_buffer_size(),
+        |size| socket.set_send_buffer_size(size),
+        "SO_SNDBUF",
+    );
+}
+
+fn enlarge_socket_buffer(
+    current: std::io::Result<usize>,
+    mut set: impl FnMut(usize) -> std::io::Result<()>,
+    option: &str,
+) {
+    let current = current.unwrap_or(0);
+    if current >= UDP_SOCKET_BUFFER_SIZE {
+        return;
+    }
+    for target in [UDP_SOCKET_BUFFER_SIZE, UDP_SOCKET_BUFFER_FALLBACK] {
+        if current >= target {
+            return;
+        }
+        match set(target) {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::debug!(
+                    option,
+                    target,
+                    %error,
+                    "best-effort UDP socket buffer resize skipped"
+                );
+            }
+        }
+    }
 }
 
 /// Prefer a forwarded client's source port, falling back when it cannot be bound.

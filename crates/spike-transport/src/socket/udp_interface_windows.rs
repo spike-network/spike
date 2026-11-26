@@ -2,10 +2,14 @@
 
 use crate::{SocketInterface, windows_packet_info};
 use socket2::{SockAddr, SockAddrStorage};
+use std::collections::HashMap;
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::net::{IpAddr, SocketAddr};
-use std::os::windows::io::AsRawSocket;
+use std::num::NonZeroU32;
+use std::os::windows::io::{AsRawSocket, RawSocket};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use windows_sys::Win32::Networking::WinSock::*;
 
@@ -16,6 +20,107 @@ type ReceiveMessage = unsafe extern "system" fn(
     *mut windows_sys::Win32::System::IO::OVERLAPPED,
     LPWSAOVERLAPPED_COMPLETION_ROUTINE,
 ) -> i32;
+
+const RECV_FUNCTION_CACHE_TTL: Duration = Duration::from_secs(60);
+const RECV_FUNCTION_CACHE_CAPACITY: usize = 1024;
+
+#[derive(Debug)]
+struct RecvFunctionCache {
+    entries: HashMap<RawSocket, (Instant, ReceiveMessage)>,
+    ttl: Duration,
+    capacity: usize,
+}
+
+impl RecvFunctionCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            capacity,
+        }
+    }
+
+    fn get(&self, socket: RawSocket, now: Instant) -> Option<ReceiveMessage> {
+        self.entries
+            .get(&socket)
+            .filter(|(resolved_at, _)| now.saturating_duration_since(*resolved_at) < self.ttl)
+            .map(|(_, function)| *function)
+    }
+
+    fn insert(&mut self, socket: RawSocket, function: ReceiveMessage, now: Instant) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some((resolved_at, existing)) = self.entries.get_mut(&socket) {
+            if now >= *resolved_at {
+                *resolved_at = now;
+                *existing = function;
+            }
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.retain(|_, (resolved_at, _)| {
+                now.saturating_duration_since(*resolved_at) < self.ttl
+            });
+        }
+        if self.entries.len() >= self.capacity
+            && let Some((&oldest_socket, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (resolved_at, _))| *resolved_at)
+        {
+            self.entries.remove(&oldest_socket);
+        }
+        self.entries.insert(socket, (now, function));
+    }
+}
+
+fn recv_function_cache() -> &'static RwLock<RecvFunctionCache> {
+    static CACHE: OnceLock<RwLock<RecvFunctionCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(RecvFunctionCache::new(
+            RECV_FUNCTION_CACHE_TTL,
+            RECV_FUNCTION_CACHE_CAPACITY,
+        ))
+    })
+}
+
+fn cache_recv_function(socket: RawSocket, function: ReceiveMessage) {
+    recv_function_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(socket, function, Instant::now());
+}
+
+fn cached_recv_function_with(
+    cache: &RwLock<RecvFunctionCache>,
+    socket: RawSocket,
+    now: Instant,
+    resolve: impl FnOnce() -> io::Result<ReceiveMessage>,
+) -> io::Result<ReceiveMessage> {
+    if let Some(function) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(socket, now)
+    {
+        return Ok(function);
+    }
+    let function = resolve()?;
+    cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(socket, function, now);
+    Ok(function)
+}
+
+fn cached_recv_function(socket: &UdpSocket) -> io::Result<ReceiveMessage> {
+    cached_recv_function_with(
+        recv_function_cache(),
+        socket.as_raw_socket(),
+        Instant::now(),
+        || recv_function(socket),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedUdpPacket {
@@ -75,6 +180,7 @@ impl<'a> UdpInterfaceReceiver<'a> {
                 )
             };
         }
+        cache_recv_function(socket.as_raw_socket(), receive);
         Ok(Self { socket, receive })
     }
 
@@ -92,11 +198,20 @@ impl<'a> UdpInterfaceReceiver<'a> {
         })
     }
 
+    pub(crate) fn try_recv_from_interface_name(
+        &self,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<Arc<str>>)> {
+        self.socket.try_io(tokio::io::Interest::READABLE, || {
+            receive_interface_name(self.socket, buffer, self.receive)
+        })
+    }
+
     pub fn try_recv_from_prepared(
         socket: &UdpSocket,
         buffer: &mut [u8],
     ) -> io::Result<ReceivedUdpPacket> {
-        let function = recv_function(socket)?;
+        let function = cached_recv_function(socket)?;
         socket.try_io(tokio::io::Interest::READABLE, || {
             receive(socket, buffer, function)
         })
@@ -135,11 +250,22 @@ fn recv_function(socket: &UdpSocket) -> io::Result<ReceiveMessage> {
     function.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "WSARecvMsg is unavailable"))
 }
 
-fn receive(
+struct RawReceivedUdpPacket {
+    bytes: usize,
+    source: SocketAddr,
+    interface_index: Option<u32>,
+    destination: Option<IpAddr>,
+    traffic_class: Option<u8>,
+    segment_size: Option<usize>,
+    payload_truncated: bool,
+    metadata_truncated: bool,
+}
+
+fn receive_raw(
     socket: &UdpSocket,
     buffer: &mut [u8],
     function: ReceiveMessage,
-) -> io::Result<ReceivedUdpPacket> {
+) -> io::Result<RawReceivedUdpPacket> {
     let mut source = SockAddrStorage::zeroed();
     let mut control = [0usize; 32];
     let mut vector = WSABUF {
@@ -195,14 +321,10 @@ fn receive(
         };
         windows_packet_info::parse(control, metadata_truncated)
     };
-    Ok(ReceivedUdpPacket {
+    Ok(RawReceivedUdpPacket {
         bytes: (bytes as usize).min(buffer.len()),
         source,
-        interface: metadata.index.and_then(|index| {
-            crate::socket_interface::interface_from_index(index)
-                .ok()
-                .flatten()
-        }),
+        interface_index: metadata.index,
         destination: metadata.destination,
         traffic_class: metadata.traffic_class,
         segment_size: metadata.segment_size,
@@ -211,7 +333,122 @@ fn receive(
     })
 }
 
+fn receive(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    function: ReceiveMessage,
+) -> io::Result<ReceivedUdpPacket> {
+    let raw = receive_raw(socket, buffer, function)?;
+    let interface = raw.interface_index.and_then(|index| {
+        let non_zero = NonZeroU32::new(index)?;
+        let name = crate::socket_interface::interface_name_from_index(index)
+            .ok()
+            .flatten()?;
+        Some(SocketInterface {
+            index: non_zero,
+            name: name.as_ref().to_owned(),
+        })
+    });
+    Ok(ReceivedUdpPacket {
+        bytes: raw.bytes,
+        source: raw.source,
+        interface,
+        destination: raw.destination,
+        traffic_class: raw.traffic_class,
+        segment_size: raw.segment_size,
+        payload_truncated: raw.payload_truncated,
+        metadata_truncated: raw.metadata_truncated,
+    })
+}
+
+fn receive_interface_name(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    function: ReceiveMessage,
+) -> io::Result<(usize, SocketAddr, Option<Arc<str>>)> {
+    let raw = receive_raw(socket, buffer, function)?;
+    let interface = raw.interface_index.and_then(|index| {
+        crate::socket_interface::interface_name_from_index(index)
+            .ok()
+            .flatten()
+    });
+    Ok((raw.bytes, raw.source, interface))
+}
+
 fn socket_error() -> io::Error {
     // SAFETY: WSAGetLastError reads the calling thread's Winsock error code.
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "system" fn stub_first(
+        _: SOCKET,
+        _: *mut WSAMSG,
+        _: *mut u32,
+        _: *mut windows_sys::Win32::System::IO::OVERLAPPED,
+        _: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+    ) -> i32 {
+        1
+    }
+
+    unsafe extern "system" fn stub_second(
+        _: SOCKET,
+        _: *mut WSAMSG,
+        _: *mut u32,
+        _: *mut windows_sys::Win32::System::IO::OVERLAPPED,
+        _: LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+    ) -> i32 {
+        2
+    }
+
+    #[test]
+    fn recv_function_cache_reuses_pointer_expires_and_updates_reused_handles() {
+        let cache = RwLock::new(RecvFunctionCache::new(Duration::from_secs(60), 2));
+        let start = Instant::now();
+        let resolves = AtomicUsize::new(0);
+        let first = cached_recv_function_with(&cache, 10, start, || {
+            resolves.fetch_add(1, Ordering::Relaxed);
+            Ok(stub_first)
+        })
+        .unwrap();
+        let hit = cached_recv_function_with(&cache, 10, start + Duration::from_secs(59), || {
+            resolves.fetch_add(1, Ordering::Relaxed);
+            Ok(stub_second)
+        })
+        .unwrap();
+        assert_eq!(resolves.load(Ordering::Relaxed), 1);
+        assert!(std::ptr::fn_addr_eq(first, stub_first as ReceiveMessage));
+        assert!(std::ptr::fn_addr_eq(hit, stub_first as ReceiveMessage));
+
+        // Re-preparing a reused handle updates the cached provider immediately.
+        cache
+            .write()
+            .unwrap()
+            .insert(10, stub_second, start + Duration::from_secs(59));
+        let refreshed =
+            cached_recv_function_with(&cache, 10, start + Duration::from_secs(60), || {
+                resolves.fetch_add(1, Ordering::Relaxed);
+                Ok(stub_first)
+            })
+            .unwrap();
+        assert_eq!(resolves.load(Ordering::Relaxed), 1);
+        assert!(std::ptr::fn_addr_eq(
+            refreshed,
+            stub_second as ReceiveMessage
+        ));
+
+        // After TTL expiry, lookup re-queries the socket.
+        let expired =
+            cached_recv_function_with(&cache, 10, start + Duration::from_secs(120), || {
+                resolves.fetch_add(1, Ordering::Relaxed);
+                Ok(stub_first)
+            })
+            .unwrap();
+        assert_eq!(resolves.load(Ordering::Relaxed), 2);
+        assert!(std::ptr::fn_addr_eq(expired, stub_first as ReceiveMessage));
+    }
 }

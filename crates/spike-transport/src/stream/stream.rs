@@ -173,6 +173,18 @@ impl AsyncWrite for AnyStream {
         Pin::new(&mut *self.inner).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.inner).poll_flush(cx)
     }
@@ -243,5 +255,105 @@ mod tests {
     fn format_route_chain_without_underlying_is_arrows_only() {
         let chain = vec!["Entry".into(), "DIRECT".into()];
         assert_eq!(format_route_chain(&chain, "DIRECT"), "Entry -> DIRECT");
+    }
+
+    #[tokio::test]
+    async fn any_stream_forwards_vectored_writes_and_capability() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct ProbeState {
+            write_calls: usize,
+            vectored_calls: usize,
+            slice_counts: Vec<usize>,
+            written: Vec<u8>,
+        }
+
+        struct VectoredProbe {
+            vectored: bool,
+            state: Arc<Mutex<ProbeState>>,
+        }
+
+        impl AsyncRead for VectoredProbe {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for VectoredProbe {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut state = self.state.lock().unwrap();
+                state.write_calls += 1;
+                state.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let mut state = self.state.lock().unwrap();
+                state.vectored_calls += 1;
+                state.slice_counts.push(bufs.len());
+                let mut total = 0;
+                for slice in bufs {
+                    state.written.extend_from_slice(slice);
+                    total += slice.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let state = Arc::new(Mutex::new(ProbeState::default()));
+            let mut stream = AnyStream::new(VectoredProbe {
+                vectored: true,
+                state: Arc::clone(&state),
+            });
+            assert!(stream.is_write_vectored());
+            let written = stream
+                .write_vectored(&[io::IoSlice::new(b"head-"), io::IoSlice::new(b"body")])
+                .await
+                .unwrap();
+            assert_eq!(written, 9);
+            {
+                let recorded = state.lock().unwrap();
+                assert_eq!(recorded.write_calls, 0);
+                assert_eq!(recorded.vectored_calls, 1);
+                assert_eq!(recorded.slice_counts, [2]);
+                assert_eq!(recorded.written, b"head-body");
+            }
+
+            let non_vectored = AnyStream::new(VectoredProbe {
+                vectored: false,
+                state: Arc::new(Mutex::new(ProbeState::default())),
+            });
+            assert!(!non_vectored.is_write_vectored());
+        })
+        .await
+        .unwrap();
     }
 }

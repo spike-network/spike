@@ -65,6 +65,16 @@ impl<'a> UdpInterfaceReceiver<'a> {
         Self::try_recv_from_prepared(self.socket, buffer)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn try_recv_from_interface_name(
+        &self,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<std::sync::Arc<str>>)> {
+        self.socket.try_io(tokio::io::Interest::READABLE, || {
+            native::receive_interface_name(self.socket, buffer)
+        })
+    }
+
     /// Borrow a socket already prepared by `new`, without repeating setsockopt.
     /// Socket options remain enabled when the preparing receiver is dropped.
     pub fn try_recv_from_prepared(
@@ -134,11 +144,62 @@ mod native {
         receive_with_control(socket, buffer, &mut control)
     }
 
+    pub(super) fn receive_interface_name(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<std::sync::Arc<str>>)> {
+        let mut control = [0_usize; 32];
+        let raw = receive_raw(socket, buffer, &mut control)?;
+        let interface = raw.interface_index.and_then(|index| {
+            crate::socket_interface::interface_name_from_index(index)
+                .ok()
+                .flatten()
+        });
+        Ok((raw.bytes, raw.source, interface))
+    }
+
     pub(super) fn receive_with_control(
         socket: &UdpSocket,
         buffer: &mut [u8],
         control: &mut [usize],
     ) -> io::Result<ReceivedUdpPacket> {
+        let raw = receive_raw(socket, buffer, control)?;
+        let interface = raw.interface_index.and_then(|index| {
+            let non_zero = std::num::NonZeroU32::new(index)?;
+            let name = crate::socket_interface::interface_name_from_index(index)
+                .ok()
+                .flatten()?;
+            Some(SocketInterface {
+                index: non_zero,
+                name: name.as_ref().to_owned(),
+            })
+        });
+        Ok(ReceivedUdpPacket {
+            bytes: raw.bytes,
+            source: raw.source,
+            interface,
+            destination: raw.destination,
+            traffic_class: raw.traffic_class,
+            payload_truncated: raw.payload_truncated,
+            metadata_truncated: raw.metadata_truncated,
+        })
+    }
+
+    struct RawReceivedUdpPacket {
+        bytes: usize,
+        source: SocketAddr,
+        interface_index: Option<u32>,
+        destination: Option<IpAddr>,
+        traffic_class: Option<u8>,
+        payload_truncated: bool,
+        metadata_truncated: bool,
+    }
+
+    fn receive_raw(
+        socket: &UdpSocket,
+        buffer: &mut [u8],
+        control: &mut [usize],
+    ) -> io::Result<RawReceivedUdpPacket> {
         let mut source = SockAddrStorage::zeroed();
         let mut vector = libc::iovec {
             iov_base: buffer.as_mut_ptr().cast(),
@@ -170,15 +231,10 @@ mod native {
             // aligned control buffer, which remains live throughout traversal.
             unsafe { packet_metadata(&message) }
         };
-        let interface = metadata.interface_index.and_then(|index| {
-            crate::socket_interface::interface_from_index(index)
-                .ok()
-                .flatten()
-        });
-        Ok(ReceivedUdpPacket {
+        Ok(RawReceivedUdpPacket {
             bytes: bytes as usize,
             source,
-            interface,
+            interface_index: metadata.interface_index,
             destination: metadata.destination,
             traffic_class: metadata.traffic_class,
             payload_truncated: message.msg_flags & libc::MSG_TRUNC != 0,
@@ -618,6 +674,47 @@ mod tests {
         assert_eq!(&buffer, b"ok");
         assert!(!packet.payload_truncated);
         assert_loopback(&packet);
+    }
+
+    #[tokio::test]
+    async fn interface_name_receive_reuses_cached_arc_across_datagrams() {
+        async fn recv_name(
+            socket: &UdpSocket,
+            receiver: &UdpInterfaceReceiver<'_>,
+            buffer: &mut [u8],
+        ) -> (usize, SocketAddr, Option<std::sync::Arc<str>>) {
+            loop {
+                socket.readable().await.unwrap();
+                match receiver.try_recv_from_interface_name(buffer) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => return result.unwrap(),
+                }
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let receiver = UdpInterfaceReceiver::new(&socket).unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = socket.local_addr().unwrap();
+            let mut buffer = [0; 16];
+
+            peer.send_to(b"one", target).await.unwrap();
+            let (bytes, source, first) = recv_name(&socket, &receiver, &mut buffer).await;
+            assert_eq!(&buffer[..bytes], b"one");
+            assert_eq!(source, peer.local_addr().unwrap());
+
+            peer.send_to(b"two", target).await.unwrap();
+            let (bytes, _, second) = recv_name(&socket, &receiver, &mut buffer).await;
+            assert_eq!(&buffer[..bytes], b"two");
+
+            let first = first.unwrap();
+            let second = second.unwrap();
+            assert_eq!(first.as_ref(), LOOPBACK);
+            assert!(std::sync::Arc::ptr_eq(&first, &second));
+        })
+        .await
+        .unwrap();
     }
 }
 

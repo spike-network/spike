@@ -38,19 +38,41 @@ impl InterfaceTraffic {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
-    fn record(&self, interface: Option<String>, bytes: usize, received: bool) {
+    fn counters_for_interface(&self, name: &str) -> Option<Arc<PhysicalTrafficCounters>> {
+        let mut interfaces = self
+            .interfaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(counters) = interfaces.get(name) {
+            return Some(Arc::clone(counters));
+        }
+        if interfaces.len() == MAX_INTERFACE_TRAFFIC_KEYS {
+            return None;
+        }
+        let counters = Arc::new(PhysicalTrafficCounters::default());
+        interfaces.insert(name.to_owned(), Arc::clone(&counters));
+        Some(counters)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+    fn record(&self, interface: Option<&str>, bytes: usize, received: bool) {
         self.record_with_fallback(interface, bytes, received, &self.unattributed);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub(super) fn record_udp(&self, interface: Option<String>, bytes: usize, received: bool) {
-        self.record_with_fallback(interface, bytes, received, &self.udp_unattributed);
+        self.record_with_fallback(
+            interface.as_deref(),
+            bytes,
+            received,
+            &self.udp_unattributed,
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     fn record_with_fallback(
         &self,
-        interface: Option<String>,
+        interface: Option<&str>,
         bytes: usize,
         received: bool,
         fallback: &PhysicalTrafficCounters,
@@ -58,21 +80,7 @@ impl InterfaceTraffic {
         if bytes == 0 {
             return;
         }
-        let counters = interface.and_then(|name| {
-            let mut interfaces = self
-                .interfaces
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(counters) = interfaces.get(&name) {
-                return Some(Arc::clone(counters));
-            }
-            if interfaces.len() == MAX_INTERFACE_TRAFFIC_KEYS {
-                return None;
-            }
-            let counters = Arc::new(PhysicalTrafficCounters::default());
-            interfaces.insert(name, Arc::clone(&counters));
-            Some(counters)
-        });
+        let counters = interface.and_then(|name| self.counters_for_interface(name));
         let counters = counters.as_deref().unwrap_or(fallback);
         if received {
             counters.received(bytes);
@@ -81,18 +89,38 @@ impl InterfaceTraffic {
         }
     }
 
+    fn resolve_tcp_counters(&self, stream: &TcpStream) -> Option<Arc<PhysicalTrafficCounters>> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::fd::AsFd;
+            let interface = socket_interface(stream.as_fd(), None)?;
+            self.counters_for_interface(&interface)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsSocket;
+            let interface = socket_interface(stream.as_socket(), None)?;
+            self.counters_for_interface(&interface)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = stream;
+            None
+        }
+    }
+
     fn observe(&self, stream: &TcpStream, bytes: usize, received: bool) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::fd::AsFd;
             let interface = socket_interface(stream.as_fd(), None);
-            self.record(interface, bytes, received);
+            self.record(interface.as_deref(), bytes, received);
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsSocket;
             let interface = socket_interface(stream.as_socket(), None);
-            self.record(interface, bytes, received);
+            self.record(interface.as_deref(), bytes, received);
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
@@ -108,6 +136,10 @@ impl StreamTrafficObserver<TcpStream> for InterfaceTraffic {
 
     fn sent(&self, stream: &TcpStream, bytes: usize) {
         self.observe(stream, bytes, false);
+    }
+
+    fn resolve_counters(&self, stream: &TcpStream) -> Option<Arc<PhysicalTrafficCounters>> {
+        self.resolve_tcp_counters(stream)
     }
 }
 
@@ -154,12 +186,13 @@ mod tests {
     fn labels_are_bounded_without_discarding_existing_totals_or_faking_a_route() {
         let traffic = InterfaceTraffic::default();
         for index in 0..MAX_INTERFACE_TRAFFIC_KEYS {
-            traffic.record(Some(format!("mock{index}")), 2, false);
+            let name = format!("mock{index}");
+            traffic.record(Some(&name), 2, false);
         }
-        traffic.record(Some("overflow".into()), 3, true);
+        traffic.record(Some("overflow"), 3, true);
         traffic.record(None, 4, false);
-        traffic.record(Some("mock0".into()), 5, true);
-        traffic.record(Some("zero".into()), 0, true);
+        traffic.record(Some("mock0"), 5, true);
+        traffic.record(Some("zero"), 0, true);
         let snapshot = traffic.snapshot();
         assert_eq!(snapshot.interfaces.len(), MAX_INTERFACE_TRAFFIC_KEYS);
         assert_eq!(snapshot.interfaces[0].0, "mock0");
@@ -182,10 +215,67 @@ mod tests {
     #[test]
     fn a_new_owner_does_not_restore_physical_traffic_from_another_owner() {
         let traffic = InterfaceTraffic::default();
-        traffic.record(Some("mock0".into()), 8, false);
+        traffic.record(Some("mock0"), 8, false);
         let second = InterfaceTraffic::default();
         assert_eq!(second.snapshot(), InterfaceTrafficSnapshot::default());
         assert_eq!(traffic.snapshot().interfaces[0].1.sent_bytes, 8);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn resolve_counters_reuses_physical_counter_handle_across_steady_state_io() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let traffic = Arc::new(InterfaceTraffic::default());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let raw = TcpStream::connect(address).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+
+            let first = traffic
+                .resolve_counters(&raw)
+                .expect("loopback TCP socket resolves an interface counter handle");
+            let second = traffic
+                .resolve_counters(&raw)
+                .expect("repeated lookup returns the same interface counter handle");
+            assert!(Arc::ptr_eq(&first, &second));
+
+            let context = spike_transport::TcpTrafficContext::new(Arc::clone(&traffic) as Arc<_>);
+            let mut metered = context.meter(raw);
+            for chunk in [b"alpha".as_slice(), b"beta", b"gamma"] {
+                metered.write_all(chunk).await.unwrap();
+                let mut echoed = vec![0; chunk.len()];
+                peer.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(echoed, chunk);
+                peer.write_all(chunk).await.unwrap();
+                metered.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(echoed, chunk);
+            }
+            assert_eq!(
+                first.snapshot(),
+                PhysicalTrafficSnapshot {
+                    received_bytes: 14,
+                    sent_bytes: 14
+                }
+            );
+            assert_eq!(
+                traffic.snapshot().interfaces,
+                vec![(
+                    LOOPBACK_INTERFACE.into(),
+                    PhysicalTrafficSnapshot {
+                        received_bytes: 14,
+                        sent_bytes: 14
+                    }
+                )]
+            );
+            assert_eq!(
+                traffic.snapshot().unattributed,
+                PhysicalTrafficSnapshot::default()
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

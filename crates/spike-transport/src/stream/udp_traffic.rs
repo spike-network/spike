@@ -9,21 +9,106 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 /// Linux and Windows attribute sent datagrams by a kernel route decision,
 /// rather than macOS's last-outbound observation. One lookup per socket and
 /// destination per interval keeps steady flows off the per-datagram path.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
 const SENT_ROUTE_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(any(target_os = "linux", windows, test))]
+const SENT_ROUTE_CAPACITY: usize = 8;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Debug, Clone)]
 struct SentRoute {
     destination: Option<SocketAddr>,
     resolved_at: Instant,
-    interface: Option<String>,
+    interface: Option<Arc<str>>,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Debug, Default)]
+struct SentRouteCache {
+    /// Stored in MRU order: index 0 is the most recently accessed entry.
+    entries: [Option<SentRoute>; SENT_ROUTE_CAPACITY],
+    len: usize,
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl SentRouteCache {
+    fn get(&mut self, destination: Option<SocketAddr>, now: Instant) -> Option<Option<Arc<str>>> {
+        for index in 0..self.len {
+            let Some(entry) = self.entries[index].as_ref() else {
+                continue;
+            };
+            if entry.destination != destination {
+                continue;
+            }
+            if now.saturating_duration_since(entry.resolved_at) < SENT_ROUTE_INTERVAL {
+                let interface = entry.interface.clone();
+                if index > 0 {
+                    self.entries[..=index].rotate_right(1);
+                }
+                return Some(interface);
+            }
+            self.entries[index..self.len].rotate_left(1);
+            self.len -= 1;
+            self.entries[self.len] = None;
+            return None;
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        destination: Option<SocketAddr>,
+        interface: Option<Arc<str>>,
+        now: Instant,
+    ) {
+        for index in 0..self.len {
+            if let Some(existing) = self.entries[index].as_mut()
+                && existing.destination == destination
+            {
+                if now >= existing.resolved_at {
+                    existing.resolved_at = now;
+                    existing.interface = interface;
+                }
+                if index > 0 {
+                    self.entries[..=index].rotate_right(1);
+                }
+                return;
+            }
+        }
+        let route = SentRoute {
+            destination,
+            resolved_at: now,
+            interface,
+        };
+        if self.len < SENT_ROUTE_CAPACITY {
+            self.entries[self.len] = Some(route);
+            self.len += 1;
+            self.entries[..self.len].rotate_right(1);
+            return;
+        }
+        let evict = (0..self.len)
+            .rev()
+            .find(|&index| {
+                self.entries[index].as_ref().is_some_and(|entry| {
+                    now.saturating_duration_since(entry.resolved_at) >= SENT_ROUTE_INTERVAL
+                })
+            })
+            .unwrap_or(self.len - 1);
+        self.entries[evict] = Some(route);
+        self.entries[..=evict].rotate_right(1);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
 }
 
 pub trait UdpTrafficObserver: Send + Sync {
@@ -74,7 +159,7 @@ impl UdpTrafficContext {
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             receiver,
             #[cfg(any(target_os = "linux", windows))]
-            sent_route: std::sync::Mutex::new(None),
+            sent_route: std::sync::Mutex::new(SentRouteCache::default()),
         }
     }
 
@@ -160,12 +245,11 @@ impl<F> Drop for ScopedUdpTrafficFuture<F> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn interface_name(index: u32) -> Option<String> {
-    crate::socket_interface::interface_from_index(index)
+fn interface_name(index: u32) -> Option<Arc<str>> {
+    crate::socket_interface::interface_name_from_index(index)
         .map_err(|error| tracing::debug!(%error, index, "UDP interface name unavailable"))
         .ok()
         .flatten()
-        .map(|interface| interface.name)
 }
 
 pub(crate) struct UdpTrafficGuard {
@@ -187,7 +271,7 @@ pub struct MeteredUdpSocket<'a> {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     receiver: Option<crate::UdpInterfaceReceiver<'a>>,
     #[cfg(any(target_os = "linux", windows))]
-    sent_route: std::sync::Mutex<Option<SentRoute>>,
+    sent_route: std::sync::Mutex<SentRouteCache>,
 }
 
 impl MeteredUdpSocket<'_> {
@@ -210,24 +294,23 @@ impl MeteredUdpSocket<'_> {
     fn sent(&self, destination: Option<SocketAddr>, bytes: usize) {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(observer) = &self.traffic.0 {
-            observer.sent_on(self.sent_interface(destination).as_deref(), bytes);
+            let interface = self.sent_interface(destination);
+            observer.sent_on(interface.as_deref(), bytes);
             return;
         }
         self.traffic.sent(self.socket, destination, bytes);
     }
 
     #[cfg(any(target_os = "linux", windows))]
-    fn sent_interface(&self, destination: Option<SocketAddr>) -> Option<String> {
+    fn sent_interface(&self, destination: Option<SocketAddr>) -> Option<Arc<str>> {
         let now = Instant::now();
-        let mut route = self
+        if let Some(interface) = self
             .sent_route
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(route) = route.as_ref()
-            && route.destination == destination
-            && now.saturating_duration_since(route.resolved_at) < SENT_ROUTE_INTERVAL
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(destination, now)
         {
-            return route.interface.clone();
+            return interface;
         }
         #[cfg(target_os = "linux")]
         let socket = {
@@ -242,12 +325,11 @@ impl MeteredUdpSocket<'_> {
         let interface = crate::routed_interface(socket, destination)
             .ok()
             .flatten()
-            .map(|interface| interface.name);
-        *route = Some(SentRoute {
-            destination,
-            resolved_at: now,
-            interface: interface.clone(),
-        });
+            .map(|interface| Arc::<str>::from(interface.name));
+        self.sent_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(destination, interface.clone(), now);
         interface
     }
 
@@ -272,15 +354,9 @@ impl MeteredUdpSocket<'_> {
     pub fn try_recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         if let Some(receiver) = &self.receiver {
-            let packet = receiver.try_recv_from(buffer)?;
-            self.traffic.received(
-                packet
-                    .interface
-                    .as_ref()
-                    .map(|interface| interface.name.as_str()),
-                packet.bytes,
-            );
-            return Ok((packet.bytes, packet.source));
+            let (bytes, source, interface) = receiver.try_recv_from_interface_name(buffer)?;
+            self.traffic.received(interface.as_deref(), bytes);
+            return Ok((bytes, source));
         }
         let (bytes, source) = self.socket.try_recv_from(buffer)?;
         self.traffic.received(None, bytes);
@@ -416,5 +492,162 @@ mod tests {
         drop(future);
         assert_eq!(observer.0.load(Ordering::Relaxed), 9);
         assert!(!WorkerContext::capture().has_context());
+    }
+
+    fn at(start: Instant, millis: u64) -> Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    fn test_destination(last_octet: u8) -> Option<SocketAddr> {
+        Some(SocketAddr::from(([192, 0, 2, last_octet], 443)))
+    }
+
+    #[test]
+    fn sent_route_cache_holds_multiple_destinations_and_reuses_arc() {
+        let mut cache = SentRouteCache::default();
+        let start = Instant::now();
+        let eth0: Arc<str> = Arc::from("eth0");
+        let wg0: Arc<str> = Arc::from("wg0");
+        let ipv6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+
+        cache.insert(None, None, start);
+        cache.insert(Some(ipv6), Some(Arc::clone(&wg0)), start);
+        for octet in 1..=6 {
+            cache.insert(test_destination(octet), Some(Arc::clone(&eth0)), start);
+        }
+        assert_eq!(cache.len(), SENT_ROUTE_CAPACITY);
+
+        let now = at(start, 500);
+        // Cached negative (unattributed) route hits as Some(None), distinct from miss None.
+        assert_eq!(cache.get(None, now), Some(None));
+        let hit_ipv6 = cache.get(Some(ipv6), now).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&hit_ipv6, &wg0));
+        for octet in 1..=6 {
+            let hit = cache.get(test_destination(octet), now).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&hit, &eth0));
+        }
+        assert_eq!(
+            cache.get(Some("198.51.100.1:53".parse().unwrap()), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sent_route_cache_evicts_least_recently_used_slot() {
+        let mut cache = SentRouteCache::default();
+        let start = Instant::now();
+        let eth0: Arc<str> = Arc::from("eth0");
+        let eth1: Arc<str> = Arc::from("eth1");
+
+        for octet in 1..=8 {
+            cache.insert(test_destination(octet), Some(Arc::clone(&eth0)), start);
+        }
+        assert_eq!(cache.len(), 8);
+
+        // Touch the oldest entry (192.0.2.1) so 192.0.2.2 becomes the LRU slot.
+        let now = at(start, 100);
+        assert_eq!(
+            cache.get(test_destination(1), now).flatten().as_deref(),
+            Some("eth0")
+        );
+
+        let ninth: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        cache.insert(Some(ninth), Some(Arc::clone(&eth1)), now);
+        assert_eq!(cache.len(), 8);
+
+        assert_eq!(cache.get(test_destination(2), now), None);
+        assert_eq!(
+            cache.get(test_destination(1), now).flatten().as_deref(),
+            Some("eth0")
+        );
+        for octet in 3..=8 {
+            assert_eq!(
+                cache.get(test_destination(octet), now).flatten().as_deref(),
+                Some("eth0")
+            );
+        }
+        let hit_ninth = cache.get(Some(ninth), now).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&hit_ninth, &eth1));
+    }
+
+    #[test]
+    fn sent_route_cache_expires_entries_and_reclaims_expired_before_fresh() {
+        let mut cache = SentRouteCache::default();
+        let start = Instant::now();
+        let eth0: Arc<str> = Arc::from("eth0");
+        let eth1: Arc<str> = Arc::from("eth1");
+
+        cache.insert(test_destination(1), Some(Arc::clone(&eth0)), at(start, 0));
+        for octet in 2..=8 {
+            cache.insert(
+                test_destination(octet),
+                Some(Arc::clone(&eth0)),
+                at(start, 500),
+            );
+        }
+
+        // Still fresh at 999ms; accessing promotes 192.0.2.1 to MRU index 0.
+        assert_eq!(
+            cache
+                .get(test_destination(1), at(start, 999))
+                .flatten()
+                .as_deref(),
+            Some("eth0")
+        );
+
+        // At 1000ms, 192.0.2.1 is expired even though it sits at index 0.
+        // Inserting a new destination must reclaim it rather than evicting a fresh slot.
+        let fresh: SocketAddr = "203.0.113.1:53".parse().unwrap();
+        cache.insert(Some(fresh), Some(Arc::clone(&eth1)), at(start, 1_000));
+        assert_eq!(cache.len(), 8);
+        assert_eq!(cache.get(test_destination(1), at(start, 1_000)), None);
+        assert_eq!(
+            cache
+                .get(Some(fresh), at(start, 1_000))
+                .flatten()
+                .as_deref(),
+            Some("eth1")
+        );
+        for octet in 2..=8 {
+            assert_eq!(
+                cache
+                    .get(test_destination(octet), at(start, 1_000))
+                    .flatten()
+                    .as_deref(),
+                Some("eth0")
+            );
+        }
+
+        // Direct lookup on an expired entry removes it cleanly.
+        assert_eq!(cache.get(test_destination(2), at(start, 1_500)), None);
+        assert_eq!(cache.len(), 7);
+    }
+
+    #[test]
+    fn sent_route_cache_refreshing_existing_destination_updates_in_place() {
+        let mut cache = SentRouteCache::default();
+        let start = Instant::now();
+        let eth0: Arc<str> = Arc::from("eth0");
+        let utun0: Arc<str> = Arc::from("utun0");
+
+        for octet in 1..=8 {
+            cache.insert(test_destination(octet), Some(Arc::clone(&eth0)), start);
+        }
+        cache.insert(
+            test_destination(4),
+            Some(Arc::clone(&utun0)),
+            at(start, 200),
+        );
+        assert_eq!(cache.len(), 8);
+
+        let now = at(start, 300);
+        let refreshed = cache.get(test_destination(4), now).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&refreshed, &utun0));
+        for octet in [1, 2, 3, 5, 6, 7, 8] {
+            assert_eq!(
+                cache.get(test_destination(octet), now).flatten().as_deref(),
+                Some("eth0")
+            );
+        }
     }
 }

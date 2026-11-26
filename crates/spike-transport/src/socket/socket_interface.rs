@@ -1,14 +1,121 @@
 //! OS observations of a socket's last outbound interface, not route guesses.
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use std::sync::OnceLock;
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+use std::sync::{Arc, RwLock};
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+use std::time::{Duration, Instant};
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+const INTERFACE_NAME_CACHE_TTL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+const INTERFACE_NAME_CACHE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketInterface {
     pub index: NonZeroU32,
     pub name: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+#[derive(Debug)]
+struct InterfaceNameCache {
+    entries: HashMap<NonZeroU32, (Instant, Arc<str>)>,
+    ttl: Duration,
+    capacity: usize,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+impl InterfaceNameCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            capacity,
+        }
+    }
+
+    fn get(&self, index: NonZeroU32, now: Instant) -> Option<Arc<str>> {
+        self.entries
+            .get(&index)
+            .filter(|(resolved_at, _)| now.saturating_duration_since(*resolved_at) < self.ttl)
+            .map(|(_, name)| Arc::clone(name))
+    }
+
+    fn insert(&mut self, index: NonZeroU32, name: Arc<str>, now: Instant) -> Arc<str> {
+        if self.capacity == 0 {
+            return name;
+        }
+        if let Some((resolved_at, existing)) = self.entries.get_mut(&index) {
+            if now >= *resolved_at {
+                *resolved_at = now;
+                if existing.as_ref() != name.as_ref() {
+                    *existing = name;
+                }
+            }
+            return Arc::clone(existing);
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.retain(|_, (resolved_at, _)| {
+                now.saturating_duration_since(*resolved_at) < self.ttl
+            });
+        }
+        if self.entries.len() >= self.capacity
+            && let Some((&oldest_index, _)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (resolved_at, _))| *resolved_at)
+        {
+            self.entries.remove(&oldest_index);
+        }
+        self.entries.insert(index, (now, Arc::clone(&name)));
+        name
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn interface_name_cache() -> &'static RwLock<InterfaceNameCache> {
+    static CACHE: OnceLock<RwLock<InterfaceNameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(InterfaceNameCache::new(
+            INTERFACE_NAME_CACHE_TTL,
+            INTERFACE_NAME_CACHE_CAPACITY,
+        ))
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn lookup_cached_with(
+    cache: &RwLock<InterfaceNameCache>,
+    index: u32,
+    now: Instant,
+    resolve: impl FnOnce(NonZeroU32) -> io::Result<Option<Arc<str>>>,
+) -> io::Result<Option<Arc<str>>> {
+    let Some(index) = NonZeroU32::new(index) else {
+        return Ok(None);
+    };
+    if let Some(cached) = cache
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(index, now)
+    {
+        return Ok(Some(cached));
+    }
+    let Some(name) = resolve(index)? else {
+        return Ok(None);
+    };
+    let stored = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(index, name, now);
+    Ok(Some(stored))
 }
 
 /// Query the kernel without duplicating or retaining the socket. macOS reports
@@ -32,15 +139,37 @@ pub fn last_outbound_interface(socket: BorrowedFd<'_>) -> io::Result<Option<Sock
     }
 }
 
-#[cfg(windows)]
+/// Resolve an OS interface index to a shared interface name using a short-TTL
+/// cache so per-packet observations do not repeat kernel name lookups.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) fn interface_name_from_index(index: u32) -> io::Result<Option<Arc<str>>> {
+    lookup_cached_with(
+        interface_name_cache(),
+        index,
+        Instant::now(),
+        resolve_interface_name,
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterface>> {
+    let Some(non_zero) = NonZeroU32::new(index) else {
+        return Ok(None);
+    };
+    Ok(
+        interface_name_from_index(index)?.map(|name| SocketInterface {
+            index: non_zero,
+            name: name.as_ref().to_owned(),
+        }),
+    )
+}
+
+#[cfg(windows)]
+fn resolve_interface_name(index: NonZeroU32) -> io::Result<Option<Arc<str>>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-    let Some(index) = NonZeroU32::new(index) else {
-        return Ok(None);
-    };
     let mut luid = NET_LUID_LH::default();
     // SAFETY: both the index and output storage have the documented native types.
     let status = unsafe { ConvertInterfaceIndexToLuid(index.get(), &mut luid) };
@@ -60,15 +189,12 @@ pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterf
         )
     })?;
     let name = String::from_utf16_lossy(&alias[..end]);
-    Ok((!name.is_empty()).then_some(SocketInterface { index, name }))
+    Ok((!name.is_empty()).then(|| Arc::<str>::from(name)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterface>> {
+fn resolve_interface_name(index: NonZeroU32) -> io::Result<Option<Arc<str>>> {
     use std::ffi::CStr;
-    let Some(index) = NonZeroU32::new(index) else {
-        return Ok(None);
-    };
     let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
     // SAFETY: `name` has IF_NAMESIZE bytes, as required by if_indextoname.
     if unsafe { libc::if_indextoname(index.get(), name.as_mut_ptr()) }.is_null() {
@@ -77,9 +203,8 @@ pub(crate) fn interface_from_index(index: u32) -> io::Result<Option<SocketInterf
     // SAFETY: a successful if_indextoname writes a NUL-terminated string.
     let name = unsafe { CStr::from_ptr(name.as_ptr()) }
         .to_str()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
-        .to_owned();
-    Ok(Some(SocketInterface { index, name }))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(Some(Arc::<str>::from(name)))
 }
 
 #[cfg(target_os = "macos")]
@@ -346,5 +471,198 @@ mod tests {
         assert_eq!(&byte, b"a");
         drop(socket);
         assert_eq!(peer.read(&mut byte).unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn at(start: Instant, millis: u64) -> Instant {
+        start + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn ifindex_cache_reuses_arc_within_ttl_and_skips_zero() {
+        let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
+        let start = Instant::now();
+        let calls = AtomicUsize::new(0);
+
+        assert_eq!(
+            lookup_cached_with(&cache, 0, start, |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Arc::from("unexpected")))
+            })
+            .unwrap(),
+            None
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let first = lookup_cached_with(&cache, 1, start, |index| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from(format!("if{}", index.get()))))
+        })
+        .unwrap()
+        .unwrap();
+        let second = lookup_cached_with(&cache, 1, at(start, 4_999), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("stale")))
+        })
+        .unwrap()
+        .unwrap();
+        let other = lookup_cached_with(&cache, 2, at(start, 100), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("if2")))
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(first.as_ref(), "if1");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(other.as_ref(), "if2");
+    }
+
+    #[test]
+    fn ifindex_cache_refreshes_after_ttl_and_updates_renamed_interface() {
+        let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
+        let start = Instant::now();
+        let calls = AtomicUsize::new(0);
+
+        let initial = lookup_cached_with(&cache, 3, start, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("en0")))
+        })
+        .unwrap()
+        .unwrap();
+
+        // At TTL boundary, re-resolving the same name refreshes the timestamp
+        // while keeping the existing Arc allocation.
+        let same_name = lookup_cached_with(&cache, 3, at(start, 5_000), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("en0")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&initial, &same_name));
+
+        // Still cached within the renewed TTL window.
+        let still_cached = lookup_cached_with(&cache, 3, at(start, 9_999), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("ignored")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&initial, &still_cached));
+
+        // After the renewed window expires, a renamed interface replaces it.
+        let renamed = lookup_cached_with(&cache, 3, at(start, 10_000), |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("utun0")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(renamed.as_ref(), "utun0");
+        assert!(!Arc::ptr_eq(&initial, &renamed));
+    }
+
+    #[test]
+    fn ifindex_cache_does_not_cache_errors_or_missing_names() {
+        let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
+        let start = Instant::now();
+        let calls = AtomicUsize::new(0);
+
+        let error = lookup_cached_with(&cache, 4, start, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+
+        let none = lookup_cached_with(&cache, 4, start, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(none, None);
+
+        let resolved = lookup_cached_with(&cache, 4, start, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Arc::from("eth0")))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(resolved.as_ref(), "eth0");
+    }
+
+    #[test]
+    fn ifindex_cache_evicts_expired_before_oldest_fresh_at_capacity() {
+        let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 2));
+        let start = Instant::now();
+
+        lookup_cached_with(&cache, 1, at(start, 0), |_| Ok(Some(Arc::from("if1")))).unwrap();
+        lookup_cached_with(&cache, 2, at(start, 4_000), |_| Ok(Some(Arc::from("if2")))).unwrap();
+
+        // At t=5s, index 1 has expired while index 2 is still fresh.
+        lookup_cached_with(&cache, 3, at(start, 5_000), |_| Ok(Some(Arc::from("if3")))).unwrap();
+        let guard = cache.read().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert_eq!(
+            guard
+                .get(NonZeroU32::new(2).unwrap(), at(start, 5_000))
+                .as_deref(),
+            Some("if2")
+        );
+        assert_eq!(
+            guard
+                .get(NonZeroU32::new(3).unwrap(), at(start, 5_000))
+                .as_deref(),
+            Some("if3")
+        );
+        drop(guard);
+
+        // Both 2 and 3 are fresh at t=5.5s; inserting 4 evicts oldest fresh (2).
+        lookup_cached_with(&cache, 4, at(start, 5_500), |_| Ok(Some(Arc::from("if4")))).unwrap();
+        let guard = cache.read().unwrap();
+        assert_eq!(guard.entries.len(), 2);
+        assert_eq!(
+            guard.get(NonZeroU32::new(2).unwrap(), at(start, 5_500)),
+            None
+        );
+        assert_eq!(
+            guard
+                .get(NonZeroU32::new(3).unwrap(), at(start, 5_500))
+                .as_deref(),
+            Some("if3")
+        );
+        assert_eq!(
+            guard
+                .get(NonZeroU32::new(4).unwrap(), at(start, 5_500))
+                .as_deref(),
+            Some("if4")
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn interface_name_from_index_caches_loopback_arc() {
+        let loopback = if cfg!(target_os = "macos") {
+            c"lo0"
+        } else {
+            c"lo"
+        };
+        // SAFETY: loopback is a static NUL-terminated C string literal.
+        let index = unsafe { libc::if_nametoindex(loopback.as_ptr()) };
+        assert_ne!(index, 0);
+        assert_eq!(interface_name_from_index(0).unwrap(), None);
+        let first = interface_name_from_index(index).unwrap().unwrap();
+        let second = interface_name_from_index(index).unwrap().unwrap();
+        assert_eq!(first.as_ref(), loopback.to_str().unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

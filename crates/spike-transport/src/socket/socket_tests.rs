@@ -958,3 +958,196 @@ async fn outer_deadline_drops_pending_connection_attempts() {
     assert!(result.is_err());
     assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[test]
+fn outbound_tcp_socket_enables_best_effort_keepalive() {
+    let socket =
+        configured_tcp_socket("192.0.2.1:443".parse().unwrap(), DialOptions::default()).unwrap();
+    assert!(socket.keepalive().unwrap());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), TCP_KEEPALIVE_IDLE);
+        assert_eq!(
+            socket.tcp_keepalive_interval().unwrap(),
+            TCP_KEEPALIVE_INTERVAL
+        );
+    }
+}
+
+#[test]
+fn outbound_udp_socket_enlarges_buffers_and_ignores_resize_errors() {
+    let socket = bind_udp_socket_std(false, DialOptions::default()).unwrap();
+    let sock_ref = socket2::SockRef::from(&socket);
+    assert!(sock_ref.recv_buffer_size().unwrap() > 0);
+    assert!(sock_ref.send_buffer_size().unwrap() > 0);
+
+    // Fallback from 4 MiB to 2 MiB when the first attempt fails.
+    let mut attempts = Vec::new();
+    enlarge_socket_buffer(
+        Ok(65_536),
+        |size| {
+            attempts.push(size);
+            if size == UDP_SOCKET_BUFFER_SIZE {
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+            } else {
+                Ok(())
+            }
+        },
+        "SO_RCVBUF",
+    );
+    assert_eq!(
+        attempts,
+        [UDP_SOCKET_BUFFER_SIZE, UDP_SOCKET_BUFFER_FALLBACK]
+    );
+
+    // Never shrink a buffer already at or above the target.
+    let mut called = false;
+    enlarge_socket_buffer(
+        Ok(UDP_SOCKET_BUFFER_SIZE),
+        |_| {
+            called = true;
+            Ok(())
+        },
+        "SO_SNDBUF",
+    );
+    assert!(!called);
+
+    // Ignore OS errors gracefully when all targets fail.
+    let mut failed_attempts = Vec::new();
+    enlarge_socket_buffer(
+        Ok(32_768),
+        |size| {
+            failed_attempts.push(size);
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        },
+        "SO_RCVBUF",
+    );
+    assert_eq!(
+        failed_attempts,
+        [UDP_SOCKET_BUFFER_SIZE, UDP_SOCKET_BUFFER_FALLBACK]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_tcp_fast_open_clears_state_and_forwards_vectored_writes_after_connect() {
+    use std::io::IoSlice;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Case 1a: single-candidate TFO clears fast_open on poll_write once connected,
+        // even before any read occurs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut first = [0; 5];
+            peer.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"hello");
+            let _ = accepted_tx.send(());
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"!vec-one|vec-two");
+        });
+
+        let mut connection = connect_tcp_candidate(
+            address,
+            DialOptions::default().with_tcp_settings(true, None),
+        )
+        .await
+        .unwrap();
+        assert!(!connection.is_write_vectored());
+        connection.write_all(b"hello").await.unwrap();
+        accepted_rx.await.unwrap();
+        connection.write_all(b"!").await.unwrap();
+        assert_eq!(
+            connection.is_write_vectored(),
+            connection.get_ref().is_write_vectored()
+        );
+        assert!(connection.is_write_vectored());
+
+        let mut remaining = b"vec-one|vec-two".as_slice();
+        let slices = [IoSlice::new(&remaining[..8]), IoSlice::new(&remaining[8..])];
+        let written = connection.write_vectored(&slices).await.unwrap();
+        assert!(written > 0);
+        remaining = &remaining[written..];
+        if !remaining.is_empty() {
+            connection.write_all(remaining).await.unwrap();
+        }
+        connection.shutdown().await.unwrap();
+        server.await.unwrap();
+
+        // Case 1b: server-first read clears fast_open before any write.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(b"banner").await.unwrap();
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"ab");
+        });
+        let mut connection = connect_tcp_candidate(
+            address,
+            DialOptions::default().with_tcp_settings(true, None),
+        )
+        .await
+        .unwrap();
+        assert!(!connection.is_write_vectored());
+        let mut banner = [0; 6];
+        connection.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"banner");
+        assert!(connection.is_write_vectored());
+        let written = connection
+            .write_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")])
+            .await
+            .unwrap();
+        assert!(written > 0);
+        if written < 2 {
+            connection.write_all(&b"ab"[written..]).await.unwrap();
+        }
+        connection.shutdown().await.unwrap();
+        server.await.unwrap();
+
+        // Case 2: multi-candidate TFO clears fast_open via confirm_connected before first write.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        let dead = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), live.port());
+        let reservation = tokio::net::TcpListener::bind(dead).await.unwrap();
+        drop(reservation);
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"part1part2");
+        });
+        let mut connection = connect_candidates(
+            "loopback.example.test",
+            live.port(),
+            vec![dead, live],
+            DialOptions {
+                ipv6: true,
+                ..DialOptions::default()
+            }
+            .with_tcp_settings(true, None),
+        )
+        .await
+        .unwrap();
+        assert!(connection.is_write_vectored());
+        let mut remaining = b"part1part2".as_slice();
+        let written = connection
+            .write_vectored(&[IoSlice::new(&remaining[..5]), IoSlice::new(&remaining[5..])])
+            .await
+            .unwrap();
+        assert!(written > 0);
+        remaining = &remaining[written..];
+        if !remaining.is_empty() {
+            connection.write_all(remaining).await.unwrap();
+        }
+        connection.shutdown().await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
