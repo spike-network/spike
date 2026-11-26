@@ -348,10 +348,13 @@ fn control_url_diagnostics_preserve_runtime_value_without_echoing_private_parts(
 
 #[tokio::test]
 async fn malformed_policy_proxy_targets_do_not_echo_login_material() {
-    for request in [
-        "GET http://[mock-secret HTTP/1.1\r\n\r\n",
-        "CONNECT [mock-secret HTTP/1.1\r\n\r\n",
+    use base64::Engine as _;
+    let expected_auth = base64::engine::general_purpose::STANDARD.encode("spike:mock-token");
+    for line in [
+        "GET http://[mock-secret HTTP/1.1",
+        "CONNECT [mock-secret HTTP/1.1",
     ] {
+        let request = format!("{line}\r\nProxy-Authorization: Basic {expected_auth}\r\n\r\n");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -365,6 +368,7 @@ async fn malformed_policy_proxy_targets_do_not_echo_login_material() {
             Arc::clone(&fail_dial),
             fail_dial,
             "control.example.test",
+            &expected_auth,
         )
         .await
         .err()
@@ -808,10 +812,10 @@ async fn policy_http_proxy_separates_control_and_derp_dials() {
         .unwrap();
     assert!(crate::runtime::dns::ConnectorDnsContext::current().is_none());
 
-    assert_proxy_echo(proxy.address, "control.example.test:443", b"control-routed").await;
+    assert_proxy_echo(&proxy, "control.example.test:443", b"control-routed").await;
     assert_eq!(control_calls.load(Ordering::Acquire), 1);
     assert_eq!(derp_calls.load(Ordering::Acquire), 0);
-    assert_proxy_echo(proxy.address, "derp.example.test:443", b"derp-underlying").await;
+    assert_proxy_echo(&proxy, "derp.example.test:443", b"derp-underlying").await;
     assert_eq!(control_calls.load(Ordering::Acquire), 1);
     assert_eq!(derp_calls.load(Ordering::Acquire), 1);
     control_task.await.unwrap();
@@ -865,10 +869,10 @@ async fn policy_http_proxy_rebinds_only_routed_dials() {
         derp: None,
         control: None,
     }));
-    assert_proxy_echo(proxy.address, "derp.example.test:443", b"before").await;
+    assert_proxy_echo(&proxy, "derp.example.test:443", b"before").await;
     proxy.rebind(derp_only);
-    assert_proxy_echo(proxy.address, "derp.example.test:443", b"after").await;
-    assert_proxy_echo(proxy.address, "control.example.test:443", b"direct").await;
+    assert_proxy_echo(&proxy, "derp.example.test:443", b"after").await;
+    assert_proxy_echo(&proxy, "control.example.test:443", b"direct").await;
     assert_eq!(first_calls.load(Ordering::Acquire), 1);
     assert_eq!(second_calls.load(Ordering::Acquire), 1);
     assert_eq!(direct_calls.load(Ordering::Acquire), 1);
@@ -918,8 +922,8 @@ async fn policy_http_proxy_rebinds_only_routed_dials() {
         derp: None,
         control: None,
     }));
-    assert_proxy_echo(bound.address, "derp.example.test:443", b"bound-derp").await;
-    assert_proxy_echo(bound.address, "control.example.test:443", b"bound-control").await;
+    assert_proxy_echo(&bound, "derp.example.test:443", b"bound-derp").await;
+    assert_proxy_echo(&bound, "control.example.test:443", b"bound-control").await;
     assert_eq!(bound_calls.load(Ordering::Acquire), 2);
     for task in [derp_task, control_task] {
         task.await.unwrap();
@@ -967,10 +971,13 @@ async fn echo_once(listener: TcpListener) {
     stream.write_all(&payload[..length]).await.unwrap();
 }
 
-async fn assert_proxy_echo(proxy: SocketAddr, authority: &str, payload: &[u8]) {
-    let mut stream = TcpStream::connect(proxy).await.unwrap();
+async fn assert_proxy_echo(proxy: &PolicyHttpProxy, authority: &str, payload: &[u8]) {
+    let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+    let auth = proxy.proxy_authorization_header();
     stream
-        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .write_all(
+            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n").as_bytes(),
+        )
         .await
         .unwrap();
     let mut response = Vec::new();
@@ -982,6 +989,399 @@ async fn assert_proxy_echo(proxy: SocketAddr, authority: &str, payload: &[u8]) {
     let mut echoed = vec![0_u8; payload.len()];
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(echoed, payload);
+}
+
+#[test]
+fn advertise_routes_accepts_32_and_128_host_routes() {
+    let config =
+        parse_config("auth-key = mock-auth-key\nadvertise-routes = 192.0.2.7/32, 2001:db8::7/128")
+            .unwrap();
+    assert!(config.peer_access());
+    assert_eq!(
+        config.advertise_routes,
+        vec!["192.0.2.7/32".to_string(), "2001:db8::7/128".to_string()]
+    );
+    assert_eq!(
+        peer_access_args(&config, &RegistrationPurpose::Runtime)[2],
+        "--advertise-routes=192.0.2.7/32,2001:db8::7/128"
+    );
+    assert!(parse_config("auth-key = mock-auth-key\nadvertise-routes = 2001:db8::/129").is_err());
+}
+
+#[test]
+fn dns_response_extracts_minimum_ttl_including_zero() {
+    let id = 0x5678;
+    let query = build_dns_query(id, "ttl.example.test", 1).unwrap();
+    let mut response = query.clone();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..8].copy_from_slice(&2u16.to_be_bytes());
+    for (ip, ttl) in [([192, 0, 2, 1], 60u32), ([192, 0, 2, 2], 15u32)] {
+        response.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        response.extend_from_slice(&ttl.to_be_bytes());
+        response.extend_from_slice(&4u16.to_be_bytes());
+        response.extend_from_slice(&ip);
+    }
+    let parsed = parse_dns_response(&response, id, 1).unwrap();
+    assert_eq!(parsed.ttl, Some(Duration::from_secs(15)));
+
+    let mut zero_ttl = query;
+    zero_ttl[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    zero_ttl[6..8].copy_from_slice(&1u16.to_be_bytes());
+    zero_ttl.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+    zero_ttl.extend_from_slice(&0u32.to_be_bytes());
+    zero_ttl.extend_from_slice(&4u16.to_be_bytes());
+    zero_ttl.extend_from_slice(&[192, 0, 2, 3]);
+    assert_eq!(
+        parse_dns_response(&zero_ttl, id, 1).unwrap().ttl,
+        Some(Duration::ZERO)
+    );
+}
+
+#[tokio::test]
+async fn policy_http_proxy_requires_basic_auth_and_rewrites_plain_http() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let upstream = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let dial_calls = Arc::new(AtomicUsize::new(0));
+        let dial: UnderlyingDial = {
+            let calls = Arc::clone(&dial_calls);
+            Arc::new(move |_, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async move { Ok(AnyStream::new(TcpStream::connect(upstream_addr).await?)) })
+            })
+        };
+        let proxy = PolicyHttpProxy::start(
+            Arc::clone(&dial),
+            dial,
+            "control.example.test".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(proxy.proxy_url().starts_with("http://spike:"));
+        assert!(proxy.proxy_url().ends_with(&format!("@{}", proxy.address)));
+
+        // Missing or wrong credentials must receive 407 and never dial upstream.
+        for bad_request in [
+            "CONNECT derp.example.test:443 HTTP/1.1\r\nHost: derp.example.test:443\r\n\r\n",
+            "CONNECT derp.example.test:443 HTTP/1.1\r\nProxy-Authorization: Basic d3Jvbmc6d3Jvbmc=\r\n\r\n",
+            "GET http://derp.example.test/ HTTP/1.1\r\nProxy-Authorization: Bearer nope\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(proxy.address).await.unwrap();
+            client.write_all(bad_request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            let reply_str = String::from_utf8(reply).unwrap();
+            assert!(
+                reply_str.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+                "unexpected reply: {reply_str}"
+            );
+        }
+        assert_eq!(dial_calls.load(Ordering::Acquire), 0);
+
+        // Plain HTTP with valid auth strips Proxy-Authorization / Proxy-Connection
+        // and injects Connection: close.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8(received).unwrap()
+        });
+        let auth = proxy.proxy_authorization_header();
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!(
+            "GET http://derp.example.test/check?a=1 HTTP/1.1\r\n\
+             Host: derp.example.test\r\n\
+             {auth}\
+             Proxy-Connection: keep-alive\r\n\
+             Connection: keep-alive\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert!(String::from_utf8(reply).unwrap().ends_with("ok"));
+
+        let forwarded = server.await.unwrap();
+        assert!(forwarded.starts_with("GET /check?a=1 HTTP/1.1\r\n"));
+        assert!(!forwarded.to_ascii_lowercase().contains("proxy-authorization"));
+        assert!(!forwarded.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!forwarded.to_ascii_lowercase().contains("keep-alive"));
+        assert!(forwarded.contains("Connection: close\r\n"));
+        assert_eq!(dial_calls.load(Ordering::Acquire), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+fn mock_tailscale_session(
+    address: SocketAddr,
+    custom_dns: Vec<SocketAddr>,
+) -> Arc<TailscaleSession> {
+    let mut command = Command::new("sleep");
+    command
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    Arc::new(TailscaleSession {
+        socks_address: address,
+        child: Mutex::new(Some(ManagedChild::spawn(&mut command, false).unwrap())),
+        binaries: Binaries {
+            tailscaled: "false".into(),
+            tailscale: "false".into(),
+        },
+        runtime_socket: RuntimeSocket::new(
+            std::env::temp_dir().join(format!("spike-ts-unit-{:016x}.sock", rand::random::<u64>())),
+            None,
+        ),
+        activity: Arc::new(SessionActivity::new()),
+        _policy_proxy: None,
+        _dynamic_route_sink: None,
+        magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
+        split_dns: Arc::new(RwLock::new(Vec::new())),
+        dns_reachability: Arc::new(dns_reachability::DnsReachability::new(custom_dns.clone())),
+        custom_dns,
+        prefer_ipv6: false,
+        dns_cache: Mutex::new(HashMap::new()),
+        host_resolver: arc_swap::ArcSwapOption::empty(),
+    })
+}
+
+#[cfg(unix)]
+async fn stop_mock_session(session: &TailscaleSession) {
+    let taken = session.child.lock().unwrap().take();
+    if let Some(mut child) = taken {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resolve_target_accepts_bracketed_ipv6_and_connect_strips_brackets() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = mock_tailscale_session(
+            listener.local_addr().unwrap(),
+            vec!["203.0.113.53:53".parse().unwrap()],
+        );
+        // Must recognize bracketed IPv6 literal without querying custom DNS.
+        assert!(
+            session
+                .resolve_target("[2001:db8::1]")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            socket.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0u8; 22];
+            socket.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[5, 1, 0, 4]);
+            let ip: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+            assert_eq!(&req[4..20], &ip.octets());
+            assert_eq!(u16::from_be_bytes([req[20], req[21]]), 443);
+            socket
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+        });
+        let stream = session
+            .connect("[2001:db8::1]", 443, Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(stream);
+        server.await.unwrap();
+        stop_mock_session(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connect_splits_budget_across_dead_and_live_candidates() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = mock_tailscale_session(listener.local_addr().unwrap(), Vec::new());
+        session.magic_dns.write().unwrap().hosts.insert(
+            "multi.example.test".into(),
+            vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()],
+        );
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            first.read_exact(&mut greeting).await.unwrap();
+            first.write_all(&[5, 0]).await.unwrap();
+            let mut req1 = [0u8; 10];
+            first.read_exact(&mut req1).await.unwrap();
+            assert_eq!(&req1[4..8], &[192, 0, 2, 1]);
+            // Keep first candidate stalled so per-candidate budget must expire.
+            let (mut second, _) = listener.accept().await.unwrap();
+            second.read_exact(&mut greeting).await.unwrap();
+            second.write_all(&[5, 0]).await.unwrap();
+            let mut req2 = [0u8; 10];
+            second.read_exact(&mut req2).await.unwrap();
+            assert_eq!(&req2[4..8], &[192, 0, 2, 2]);
+            second
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            drop(first);
+        });
+        let stream = session
+            .connect("multi.example.test", 443, Duration::from_millis(700))
+            .await
+            .unwrap();
+        drop(stream);
+        server.await.unwrap();
+        stop_mock_session(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_reaper_rechecks_activity_under_child_lock_before_stopping() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = mock_tailscale_session(listener.local_addr().unwrap(), Vec::new());
+        let keepalive = Duration::from_millis(50);
+
+        // Force idle state past keepalive, then hold `child` lock on a helper
+        // thread while the reaper enters `try_reap_if_idle` and a lease races in.
+        *session.activity.last_used.lock().unwrap() =
+            Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_session = Arc::clone(&session);
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = holder_session.child.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.await.unwrap();
+        let reaper_session = Arc::clone(&session);
+        let reaper =
+            tokio::task::spawn_blocking(move || reaper_session.try_reap_if_idle(keepalive));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let lease = session.activity.acquire_lease();
+        release_tx.send(()).unwrap();
+        holder.await.unwrap();
+
+        assert!(
+            !reaper.await.unwrap(),
+            "reaper must abort teardown when a lease became active before taking child"
+        );
+        assert!(
+            !session.is_closed(),
+            "child must remain alive under active lease"
+        );
+
+        // Dropping the lease updates `last_used` before clearing `active`.
+        drop(lease);
+        assert!(!session.try_reap_if_idle(Duration::from_secs(5)));
+        assert!(!session.is_closed());
+
+        // Once genuinely idle with zero active leases, reaper shuts it down.
+        *session.activity.last_used.lock().unwrap() =
+            Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        assert!(session.try_reap_if_idle(keepalive));
+        assert!(session.is_closed());
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_dns_ignores_forged_udp_sender_and_does_not_cache_zero_ttl() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rogue_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server: SocketAddr = "203.0.113.53:53".parse().unwrap();
+        let session = mock_tailscale_session(listener.local_addr().unwrap(), vec![server]);
+
+        let build_reply = |query: &[u8], ip: [u8; 4], ttl: u32| {
+            let mut reply = query.to_vec();
+            reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+            let qtype = u16::from_be_bytes([query[query.len() - 4], query[query.len() - 3]]);
+            if qtype == 1 {
+                reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+                reply.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+                reply.extend_from_slice(&ttl.to_be_bytes());
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&ip);
+            } else {
+                reply[6..8].copy_from_slice(&0u16.to_be_bytes());
+            }
+            reply
+        };
+
+        let server_task = tokio::spawn(async move {
+            // Serve 2 full resolve_target calls (each issues concurrent A + AAAA = 4 exchanges).
+            for round in 0..4 {
+                let (mut control, _) = listener.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                control.read_exact(&mut greeting).await.unwrap();
+                control.write_all(&[5, 0]).await.unwrap();
+                let mut assoc = [0u8; 10];
+                control.read_exact(&mut assoc).await.unwrap();
+                let mut reply = vec![5, 0, 0];
+                reply.extend_from_slice(
+                    &encode_socks5_udp(relay_udp.local_addr().unwrap(), &[])[3..],
+                );
+                control.write_all(&reply).await.unwrap();
+
+                let mut buf = [0u8; 512];
+                let (len, client_udp) = relay_udp.recv_from(&mut buf).await.unwrap();
+                let (dst, query) = parse_socks5_udp(&buf[..len]).unwrap();
+                assert_eq!(dst, server);
+
+                // First round injects a forged reply from an unrelated UDP socket first.
+                if round == 0 {
+                    let forged =
+                        encode_socks5_udp(server, &build_reply(query, [198, 51, 100, 99], 60));
+                    rogue_udp.send_to(&forged, client_udp).await.unwrap();
+                }
+                let genuine = encode_socks5_udp(server, &build_reply(query, [192, 0, 2, 42], 0));
+                relay_udp.send_to(&genuine, client_udp).await.unwrap();
+                let mut drain = Vec::new();
+                let _ = control.read_to_end(&mut drain).await;
+            }
+        });
+
+        let first = session
+            .resolve_target("ephemeral.example.test")
+            .await
+            .unwrap();
+        assert_eq!(first, vec!["192.0.2.42".to_string()]);
+        // TTL=0 must not be cached, so a second lookup must hit the DNS server again.
+        let second = session
+            .resolve_target("ephemeral.example.test")
+            .await
+            .unwrap();
+        assert_eq!(second, vec!["192.0.2.42".to_string()]);
+        server_task.await.unwrap();
+        stop_mock_session(&session).await;
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(all(test, target_os = "linux"))]

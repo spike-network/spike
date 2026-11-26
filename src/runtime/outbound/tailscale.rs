@@ -56,9 +56,12 @@ const INITIALIZATION_ALLOWANCE: Duration = Duration::from_secs(10);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EXIT_NODE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const POLICY_PROXY_HEADER_LIMIT: usize = 16 * 1024;
+const POLICY_PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const POLICY_PROXY_MAX_CONNECTIONS: usize = 64;
+const POLICY_PROXY_COPY_BUFFER: usize = 64 * 1024;
 const DYNAMIC_ROUTE_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const DNS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const MAX_STATUS_ADDRESSES: usize = 16;
 const MAX_STATUS_PEERS: usize = 256;
@@ -588,8 +591,12 @@ fn parse_advertise_routes(value: &str) -> Result<Vec<String>> {
             "Tailscale advertise-routes must not contain a default route; use advertise-exit-node"
         );
         let host_bits = match address {
-            IpAddr::V4(address) => u32::from(address) & (u32::MAX >> prefix) != 0,
-            IpAddr::V6(address) => u128::from(address) & (u128::MAX >> prefix) != 0,
+            IpAddr::V4(address) => {
+                u32::from(address) & u32::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) != 0
+            }
+            IpAddr::V6(address) => {
+                u128::from(address) & u128::MAX.checked_shr(u32::from(prefix)).unwrap_or(0) != 0
+            }
         };
         ensure!(
             !host_bits,
@@ -759,16 +766,16 @@ impl SessionActivity {
     }
 
     fn acquire_lease(self: &Arc<Self>) -> TailscaleSessionLease {
-        self.touch();
         self.active.fetch_add(1, Ordering::AcqRel);
+        self.touch();
         TailscaleSessionLease {
             activity: Arc::clone(self),
         }
     }
 
     fn release_lease(&self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
         self.touch();
+        self.active.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn is_idle_for(&self, idle_keepalive: Duration) -> bool {
@@ -1050,6 +1057,21 @@ impl TailscaleSession {
             .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
     }
 
+    /// Touch activity atomically while holding the child lock so a reused
+    /// session cannot be reaped before the caller acquires its lease.
+    fn touch_if_alive(&self) -> bool {
+        let Ok(mut child) = self.child.lock() else {
+            return false;
+        };
+        let alive = child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+        if alive {
+            self.activity.touch();
+        }
+        alive
+    }
+
     fn process_state(&self) -> TailscaleProcessState {
         let Ok(mut child) = self.child.lock() else {
             return TailscaleProcessState::Failed("Tailscale process state lock failed".into());
@@ -1077,7 +1099,36 @@ impl TailscaleSession {
     }
 
     pub(crate) fn lease(self: &Arc<Self>) -> TailscaleSessionLease {
+        // Serialize with idle teardown so a newly acquired lease cannot lose
+        // the daemon between checking idleness and taking `self.child`.
+        let _child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.activity.acquire_lease()
+    }
+
+    fn try_reap_if_idle(&self, idle_keepalive: Duration) -> bool {
+        if !self.activity.is_idle_for(idle_keepalive) {
+            return false;
+        }
+        let Ok(mut child) = self.child.lock() else {
+            return true;
+        };
+        if !self.activity.is_idle_for(idle_keepalive) {
+            return false;
+        }
+        let taken = child.take();
+        drop(child);
+        drop(taken);
+        if let Some(sink) = self._dynamic_route_sink.as_ref() {
+            sink.clear();
+        }
+        debug!(
+            idle_seconds = idle_keepalive.as_secs(),
+            "stopped idle Tailscale policy session"
+        );
+        true
     }
 
     fn spawn_idle_reaper(self: &Arc<Self>, idle_keepalive: Option<Duration>) {
@@ -1092,23 +1143,9 @@ impl TailscaleSession {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                if !session.activity.is_idle_for(idle_keepalive) {
-                    continue;
-                }
-                let Ok(mut child) = session.child.lock() else {
+                if session.try_reap_if_idle(idle_keepalive) {
                     return;
-                };
-                if let Some(child) = child.take() {
-                    drop(child);
                 }
-                if let Some(sink) = session._dynamic_route_sink.as_ref() {
-                    sink.clear();
-                }
-                debug!(
-                    idle_seconds = idle_keepalive.as_secs(),
-                    "stopped idle Tailscale policy session"
-                );
-                return;
             }
         });
     }
@@ -1120,16 +1157,26 @@ impl TailscaleSession {
         timeout: Duration,
     ) -> Result<AnyStream> {
         let lease = self.lease();
+        let deadline = tokio::time::Instant::now() + timeout;
         let connect = async {
             let resolved = self.resolve_target(target_host).await?;
             let candidates = if resolved.is_empty() {
-                vec![target_host.to_string()]
+                vec![strip_ip_brackets(target_host).to_string()]
             } else {
                 resolved
             };
             let mut failures = Vec::new();
-            for candidate in candidates {
-                let result = async {
+            let candidate_count = candidates.len();
+            for (index, candidate) in candidates.into_iter().enumerate() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining_candidates =
+                    u32::try_from(candidate_count - index).unwrap_or(u32::MAX);
+                let budget = remaining / remaining_candidates;
+                if budget.is_zero() {
+                    failures.push(format!("{candidate}: connect budget exhausted"));
+                    break;
+                }
+                let attempt = async {
                     let stream =
                         TcpStream::connect(self.socks_address)
                             .await
@@ -1140,17 +1187,19 @@ impl TailscaleSession {
                     super::socks5_handshake(&mut stream, None, None).await?;
                     super::socks5_connect(&mut stream, &candidate, target_port).await?;
                     Ok::<_, anyhow::Error>(stream)
-                }
-                .await;
-                match result {
-                    Ok(stream) => {
+                };
+                match tokio::time::timeout(budget, attempt).await {
+                    Ok(Ok(stream)) => {
                         return Ok(AnyStream::new(OwnedTailscaleStream {
                             stream,
                             _session: Arc::clone(self),
                             _lease: lease,
                         }));
                     }
-                    Err(error) => failures.push(format!("{candidate}: {error:#}")),
+                    Ok(Err(error)) => failures.push(format!("{candidate}: {error:#}")),
+                    Err(_) => {
+                        failures.push(format!("{candidate}: connect timed out after {budget:?}"));
+                    }
                 }
             }
             bail!(
@@ -1158,16 +1207,17 @@ impl TailscaleSession {
                 failures.join("; ")
             )
         };
-        tokio::time::timeout(timeout, connect)
+        tokio::time::timeout_at(deadline, connect)
             .await
             .with_context(|| format!("Tailscale dial to {target_host}:{target_port} timed out"))?
     }
 
     pub(crate) async fn resolve_target(&self, host: &str) -> Result<Vec<String>> {
-        if host.parse::<IpAddr>().is_ok() {
+        let trimmed = strip_ip_brackets(host);
+        if trimmed.parse::<IpAddr>().is_ok() {
             return Ok(Vec::new());
         }
-        let mut normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut normalized = trimmed.trim_end_matches('.').to_ascii_lowercase();
         // `[Host]` comes first. An alias is one hop: the target replaces the
         // name below without another `[Host]` match.
         let host_resolver = self.host_resolver.load_full();
@@ -1181,7 +1231,9 @@ impl TailscaleSession {
                     return Ok(order_addresses(addresses, self.prefer_ipv6));
                 }
                 crate::runtime::dns::SessionHostItem::Alias(target) => {
-                    let target = target.trim_end_matches('.').to_ascii_lowercase();
+                    let target = strip_ip_brackets(&target)
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
                     if target.parse::<IpAddr>().is_ok() {
                         return Ok(vec![target]);
                     }
@@ -1189,7 +1241,7 @@ impl TailscaleSession {
                 }
             }
         }
-        let aliased = normalized != host.trim_end_matches('.').to_ascii_lowercase();
+        let aliased = normalized != trimmed.trim_end_matches('.').to_ascii_lowercase();
         if let Some(addresses) = self
             .magic_dns
             .read()
@@ -1226,7 +1278,8 @@ impl TailscaleSession {
         {
             return Ok(order_addresses(cached.addresses, self.prefer_ipv6));
         }
-        let addresses = match &split_route {
+        let started = Instant::now();
+        let (addresses, ttl) = match &split_route {
             Some(route) => {
                 let servers = route.socket_resolvers();
                 ensure!(
@@ -1234,46 +1287,56 @@ impl TailscaleSession {
                     "Tailscale split DNS route `{}` has no plain IP resolver for `{normalized}`",
                     route.domain
                 );
-                let addresses = self
+                let resolved = self
                     .resolve_with_servers(&servers, &normalized, "split DNS")
                     .await?;
                 ensure!(
-                    !addresses.is_empty(),
+                    !resolved.0.is_empty(),
                     "Tailscale split DNS route `{}` returned no address for `{normalized}`",
                     route.domain
                 );
-                addresses
+                resolved
             }
             None => {
-                let addresses = self
+                let resolved = self
                     .resolve_with_servers(&self.custom_dns, &normalized, "custom DNS")
                     .await?;
                 ensure!(
-                    !addresses.is_empty(),
+                    !resolved.0.is_empty(),
                     "Tailscale custom DNS returned no address for `{normalized}`"
                 );
-                addresses
+                resolved
             }
         };
+        let cache_ttl = ttl
+            .map(|ttl| ttl.min(MAX_DNS_CACHE_TTL))
+            .filter(|ttl| !ttl.is_zero());
         let mut cache = self
             .dns_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
-            cache.retain(|_, entry| entry.expires > Instant::now());
-        }
-        if cache.len() >= MAX_DNS_CACHE_ENTRIES
-            && let Some(key) = cache.keys().next().cloned()
+        if let Some(expires) = cache_ttl
+            .and_then(|ttl| started.checked_add(ttl))
+            .filter(|expires| *expires > Instant::now())
         {
-            cache.remove(&key);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                cache.retain(|_, entry| entry.expires > Instant::now());
+            }
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES
+                && let Some(key) = cache.keys().next().cloned()
+            {
+                cache.remove(&key);
+            }
+            cache.insert(
+                normalized,
+                DnsCacheEntry {
+                    addresses: addresses.clone(),
+                    expires,
+                },
+            );
+        } else {
+            cache.remove(&normalized);
         }
-        cache.insert(
-            normalized,
-            DnsCacheEntry {
-                addresses: addresses.clone(),
-                expires: Instant::now() + DNS_CACHE_TTL,
-            },
-        );
         Ok(order_addresses(addresses, self.prefer_ipv6))
     }
 
@@ -1336,14 +1399,26 @@ impl TailscaleSession {
         servers: &[SocketAddr],
         host: &str,
         purpose: &str,
-    ) -> Result<Vec<IpAddr>> {
-        let query_types = if self.prefer_ipv6 { [28, 1] } else { [1, 28] };
+    ) -> Result<(Vec<IpAddr>, Option<Duration>)> {
+        let (first_type, second_type) = if self.prefer_ipv6 { (28, 1) } else { (1, 28) };
         let mut addresses = Vec::new();
+        let mut min_ttl: Option<Duration> = None;
         let mut failures = Vec::new();
         for server in servers {
-            for query_type in query_types {
-                match self.query_custom_dns(*server, host, query_type).await {
-                    Ok(mut answer) => addresses.append(&mut answer),
+            let (first, second) = tokio::join!(
+                self.query_custom_dns(*server, host, first_type),
+                self.query_custom_dns(*server, host, second_type),
+            );
+            for result in [first, second] {
+                match result {
+                    Ok(mut answer) => {
+                        if !answer.addresses.is_empty() {
+                            if let Some(ttl) = answer.ttl {
+                                min_ttl = Some(min_ttl.map_or(ttl, |current| current.min(ttl)));
+                            }
+                            addresses.append(&mut answer.addresses);
+                        }
+                    }
                     Err(error) => failures.push(format!("{server}: {error:#}")),
                 }
             }
@@ -1359,7 +1434,7 @@ impl TailscaleSession {
                 failures.join("; ")
             );
         }
-        Ok(addresses)
+        Ok((addresses, min_ttl))
     }
 
     async fn query_custom_dns(
@@ -1367,7 +1442,21 @@ impl TailscaleSession {
         server: SocketAddr,
         host: &str,
         query_type: u16,
-    ) -> Result<Vec<IpAddr>> {
+    ) -> Result<ParsedDnsResponse> {
+        tokio::time::timeout(
+            DNS_QUERY_TIMEOUT,
+            self.query_custom_dns_inner(server, host, query_type),
+        )
+        .await
+        .with_context(|| format!("Tailscale DNS query to {server} timed out"))?
+    }
+
+    async fn query_custom_dns_inner(
+        &self,
+        server: SocketAddr,
+        host: &str,
+        query_type: u16,
+    ) -> Result<ParsedDnsResponse> {
         let id = rand::random::<u16>();
         let query = build_dns_query(id, host, query_type)?;
         let control = TcpStream::connect(self.socks_address)
@@ -1381,6 +1470,7 @@ impl TailscaleSession {
         } else {
             relay
         };
+        let expected_relay = SocketAddr::new(relay.ip().to_canonical(), relay.port());
         let socket = UdpSocket::bind(if relay.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -1395,17 +1485,28 @@ impl TailscaleSession {
             .await
             .with_context(|| format!("send Tailscale DNS query to {server}"))?;
         let mut response = vec![0; 65535];
-        let (length, _) = tokio::time::timeout(DNS_QUERY_TIMEOUT, metered.recv_from(&mut response))
-            .await
-            .with_context(|| format!("Tailscale DNS query to {server} timed out"))??;
-        let (source, payload) = parse_socks5_udp(&response[..length])?;
+        let (source, payload) = loop {
+            let (length, from) = metered
+                .recv_from(&mut response)
+                .await
+                .with_context(|| format!("receive Tailscale DNS reply from {server}"))?;
+            if SocketAddr::new(from.ip().to_canonical(), from.port()) != expected_relay {
+                debug!(
+                    %from,
+                    %expected_relay,
+                    "ignoring unexpected UDP packet on Tailscale DNS socket"
+                );
+                continue;
+            }
+            break parse_socks5_udp(&response[..length])?;
+        };
         ensure!(
             source == server,
             "Tailscale DNS reply came from {source}, expected {server}"
         );
         let parsed = parse_dns_response(payload, id, query_type)?;
         if !parsed.truncated {
-            return Ok(parsed.addresses);
+            return Ok(parsed);
         }
 
         let stream = TcpStream::connect(self.socks_address)
@@ -1420,8 +1521,16 @@ impl TailscaleSession {
         let response_length = stream.read_u16().await?;
         let mut response = vec![0; usize::from(response_length)];
         stream.read_exact(&mut response).await?;
-        Ok(parse_dns_response(&response, id, query_type)?.addresses)
+        parse_dns_response(&response, id, query_type)
     }
+}
+
+fn strip_ip_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed)
 }
 
 async fn query_daemon_status(

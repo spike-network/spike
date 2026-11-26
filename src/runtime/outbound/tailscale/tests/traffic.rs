@@ -187,15 +187,20 @@ async fn policy_bridge_counts_each_socket_once_with_original_owner() {
                     )))
                     .await
                     .unwrap();
+                let auth = proxy.proxy_authorization_header();
                 let request = if connect {
-                    format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\nrequest")
+                    format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n{auth}\r\nrequest")
                 } else {
-                    format!("POST http://{host}/test HTTP/1.1\r\nHost: {host}\r\nContent-Length: 7\r\n\r\nrequest")
+                    format!(
+                        "POST http://{host}/test HTTP/1.1\r\nHost: {host}\r\n{auth}Proxy-Connection: keep-alive\r\nContent-Length: 7\r\n\r\nrequest"
+                    )
                 };
                 let forwarded = if connect {
                     "request".into()
                 } else {
-                    format!("POST /test HTTP/1.1\r\nHost: {host}\r\nContent-Length: 7\r\n\r\nrequest")
+                    format!(
+                        "POST /test HTTP/1.1\r\nHost: {host}\r\nContent-Length: 7\r\nConnection: close\r\n\r\nrequest"
+                    )
                 };
                 let forwarded_len = forwarded.len();
                 let peer = tokio::spawn(async move {
@@ -253,7 +258,9 @@ async fn policy_bridge_retains_rejected_bytes_and_retires_live_connections() {
             .await
             .unwrap();
         let mut client = TcpStream::connect(proxy.address).await.unwrap();
-        let invalid = b"CONNECT [invalid HTTP/1.1\r\n\r\n";
+        let auth = proxy.proxy_authorization_header();
+        let invalid = format!("CONNECT [invalid HTTP/1.1\r\n{auth}\r\n");
+        let invalid = invalid.as_bytes();
         client.write_all(invalid).await.unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
@@ -389,7 +396,8 @@ async fn custom_dns_counts_socks_udp_and_tcp_retry_for_both_relay_families() {
                         .outbound_traffic_context()
                         .scope(session.query_custom_dns(server, "wire.example.test", 1))
                         .await
-                        .unwrap(),
+                        .unwrap()
+                        .addresses,
                     vec!["203.0.113.7".parse::<IpAddr>().unwrap()]
                 );
                 let (sent, received) = task.await.unwrap();

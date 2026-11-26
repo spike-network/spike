@@ -101,7 +101,7 @@ impl StartedDaemon {
             command.env("TS_DEBUG_USE_DERP_HTTP", "1");
         }
         if let Some(proxy) = policy_proxy.as_ref() {
-            let value = format!("http://{}", proxy.address);
+            let value = proxy.proxy_url();
             command
                 .env("HTTP_PROXY", &value)
                 .env("http_proxy", &value)
@@ -298,7 +298,7 @@ mod tests {
         let binaries = mock_binaries(
             &fixture,
             &format!(
-                "case \"$HTTP_PROXY\" in http://127.0.0.1:*) ;; *) exit 19 ;; esac\ntest \"$HTTPS_PROXY\" = \"$HTTP_PROXY\"\ntest \"$http_proxy\" = \"$HTTP_PROXY\"\ntest \"$https_proxy\" = \"$HTTP_PROXY\"\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 10",
+                "case \"$HTTP_PROXY\" in http://spike:*@127.0.0.1:*) ;; *) exit 19 ;; esac\ntest \"$HTTPS_PROXY\" = \"$HTTP_PROXY\"\ntest \"$http_proxy\" = \"$HTTP_PROXY\"\ntest \"$https_proxy\" = \"$HTTP_PROXY\"\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 10",
                 arguments.display(),
             ),
         );

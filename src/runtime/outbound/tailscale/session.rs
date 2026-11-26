@@ -1,12 +1,20 @@
 use super::*;
+use base64::Engine as _;
+
+const POLICY_PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 pub(super) struct PolicyHttpProxy {
     pub(super) address: SocketAddr,
+    token: String,
     dials: Arc<RwLock<ProxyDials>>,
     /// Whether DERP and control connections use policy dials rather than
     /// the direct dial.
     routed: (bool, bool),
     pub(super) task: JoinHandle<()>,
+}
+
+fn encode_policy_proxy_basic_auth(token: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(format!("spike:{token}"))
 }
 
 struct ProxyDials {
@@ -61,13 +69,20 @@ impl PolicyHttpProxy {
         let address = listener
             .local_addr()
             .context("read Tailscale policy proxy address")?;
+        let secret: [u8; 16] = rand::random();
+        let token = hex::encode(secret);
+        let expected_auth = Arc::<str>::from(encode_policy_proxy_basic_auth(&token));
         let dials = Arc::new(RwLock::new(ProxyDials {
             derp: derp_dial,
             control: control_dial,
         }));
+        let permits = Arc::new(tokio::sync::Semaphore::new(POLICY_PROXY_MAX_CONNECTIONS));
         let accept_dials = Arc::clone(&dials);
         let task = crate::runtime::dns::spawn_connector_task(async move {
             loop {
+                let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+                    return;
+                };
                 let (stream, peer) = match listener.accept().await {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -82,12 +97,15 @@ impl PolicyHttpProxy {
                     (Arc::clone(&dials.derp), Arc::clone(&dials.control))
                 };
                 let control_host = control_host.clone();
+                let expected_auth = Arc::clone(&expected_auth);
                 crate::runtime::dns::spawn_connector_task(async move {
+                    let _permit = permit;
                     if let Err(error) = serve_policy_proxy_connection(
                         stream,
                         derp_dial,
                         control_dial,
                         &control_host,
+                        &expected_auth,
                     )
                     .await
                     {
@@ -98,10 +116,23 @@ impl PolicyHttpProxy {
         });
         Ok(Self {
             address,
+            token,
             dials,
             routed: (true, true),
             task,
         })
+    }
+
+    pub(super) fn proxy_url(&self) -> String {
+        format!("http://spike:{}@{}", self.token, self.address)
+    }
+
+    #[cfg(test)]
+    pub(super) fn proxy_authorization_header(&self) -> String {
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            encode_policy_proxy_basic_auth(&self.token)
+        )
     }
 
     /// Whether `transport` routes the same connection kinds as this proxy.
@@ -130,33 +161,67 @@ impl Drop for PolicyHttpProxy {
     }
 }
 
+fn has_valid_proxy_auth(headers: &[u8], expected_basic_token: &[u8]) -> bool {
+    let Ok(headers_str) = std::str::from_utf8(headers) else {
+        return false;
+    };
+    let mut found = None;
+    for line in headers_str.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(value.trim());
+        }
+    }
+    let Some(value) = found else {
+        return false;
+    };
+    let Some((scheme, token)) = value.split_once(|character: char| character.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    crate::runtime::auth::constant_time_eq(expected_basic_token, token.trim().as_bytes())
+}
+
 pub(super) async fn serve_policy_proxy_connection(
     client: TcpStream,
     derp_dial: UnderlyingDial,
     control_dial: UnderlyingDial,
     control_host: &str,
+    expected_basic_token: &str,
 ) -> Result<()> {
     let mut client = spike_transport::TcpTrafficContext::capture().meter(client);
     let mut request = Vec::with_capacity(1024);
-    let header_end = loop {
-        if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
-            break position + 4;
+    let header_end = tokio::time::timeout(POLICY_PROXY_HEADER_TIMEOUT, async {
+        loop {
+            if let Some(position) = find_bytes(&request, b"\r\n\r\n") {
+                return Ok::<_, anyhow::Error>(position + 4);
+            }
+            ensure!(
+                request.len() < POLICY_PROXY_HEADER_LIMIT,
+                "Tailscale policy proxy request headers exceed {POLICY_PROXY_HEADER_LIMIT} bytes"
+            );
+            let mut chunk = [0_u8; 2048];
+            let read = client
+                .read(&mut chunk)
+                .await
+                .context("read Tailscale policy proxy request")?;
+            ensure!(
+                read != 0,
+                "Tailscale policy proxy request closed before headers"
+            );
+            request.extend_from_slice(&chunk[..read]);
         }
-        ensure!(
-            request.len() < POLICY_PROXY_HEADER_LIMIT,
-            "Tailscale policy proxy request headers exceed {POLICY_PROXY_HEADER_LIMIT} bytes"
-        );
-        let mut chunk = [0_u8; 2048];
-        let read = client
-            .read(&mut chunk)
-            .await
-            .context("read Tailscale policy proxy request")?;
-        ensure!(
-            read != 0,
-            "Tailscale policy proxy request closed before headers"
-        );
-        request.extend_from_slice(&chunk[..read]);
-    };
+    })
+    .await
+    .context("Tailscale policy proxy request headers timed out")??;
     let first_line_end = find_bytes(&request[..header_end], b"\r\n")
         .context("Tailscale policy proxy request has no request line")?;
     let first_line = std::str::from_utf8(&request[..first_line_end])
@@ -166,6 +231,13 @@ pub(super) async fn serve_policy_proxy_connection(
     let target = fields.next().context("missing proxy request target")?;
     let version = fields.next().context("missing proxy HTTP version")?;
     ensure!(fields.next().is_none(), "malformed proxy request line");
+
+    let header_block_start = (first_line_end + 2).min(header_end - 4);
+    let headers = &request[header_block_start..header_end - 4];
+    if !has_valid_proxy_auth(headers, expected_basic_token.as_bytes()) {
+        let _ = client.write_all(POLICY_PROXY_AUTH_REQUIRED).await;
+        bail!("Tailscale policy proxy authentication required");
+    }
 
     let connect = method.eq_ignore_ascii_case("CONNECT");
     let (host, port, origin_target) = if connect {
@@ -221,19 +293,52 @@ pub(super) async fn serve_policy_proxy_connection(
         }
     } else {
         let origin_target = origin_target.context("missing origin-form request target")?;
-        let mut rewritten = Vec::with_capacity(request.len());
+        let headers_str = std::str::from_utf8(headers)
+            .context("Tailscale policy proxy request headers are not UTF-8")?;
+        let has_upgrade = headers_str.split("\r\n").any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let mut rewritten = Vec::with_capacity(request.len() + 24);
         rewritten.extend_from_slice(method.as_bytes());
         rewritten.push(b' ');
         rewritten.extend_from_slice(origin_target.as_bytes());
         rewritten.push(b' ');
         rewritten.extend_from_slice(version.as_bytes());
-        rewritten.extend_from_slice(&request[first_line_end..]);
+        rewritten.extend_from_slice(b"\r\n");
+        for line in headers_str.split("\r\n") {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((name, _)) = line.split_once(':') {
+                let name = name.trim();
+                if name.eq_ignore_ascii_case("proxy-authorization")
+                    || name.eq_ignore_ascii_case("proxy-connection")
+                    || (!has_upgrade && name.eq_ignore_ascii_case("connection"))
+                {
+                    continue;
+                }
+            }
+            rewritten.extend_from_slice(line.as_bytes());
+            rewritten.extend_from_slice(b"\r\n");
+        }
+        if !has_upgrade {
+            rewritten.extend_from_slice(b"Connection: close\r\n");
+        }
+        rewritten.extend_from_slice(b"\r\n");
+        rewritten.extend_from_slice(&request[header_end..]);
         remote
             .write_all(&rewritten)
             .await
             .context("forward Tailscale policy HTTP request")?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(
+        &mut client,
+        &mut remote,
+        POLICY_PROXY_COPY_BUFFER,
+        POLICY_PROXY_COPY_BUFFER,
+    )
+    .await;
     Ok(())
 }
 
@@ -555,6 +660,7 @@ pub(super) fn build_dns_query(id: u16, host: &str, query_type: u16) -> Result<Ve
 
 pub(super) struct ParsedDnsResponse {
     pub(super) addresses: Vec<IpAddr>,
+    pub(super) ttl: Option<Duration>,
     pub(super) truncated: bool,
 }
 
@@ -590,6 +696,7 @@ pub(super) fn parse_dns_response(
         offset += 4;
     }
     let mut addresses = Vec::new();
+    let mut min_ttl: Option<u32> = None;
     for _ in 0..answers {
         offset = skip_dns_name(message, offset)?;
         ensure!(
@@ -598,6 +705,12 @@ pub(super) fn parse_dns_response(
         );
         let record_type = u16::from_be_bytes([message[offset], message[offset + 1]]);
         let class = u16::from_be_bytes([message[offset + 2], message[offset + 3]]);
+        let record_ttl = u32::from_be_bytes([
+            message[offset + 4],
+            message[offset + 5],
+            message[offset + 6],
+            message[offset + 7],
+        ]);
         let length = usize::from(u16::from_be_bytes([
             message[offset + 8],
             message[offset + 9],
@@ -608,23 +721,34 @@ pub(super) fn parse_dns_response(
             .context("Tailscale DNS answer length overflow")?;
         ensure!(end <= message.len(), "truncated Tailscale DNS answer data");
         match (class, record_type, length) {
-            (1, 1, 4) if query_type == 1 => addresses.push(IpAddr::V4(std::net::Ipv4Addr::new(
-                message[offset],
-                message[offset + 1],
-                message[offset + 2],
-                message[offset + 3],
-            ))),
+            (1, 1, 4) if query_type == 1 => {
+                min_ttl = Some(min_ttl.map_or(record_ttl, |current| current.min(record_ttl)));
+                addresses.push(IpAddr::V4(std::net::Ipv4Addr::new(
+                    message[offset],
+                    message[offset + 1],
+                    message[offset + 2],
+                    message[offset + 3],
+                )));
+            }
             (1, 28, 16) if query_type == 28 => {
+                min_ttl = Some(min_ttl.map_or(record_ttl, |current| current.min(record_ttl)));
                 let address: [u8; 16] = message[offset..end]
                     .try_into()
                     .expect("AAAA length checked");
                 addresses.push(IpAddr::V6(std::net::Ipv6Addr::from(address)));
+            }
+            (1, 5, _) => {
+                min_ttl = Some(min_ttl.map_or(record_ttl, |current| current.min(record_ttl)));
             }
             _ => {}
         }
         offset = end;
     }
     Ok(ParsedDnsResponse {
+        ttl: (!addresses.is_empty())
+            .then_some(min_ttl)
+            .flatten()
+            .map(|seconds| Duration::from_secs(u64::from(seconds))),
         addresses,
         truncated: flags & 0x0200 != 0,
     })
@@ -1164,7 +1288,10 @@ fn cached_session(key: &PoolKey) -> Option<Arc<TailscaleSession>> {
     let mut pool = session_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if pool.get(key).is_some_and(|session| session.is_closed()) {
+    if pool
+        .get(key)
+        .is_some_and(|session| !session.touch_if_alive())
+    {
         pool.remove(key);
         super::super::pool_metrics::telemetry("tailscale").record_rebuild();
     }
