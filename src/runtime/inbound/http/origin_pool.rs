@@ -729,7 +729,7 @@ impl MitmOriginPool {
                         }
                         return Err(error);
                     }
-                    let prepared = match prepare_h1_request(
+                    let (prepared, mutation) = match H1RequestMutation::apply(
                         request.take().expect("origin request is sent once"),
                     ) {
                         Ok(prepared) => prepared,
@@ -738,11 +738,29 @@ impl MitmOriginPool {
                             return Err(error);
                         }
                     };
-                    let response = connection
-                        .sender
-                        .send_request(prepared)
-                        .await
-                        .context("MITM origin HTTP/1.1 request");
+                    let response = if from_pool {
+                        match connection.sender.try_send_request(prepared).await {
+                            Ok(response) => Ok(response),
+                            Err(mut try_err) => {
+                                drop(connection);
+                                if attempt + 1 < max_readiness_attempts
+                                    && let Some(mut unsent) = try_err.take_message()
+                                {
+                                    mutation.restore(&mut unsent);
+                                    request = Some(unsent);
+                                    continue;
+                                }
+                                return Err(try_err.into_error())
+                                    .context("MITM origin HTTP/1.1 request");
+                            }
+                        }
+                    } else {
+                        connection
+                            .sender
+                            .send_request(prepared)
+                            .await
+                            .context("MITM origin HTTP/1.1 request")
+                    };
                     match response {
                         Ok(response) => {
                             self.inner.finish_h1_checkout(key, connection).await;
@@ -1090,29 +1108,49 @@ impl OriginPoolInner {
     }
 }
 
-fn prepare_h1_request(
-    mut request: http::Request<OriginRequestBody>,
-) -> Result<http::Request<OriginRequestBody>> {
-    let authority = request
-        .uri()
-        .authority()
-        .context("MITM origin HTTP/1.1 request URI has no authority")?
-        .as_str()
-        .to_string();
-    let path = request
-        .uri()
-        .path_and_query()
-        .map(|path| path.as_str())
-        .unwrap_or("/")
-        .parse()
-        .context("MITM origin HTTP/1.1 path is invalid")?;
-    *request.uri_mut() = path;
-    request.headers_mut().insert(
-        http::header::HOST,
-        http::HeaderValue::from_str(&authority)
-            .context("MITM origin HTTP/1.1 authority is invalid")?,
-    );
-    Ok(request)
+struct H1RequestMutation {
+    uri: http::Uri,
+    host: Option<http::HeaderValue>,
+}
+
+impl H1RequestMutation {
+    fn apply(
+        mut request: http::Request<OriginRequestBody>,
+    ) -> Result<(http::Request<OriginRequestBody>, Self)> {
+        let saved = Self {
+            uri: request.uri().clone(),
+            host: request.headers().get(http::header::HOST).cloned(),
+        };
+        let authority = request
+            .uri()
+            .authority()
+            .context("MITM origin HTTP/1.1 request URI has no authority")?
+            .as_str()
+            .to_string();
+        let path = request
+            .uri()
+            .path_and_query()
+            .map(|path| path.as_str())
+            .unwrap_or("/")
+            .parse()
+            .context("MITM origin HTTP/1.1 path is invalid")?;
+        *request.uri_mut() = path;
+        request.headers_mut().insert(
+            http::header::HOST,
+            http::HeaderValue::from_str(&authority)
+                .context("MITM origin HTTP/1.1 authority is invalid")?,
+        );
+        Ok((request, saved))
+    }
+
+    fn restore(self, request: &mut http::Request<OriginRequestBody>) {
+        *request.uri_mut() = self.uri;
+        if let Some(host) = self.host {
+            request.headers_mut().insert(http::header::HOST, host);
+        } else {
+            request.headers_mut().remove(http::header::HOST);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1161,15 +1199,83 @@ mod tests {
     }
 
     fn test_key(host: &str) -> InspectOriginKey {
+        resolved_test_key(host, 443, &ResolvedAddresses::Unresolved)
+    }
+
+    fn resolved_test_key(host: &str, port: u16, resolved: &ResolvedAddresses) -> InspectOriginKey {
         InspectOriginKey {
             host: host.into(),
-            port: 443,
+            port,
             policy: "DIRECT".into(),
-            resolved_addresses: InspectResolvedAddressesKey::Unresolved,
+            resolved_addresses: InspectResolvedAddressesKey::from_resolved(resolved),
             proxy_target: None,
             tls: true,
             skip_cert_verify: true,
         }
+    }
+
+    async fn read_http_head(io: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<Vec<u8>> {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(io.read_u8().await.ok()?);
+        }
+        Some(head)
+    }
+
+    async fn collect_body(response: OriginResponse) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+            .await
+            .expect("response body should finish")
+            .unwrap()
+            .to_bytes()
+    }
+
+    async fn insert_idle_h2(
+        pool: &MitmOriginPool,
+        key: &InspectOriginKey,
+        sender: hyper::client::conn::http2::SendRequest<OriginRequestBody>,
+        driver: tokio::task::JoinHandle<()>,
+    ) -> Arc<OriginDriver> {
+        let permit = Arc::clone(&pool.inner.capacity)
+            .acquire_owned()
+            .await
+            .unwrap();
+        let driver = Arc::new(OriginDriver {
+            driver,
+            _permit: permit,
+        });
+        pool.inner.state.lock().await.insert_test_h2(
+            key.clone(),
+            H2OriginConnection {
+                sender,
+                driver: Arc::clone(&driver),
+            },
+            Instant::now(),
+        );
+        driver
+    }
+
+    async fn insert_idle_h1(
+        pool: &MitmOriginPool,
+        key: &InspectOriginKey,
+        sender: hyper::client::conn::http1::SendRequest<OriginRequestBody>,
+        driver: tokio::task::JoinHandle<()>,
+    ) {
+        let permit = Arc::clone(&pool.inner.capacity)
+            .acquire_owned()
+            .await
+            .unwrap();
+        pool.inner.state.lock().await.return_idle_h1(
+            key.clone(),
+            H1OriginConnection {
+                sender,
+                driver: OriginDriver {
+                    driver,
+                    _permit: permit,
+                },
+            },
+            Instant::now(),
+        );
     }
 
     fn test_tls_acceptor(host: &str, alpn: &[&[u8]]) -> tokio_rustls::TlsAcceptor {
@@ -1232,23 +1338,8 @@ mod tests {
             });
 
             let pool = MitmOriginPool::new();
-            let permit = Arc::clone(&pool.inner.capacity)
-                .acquire_owned()
-                .await
-                .unwrap();
             let key = test_key("stream-h2.example.test");
-            let origin_conn = H2OriginConnection {
-                sender,
-                driver: Arc::new(OriginDriver {
-                    driver,
-                    _permit: permit,
-                }),
-            };
-            pool.inner
-                .state
-                .lock()
-                .await
-                .insert_test_h2(key.clone(), origin_conn, Instant::now());
+            let _driver = insert_idle_h2(&pool, &key, sender, driver).await;
 
             let request = http::Request::builder()
                 .uri("https://stream-h2.example.test/events")
@@ -1274,11 +1365,7 @@ mod tests {
             tokio::task::yield_now().await;
 
             release.notify_one();
-            let body = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
-                .await
-                .expect("evicted H2 streaming body should finish")
-                .unwrap()
-                .to_bytes();
+            let body = collect_body(response).await;
             assert_eq!(body.as_ref(), b"mock-h2-part1-part2");
 
             tokio::time::timeout(Duration::from_secs(2), driver_done.notified())
@@ -1293,10 +1380,7 @@ mod tests {
             let release = Arc::new(Notify::new());
             let server_release = Arc::clone(&release);
             let server = tokio::spawn(async move {
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    head.push(server_io.read_u8().await.unwrap());
-                }
+                read_http_head(&mut server_io).await.unwrap();
                 server_io
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\nmock-h1-part1-\r\n",
@@ -1322,22 +1406,8 @@ mod tests {
             });
 
             let pool = MitmOriginPool::new();
-            let permit = Arc::clone(&pool.inner.capacity)
-                .acquire_owned()
-                .await
-                .unwrap();
             let key = test_key("stream-h1.example.test");
-            pool.inner.state.lock().await.return_idle_h1(
-                key.clone(),
-                H1OriginConnection {
-                    sender,
-                    driver: OriginDriver {
-                        driver,
-                        _permit: permit,
-                    },
-                },
-                Instant::now(),
-            );
+            insert_idle_h1(&pool, &key, sender, driver).await;
 
             let request = http::Request::builder()
                 .uri("https://stream-h1.example.test/events")
@@ -1362,11 +1432,7 @@ mod tests {
             tokio::task::yield_now().await;
 
             release.notify_one();
-            let body = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
-                .await
-                .expect("evicted H1 streaming body should finish")
-                .unwrap()
-                .to_bytes();
+            let body = collect_body(response).await;
             assert_eq!(body.as_ref(), b"mock-h1-part1-part2");
 
             tokio::time::timeout(Duration::from_secs(2), driver_done.notified())
@@ -1433,59 +1499,29 @@ mod tests {
         });
 
         let pool = MitmOriginPool::new();
-        let permit = Arc::clone(&pool.inner.capacity)
-            .acquire_owned()
-            .await
-            .unwrap();
         let key = test_key("h2-mux.example.test");
-        let original_driver = Arc::new(OriginDriver {
-            driver,
-            _permit: permit,
-        });
         let original_sender = sender.clone();
-        pool.inner.state.lock().await.insert_test_h2(
-            key.clone(),
-            H2OriginConnection {
-                sender,
-                driver: Arc::clone(&original_driver),
-            },
-            Instant::now(),
-        );
+        let original_driver = insert_idle_h2(&pool, &key, sender, driver).await;
 
-        let build_req = |path: &str| {
-            http::Request::builder()
+        let send_path = |path: &str| {
+            let req = http::Request::builder()
                 .uri(format!("https://h2-mux.example.test{path}"))
                 .body(full_origin_body(Vec::new()))
-                .unwrap()
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                pool.send(
+                    &ctx,
+                    &engine,
+                    key.clone(),
+                    ResolvedAddresses::Unresolved,
+                    req,
+                ),
+            )
         };
 
-        let live_response = tokio::time::timeout(
-            Duration::from_secs(2),
-            pool.send(
-                &ctx,
-                &engine,
-                key.clone(),
-                ResolvedAddresses::Unresolved,
-                build_req("/stream"),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-        let reset_err = tokio::time::timeout(
-            Duration::from_secs(2),
-            pool.send(
-                &ctx,
-                &engine,
-                key.clone(),
-                ResolvedAddresses::Unresolved,
-                build_req("/reset"),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
+        let live_response = send_path("/stream").await.unwrap().unwrap();
+        let reset_err = send_path("/reset").await.unwrap().unwrap_err();
         assert!(format!("{reset_err:#}").contains("HTTP/2"), "{reset_err:#}");
 
         // The healthy H2 connection must remain pooled after a stream-level reset.
@@ -1498,34 +1534,12 @@ mod tests {
             "healthy HTTP/2 connection was evicted on stream-scoped error"
         );
 
-        let after_response = tokio::time::timeout(
-            Duration::from_secs(2),
-            pool.send(
-                &ctx,
-                &engine,
-                key.clone(),
-                ResolvedAddresses::Unresolved,
-                build_req("/after"),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let after_body =
-            tokio::time::timeout(Duration::from_secs(2), after_response.into_body().collect())
-                .await
-                .unwrap()
-                .unwrap()
-                .to_bytes();
+        let after_response = send_path("/after").await.unwrap().unwrap();
+        let after_body = collect_body(after_response).await;
         assert_eq!(after_body.as_ref(), b"mock-reused");
 
         release_stream.notify_one();
-        let live_body =
-            tokio::time::timeout(Duration::from_secs(2), live_response.into_body().collect())
-                .await
-                .unwrap()
-                .unwrap()
-                .to_bytes();
+        let live_body = collect_body(live_response).await;
         assert_eq!(live_body.as_ref(), b"mock-live-done");
 
         // Now close the server connection and confirm a closed H2 connection IS invalidated.
@@ -1590,27 +1604,12 @@ mod tests {
             });
 
             let pool = MitmOriginPool::new();
-            let permit = Arc::clone(&pool.inner.capacity)
-                .acquire_owned()
-                .await
-                .unwrap();
             let key = test_key("h2-concurrent.example.test");
-            let original_driver = Arc::new(OriginDriver {
-                driver,
-                _permit: permit,
-            });
             // H2 `SendRequest` is stored directly (Clone + lock-free, no Mutex wrapper).
             let direct_sender: hyper::client::conn::http2::SendRequest<OriginRequestBody> =
                 sender.clone();
             assert!(!direct_sender.is_closed());
-            pool.inner.state.lock().await.insert_test_h2(
-                key.clone(),
-                H2OriginConnection {
-                    sender,
-                    driver: Arc::clone(&original_driver),
-                },
-                Instant::now(),
-            );
+            let original_driver = insert_idle_h2(&pool, &key, sender, driver).await;
 
             let mut futures = Vec::with_capacity(concurrent_count);
             for idx in 0..concurrent_count {
@@ -1694,13 +1693,9 @@ mod tests {
                             return;
                         };
                         loop {
-                            let mut head = Vec::new();
-                            while !head.ends_with(b"\r\n\r\n") {
-                                match tls.read_u8().await {
-                                    Ok(byte) => head.push(byte),
-                                    Err(_) => return,
-                                }
-                            }
+                            let Some(head) = read_http_head(&mut tls).await else {
+                                return;
+                            };
                             let head_str = String::from_utf8_lossy(&head);
                             let path = head_str
                                 .lines()
@@ -1736,15 +1731,7 @@ mod tests {
 
             let pool = MitmOriginPool::new();
             let resolved = ResolvedAddresses::selected_endpoint(addr.ip());
-            let key = InspectOriginKey {
-                host: host.into(),
-                port: addr.port(),
-                policy: "DIRECT".into(),
-                resolved_addresses: InspectResolvedAddressesKey::from_resolved(&resolved),
-                proxy_target: None,
-                tls: true,
-                skip_cert_verify: true,
-            };
+            let key = resolved_test_key(host, addr.port(), &resolved);
 
             let send_get = |path: String| {
                 let pool_ref = &pool;
@@ -1852,5 +1839,120 @@ mod tests {
         })
         .await
         .expect("H1 multi-connection pool test should complete without timeout");
+    }
+
+    async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn pooled_h1_unsent_keepalive_close_retries_once_without_retrying_sent_request() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ctx, engine) = test_pool_deps();
+            let host = "h1-retry.example.test";
+            let acceptor = test_tls_acceptor(host, &[b"http/1.1"]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let server_accepted = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let id = server_accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let Some(_) = read_http_head(&mut tls).await else {
+                            return;
+                        };
+                        let mut body = [0u8; 14];
+                        if tls.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let out = format!("conn={id};body={}", String::from_utf8_lossy(&body));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                            out.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            });
+
+            let pool = MitmOriginPool::new();
+            let resolved = ResolvedAddresses::selected_endpoint(addr.ip());
+            let key = resolved_test_key(host, addr.port(), &resolved);
+            let post_req = |path: &str, body: &[u8]| {
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(format!("https://{host}:{}{path}", addr.port()))
+                    .body(full_origin_body(body.to_vec()))
+                    .unwrap()
+            };
+
+            // 1. Pooled idle H1 connection passes `ready()`, then peer FIN closes it before
+            // hyper starts writing the queued request -> retries once on a fresh connection.
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (sender, conn) = hyper::client::conn::http1::Builder::new()
+                .handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            let (primed, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+            let (primed_tx, release_rx) = (Arc::clone(&primed), Arc::clone(&release));
+            let driver = tokio::spawn(async move {
+                let mut conn = Box::pin(conn);
+                let _ = poll_once(&mut conn).await;
+                primed_tx.notify_one();
+                release_rx.notified().await;
+                let _ = conn.await;
+            });
+            primed.notified().await;
+            insert_idle_h1(&pool, &key, sender, driver).await;
+            drop(server_io);
+
+            let mut send_fut = Box::pin(pool.send(
+                &ctx,
+                &engine,
+                key.clone(),
+                resolved.clone(),
+                post_req("/retry", b"payload-intact"),
+            ));
+            assert!(poll_once(&mut send_fut).await.is_pending());
+            release.notify_one();
+            let resp = send_fut.await.expect("unsent pooled H1 request must retry");
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(
+                collect_body(resp).await.as_ref(),
+                b"conn=1;body=payload-intact"
+            );
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            // 2. Peer closes AFTER reading request head -> bytes were sent, must NOT retry.
+            let (client_io2, mut server_io2) = tokio::io::duplex(4096);
+            let (sender2, conn2) = hyper::client::conn::http1::Builder::new()
+                .handshake(TokioIo::new(client_io2))
+                .await
+                .unwrap();
+            let driver2 = tokio::spawn(async move {
+                let _ = conn2.await;
+            });
+            let peer_drop = tokio::spawn(async move {
+                read_http_head(&mut server_io2).await.unwrap();
+                drop(server_io2);
+            });
+            insert_idle_h1(&pool, &key, sender2, driver2).await;
+            let err = pool
+                .send(&ctx, &engine, key, resolved, post_req("/sent", b"once-only"))
+                .await
+                .expect_err("sent request must not retry");
+            assert!(format!("{err:#}").contains("HTTP/1.1"), "{err:#}");
+            peer_drop.await.unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            server.abort();
+        })
+        .await
+        .expect("H1 pooled keep-alive retry test should complete without timeout");
     }
 }
