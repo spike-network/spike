@@ -6,7 +6,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use chacha20poly1305::ChaCha20Poly1305;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 fn reference_cipher(psk: &[u8], salt: &[u8]) -> Aes128Gcm {
@@ -806,4 +806,569 @@ async fn legacy_and_v4_pending_flush_retry_same_buffer_send_only_once() {
     })
     .await
     .unwrap();
+}
+
+#[derive(Clone)]
+struct RecordingIo {
+    state: std::sync::Arc<std::sync::Mutex<RecordingIoState>>,
+}
+
+struct RecordingIoState {
+    rx_chunks: std::collections::VecDeque<Vec<u8>>,
+    eof_on_empty: bool,
+    read_calls: usize,
+    writes: Vec<Vec<u8>>,
+    flush_calls: usize,
+}
+
+impl RecordingIo {
+    fn new(rx_chunks: Vec<Vec<u8>>, eof_on_empty: bool) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(RecordingIoState {
+                rx_chunks: rx_chunks.into(),
+                eof_on_empty,
+                read_calls: 0,
+                writes: Vec::new(),
+                flush_calls: 0,
+            })),
+        }
+    }
+
+    fn read_calls(&self) -> usize {
+        self.state.lock().unwrap().read_calls
+    }
+
+    fn write_calls(&self) -> usize {
+        self.state.lock().unwrap().writes.len()
+    }
+
+    fn flush_calls(&self) -> usize {
+        self.state.lock().unwrap().flush_calls
+    }
+
+    fn writes(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().writes.clone()
+    }
+
+    fn push_rx(&self, bytes: Vec<u8>) {
+        self.state.lock().unwrap().rx_chunks.push_back(bytes);
+    }
+}
+
+impl AsyncRead for RecordingIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let mut state = self.state.lock().unwrap();
+        state.read_calls += 1;
+        let Some(front) = state.rx_chunks.front_mut() else {
+            return if state.eof_on_empty {
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            };
+        };
+        let n = buf.remaining().min(front.len());
+        buf.put_slice(&front[..n]);
+        if n == front.len() {
+            state.rx_chunks.pop_front();
+        } else {
+            front.drain(..n);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for RecordingIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.state.lock().unwrap().writes.push(buf.to_vec());
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.state.lock().unwrap().flush_calls += 1;
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn encode_v4_server_frames(psk: &[u8], payloads: &[&[u8]]) -> Vec<u8> {
+    let salt = *b"server-test-salt";
+    let cipher = reference_cipher(psk, &salt);
+    let mut nonce = [0u8; NONCE_SIZE];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&salt);
+    for payload in payloads {
+        let mut header = [0u8; HEADER_PLAIN];
+        header[0] = 4;
+        header[5..7].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&cipher.encrypt((&nonce).into(), header.as_ref()).unwrap());
+        incr_nonce(&mut nonce);
+        if !payload.is_empty() {
+            wire.extend_from_slice(&cipher.encrypt((&nonce).into(), *payload).unwrap());
+            incr_nonce(&mut nonce);
+        }
+    }
+    wire
+}
+
+fn encode_legacy_server_frames(psk: &[u8], version: u8, payloads: &[&[u8]]) -> Vec<u8> {
+    let salt = *b"server-test-salt";
+    let cipher = LegacyCipher::new(psk, &salt, version).unwrap();
+    let mut nonce = [0u8; NONCE_SIZE];
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&salt);
+    for payload in payloads {
+        wire.extend_from_slice(
+            &cipher
+                .seal(&nonce, &(payload.len() as u16).to_be_bytes())
+                .unwrap(),
+        );
+        incr_nonce(&mut nonce);
+        if !payload.is_empty() {
+            wire.extend_from_slice(&cipher.seal(&nonce, payload).unwrap());
+            incr_nonce(&mut nonce);
+        }
+    }
+    wire
+}
+
+#[tokio::test]
+async fn legacy_and_v4_tcp_coalesce_buffered_frames_in_single_poll_read() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let psk = b"mock-secret";
+        for version in [3u8, 4u8] {
+            let frames: &[&[u8]] = &[&[RESP_TUNNEL, b'a', b'a'], b"bbb", b"cccc"];
+            let wire = if version < 4 {
+                encode_legacy_server_frames(psk, version, frames)
+            } else {
+                encode_v4_server_frames(psk, frames)
+            };
+            let io = RecordingIo::new(vec![wire], false);
+            let mut stream = dial_snell_over(
+                AnyStream::new(io.clone()),
+                "mock-secret",
+                version,
+                false,
+                "example.test",
+                443,
+            )
+            .await
+            .unwrap();
+
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut out = [0u8; 64];
+            let mut read_buf = tokio::io::ReadBuf::new(&mut out);
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert_eq!(
+                read_buf.filled(),
+                b"aabbbcccc",
+                "version={version} must coalesce all buffered frames in one poll_read"
+            );
+            assert_eq!(
+                io.read_calls(),
+                1,
+                "version={version} must not poll transport again after coalescing"
+            );
+
+            // Partial trailing frame must return complete frames immediately without blocking.
+            let mut partial = if version < 4 {
+                encode_legacy_server_frames(psk, version, &[&[RESP_TUNNEL, b'o', b'k'], b"tail"])
+            } else {
+                encode_v4_server_frames(psk, &[&[RESP_TUNNEL, b'o', b'k'], b"tail"])
+            };
+            partial.truncate(partial.len() - 3);
+            let io = RecordingIo::new(vec![partial], false);
+            let mut stream = dial_snell_over(
+                AnyStream::new(io.clone()),
+                "mock-secret",
+                version,
+                false,
+                "example.test",
+                443,
+            )
+            .await
+            .unwrap();
+            let mut out = [0u8; 64];
+            let mut read_buf = tokio::io::ReadBuf::new(&mut out);
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert_eq!(read_buf.filled(), b"ok");
+            assert_eq!(io.read_calls(), 1);
+
+            // Corrupt second frame must not discard already-decrypted bytes from frame 1.
+            let mut corrupt = if version < 4 {
+                encode_legacy_server_frames(psk, version, &[&[RESP_TUNNEL, b'o', b'k'], b"bad"])
+            } else {
+                encode_v4_server_frames(psk, &[&[RESP_TUNNEL, b'o', b'k'], b"bad"])
+            };
+            let last = corrupt.len() - 1;
+            corrupt[last] ^= 0xFF;
+            let io = RecordingIo::new(vec![corrupt], false);
+            let mut stream = dial_snell_over(
+                AnyStream::new(io),
+                "mock-secret",
+                version,
+                false,
+                "example.test",
+                443,
+            )
+            .await
+            .unwrap();
+            let mut out = [0u8; 64];
+            let mut read_buf = tokio::io::ReadBuf::new(&mut out);
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert_eq!(read_buf.filled(), b"ok");
+            let mut next = [0u8; 8];
+            let mut next_buf = tokio::io::ReadBuf::new(&mut next);
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut next_buf),
+                std::task::Poll::Ready(Err(_))
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_v4_and_ech_udp_preserve_frame_boundaries_without_coalescing() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let psk = b"mock-secret";
+        let dgram1 = [4, 192, 0, 2, 1, 0, 53, b'1'];
+        let dgram2 = [4, 192, 0, 2, 2, 0, 53, b'2'];
+        let mut first_with_status = vec![RESP_TUNNEL];
+        first_with_status.extend_from_slice(&dgram1);
+
+        // Legacy v3 UDP
+        let legacy_wire = encode_legacy_server_frames(psk, 3, &[&first_with_status, &dgram2]);
+        let mut legacy = SnellLegacyConn::new_for_udp(
+            AnyStream::new(RecordingIo::new(vec![legacy_wire], false)),
+            psk,
+            3,
+        )
+        .unwrap();
+        legacy.write_udp_header().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n1 = legacy.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], &dgram1);
+        let n2 = legacy.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], &dgram2);
+
+        // v4 UDP
+        let v4_wire = encode_v4_server_frames(psk, &[&first_with_status, &dgram2]);
+        let mut v4 = SnellConn::new_for_udp(
+            AnyStream::new(RecordingIo::new(vec![v4_wire.clone()], false)),
+            psk,
+        )
+        .unwrap();
+        v4.write_udp_header().await.unwrap();
+        let n1 = v4.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], &dgram1);
+        let n2 = v4.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], &dgram2);
+
+        // ECH UDP
+        let mut ech_udp = ech::EchConn::udp(
+            AnyStream::new(RecordingIo::new(vec![v4_wire], false)),
+            psk,
+            &[0x31; 32],
+        )
+        .await
+        .unwrap();
+        let n1 = ech_udp.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], &dgram1);
+        let n2 = ech_udp.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], &dgram2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_and_v4_reuse_tx_buffer_and_coalesce_header_and_body() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let psk = b"mock-secret";
+        let payload = vec![0x42u8; 512];
+
+        // Legacy v3: handshake salt + header in 1 write, then steady-state TX buffer reuse.
+        let io = RecordingIo::new(Vec::new(), false);
+        let mut legacy = SnellLegacyConn::new(AnyStream::new(io.clone()), psk, 3).unwrap();
+        legacy
+            .write_connect_header("example.test", 443, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            io.write_calls(),
+            1,
+            "legacy handshake must coalesce salt+frame"
+        );
+        legacy.write_all(&payload).await.unwrap();
+        let (ptr1, cap1) = legacy.tx_buf_ptr_and_cap();
+        assert!(cap1 >= payload.len() + 2 + TAG_SIZE * 2);
+        for _ in 0..4 {
+            legacy.write_all(&payload).await.unwrap();
+            assert_eq!(
+                legacy.tx_buf_ptr_and_cap(),
+                (ptr1, cap1),
+                "legacy TX buffer must be reused without reallocation"
+            );
+        }
+        assert_eq!(
+            io.write_calls(),
+            6,
+            "1 handshake + 5 coalesced frame writes"
+        );
+        assert_eq!(
+            io.flush_calls(),
+            0,
+            "steady-state legacy writes must not flush"
+        );
+
+        // Verify all legacy frames decrypt cleanly.
+        let writes = io.writes();
+        let salt: [u8; SALT_SIZE] = writes[0][..SALT_SIZE].try_into().unwrap();
+        let cipher = LegacyCipher::new(psk, &salt, 3).unwrap();
+        let mut nonce = [0u8; NONCE_SIZE];
+        for (idx, chunk) in writes.iter().enumerate() {
+            let frame = if idx == 0 { &chunk[SALT_SIZE..] } else { chunk };
+            let len_bytes = cipher.open(&nonce, &frame[..2 + TAG_SIZE]).unwrap();
+            incr_nonce(&mut nonce);
+            let len = u16::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
+            let plain = cipher.open(&nonce, &frame[2 + TAG_SIZE..]).unwrap();
+            incr_nonce(&mut nonce);
+            assert_eq!(plain.len(), len);
+            if idx > 0 {
+                assert_eq!(plain, payload);
+            }
+        }
+
+        // v4: handshake salt + header + padding + body in 1 write, then steady-state TX reuse.
+        let io = RecordingIo::new(Vec::new(), false);
+        let mut v4 = SnellConn::new(AnyStream::new(io.clone()), psk).unwrap();
+        v4.write_connect_header("example.test", 443, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            io.write_calls(),
+            1,
+            "v4 handshake must coalesce into 1 write"
+        );
+        v4.write_all(&payload).await.unwrap();
+        let (ptr1, cap1) = v4.tx_buf_ptr_and_cap();
+        assert!(cap1 >= HEADER_CIPHER + payload.len() + TAG_SIZE);
+        for _ in 0..4 {
+            v4.write_all(&payload).await.unwrap();
+            assert_eq!(
+                v4.tx_buf_ptr_and_cap(),
+                (ptr1, cap1),
+                "v4 TX buffer must be reused without reallocation"
+            );
+        }
+        assert_eq!(
+            io.write_calls(),
+            6,
+            "1 handshake + 5 coalesced frame writes"
+        );
+        assert_eq!(io.flush_calls(), 0, "steady-state v4 writes must not flush");
+
+        // Verify all v4 frames decrypt cleanly under reference Aes128Gcm.
+        let writes = io.writes();
+        let salt: [u8; SALT_SIZE] = writes[0][..SALT_SIZE].try_into().unwrap();
+        let cipher = reference_cipher(psk, &salt);
+        let mut nonce = [0u8; NONCE_SIZE];
+        for (idx, chunk) in writes.iter().enumerate() {
+            let frame = if idx == 0 { &chunk[SALT_SIZE..] } else { chunk };
+            let header = cipher
+                .decrypt((&nonce).into(), &frame[..HEADER_CIPHER])
+                .unwrap();
+            incr_nonce(&mut nonce);
+            let padding_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+            let mut body = frame[HEADER_CIPHER..].to_vec();
+            let (pad, body_cipher) = body.split_at_mut(padding_len);
+            swap_padding(pad, body_cipher);
+            let plain = cipher
+                .decrypt((&nonce).into(), body_cipher.as_ref())
+                .unwrap();
+            incr_nonce(&mut nonce);
+            assert_eq!(plain.len(), payload_len);
+            if idx > 0 {
+                assert_eq!(plain, payload);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ech_derives_argon2_once_and_does_not_flush_per_data_frame() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let psk = b"mock-secret";
+        let exporter = [0x31u8; 32];
+
+        // TCP ECH (reuse = true): 1 Argon2id derivation, 1 handshake flush, 0 per-frame flushes.
+        let io = RecordingIo::new(Vec::new(), false);
+        v4_v5::reset_test_kdf_calls();
+        let mut conn = ech::EchConn::connect(
+            AnyStream::new(io.clone()),
+            psk,
+            &exporter,
+            "example.test",
+            443,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            v4_v5::test_kdf_calls(),
+            1,
+            "ECH connect must derive Argon2id key exactly once"
+        );
+        assert_eq!(io.write_calls(), 1, "ECH first flight must be one write");
+        assert_eq!(
+            io.flush_calls(),
+            1,
+            "ECH connect must flush once after first flight"
+        );
+
+        for chunk in [b"frame-1", b"frame-2", b"frame-3", b"frame-4"] {
+            conn.write_all(chunk).await.unwrap();
+        }
+        assert_eq!(io.write_calls(), 5);
+        assert_eq!(
+            io.flush_calls(),
+            1,
+            "ECH steady-state data writes must not flush per frame"
+        );
+
+        conn.flush().await.unwrap();
+        assert_eq!(io.flush_calls(), 2, "explicit poll_flush must flush raw");
+
+        conn.shutdown().await.unwrap();
+        assert_eq!(
+            io.write_calls(),
+            6,
+            "reuse shutdown must emit zero close frame"
+        );
+        assert_eq!(io.flush_calls(), 3, "reuse shutdown must flush close frame");
+
+        // Complete server reply + zero close frame, then verify reuse handshake flushes once
+        // without running Argon2id again for TX.
+        let reply_and_close = encode_v4_server_frames(psk, &[b"\0ok", &[]]);
+        io.push_rx(reply_and_close);
+        let mut reply = [0u8; 2];
+        conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        conn.finish_reuse().await.unwrap();
+        assert_eq!(
+            v4_v5::test_kdf_calls(),
+            2,
+            "1 TX KDF + 1 RX KDF across full ECH session"
+        );
+
+        conn.begin_reuse("other.example.test", 443).await.unwrap();
+        assert_eq!(v4_v5::test_kdf_calls(), 2, "reuse must not re-run Argon2id");
+        assert_eq!(io.flush_calls(), 4, "begin_reuse must flush connect header");
+        conn.write_all(b"reused-1").await.unwrap();
+        conn.write_all(b"reused-2").await.unwrap();
+        assert_eq!(
+            io.flush_calls(),
+            4,
+            "steady-state writes after reuse must not flush per frame"
+        );
+
+        // UDP ECH: single Argon2id derivation and no per-packet flush.
+        let udp_io = RecordingIo::new(Vec::new(), false);
+        v4_v5::reset_test_kdf_calls();
+        let mut udp = ech::EchConn::udp(AnyStream::new(udp_io.clone()), psk, &exporter)
+            .await
+            .unwrap();
+        assert_eq!(v4_v5::test_kdf_calls(), 1);
+        assert_eq!(udp_io.write_calls(), 1);
+        assert_eq!(udp_io.flush_calls(), 1);
+        udp.write_all(b"udp-1").await.unwrap();
+        udp.write_all(b"udp-2").await.unwrap();
+        assert_eq!(udp_io.write_calls(), 3);
+        assert_eq!(udp_io.flush_calls(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ech_begin_reuse_clears_flushed_write_plain() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let psk = b"mock-secret";
+        let exporter = [0x31u8; 32];
+        let io = RecordingIo::new(Vec::new(), false);
+        let mut conn = ech::EchConn::connect(
+            AnyStream::new(io.clone()),
+            psk,
+            &exporter,
+            "example.test",
+            443,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Write a payload, shut down, complete server close, then reuse and write
+        // the exact same bytes on the reused stream — it must transmit on the wire.
+        conn.write_all(b"same-payload").await.unwrap();
+        conn.shutdown().await.unwrap();
+        io.push_rx(encode_v4_server_frames(psk, &[b"\0ok", &[]]));
+        let mut reply = [0u8; 2];
+        conn.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ok");
+        conn.finish_reuse().await.unwrap();
+
+        conn.begin_reuse("reused.example.test", 443).await.unwrap();
+        let writes_before = io.write_calls();
+        conn.write_all(b"same-payload").await.unwrap();
+        assert_eq!(
+            io.write_calls(),
+            writes_before + 1,
+            "reused stream must transmit payload instead of treating it as previously flushed"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "bench-internals")]
+#[test]
+fn v4_bench_roundtrip_matches_payload_bytes() {
+    let payload = vec![0xA5u8; MAX_PAYLOAD];
+    let frames = 8;
+    let wire = v4_v5::bench::wire_frames(&payload, frames);
+    assert_eq!(
+        v4_v5::bench::encode_frames(&payload, frames),
+        payload.len() * frames
+    );
+    assert_eq!(v4_v5::bench::decode_frames(wire), payload.len() * frames);
 }

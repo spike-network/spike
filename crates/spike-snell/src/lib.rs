@@ -21,7 +21,6 @@ use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::error::Unspecified;
 use spike_transport::AnyStream;
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt};
 
 const SALT_SIZE: usize = 16;
 const NONCE_SIZE: usize = 12;
@@ -198,27 +197,6 @@ fn incr_nonce(n: &mut [u8; NONCE_SIZE]) {
             break;
         }
     }
-}
-
-async fn read_exact_or_clean_eof<R>(reader: &mut R, buf: &mut [u8], stage: &str) -> io::Result<bool>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut offset = 0;
-    while offset < buf.len() {
-        let read = reader.read(&mut buf[offset..]).await?;
-        if read == 0 {
-            if offset == 0 {
-                return Ok(false);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("snell truncated {stage}"),
-            ));
-        }
-        offset += read;
-    }
-    Ok(true)
 }
 
 /// Dial the v1-v5 Snell path over an already-connected transport.

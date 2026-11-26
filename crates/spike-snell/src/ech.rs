@@ -19,7 +19,11 @@ pub fn identity(psk: &[u8], exporter: &[u8; 32], nonce: &[u8; 16]) -> Result<[u8
     let root = hmac::Key::new(hmac::HMAC_SHA256, root.as_ref());
     let id = hmac::sign(&root, b"identity\x01");
     let auth = hmac::sign(&root, b"authentication\x01");
-    let context = [b"DLSNID02".as_slice(), exporter, nonce, &id.as_ref()[..16]].concat();
+    let mut context = [0u8; 72];
+    context[..8].copy_from_slice(b"DLSNID02");
+    context[8..40].copy_from_slice(exporter);
+    context[40..56].copy_from_slice(nonce);
+    context[56..72].copy_from_slice(&id.as_ref()[..16]);
     let auth = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, auth.as_ref()), &context);
     let mut preface = [0; 56];
     preface[..16].copy_from_slice(nonce);
@@ -50,14 +54,15 @@ impl EchConn {
             !host.is_empty() && host.len() <= 255 && port != 0,
             "invalid Snell CONNECT target"
         );
-        let mut request = vec![1, if reuse { 5 } else { 1 }, 0, host.len() as u8];
+        let mut request = Vec::with_capacity(6 + host.len());
+        request.extend_from_slice(&[1, if reuse { 5 } else { 1 }, 0, host.len() as u8]);
         request.extend_from_slice(host.as_bytes());
         request.extend_from_slice(&port.to_be_bytes());
-        Self::open(raw, psk, exporter, &request, reuse).await
+        Self::open(raw, psk, exporter, &request, reuse, false).await
     }
 
     pub async fn udp(raw: AnyStream, psk: &[u8], exporter: &[u8; 32]) -> Result<Self> {
-        Self::open(raw, psk, exporter, &[1, 6, 0], false).await
+        Self::open(raw, psk, exporter, &[1, 6, 0], false, true).await
     }
 
     async fn open(
@@ -66,12 +71,17 @@ impl EchConn {
         exporter: &[u8; 32],
         request: &[u8],
         reuse: bool,
+        udp: bool,
     ) -> Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| anyhow::anyhow!("generate Snell identity nonce"))?;
         let preface = identity(psk, exporter, &nonce)?;
-        let inner = SnellConn::new_ech(raw, psk, nonce, preface, request, reuse).await?;
+        let inner = if udp {
+            SnellConn::new_ech_udp(raw, psk, nonce, preface, request).await?
+        } else {
+            SnellConn::new_ech(raw, psk, nonce, preface, request, reuse).await?
+        };
         Ok(Self {
             inner,
             reply: vec![],
@@ -164,18 +174,25 @@ impl EchConn {
                     ReplyError::Closed,
                 )));
             }
-            self.reply.push(byte[0]);
-            match self.reply[0] {
-                0 => self.reply_done = true,
-                2 => {
-                    if self.reply.len() >= 3 && self.reply.len() == 3 + usize::from(self.reply[2]) {
-                        // The peer's arbitrary message is deliberately not surfaced.
-                        return Poll::Ready(Err(io::Error::other(ReplyError::RejectedWithCode(
-                            self.reply[1],
-                        ))));
+            if self.reply.is_empty() {
+                match byte[0] {
+                    0 => {
+                        self.reply_done = true;
+                        break;
+                    }
+                    2 => self.reply.push(2),
+                    other => {
+                        return Poll::Ready(Err(io::Error::other(ReplyError::Unknown(other))));
                     }
                 }
-                other => return Poll::Ready(Err(io::Error::other(ReplyError::Unknown(other)))),
+                continue;
+            }
+            self.reply.push(byte[0]);
+            if self.reply.len() >= 3 && self.reply.len() == 3 + usize::from(self.reply[2]) {
+                // The peer's arbitrary message is deliberately not surfaced.
+                return Poll::Ready(Err(io::Error::other(ReplyError::RejectedWithCode(
+                    self.reply[1],
+                ))));
             }
         }
         Poll::Ready(Ok(()))
