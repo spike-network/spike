@@ -69,7 +69,8 @@ pub(super) async fn session_anytls(
 ) -> Result<()> {
     let stream = dial.open().await?;
 
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::with_capacity(16 * 1024, reader);
     let (packet_tx, mut packet_rx) = mpsc::channel::<Result<UdpSessionPacket>>(64);
     let reader_task = crate::runtime::dns::spawn_connector_task(async move {
         loop {
@@ -274,10 +275,13 @@ pub(super) async fn vless_udp_flow(
     }
     .await
     .map_err(flow_open_failed)?;
-    let (mut reader, mut writer) = tokio::io::split(tunnel);
-    // Reading runs on its own so a half-received frame is never cancelled.
+    let (reader, mut writer) = tokio::io::split(tunnel);
+    let mut reader = vless::VlessUdpReader::new(reader);
+    let mut write_buf = Vec::with_capacity(2048);
+    // Reading and writing run concurrently while VlessUdpReader buffers coalesced frames.
     let read = async {
-        while let Some(payload) = vless::read_udp_frame(&mut reader)
+        while let Some(payload) = reader
+            .read_frame()
             .await
             .context("read VLESS UDP datagram")?
         {
@@ -291,7 +295,7 @@ pub(super) async fn vless_udp_flow(
     };
     let write = async {
         while let Some(payload) = rx.recv().await {
-            vless::write_udp_frame(&mut writer, &payload)
+            vless::write_vless_udp_packet_into(&mut writer, &mut write_buf, &payload)
                 .await
                 .context("write VLESS UDP datagram")?;
         }
@@ -728,5 +732,97 @@ pub(super) async fn recv_direct_udp(
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn vless_udp_flow_handles_coalesced_replies_and_full_reply_channel_without_stalling() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (verified_tx, verified_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut fixed = [0u8; 22];
+                stream.read_exact(&mut fixed).await.unwrap();
+                assert_eq!((fixed[0], fixed[17], fixed[18], fixed[21]), (0, 0, 2, 2));
+                let mut host = vec![0u8; usize::from(stream.read_u8().await.unwrap())];
+                stream.read_exact(&mut host).await.unwrap();
+                assert_eq!(host, b"example.test");
+
+                // Write VLESS response header + 3 coalesced UDP reply frames in one write.
+                let mut coalesced = vec![0u8, 0u8];
+                for reply in [b"drop-1".as_slice(), b"drop-2", b"drop-3"] {
+                    coalesced.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                    coalesced.extend_from_slice(reply);
+                }
+                stream.write_all(&coalesced).await.unwrap();
+                stream.flush().await.unwrap();
+
+                // Even though the client's reply channel is full, outbound writes must still arrive.
+                for expected in [b"query-1".as_slice(), b"query-2", b"query-3"] {
+                    let len = usize::from(stream.read_u16().await.unwrap());
+                    let mut body = vec![0u8; len];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(body, expected);
+                }
+                let _ = verified_tx.send(());
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await.unwrap();
+            });
+
+            let config = Arc::new(crate::runtime::outbound::vless::VlessConfig {
+                reality: None,
+                server: "127.0.0.1".into(),
+                port,
+                id: [1u8; 16],
+                tls: false,
+                sni: None,
+                skip_cert_verify: false,
+                server_cert_fingerprint_sha256: None,
+                alpn: Vec::new(),
+                client_identity: None,
+                server_cert_verify_name: None,
+                ws: false,
+                ws_path: None,
+                ws_headers: None,
+                ws_http_upgrade: false,
+            });
+            let (tx, rx) = mpsc::channel(4);
+            let (reply_tx, mut reply_rx) = mpsc::channel(1);
+            reply_tx
+                .try_send(("occupied.example.test".into(), 53, b"occupied".to_vec()))
+                .unwrap();
+
+            let flow = tokio::spawn(vless_udp_flow(
+                config,
+                None,
+                None,
+                DialOptions::default(),
+                ("example.test".into(), 53),
+                rx,
+                reply_tx,
+            ));
+
+            for payload in [b"query-1".as_slice(), b"query-2", b"query-3"] {
+                tx.send(payload.to_vec()).await.unwrap();
+            }
+            verified_rx.await.unwrap();
+            drop(tx);
+            flow.await.unwrap().unwrap();
+            server.await.unwrap();
+            assert_eq!(
+                reply_rx.recv().await.unwrap(),
+                ("occupied.example.test".into(), 53, b"occupied".to_vec())
+            );
+        })
+        .await
+        .unwrap();
     }
 }

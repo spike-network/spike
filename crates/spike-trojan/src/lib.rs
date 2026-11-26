@@ -7,13 +7,15 @@
 //! ```
 
 use anyhow::{Context, Result, bail};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 use sha2::{Digest, Sha224};
 use spike_transport::AnyStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 const CONNECT: u8 = 0x01;
 const UDP_ASSOCIATE: u8 = 0x03;
+const TROJAN_UDP_READ_MIN_CAPACITY: usize = 16 * 1024;
+const TROJAN_UDP_READ_CHUNK_SIZE: usize = 32 * 1024;
 
 /// Write a Trojan CONNECT header over an already-wrapped stream.
 pub async fn dial_trojan_over(
@@ -50,9 +52,9 @@ fn request_header(password: &str, command: u8, host: &str, port: u16) -> Result<
     Ok(header)
 }
 
-/// Write one Trojan UDP frame.
-pub async fn write_udp_packet(
-    stream: &mut (impl AsyncWriteExt + Unpin),
+/// Encode one Trojan UDP frame into `out`, reusing its existing allocation.
+pub fn encode_udp_packet_into(
+    out: &mut Vec<u8>,
     host: &str,
     port: u16,
     payload: &[u8],
@@ -63,14 +65,45 @@ pub async fn write_udp_packet(
             u16::MAX
         )
     })?;
-    let mut pkt = Vec::with_capacity(64 + payload.len());
-    append_socks_addr(&mut pkt, host, port)?;
-    pkt.extend_from_slice(&payload_len.to_be_bytes());
-    pkt.extend_from_slice(b"\r\n");
-    pkt.extend_from_slice(payload);
-    stream.write_all(&pkt).await?;
+    out.clear();
+    out.reserve(8 + host.len().max(16) + payload.len());
+    append_socks_addr(out, host, port)?;
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Encode one Trojan UDP frame.
+pub fn encode_udp_packet(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut pkt = Vec::new();
+    encode_udp_packet_into(&mut pkt, host, port, payload)?;
+    Ok(pkt)
+}
+
+/// Write one Trojan UDP frame using `scratch` as a reusable buffer.
+pub async fn write_udp_packet_into(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    scratch: &mut Vec<u8>,
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> Result<()> {
+    encode_udp_packet_into(scratch, host, port, payload)?;
+    stream.write_all(scratch).await?;
     stream.flush().await?;
     Ok(())
+}
+
+/// Write one Trojan UDP frame.
+pub async fn write_udp_packet(
+    stream: &mut (impl AsyncWriteExt + Unpin),
+    host: &str,
+    port: u16,
+    payload: &[u8],
+) -> Result<()> {
+    let mut pkt = Vec::with_capacity(64 + payload.len());
+    write_udp_packet_into(stream, &mut pkt, host, port, payload).await
 }
 
 /// Cancel-safe buffered reader for Trojan UDP-over-stream frames.
@@ -86,8 +119,16 @@ impl<R: AsyncRead + Unpin> TrojanUdpReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
-            buf: BytesMut::with_capacity(4096),
+            buf: BytesMut::with_capacity(TROJAN_UDP_READ_CHUNK_SIZE),
         }
+    }
+
+    pub fn get_ref(&self) -> &R {
+        &self.reader
+    }
+
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.reader
     }
 
     pub fn into_inner(self) -> R {
@@ -101,12 +142,13 @@ impl<R: AsyncRead + Unpin> TrojanUdpReader<R> {
             if let Some(frame) = try_parse_udp_frame(&mut self.buf)? {
                 return Ok(Some(frame));
             }
-            if self.buf.capacity() - self.buf.len() < 2048 {
-                self.buf.reserve(4096);
+            if self.buf.capacity() - self.buf.len() < TROJAN_UDP_READ_MIN_CAPACITY {
+                self.buf.reserve(TROJAN_UDP_READ_MIN_CAPACITY);
             }
+            let mut limited = (&mut self.buf).limit(TROJAN_UDP_READ_CHUNK_SIZE);
             let n = self
                 .reader
-                .read_buf(&mut self.buf)
+                .read_buf(&mut limited)
                 .await
                 .context("trojan-udp read")?;
             if n == 0 {
@@ -124,12 +166,12 @@ fn try_parse_udp_frame(buf: &mut BytesMut) -> Result<Option<(String, u16, Vec<u8
         return Ok(None);
     }
     let atyp = buf[0];
-    let (host_end, host) = match atyp {
+    let host_end = match atyp {
         0x01 => {
             if buf.len() < 1 + 4 {
                 return Ok(None);
             }
-            (5, format!("{}.{}.{}.{}", buf[1], buf[2], buf[3], buf[4]))
+            5
         }
         0x03 => {
             if buf.len() < 2 {
@@ -142,18 +184,13 @@ fn try_parse_udp_frame(buf: &mut BytesMut) -> Result<Option<(String, u16, Vec<u8
             if buf.len() < 2 + domain_len {
                 return Ok(None);
             }
-            (
-                2 + domain_len,
-                String::from_utf8_lossy(&buf[2..2 + domain_len]).into_owned(),
-            )
+            2 + domain_len
         }
         0x04 => {
             if buf.len() < 1 + 16 {
                 return Ok(None);
             }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[1..17]);
-            (17, std::net::Ipv6Addr::from(octets).to_string())
+            17
         }
         _ => bail!("trojan-udp bad atyp {atyp}"),
     };
@@ -170,6 +207,16 @@ fn try_parse_udp_frame(buf: &mut BytesMut) -> Result<Option<(String, u16, Vec<u8
     if buf.len() < frame_end {
         return Ok(None);
     }
+    let host = match atyp {
+        0x01 => std::net::Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]).to_string(),
+        0x03 => String::from_utf8_lossy(&buf[2..host_end]).into_owned(),
+        0x04 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&buf[1..17]);
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        _ => unreachable!("validated atyp above"),
+    };
     let payload = buf[header_end..frame_end].to_vec();
     buf.advance(frame_end);
     Ok(Some((host, port, payload)))
@@ -557,5 +604,134 @@ mod tests {
         assert!(read_udp_packet(&mut &empty_domain[..]).await.is_err());
         let mut reader = TrojanUdpReader::new(&empty_domain[..]);
         assert!(reader.read_packet().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn encode_udp_packet_into_matches_wire_encoding_and_reuses_scratch() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut scratch = Vec::with_capacity(2048);
+            let initial_ptr = scratch.as_ptr();
+            let initial_cap = scratch.capacity();
+
+            let mut write_scratch = Vec::with_capacity(2048);
+            let write_ptr = write_scratch.as_ptr();
+            let write_cap = write_scratch.capacity();
+
+            let large_payload = vec![0x7e; 1400];
+            let cases: &[(&str, u16, &[u8])] = &[
+                ("192.0.2.1", 53, b"ipv4-query"),
+                ("2001:db8::1", 443, b""),
+                ("[2001:db8::2]", 8443, b"bracketed-ipv6"),
+                ("dns.example.test", 5353, &large_payload),
+            ];
+
+            for &(host, port, payload) in cases {
+                let mut expected = Vec::new();
+                write_udp_packet(&mut expected, host, port, payload)
+                    .await
+                    .unwrap();
+
+                encode_udp_packet_into(&mut scratch, host, port, payload).unwrap();
+                assert_eq!(scratch, expected);
+                assert_eq!(encode_udp_packet(host, port, payload).unwrap(), expected);
+
+                let mut actual = Vec::new();
+                write_udp_packet_into(&mut actual, &mut write_scratch, host, port, payload)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected);
+
+                assert_eq!(scratch.as_ptr(), initial_ptr);
+                assert_eq!(scratch.capacity(), initial_cap);
+                assert_eq!(write_scratch.as_ptr(), write_ptr);
+                assert_eq!(write_scratch.capacity(), write_cap);
+            }
+
+            assert!(encode_udp_packet_into(&mut scratch, "", 53, b"x").is_err());
+            assert!(encode_udp_packet_into(&mut scratch, "[]", 53, b"x").is_err());
+            assert!(encode_udp_packet_into(&mut scratch, &"a".repeat(256), 53, b"x").is_err());
+            assert!(
+                encode_udp_packet_into(&mut scratch, "203.0.113.1", 53, &vec![0u8; 65_536])
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trojan_udp_reader_parses_coalesced_frames_in_one_read_and_max_payload() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::ReadBuf;
+
+        struct CountingReader {
+            cursor: std::io::Cursor<Vec<u8>>,
+            reads: usize,
+            max_buf_len: usize,
+        }
+
+        impl CountingReader {
+            fn new(bytes: Vec<u8>) -> Self {
+                Self {
+                    cursor: std::io::Cursor::new(bytes),
+                    reads: 0,
+                    max_buf_len: 0,
+                }
+            }
+        }
+
+        impl AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.reads += 1;
+                self.max_buf_len = self.max_buf_len.max(buf.remaining());
+                Pin::new(&mut self.cursor).poll_read(cx, buf)
+            }
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut wire = Vec::new();
+            let mut scratch = Vec::new();
+            let cases = [
+                ("192.0.2.1", 53u16, b"v4-body".to_vec()),
+                ("2001:db8::1", 443u16, b"v6-body".to_vec()),
+                ("echo.example.test", 5353u16, vec![0x42; 2048]),
+            ];
+            for (host, port, payload) in &cases {
+                encode_udp_packet_into(&mut scratch, host, *port, payload).unwrap();
+                wire.extend_from_slice(&scratch);
+            }
+
+            let mut reader = TrojanUdpReader::new(CountingReader::new(wire));
+            for (host, port, payload) in &cases {
+                assert_eq!(
+                    reader.read_packet().await.unwrap(),
+                    Some(((*host).to_string(), *port, payload.clone()))
+                );
+            }
+            assert_eq!(
+                reader.get_ref().reads,
+                1,
+                "coalesced Trojan UDP frames must parse in one underlying read"
+            );
+            assert!(reader.get_ref().max_buf_len <= TROJAN_UDP_READ_CHUNK_SIZE);
+            assert!(reader.read_packet().await.unwrap().is_none());
+
+            let max_payload = vec![0x5a; usize::from(u16::MAX)];
+            let max_wire = encode_udp_packet("203.0.113.5", 53, &max_payload).unwrap();
+            let mut max_reader = TrojanUdpReader::new(CountingReader::new(max_wire));
+            assert_eq!(
+                max_reader.read_packet().await.unwrap(),
+                Some(("203.0.113.5".to_string(), 53, max_payload))
+            );
+            assert!(max_reader.get_ref().max_buf_len <= TROJAN_UDP_READ_CHUNK_SIZE);
+            assert!(max_reader.read_packet().await.unwrap().is_none());
+        })
+        .await
+        .unwrap();
     }
 }

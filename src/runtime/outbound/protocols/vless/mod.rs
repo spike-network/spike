@@ -10,6 +10,7 @@
 
 use crate::runtime::transport::tls::TlsClientIdentity;
 use anyhow::{Context, Result, bail};
+use bytes::{Buf, BufMut, BytesMut};
 use sha1::{Digest, Sha1};
 use spike_transport::AnyStream;
 use std::net::IpAddr;
@@ -21,6 +22,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const VERSION: u8 = 0;
 const COMMAND_TCP: u8 = 1;
 const COMMAND_UDP: u8 = 2;
+const VLESS_UDP_READ_MIN_CAPACITY: usize = 16 * 1024;
+const VLESS_UDP_READ_CHUNK_SIZE: usize = 32 * 1024;
 
 /// A `vless` proxy line.
 #[derive(Debug, Clone)]
@@ -210,21 +213,41 @@ pub(crate) async fn open_udp_over(
     open(stream, id, COMMAND_UDP, target_host, target_port).await
 }
 
-pub(crate) async fn write_udp_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    payload: &[u8],
-) -> Result<()> {
+/// Encodes one VLESS UDP length-prefixed frame into `scratch`, reusing its
+/// existing allocation.
+pub(crate) fn encode_vless_udp_into(scratch: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
     let length = u16::try_from(payload.len())
         .map_err(|_| anyhow::anyhow!("a VLESS UDP datagram is limited to {} bytes", u16::MAX))?;
-    let mut frame = Vec::with_capacity(2 + payload.len());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(payload);
-    stream.write_all(&frame).await?;
+    scratch.clear();
+    scratch.reserve(2 + payload.len());
+    scratch.extend_from_slice(&length.to_be_bytes());
+    scratch.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Encodes and writes one VLESS UDP frame using `scratch` as a reusable buffer.
+pub(crate) async fn write_vless_udp_packet_into(
+    stream: &mut (impl AsyncWrite + Unpin),
+    scratch: &mut Vec<u8>,
+    payload: &[u8],
+) -> Result<()> {
+    encode_vless_udp_into(scratch, payload)?;
+    stream.write_all(scratch).await?;
     stream.flush().await?;
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) async fn write_udp_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+) -> Result<()> {
+    let mut frame = Vec::with_capacity(2 + payload.len());
+    write_vless_udp_packet_into(stream, &mut frame, payload).await
+}
+
 /// Reads one datagram; `None` once the server ends the stream between frames.
+#[cfg(test)]
 pub(crate) async fn read_udp_frame(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<Option<Vec<u8>>> {
@@ -236,6 +259,63 @@ pub(crate) async fn read_udp_frame(
     let mut payload = vec![0u8; usize::from(u16::from_be_bytes(length))];
     stream.read_exact(&mut payload).await?;
     Ok(Some(payload))
+}
+
+/// Cancel-safe buffered reader for VLESS UDP-over-stream length-prefixed frames.
+///
+/// Partial reads remain buffered across `tokio::select!` cancellation, and
+/// multiple datagrams coalesced in one transport read are parsed in memory.
+pub(crate) struct VlessUdpReader<R> {
+    reader: R,
+    buf: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> VlessUdpReader<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(VLESS_UDP_READ_CHUNK_SIZE),
+        }
+    }
+
+    /// Reads the next VLESS UDP datagram. Returns `Ok(None)` on clean EOF
+    /// between frames, and an error on EOF mid-frame or transport failure.
+    pub(crate) async fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(payload) = try_parse_udp_frame(&mut self.buf) {
+                return Ok(Some(payload));
+            }
+            if self.buf.capacity() - self.buf.len() < VLESS_UDP_READ_MIN_CAPACITY {
+                self.buf.reserve(VLESS_UDP_READ_MIN_CAPACITY);
+            }
+            let mut limited = (&mut self.buf).limit(VLESS_UDP_READ_CHUNK_SIZE);
+            let read = self.reader.read_buf(&mut limited).await?;
+            if read == 0 {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "VLESS UDP truncated frame at EOF",
+                )
+                .into());
+            }
+        }
+    }
+}
+
+fn try_parse_udp_frame(buf: &mut BytesMut) -> Option<Vec<u8>> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+    let frame_end = 2 + payload_len;
+    if buf.len() < frame_end {
+        return None;
+    }
+    let payload = buf[2..frame_end].to_vec();
+    buf.advance(frame_end);
+    Some(payload)
 }
 
 enum Response {
@@ -468,5 +548,195 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    struct CountingReader {
+        cursor: std::io::Cursor<Vec<u8>>,
+        reads: usize,
+        max_buf_len: usize,
+    }
+
+    impl CountingReader {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                cursor: std::io::Cursor::new(bytes),
+                reads: 0,
+                max_buf_len: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for CountingReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.reads += 1;
+            self.max_buf_len = self.max_buf_len.max(buf.remaining());
+            Pin::new(&mut self.cursor).poll_read(cx, buf)
+        }
+    }
+
+    #[tokio::test]
+    async fn vless_udp_reader_parses_coalesced_frames_in_one_read() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut wire = Vec::new();
+            let mut scratch = Vec::new();
+            let expected = vec![
+                b"alpha".to_vec(),
+                Vec::new(),
+                b"beta-payload".to_vec(),
+                vec![0xab; 4096],
+            ];
+            for payload in &expected {
+                encode_vless_udp_into(&mut scratch, payload).unwrap();
+                wire.extend_from_slice(&scratch);
+            }
+
+            let mut reader = VlessUdpReader::new(CountingReader::new(wire));
+            for payload in &expected {
+                assert_eq!(reader.read_frame().await.unwrap().as_ref(), Some(payload));
+            }
+            assert_eq!(
+                reader.reader.reads, 1,
+                "coalesced frames must be parsed from a single underlying read"
+            );
+            assert!(reader.reader.max_buf_len <= VLESS_UDP_READ_CHUNK_SIZE);
+            assert!(reader.read_frame().await.unwrap().is_none());
+            assert_eq!(reader.reader.reads, 2);
+
+            // Maximum wire payload size (65,535 bytes) spans multiple bounded reads.
+            let max_payload = vec![0x5c; usize::from(u16::MAX)];
+            let mut max_wire = Vec::new();
+            encode_vless_udp_into(&mut max_wire, &max_payload).unwrap();
+            let mut max_reader = VlessUdpReader::new(CountingReader::new(max_wire));
+            assert_eq!(max_reader.read_frame().await.unwrap().unwrap(), max_payload);
+            assert!(max_reader.reader.max_buf_len <= VLESS_UDP_READ_CHUNK_SIZE);
+            assert!(max_reader.read_frame().await.unwrap().is_none());
+
+            // Truncated length prefix and truncated payload at EOF both fail with UnexpectedEof.
+            let mut short_len = VlessUdpReader::new(&[0x00][..]);
+            let err = short_len.read_frame().await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::UnexpectedEof)
+            );
+
+            let mut short_payload = VlessUdpReader::new(&[0x00, 0x05, b'a', b'b'][..]);
+            let err = short_payload.read_frame().await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind),
+                Some(std::io::ErrorKind::UnexpectedEof)
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vless_udp_reader_is_cancel_safe_across_fragmented_select() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let id = parse_user_id(ID).unwrap();
+            let (client, mut server) = tokio::io::duplex(4096);
+            let stream = open_udp_over(AnyStream::new(client), &id, "192.0.2.53", 53)
+                .await
+                .unwrap();
+            let mut header = [0u8; 26];
+            server.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[18], COMMAND_UDP);
+
+            let mut reader = VlessUdpReader::new(stream);
+            let mut frame1 = Vec::new();
+            let payload1 = b"mock-fragmented-vless-udp";
+            encode_vless_udp_into(&mut frame1, payload1).unwrap();
+
+            let mut tail = Vec::new();
+            let mut scratch = Vec::new();
+            encode_vless_udp_into(&mut scratch, b"").unwrap();
+            tail.extend_from_slice(&scratch);
+            let payload3 = b"mock-coalesced-tail";
+            encode_vless_udp_into(&mut scratch, payload3).unwrap();
+            tail.extend_from_slice(&scratch);
+
+            let (tick_tx, mut tick_rx) = tokio::sync::mpsc::channel::<()>(64);
+            let producer = tokio::spawn(async move {
+                // VLESS response header (version 0, 0 addons).
+                server.write_all(&[0, 0]).await.unwrap();
+                for byte in frame1.chunks(1) {
+                    server.write_all(byte).await.unwrap();
+                    tick_tx.send(()).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                server.write_all(&tail).await.unwrap();
+                drop(server);
+            });
+
+            let mut ticks = 0usize;
+            let mut frames = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(()) = tick_rx.recv() => {
+                        ticks += 1;
+                    }
+                    frame = reader.read_frame() => {
+                        match frame.unwrap() {
+                            Some(payload) => frames.push(payload),
+                            None => break,
+                        }
+                    }
+                }
+            }
+            producer.await.unwrap();
+            assert!(ticks > 0, "select! must interrupt read_frame mid-frame");
+            assert_eq!(
+                frames,
+                vec![payload1.to_vec(), Vec::new(), payload3.to_vec()]
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vless_udp_scratch_encoder_reuses_buffer_and_matches_wire_format() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let id = parse_user_id(ID).unwrap();
+            let mut scratch = Vec::with_capacity(2048);
+            let initial_ptr = scratch.as_ptr();
+            let initial_cap = scratch.capacity();
+
+            let cases: &[(&str, u16, &[u8])] = &[
+                ("192.0.2.10", 53, b""),
+                ("[2001:db8::1]", 443, b"ipv6-vless-udp"),
+                ("dns.example.test", 5353, &[0x3c; 1400]),
+            ];
+            for &(host, port, payload) in cases {
+                // Confirm header encoding succeeds for each target family alongside UDP framing.
+                let _header = request_header(&id, COMMAND_UDP, host, port).unwrap();
+
+                let mut expected = Vec::new();
+                write_udp_frame(&mut expected, payload).await.unwrap();
+
+                let mut actual = Vec::new();
+                write_vless_udp_packet_into(&mut actual, &mut scratch, payload)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(scratch, expected);
+                assert_eq!(scratch.as_ptr(), initial_ptr);
+                assert_eq!(scratch.capacity(), initial_cap);
+            }
+
+            assert!(encode_vless_udp_into(&mut scratch, &vec![0u8; 65_536]).is_err());
+            encode_vless_udp_into(&mut scratch, b"still-valid").unwrap();
+            assert_eq!(scratch, b"\x00\x0bstill-valid");
+            assert_eq!(scratch.as_ptr(), initial_ptr);
+        })
+        .await
+        .unwrap();
     }
 }
