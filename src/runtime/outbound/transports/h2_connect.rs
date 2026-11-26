@@ -29,6 +29,8 @@ use tracing::debug;
 const DEFAULT_MAX_STREAMS: usize = 3;
 const MAX_POOL_KEYS: usize = 128;
 const MAX_SESSIONS_PER_KEY: usize = 16;
+const WRITE_CHUNK: usize = 16 * 1024;
+const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct H2ConnectConfig {
@@ -138,14 +140,14 @@ pub async fn dial_h2_connect(
 ) -> Result<AnyStream> {
     let (session, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
     match session
-        .open_tunnel(target_host, target_port, reservation)
+        .open_tunnel(target_host, target_port, reservation, opts.timeout)
         .await
     {
         Ok(tunnel) => Ok(tunnel),
         Err(error) if !session.alive() => {
             let (replacement, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
             replacement
-                .open_tunnel(target_host, target_port, reservation)
+                .open_tunnel(target_host, target_port, reservation, opts.timeout)
                 .await
                 .with_context(|| format!("h2 session replacement after: {error:#}"))
         }
@@ -164,12 +166,17 @@ pub async fn dial_h2_connect_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<AnyStream> {
-    let session = H2Session::connect_over(cfg, stream).await?;
+    let session = H2Session::connect_over(cfg, stream, DEFAULT_HANDSHAKE_TIMEOUT).await?;
     let reservation = session
         .try_reserve(cfg.max_streams.max(1))
         .context("reserve h2 stream capacity")?;
     session
-        .open_tunnel(target_host, target_port, reservation)
+        .open_tunnel(
+            target_host,
+            target_port,
+            reservation,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
         .await
 }
 
@@ -193,14 +200,14 @@ pub(crate) async fn dial_h2_connect_udp_scoped(
 ) -> Result<H2ConnectUdp> {
     let (session, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
     match session
-        .open_udp_tunnel(target_host, target_port, reservation)
+        .open_udp_tunnel(target_host, target_port, reservation, opts.timeout)
         .await
     {
         Ok(tunnel) => Ok(tunnel),
         Err(error) if !session.alive() => {
             let (replacement, reservation) = get_or_create_session(cfg, opts, reuse_scope).await?;
             replacement
-                .open_udp_tunnel(target_host, target_port, reservation)
+                .open_udp_tunnel(target_host, target_port, reservation, opts.timeout)
                 .await
                 .with_context(|| format!("h2 session replacement after: {error:#}"))
         }
@@ -215,12 +222,17 @@ pub async fn dial_h2_connect_udp_over(
     target_host: &str,
     target_port: u16,
 ) -> Result<H2ConnectUdp> {
-    let session = H2Session::connect_over(cfg, stream).await?;
+    let session = H2Session::connect_over(cfg, stream, DEFAULT_HANDSHAKE_TIMEOUT).await?;
     let reservation = session
         .try_reserve(cfg.max_streams.max(1))
         .context("reserve h2 CONNECT-UDP stream capacity")?;
     session
-        .open_udp_tunnel(target_host, target_port, reservation)
+        .open_udp_tunnel(
+            target_host,
+            target_port,
+            reservation,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
         .await
 }
 
@@ -364,16 +376,7 @@ async fn get_or_create_session(
         let mut map = pool().lock().unwrap();
         if !map.contains_key(&key)
             && map.len() >= MAX_POOL_KEYS
-            && let Some(evicted) = map
-                .iter()
-                .min_by_key(|(_, queue)| {
-                    let has_active = queue
-                        .iter()
-                        .any(|entry| Arc::strong_count(&entry.session) > 1);
-                    let last_used = queue.iter().map(|entry| entry.last_used).max();
-                    (has_active, last_used)
-                })
-                .map(|(candidate, _)| candidate.clone())
+            && let Some(evicted) = eviction_candidate(&map)
         {
             map.remove(&evicted);
             telemetry.record_eviction();
@@ -393,6 +396,24 @@ async fn get_or_create_session(
     Ok((session, reservation))
 }
 
+fn eviction_candidate(
+    map: &std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>,
+) -> Option<PoolKey> {
+    map.iter()
+        .min_by_key(|(_, queue)| {
+            let has_active = queue.iter().any(|entry| {
+                entry
+                    .session
+                    .active
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+            });
+            let last_used = queue.iter().map(|entry| entry.last_used).max();
+            (has_active, last_used)
+        })
+        .map(|(candidate, _)| candidate.clone())
+}
+
 pub(crate) fn clear_session_scopes(prefix: &str) {
     let mut map = pool().lock().unwrap();
     map.retain(|key, _| !key.reuse_scope.starts_with(prefix));
@@ -400,7 +421,7 @@ pub(crate) fn clear_session_scopes(prefix: &str) {
 }
 
 struct H2Session {
-    sender: AsyncMutex<h2::client::SendRequest<bytes::Bytes>>,
+    sender: h2::client::SendRequest<bytes::Bytes>,
     _driver: tokio::task::JoinHandle<()>,
     active: Arc<std::sync::atomic::AtomicUsize>,
     dead: Arc<std::sync::atomic::AtomicBool>,
@@ -416,34 +437,45 @@ impl H2Session {
         cfg: &H2ConnectConfig,
         opts: crate::runtime::outbound::DialOptions,
     ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + opts.timeout;
         let tcp = crate::runtime::outbound::tcp_connect(&cfg.server, cfg.port, opts)
             .await
             .with_context(|| format!("h2-connect connect {}:{}", cfg.server, cfg.port))?;
-        Self::connect_over(cfg, AnyStream::new(tcp)).await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        Self::connect_over(cfg, AnyStream::new(tcp), remaining).await
     }
 
-    async fn connect_over(cfg: &H2ConnectConfig, stream: AnyStream) -> Result<Self> {
-        let alpn = if cfg.alpn.is_empty() {
-            vec!["h2".to_string()]
-        } else {
-            cfg.alpn.clone()
-        };
-        let tls = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
-            stream,
-            &cfg.server,
-            crate::runtime::transport::tls::TlsSettings {
-                sni: cfg.sni.as_deref(),
-                skip_cert_verify: cfg.skip_cert_verify,
-                fingerprint: cfg.server_cert_fingerprint_sha256,
-                alpn: &alpn,
-                verify_name: cfg.server_cert_verify_name.as_deref(),
-                client_identity: cfg.client_identity.as_deref(),
-            },
-        )
-        .await
-        .context("h2-connect TLS")?;
+    async fn connect_over(
+        cfg: &H2ConnectConfig,
+        stream: AnyStream,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        tokio::time::timeout(timeout, async {
+            let alpn = if cfg.alpn.is_empty() {
+                vec!["h2".to_string()]
+            } else {
+                cfg.alpn.clone()
+            };
+            let tls =
+                crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
+                    stream,
+                    &cfg.server,
+                    crate::runtime::transport::tls::TlsSettings {
+                        sni: cfg.sni.as_deref(),
+                        skip_cert_verify: cfg.skip_cert_verify,
+                        fingerprint: cfg.server_cert_fingerprint_sha256,
+                        alpn: &alpn,
+                        verify_name: cfg.server_cert_verify_name.as_deref(),
+                        client_identity: cfg.client_identity.as_deref(),
+                    },
+                )
+                .await
+                .context("h2-connect TLS")?;
 
-        Self::from_h2_io(cfg, tls).await
+            Self::from_h2_io(cfg, tls).await
+        })
+        .await
+        .with_context(|| format!("h2-connect handshake timed out after {timeout:?}"))?
     }
 
     async fn from_h2_io<T>(cfg: &H2ConnectConfig, io: T) -> Result<Self>
@@ -462,7 +494,7 @@ impl H2Session {
         });
 
         Ok(Self {
-            sender: AsyncMutex::new(sender),
+            sender,
             _driver: driver,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dead,
@@ -480,6 +512,12 @@ impl H2Session {
 
     fn mark_dead(&self) {
         self.dead.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn record_h2_error(&self, error: &h2::Error) {
+        if !error.is_reset() {
+            self.mark_dead();
+        }
     }
 
     fn try_reserve(&self, max_streams: usize) -> Option<H2StreamReservation> {
@@ -509,58 +547,41 @@ impl H2Session {
         host: &str,
         port: u16,
         reservation: H2StreamReservation,
+        timeout: std::time::Duration,
     ) -> Result<AnyStream> {
-        let authority = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let mut builder = Request::builder().method(Method::CONNECT).uri(&authority);
+        let authority = endpoint_authority(host, port);
         // HTTP/2 CONNECT uses :authority; http crate maps host from URI
-        if (self.trust_tunnel || self.username.is_some())
-            && let (Some(u), p) = (
-                self.username.as_deref(),
-                self.password.as_deref().unwrap_or(""),
-            )
-        {
-            let token = base64_basic(&format!("{u}:{p}"));
-            builder = builder.header("proxy-authorization", format!("Basic {token}"));
-        }
-        if self.trust_tunnel {
-            builder = builder.header("user-agent", "spike trust-tunnel");
-        }
-        let mut req = builder.body(()).context("build CONNECT request")?;
-        for header in &self.cfg_headers {
-            let name = http::header::HeaderName::from_bytes(header.name.as_bytes())
-                .context("invalid configured h2 header name")?;
-            let value = http::header::HeaderValue::from_str(&header.value)
-                .context("invalid configured h2 header value")?;
-            req.headers_mut().insert(name, value);
-        }
+        let mut req = Request::builder()
+            .method(Method::CONNECT)
+            .uri(&authority)
+            .body(())
+            .context("build CONNECT request")?;
+        self.apply_request_headers(&mut req)?;
 
-        let sender = self.sender.lock().await;
-        // Wait until ready
-        let mut ready = sender.clone();
-        drop(sender);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut ready = match tokio::time::timeout_at(deadline, self.sender.clone().ready()).await {
+            Ok(Ok(sender)) => sender,
+            Ok(Err(error)) => {
+                self.record_h2_error(&error);
+                return Err(error).context("h2 wait for CONNECT stream capacity");
+            }
+            Err(_) => bail!("h2 CONNECT stream capacity wait timed out after {timeout:?}"),
+        };
         let (response, send) = match ready.send_request(req, false) {
             Ok(request) => request,
             Err(error) => {
-                self.mark_dead();
+                self.record_h2_error(&error);
                 return Err(error).context("h2 send CONNECT");
             }
         };
-        // store updated sender
-        {
-            let mut g = self.sender.lock().await;
-            *g = ready;
-        }
 
-        let resp = match response.await {
-            Ok(response) => response,
-            Err(error) => {
-                self.mark_dead();
+        let resp = match tokio::time::timeout_at(deadline, response).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                self.record_h2_error(&error);
                 return Err(error).context("h2 CONNECT response");
             }
+            Err(_) => bail!("h2 CONNECT response timed out after {timeout:?}"),
         };
         if !resp.status().is_success() {
             bail!("h2 CONNECT failed: {}", resp.status());
@@ -581,13 +602,19 @@ impl H2Session {
         host: &str,
         port: u16,
         reservation: H2StreamReservation,
+        timeout: std::time::Duration,
     ) -> Result<H2ConnectUdp> {
-        let sender = self.sender.lock().await.clone();
-        let mut sender = sender
-            .ready()
-            .await
-            .context("wait for h2 CONNECT-UDP stream capacity")?;
-        wait_for_extended_connect(&sender, self.dead.as_ref()).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut sender = match tokio::time::timeout_at(deadline, self.sender.clone().ready()).await
+        {
+            Ok(Ok(sender)) => sender,
+            Ok(Err(error)) => {
+                self.record_h2_error(&error);
+                return Err(error).context("wait for h2 CONNECT-UDP stream capacity");
+            }
+            Err(_) => bail!("h2 CONNECT-UDP stream capacity wait timed out after {timeout:?}"),
+        };
+        wait_for_extended_connect(&sender, self.dead.as_ref(), deadline).await?;
 
         let path = default_connect_udp_path(host, port);
         let uri = format!("https://{}{path}", self.proxy_authority);
@@ -606,17 +633,17 @@ impl H2Session {
         let (response, send) = match sender.send_request(request, false) {
             Ok(request) => request,
             Err(error) => {
-                self.mark_dead();
+                self.record_h2_error(&error);
                 return Err(error).context("h2 send CONNECT-UDP");
             }
         };
-        *self.sender.lock().await = sender;
-        let response = match response.await {
-            Ok(response) => response,
-            Err(error) => {
-                self.mark_dead();
+        let response = match tokio::time::timeout_at(deadline, response).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                self.record_h2_error(&error);
                 return Err(error).context("h2 CONNECT-UDP response");
             }
+            Err(_) => bail!("h2 CONNECT-UDP response timed out after {timeout:?}"),
         };
         if !response.status().is_success() {
             bail!("h2 CONNECT-UDP failed: {}", response.status());
@@ -676,8 +703,11 @@ impl H2Session {
 async fn wait_for_extended_connect(
     sender: &h2::client::SendRequest<Bytes>,
     dead: &std::sync::atomic::AtomicBool,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
-    let advertised = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let wait_deadline =
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    let advertised = tokio::time::timeout_at(wait_deadline, async {
         loop {
             if sender.is_extended_connect_protocol_enabled() {
                 return true;
@@ -769,11 +799,18 @@ impl AsyncRead for H2Tunnel {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         loop {
             if self.read_pos < self.read_buf.len() {
                 let n = std::cmp::min(buf.remaining(), self.read_buf.len() - self.read_pos);
                 buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
                 self.read_pos += n;
+                if self.read_pos >= self.read_buf.len() {
+                    self.read_buf = Bytes::new();
+                    self.read_pos = 0;
+                }
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut self.recv).poll_data(cx) {
@@ -801,35 +838,44 @@ impl AsyncWrite for H2Tunnel {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let Some(send) = self.send.as_mut() else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "h2 stream closed",
             )));
         };
-        // Wait for capacity
-        match send.poll_capacity(cx) {
-            Poll::Ready(Some(Ok(n))) if n > 0 => {
-                let n = n.min(buf.len());
-                match send.send_data(bytes::Bytes::copy_from_slice(&buf[..n]), false) {
-                    Ok(()) => Poll::Ready(Ok(n)),
-                    Err(e) => Poll::Ready(Err(io::Error::other(e))),
+        if send.capacity() == 0 {
+            send.reserve_capacity(buf.len().min(WRITE_CHUNK));
+        }
+        let cap = send.capacity();
+        let cap = if cap > 0 {
+            cap
+        } else {
+            match send.poll_capacity(cx) {
+                Poll::Ready(Some(Ok(n))) if n > 0 => n,
+                Poll::Ready(Some(Ok(_))) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "h2 zero write capacity",
+                    )));
                 }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(io::Error::other(e))),
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "h2 no capacity",
+                    )));
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Ready(Some(Ok(_))) => {
-                // zero capacity — reserve
-                send.reserve_capacity(buf.len().min(16384));
-                Poll::Pending
-            }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(io::Error::other(e))),
-            Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "h2 no capacity",
-            ))),
-            Poll::Pending => {
-                send.reserve_capacity(buf.len().min(16384));
-                Poll::Pending
-            }
+        };
+        let n = cap.min(buf.len());
+        match send.send_data(Bytes::copy_from_slice(&buf[..n]), false) {
+            Ok(()) => Poll::Ready(Ok(n)),
+            Err(e) => Poll::Ready(Err(io::Error::other(e))),
         }
     }
 
@@ -981,7 +1027,12 @@ mod tests {
         let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
         let reservation = session.try_reserve(3).unwrap();
         let tunnel = session
-            .open_udp_tunnel("target.example.test", 53, reservation)
+            .open_udp_tunnel(
+                "target.example.test",
+                53,
+                reservation,
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
             .await
             .unwrap();
         let (mut writer, mut reader) = tunnel.split();
@@ -1018,7 +1069,12 @@ mod tests {
         let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
         let reservation = session.try_reserve(3).unwrap();
         let error = match session
-            .open_tunnel("target.example.test", 443, reservation)
+            .open_tunnel(
+                "target.example.test",
+                443,
+                reservation,
+                DEFAULT_HANDSHAKE_TIMEOUT,
+            )
             .await
         {
             Ok(_) => panic!("h2 stream unexpectedly opened after GOAWAY"),
@@ -1036,5 +1092,319 @@ mod tests {
         .await
         .expect("h2 client driver did not observe GOAWAY");
         server.await.unwrap();
+    }
+
+    fn test_config() -> H2ConnectConfig {
+        H2ConnectConfig {
+            server: "proxy.example.test".into(),
+            port: 443,
+            username: None,
+            password: None,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: vec!["h2".into()],
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 3,
+            trust_tunnel: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_tunnel_handles_zero_byte_and_leftover_capacity_writes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let handler = tokio::spawn(async move {
+                    assert_eq!(request.method(), Method::CONNECT);
+                    assert_eq!(
+                        request.uri().authority().unwrap().as_str(),
+                        "[2001:db8::1]:443"
+                    );
+                    let response = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let mut body = request.into_body();
+                    let mut received = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.unwrap();
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                        received.extend_from_slice(&chunk);
+                    }
+                    let mut remaining = Bytes::from(received);
+                    while !remaining.is_empty() {
+                        send.reserve_capacity(remaining.len());
+                        let cap = poll_fn(|cx| send.poll_capacity(cx)).await.unwrap().unwrap();
+                        let piece = remaining.split_to(cap.min(remaining.len()));
+                        send.send_data(piece, remaining.is_empty()).unwrap();
+                    }
+                });
+                while connection.accept().await.is_some() {}
+                handler.await.unwrap();
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+            let reservation = session.try_reserve(3).unwrap();
+            let mut tunnel = session
+                .open_tunnel(
+                    "[2001:db8::1]",
+                    443,
+                    reservation,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            // Zero-byte write must return immediately without deadlocking.
+            assert_eq!(tunnel.write(&[]).await.unwrap(), 0);
+
+            // Zero-byte read buffer must return immediately.
+            assert_eq!(tunnel.read(&mut []).await.unwrap(), 0);
+
+            // Multi-write payload spanning > initial window exercises reserve + leftover capacity.
+            let first = b"hello-";
+            let second = vec![0x42u8; 40 * 1024];
+            tunnel.write_all(first).await.unwrap();
+            tunnel.write_all(&second).await.unwrap();
+            tunnel.shutdown().await.unwrap();
+
+            let mut echoed = Vec::new();
+            tunnel.read_to_end(&mut echoed).await.unwrap();
+            let mut expected = first.to_vec();
+            expected.extend_from_slice(&second);
+            assert_eq!(echoed, expected);
+
+            drop(tunnel);
+            drop(session);
+            server.await.unwrap();
+        })
+        .await
+        .expect("h2 tunnel write/read timed out");
+    }
+
+    #[tokio::test]
+    async fn h2_tunnel_poll_write_uses_leftover_capacity_without_pending() {
+        use std::task::Waker;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let handler = tokio::spawn(async move {
+                    let response = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let mut body = request.into_body();
+                    let mut received = Vec::new();
+                    while received.len() < 8 {
+                        let chunk = body.data().await.unwrap().unwrap();
+                        body.flow_control().release_capacity(chunk.len()).unwrap();
+                        received.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(received, b"fourmore");
+                    send.send_data(Bytes::new(), true).unwrap();
+                });
+                while connection.accept().await.is_some() {}
+                handler.await.unwrap();
+            });
+
+            let (sender, conn) = h2::client::handshake(client_io).await.unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut ready = sender.clone().ready().await.unwrap();
+            let req = Request::builder()
+                .method(Method::CONNECT)
+                .uri("target.example.test:443")
+                .body(())
+                .unwrap();
+            let (resp, mut send) = ready.send_request(req, false).unwrap();
+            let resp = resp.await.unwrap();
+            // Pre-reserve more capacity than the first write so leftover capacity remains.
+            send.reserve_capacity(32);
+            let _ = poll_fn(|cx| send.poll_capacity(cx)).await;
+            assert!(send.capacity() >= 8);
+
+            let mut tunnel = H2Tunnel {
+                send: Some(send),
+                recv: resp.into_body(),
+                read_buf: Bytes::new(),
+                read_pos: 0,
+                _reservation: H2StreamReservation {
+                    active: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                },
+            };
+            let waker = Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            assert!(matches!(
+                Pin::new(&mut tunnel).poll_write(&mut cx, b"four"),
+                Poll::Ready(Ok(4))
+            ));
+            assert!(tunnel.send.as_ref().unwrap().capacity() >= 4);
+            assert!(matches!(
+                Pin::new(&mut tunnel).poll_write(&mut cx, b"more"),
+                Poll::Ready(Ok(4))
+            ));
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            tunnel.shutdown().await.unwrap();
+            let mut eof = Vec::new();
+            tunnel.read_to_end(&mut eof).await.unwrap();
+            assert!(eof.is_empty());
+            drop(tunnel);
+            drop(sender);
+            drop(ready);
+            server.await.unwrap();
+            driver.await.unwrap();
+        })
+        .await
+        .expect("h2 leftover-capacity write test timed out");
+    }
+
+    #[tokio::test]
+    async fn pool_eviction_prefers_idle_session_over_active_tunnel() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (c1, s1) = tokio::io::duplex(16 * 1024);
+            let (c2, s2) = tokio::io::duplex(16 * 1024);
+            let h1 = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(s1).await.unwrap();
+                let _ = conn.accept().await;
+            });
+            let h2_srv = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(s2).await.unwrap();
+                let _ = conn.accept().await;
+            });
+
+            let config = test_config();
+            let active_session = Arc::new(H2Session::from_h2_io(&config, c1).await.unwrap());
+            let idle_session = Arc::new(H2Session::from_h2_io(&config, c2).await.unwrap());
+            // Hold a stream reservation without holding an extra Arc<H2Session> clone,
+            // matching how H2Tunnel stores only H2StreamReservation.
+            let _reservation = active_session.try_reserve(3).unwrap();
+            assert_eq!(Arc::strong_count(&active_session), 1);
+
+            let opts = crate::runtime::outbound::DialOptions::default();
+            let active_key = pool_key(&config, opts, "scope-active");
+            let idle_key = pool_key(&config, opts, "scope-idle");
+
+            let older = Instant::now();
+            let newer = older + std::time::Duration::from_secs(10);
+            let mut map = std::collections::HashMap::new();
+            map.insert(
+                active_key.clone(),
+                VecDeque::from([PoolEntry {
+                    session: active_session,
+                    last_used: older,
+                }]),
+            );
+            map.insert(
+                idle_key.clone(),
+                VecDeque::from([PoolEntry {
+                    session: idle_session,
+                    last_used: newer,
+                }]),
+            );
+
+            assert_eq!(eviction_candidate(&map), Some(idle_key));
+            drop(map);
+            h1.await.unwrap();
+            h2_srv.await.unwrap();
+        })
+        .await
+        .expect("pool eviction test timed out");
+    }
+
+    #[tokio::test]
+    async fn stream_reset_does_not_mark_h2_session_dead() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                // Reject first stream with RST_STREAM (stream-level error).
+                let (_req1, mut respond1) = connection.accept().await.unwrap().unwrap();
+                respond1.send_reset(h2::Reason::REFUSED_STREAM);
+
+                // Accept second stream on the same H2 connection.
+                let (_req2, mut respond2) = connection.accept().await.unwrap().unwrap();
+                let response = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                let mut send = respond2.send_response(response, false).unwrap();
+                send.send_data(Bytes::new(), true).unwrap();
+                let _ = connection.accept().await;
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+
+            let r1 = session.try_reserve(3).unwrap();
+            let err = session
+                .open_tunnel(
+                    "target.example.test",
+                    443,
+                    r1,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .err()
+                .expect("first stream should fail with RST_STREAM");
+            assert!(err.to_string().contains("h2 CONNECT response"), "{err:#}");
+            assert!(
+                session.alive(),
+                "stream-level RST_STREAM must keep session alive"
+            );
+
+            let r2 = session.try_reserve(3).unwrap();
+            let tunnel = session
+                .open_tunnel(
+                    "target.example.test",
+                    443,
+                    r2,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .expect("second stream on same session should succeed");
+            drop(tunnel);
+            drop(session);
+            server.await.unwrap();
+        })
+        .await
+        .expect("stream reset test timed out");
+    }
+
+    #[tokio::test]
+    async fn open_tunnel_times_out_stalled_response_without_hanging() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (_req, _respond) = connection.accept().await.unwrap().unwrap();
+                let _ = stop_rx.await;
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+            let reservation = session.try_reserve(3).unwrap();
+            let err = session
+                .open_tunnel(
+                    "target.example.test",
+                    443,
+                    reservation,
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+                .err()
+                .expect("stalled CONNECT response should time out");
+            assert!(err.to_string().contains("timed out"), "{err:#}");
+            let _ = stop_tx.send(());
+            drop(session);
+            server.await.unwrap();
+        })
+        .await
+        .expect("timeout test exceeded outer bound");
     }
 }
