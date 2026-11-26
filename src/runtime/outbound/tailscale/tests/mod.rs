@@ -2,6 +2,9 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(target_os = "macos")]
+mod traffic;
+
 #[cfg(unix)]
 struct CleanupFixture(PathBuf);
 

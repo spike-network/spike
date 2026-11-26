@@ -47,9 +47,6 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "macos"))]
-mod traffic_tests;
-
 const DEFAULT_CONTROL_URL: &str = "https://controlplane.tailscale.com";
 const DEFAULT_MTU: u16 = 1280;
 const MIN_MTU: u16 = 576;

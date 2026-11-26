@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use crate::runtime::stats::RuntimeMetrics;
 use spike_transport::PhysicalTrafficSnapshot;
 
@@ -29,7 +29,7 @@ fn session(address: SocketAddr, custom_dns: Vec<SocketAddr>) -> Arc<TailscaleSes
         _dynamic_route_sink: None,
         magic_dns: Arc::new(RwLock::new(MagicDnsRecords::default())),
         split_dns: Arc::new(RwLock::new(Vec::new())),
-        dns_reachability: Arc::new(super::dns_reachability::DnsReachability::new(
+        dns_reachability: Arc::new(super::super::dns_reachability::DnsReachability::new(
             custom_dns.clone(),
         )),
         custom_dns,
