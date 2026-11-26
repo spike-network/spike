@@ -147,15 +147,30 @@ impl StackState {
         })
     }
 
-    pub(super) fn now(&self) -> SmolInstant {
-        let elapsed = self.started.elapsed().as_millis();
+    pub(super) fn smol_now(&self, now: Instant) -> SmolInstant {
+        let elapsed = now.saturating_duration_since(self.started).as_millis();
         SmolInstant::from_millis(i64::try_from(elapsed).unwrap_or(i64::MAX))
     }
 
+    pub(super) fn now(&self) -> SmolInstant {
+        self.smol_now(Instant::now())
+    }
+
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn add_listener(
         &mut self,
         flow: FlowKey,
         permit: OwnedSemaphorePermit,
+    ) -> Result<()> {
+        let now = self.now();
+        self.add_listener_at(flow, permit, now)
+    }
+
+    pub(super) fn add_listener_at(
+        &mut self,
+        flow: FlowKey,
+        permit: OwnedSemaphorePermit,
+        now: SmolInstant,
     ) -> Result<()> {
         let wide_receive =
             self.wide_receive_bytes + TCP_WIDE_FLOW_BUFFER_BYTES <= TCP_WIDE_RECEIVE_BUDGET;
@@ -180,7 +195,7 @@ impl StackState {
             .with_context(|| format!("listen for transparent TCP flow at {endpoint}"))?;
         let mut sockets = SocketSet::new(Vec::with_capacity(1));
         let handle = sockets.add(socket);
-        let handshake_deadline = self.now() + smoltcp::time::Duration::from(TCP_HANDSHAKE_TIMEOUT);
+        let handshake_deadline = now + smoltcp::time::Duration::from(TCP_HANDSHAKE_TIMEOUT);
         self.timers.insert((handshake_deadline, flow));
         self.flows.insert(
             flow,
@@ -396,11 +411,20 @@ impl StackState {
             })
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn poll_turn(
         &mut self,
         shared: &Arc<SharedStack>,
     ) -> (Vec<TunAcceptedConnection>, Duration) {
         let now = self.now();
+        self.poll_turn_at(shared, now)
+    }
+
+    pub(super) fn poll_turn_at(
+        &mut self,
+        shared: &Arc<SharedStack>,
+        now: SmolInstant,
+    ) -> (Vec<TunAcceptedConnection>, Duration) {
         self.interface.poll_maintenance(now);
         self.poll_ingress(now);
         self.expire_timers(now);
@@ -416,6 +440,7 @@ impl StackState {
         }
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn recycle_packet(&self, packet: Vec<u8>) {
         self.device.recycle(packet);
     }
@@ -428,64 +453,238 @@ impl StackState {
         self.ingress.len() < MAX_DEVICE_PACKET_QUEUE
     }
 
+    pub(super) fn ingress_room(&self) -> usize {
+        MAX_DEVICE_PACKET_QUEUE.saturating_sub(self.ingress.len())
+    }
+
     pub(super) fn enqueue_ingress(&mut self, flow: FlowKey, packet: Vec<u8>) {
         if self.has_ingress_room() {
             self.ingress.push_back((flow, packet));
+        } else {
+            self.device.recycle(packet);
         }
     }
 
-    pub(super) fn prepare_driver_turn(
+    pub(super) fn admit_and_enqueue_tcp(
         &mut self,
-        written_buffer: &mut Option<Vec<u8>>,
-        ingress_buffer: &mut Vec<u8>,
+        parsed: ClassifiedTcp,
+        packet: Vec<u8>,
+        semaphore: &Arc<Semaphore>,
+        accepting: bool,
+        now: SmolInstant,
+    ) {
+        if parsed.initial_syn && !self.has_flow(&parsed.flow) {
+            if !accepting || !self.has_ingress_room() {
+                self.device.recycle(packet);
+                return;
+            }
+            let permit = match Arc::clone(semaphore).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(
+                        source = %parsed.flow.source,
+                        destination = %parsed.flow.destination,
+                        "connection limit reached, dropping TUN TCP SYN"
+                    );
+                    self.device.recycle(packet);
+                    return;
+                }
+            };
+            if let Err(error) = self.add_listener_at(parsed.flow, permit, now) {
+                tracing::debug!(
+                    source = %parsed.flow.source,
+                    destination = %parsed.flow.destination,
+                    error = %error,
+                    "dropping unaddressable TUN TCP SYN"
+                );
+                self.device.recycle(packet);
+                return;
+            }
+        }
+        self.enqueue_ingress(parsed.flow, packet);
+    }
+
+    /// Commits a staged ingress batch (IP rewrites + TCP packets + SYN admissions),
+    /// polls smoltcp once at `now`, drains immediate outbound TX packets into `batch`,
+    /// and refills local RX buffers — all within one lock acquisition.
+    pub(super) fn commit_ingress_batch(
+        &mut self,
+        shared: &Arc<SharedStack>,
+        semaphore: &Arc<Semaphore>,
+        accepting: bool,
+        metrics: &RuntimeMetrics,
+        now: Instant,
+        batch: &mut DriverBatchBuffers,
+    ) -> DriverTurnOutcome {
+        shared.clear_dirty();
+        self.reclaim_local_buffers(batch);
+        self.drain_egress_batch(batch);
+        for response in batch.staged_rewrites.drain(..) {
+            self.handle_ip_rewrite_packet(response, metrics);
+        }
+        let smol_now = self.smol_now(now);
+        for (parsed, packet) in batch.staged_tcp.drain(..) {
+            self.admit_and_enqueue_tcp(parsed, packet, semaphore, accepting, smol_now);
+        }
+        let (accepted, delay) = self.poll_turn_at(shared, smol_now);
+        self.drain_egress_batch(batch);
+        self.refill_local_buffers(batch);
+        DriverTurnOutcome {
+            accepted,
+            delay,
+            ingress_room: self.ingress_room(),
+            can_enqueue_udp_reply: self.device.tx_has_room(),
+        }
+    }
+
+    /// Synchronizes driver state after an egress batch or wakeup in one lock:
+    /// recycles written buffers, flushes non-priority UDP, polls smoltcp once,
+    /// drains up to batch capacity of TX packets, and refills local RX buffers.
+    pub(super) fn sync_driver_turn(
+        &mut self,
+        shared: &Arc<SharedStack>,
+        now: Instant,
         udp_priority: bool,
         pending_udp_outbound: &mut Option<Vec<u8>>,
-        pending_fifo_outbound: &mut Option<Vec<u8>>,
-    ) -> (bool, bool) {
-        if let Some(buffer) = written_buffer.take() {
-            self.device.recycle(buffer);
-        }
-        if ingress_buffer.capacity() == 0 {
-            *ingress_buffer = self.device.take_buffer();
-        }
+        batch: &mut DriverBatchBuffers,
+    ) -> DriverTurnOutcome {
+        shared.clear_dirty();
+        self.reclaim_local_buffers(batch);
+        self.drain_egress_batch(batch);
         if !udp_priority && pending_udp_outbound.is_some() && self.device.tx_has_room() {
             self.device
                 .push_tx(pending_udp_outbound.take().expect("pending packet checked"));
         }
-        if pending_fifo_outbound.is_none() {
-            *pending_fifo_outbound = self.device.pop_tx();
+        let smol_now = self.smol_now(now);
+        let (accepted, delay) = self.poll_turn_at(shared, smol_now);
+        self.drain_egress_batch(batch);
+        self.refill_local_buffers(batch);
+        DriverTurnOutcome {
+            accepted,
+            delay,
+            ingress_room: self.ingress_room(),
+            can_enqueue_udp_reply: self.device.tx_has_room(),
         }
-        (
-            self.ingress.len() < MAX_DEVICE_PACKET_QUEUE,
-            self.device.tx_has_room(),
-        )
     }
 
-    pub(super) fn advance_write_batch(
-        &mut self,
-        written_buffer: &mut Option<Vec<u8>>,
-        pending_fifo_outbound: &mut Option<Vec<u8>>,
-    ) {
-        if let Some(buffer) = written_buffer.take() {
+    pub(super) fn drain_egress_batch(&mut self, batch: &mut DriverBatchBuffers) {
+        while batch.tx_batch.len() < batch.tx_batch_limit {
+            let Some(packet) = self.device.pop_tx() else {
+                break;
+            };
+            batch.tx_batch.push_back(packet);
+        }
+    }
+
+    fn reclaim_local_buffers(&self, batch: &mut DriverBatchBuffers) {
+        for buffer in batch.local_buffers.drain(..) {
             self.device.recycle(buffer);
         }
-        if pending_fifo_outbound.is_none() {
-            *pending_fifo_outbound = self.device.pop_tx();
+    }
+
+    fn refill_local_buffers(&self, batch: &mut DriverBatchBuffers) {
+        while batch.local_buffers.len() < batch.rx_buffer_target {
+            let Some(buffer) = self.device.try_take_pooled_buffer() else {
+                break;
+            };
+            batch.local_buffers.push(buffer);
         }
     }
 
     pub(super) fn push_outbound_packet(&mut self, packet: Vec<u8>) {
         self.device.push_tx(packet);
     }
+}
 
-    pub(super) fn next_ingress_buffer_if_ready(&self) -> Option<Vec<u8>> {
-        (self.ingress.len() < MAX_DEVICE_PACKET_QUEUE).then(|| self.device.take_buffer())
+pub(super) struct DriverTurnOutcome {
+    pub(super) accepted: Vec<TunAcceptedConnection>,
+    pub(super) delay: Duration,
+    pub(super) ingress_room: usize,
+    pub(super) can_enqueue_udp_reply: bool,
+}
+
+/// Driver-local buffers shared across batched ingress and egress cycles so the
+/// TUN loop runs without per-packet `StackState` lock acquisitions.
+pub(super) struct DriverBatchBuffers {
+    tx_batch: VecDeque<Vec<u8>>,
+    local_buffers: Vec<Vec<u8>>,
+    staged_tcp: Vec<(ClassifiedTcp, Vec<u8>)>,
+    staged_rewrites: Vec<Vec<u8>>,
+    rx_buffer_target: usize,
+    tx_batch_limit: usize,
+}
+
+impl DriverBatchBuffers {
+    pub(super) fn new(rx_buffer_target: usize, tx_batch_limit: usize) -> Self {
+        Self {
+            tx_batch: VecDeque::with_capacity(tx_batch_limit),
+            local_buffers: Vec::with_capacity(rx_buffer_target.saturating_add(tx_batch_limit)),
+            staged_tcp: Vec::with_capacity(rx_buffer_target),
+            staged_rewrites: Vec::new(),
+            rx_buffer_target,
+            tx_batch_limit,
+        }
+    }
+
+    pub(super) fn take_rx_buffer(&mut self) -> Vec<u8> {
+        self.local_buffers.pop().unwrap_or_default()
+    }
+
+    pub(super) fn recycle_local(&mut self, mut buffer: Vec<u8>, mtu: usize) {
+        if self.local_buffers.len() < MAX_POOLED_PACKET_BUFFERS
+            && buffer.capacity() != 0
+            && buffer.capacity() <= mtu.saturating_mul(2).max(MIN_POOLED_PACKET_CAPACITY)
+        {
+            buffer.clear();
+            self.local_buffers.push(buffer);
+        }
+    }
+
+    pub(super) fn stage_tcp(&mut self, parsed: ClassifiedTcp, packet: Vec<u8>) {
+        self.staged_tcp.push((parsed, packet));
+    }
+
+    pub(super) fn stage_rewrite(&mut self, packet: Vec<u8>) {
+        self.staged_rewrites.push(packet);
+    }
+
+    pub(super) fn has_staged_ingress(&self) -> bool {
+        !self.staged_tcp.is_empty() || !self.staged_rewrites.is_empty()
+    }
+
+    pub(super) fn staged_tcp_len(&self) -> usize {
+        self.staged_tcp.len()
+    }
+
+    pub(super) fn has_tx_ready(&self) -> bool {
+        !self.tx_batch.is_empty()
+    }
+
+    pub(super) fn front_tx(&self) -> Option<&Vec<u8>> {
+        self.tx_batch.front()
+    }
+
+    pub(super) fn pop_tx(&mut self) -> Option<Vec<u8>> {
+        self.tx_batch.pop_front()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tx_len(&self) -> usize {
+        self.tx_batch.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn local_buffer_count(&self) -> usize {
+        self.local_buffers.len()
     }
 }
 
 pub(super) struct SharedStack {
     state: Mutex<StackState>,
     notify: tokio::sync::Notify,
+    dirty: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    lock_count: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedStack {
@@ -493,21 +692,48 @@ impl SharedStack {
         Ok(Self {
             state: Mutex::new(StackState::new(config)?),
             notify: tokio::sync::Notify::new(),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            lock_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, StackState>> {
+        #[cfg(test)]
+        self.lock_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.state
             .lock()
             .map_err(|_| io::Error::other("TUN TCP stack lock poisoned"))
     }
 
     pub(super) fn notify_one(&self) {
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         self.notify.notify_one();
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn clear_dirty(&self) {
+        self.dirty
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) async fn notified(&self) {
         self.notify.notified().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_count(&self) -> usize {
+        self.lock_count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_lock_count(&self) {
+        self.lock_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -712,8 +938,14 @@ impl QueueDevice {
     }
 
     /// Returns an empty buffer, reusing a pooled one when available.
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn take_buffer(&self) -> Vec<u8> {
-        self.pool.borrow_mut().pop().unwrap_or_default()
+        self.try_take_pooled_buffer().unwrap_or_default()
+    }
+
+    /// Pops an already-pooled buffer without allocating a fresh `Vec`.
+    pub(super) fn try_take_pooled_buffer(&self) -> Option<Vec<u8>> {
+        self.pool.borrow_mut().pop()
     }
 
     pub(super) fn recycle(&self, buffer: Vec<u8>) {
@@ -871,11 +1103,416 @@ fn is_initial_syn(flags: u8) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IpVersion {
+    V4,
+    V6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClassifiedTcp {
+    pub(super) version: IpVersion,
+    pub(super) flow: FlowKey,
+    pub(super) flags: u8,
+    pub(super) initial_syn: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClassifiedUdp {
+    pub(super) version: IpVersion,
+    pub(super) flow: TunUdpFlow,
+    pub(super) payload_start: usize,
+    pub(super) payload_end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClassifiedIcmp {
+    pub(super) version: IpVersion,
+    pub(super) source: IpAddr,
+    pub(super) destination: IpAddr,
+    pub(super) payload_start: usize,
+    pub(super) payload_end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClassifiedPacket {
+    Tcp(ClassifiedTcp),
+    Udp(ClassifiedUdp),
+    Icmp(ClassifiedIcmp),
+    Fragment(IpVersion),
+    Unsupported,
+}
+
+/// Parses L3 and L4 metadata in one pass.
+///
+/// For TCP, strict header/endpoint checks always run, while the full payload
+/// TCP checksum pass is enforced on `initial_syn` admission packets and skipped
+/// on established/non-SYN segments because smoltcp verifies TCP checksums
+/// during `poll_ingress_single`.
+pub(super) fn classify_packet(
+    packet: &[u8],
+) -> std::result::Result<ClassifiedPacket, &'static str> {
+    let Some(first) = packet.first().copied() else {
+        return Err("empty IP packet");
+    };
+    match first >> 4 {
+        4 => classify_ipv4_packet(packet, first),
+        6 => classify_ipv6_packet(packet),
+        _ => Ok(ClassifiedPacket::Unsupported),
+    }
+}
+
+fn classify_ipv4_packet(
+    packet: &[u8],
+    version_and_ihl: u8,
+) -> std::result::Result<ClassifiedPacket, &'static str> {
+    if packet.len() < 20 {
+        return Err("IPv4 packet is shorter than its minimum header");
+    }
+    let header_len = usize::from(version_and_ihl & 0x0f) * 4;
+    if header_len < 20 || packet.len() < header_len {
+        return Err("IPv4 header length is invalid");
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < header_len || total_len > packet.len() {
+        return Err("IPv4 total length is invalid");
+    }
+    let flags_and_offset = u16::from_be_bytes([packet[6], packet[7]]);
+    if flags_and_offset & 0x8000 != 0 {
+        return Err("IPv4 reserved fragment flag is set");
+    }
+    if flags_and_offset & 0x4000 != 0 && flags_and_offset & 0x3fff != 0 {
+        return Err("IPv4 packet sets DF while fragmented");
+    }
+    if flags_and_offset & 0x3fff != 0 {
+        return Ok(ClassifiedPacket::Fragment(IpVersion::V4));
+    }
+    let protocol = packet[9];
+    let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    match protocol {
+        6 => parse_ipv4_tcp_segment(packet, header_len, total_len, source_ip, destination_ip)
+            .map(ClassifiedPacket::Tcp),
+        17 => {
+            if internet_checksum(&[&packet[..header_len]]) != 0 {
+                return Err("IPv4 header checksum is invalid");
+            }
+            if total_len < header_len + 8 {
+                return Err("IPv4 total length does not contain a UDP header");
+            }
+            let udp = &packet[header_len..total_len];
+            let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+            if udp_len < 8 || udp_len != udp.len() {
+                return Err("UDP length is invalid");
+            }
+            let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+            let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
+            if !valid_unicast_ip_endpoint(IpAddr::V4(source_ip), source_port)
+                || !valid_unicast_ip_endpoint(IpAddr::V4(destination_ip), destination_port)
+            {
+                return Err("UDP flow endpoints must be unicast addresses and nonzero ports");
+            }
+            if u16::from_be_bytes([udp[6], udp[7]]) != 0 {
+                let mut pseudo_header = [0u8; 12];
+                pseudo_header[..4].copy_from_slice(&source_ip.octets());
+                pseudo_header[4..8].copy_from_slice(&destination_ip.octets());
+                pseudo_header[9] = 17;
+                pseudo_header[10..12].copy_from_slice(&udp[4..6]);
+                if internet_checksum(&[&pseudo_header, udp]) != 0 {
+                    return Err("IPv4 UDP checksum is invalid");
+                }
+            }
+            Ok(ClassifiedPacket::Udp(ClassifiedUdp {
+                version: IpVersion::V4,
+                flow: TunUdpFlow {
+                    source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+                    destination: SocketAddr::V4(SocketAddrV4::new(
+                        destination_ip,
+                        destination_port,
+                    )),
+                },
+                payload_start: header_len + 8,
+                payload_end: total_len,
+            }))
+        }
+        1 => {
+            if internet_checksum(&[&packet[..header_len]]) != 0 {
+                return Err("IPv4 header checksum is invalid");
+            }
+            if total_len < header_len + 8 {
+                return Err("IPv4 ICMP packet length is invalid");
+            }
+            let payload = &packet[header_len..total_len];
+            if internet_checksum(&[payload]) != 0 {
+                return Err("IPv4 ICMP checksum is invalid");
+            }
+            if source_ip.is_unspecified()
+                || source_ip.is_multicast()
+                || source_ip == Ipv4Addr::BROADCAST
+                || destination_ip.is_unspecified()
+                || destination_ip.is_multicast()
+                || destination_ip == Ipv4Addr::BROADCAST
+            {
+                return Err("ICMP endpoints must be unicast IPv4 addresses");
+            }
+            Ok(ClassifiedPacket::Icmp(ClassifiedIcmp {
+                version: IpVersion::V4,
+                source: IpAddr::V4(source_ip),
+                destination: IpAddr::V4(destination_ip),
+                payload_start: header_len,
+                payload_end: total_len,
+            }))
+        }
+        _ => Ok(ClassifiedPacket::Unsupported),
+    }
+}
+
+fn parse_ipv4_tcp_segment(
+    packet: &[u8],
+    header_len: usize,
+    total_len: usize,
+    source_ip: Ipv4Addr,
+    destination_ip: Ipv4Addr,
+) -> std::result::Result<ClassifiedTcp, &'static str> {
+    if internet_checksum(&[&packet[..header_len]]) != 0 {
+        return Err("IPv4 header checksum is invalid");
+    }
+    if total_len < header_len + 20 {
+        return Err("IPv4 total length does not contain a TCP header");
+    }
+    let tcp = &packet[header_len..total_len];
+    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_len < 20 || tcp_header_len > tcp.len() {
+        return Err("TCP header length is invalid");
+    }
+    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if !valid_unicast_ip_endpoint(IpAddr::V4(source_ip), source_port)
+        || !valid_unicast_ip_endpoint(IpAddr::V4(destination_ip), destination_port)
+    {
+        return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    let flags = tcp[13];
+    let initial_syn = is_initial_syn(flags);
+    if initial_syn {
+        let tcp_len =
+            u16::try_from(tcp.len()).map_err(|_| "IPv4 TCP segment exceeds maximum IPv4 length")?;
+        let mut pseudo_header = [0u8; 12];
+        pseudo_header[..4].copy_from_slice(&source_ip.octets());
+        pseudo_header[4..8].copy_from_slice(&destination_ip.octets());
+        pseudo_header[9] = 6;
+        pseudo_header[10..12].copy_from_slice(&tcp_len.to_be_bytes());
+        if internet_checksum(&[&pseudo_header, tcp]) != 0 {
+            return Err("IPv4 TCP checksum is invalid");
+        }
+    }
+    Ok(ClassifiedTcp {
+        version: IpVersion::V4,
+        flow: FlowKey {
+            source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
+            destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
+        },
+        flags,
+        initial_syn,
+    })
+}
+
+enum Ipv6HeaderWalk {
+    Upper {
+        next_header: u8,
+        offset: usize,
+        total_len: usize,
+    },
+    Fragment,
+    Unsupported,
+}
+
+fn walk_ipv6_headers(packet: &[u8]) -> std::result::Result<Ipv6HeaderWalk, &'static str> {
+    if packet.len() < 40 {
+        return Err("IPv6 packet is shorter than its fixed header");
+    }
+    let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let total_len = 40usize
+        .checked_add(payload_len)
+        .ok_or("IPv6 payload length overflow")?;
+    if total_len > packet.len() {
+        return Err("IPv6 payload length exceeds the captured packet");
+    }
+    let mut next_header = packet[6];
+    let mut offset = 40usize;
+    for _ in 0..8 {
+        match next_header {
+            0 | 43 | 60 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 extension header");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 1) * 8;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 extension header length");
+                }
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            44 => return Ok(Ipv6HeaderWalk::Fragment),
+            51 => {
+                if offset + 2 > total_len {
+                    return Err("truncated IPv6 authentication header");
+                }
+                let header_len = (usize::from(packet[offset + 1]) + 2) * 4;
+                if header_len < 8 || offset + header_len > total_len {
+                    return Err("invalid IPv6 authentication header length");
+                }
+                next_header = packet[offset];
+                offset += header_len;
+            }
+            50 | 59 => return Ok(Ipv6HeaderWalk::Unsupported),
+            _ => {
+                return Ok(Ipv6HeaderWalk::Upper {
+                    next_header,
+                    offset,
+                    total_len,
+                });
+            }
+        }
+    }
+    Err("IPv6 extension header chain is too deep")
+}
+
+fn classify_ipv6_packet(packet: &[u8]) -> std::result::Result<ClassifiedPacket, &'static str> {
+    let (next_header, offset, total_len) = match walk_ipv6_headers(packet)? {
+        Ipv6HeaderWalk::Upper {
+            next_header,
+            offset,
+            total_len,
+        } => (next_header, offset, total_len),
+        Ipv6HeaderWalk::Fragment => return Ok(ClassifiedPacket::Fragment(IpVersion::V6)),
+        Ipv6HeaderWalk::Unsupported => return Ok(ClassifiedPacket::Unsupported),
+    };
+    if !matches!(next_header, 6 | 17 | 58) {
+        return Ok(ClassifiedPacket::Unsupported);
+    }
+    let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+    let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+    match next_header {
+        6 => parse_ipv6_tcp_segment(packet, offset, total_len, source, destination)
+            .map(ClassifiedPacket::Tcp),
+        17 => {
+            if total_len < offset + 8 {
+                return Err("IPv6 packet does not contain a UDP header");
+            }
+            let udp = &packet[offset..total_len];
+            let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+            if udp_len < 8 || udp_len != udp.len() {
+                return Err("IPv6 UDP length is invalid");
+            }
+            let source_port = u16::from_be_bytes([udp[0], udp[1]]);
+            let destination_port = u16::from_be_bytes([udp[2], udp[3]]);
+            if !valid_unicast_ip_endpoint(IpAddr::V6(source), source_port)
+                || !valid_unicast_ip_endpoint(IpAddr::V6(destination), destination_port)
+            {
+                return Err("IPv6 UDP flow endpoints must be unicast addresses and nonzero ports");
+            }
+            if u16::from_be_bytes([udp[6], udp[7]]) == 0 {
+                return Err("IPv6 UDP checksum must not be zero");
+            }
+            let pseudo_header = ipv6_pseudo_header(source, destination, udp_len, 17)
+                .map_err(|_| "IPv6 UDP pseudo-header length exceeds the supported packet size")?;
+            if internet_checksum(&[&pseudo_header, udp]) != 0 {
+                return Err("IPv6 UDP checksum is invalid");
+            }
+            Ok(ClassifiedPacket::Udp(ClassifiedUdp {
+                version: IpVersion::V6,
+                flow: TunUdpFlow {
+                    source: SocketAddr::V6(SocketAddrV6::new(source, source_port, 0, 0)),
+                    destination: SocketAddr::V6(SocketAddrV6::new(
+                        destination,
+                        destination_port,
+                        0,
+                        0,
+                    )),
+                },
+                payload_start: offset + 8,
+                payload_end: total_len,
+            }))
+        }
+        58 => {
+            if total_len < offset + 8 {
+                return Err("IPv6 packet does not contain an ICMPv6 header");
+            }
+            if source.is_unspecified()
+                || source.is_multicast()
+                || destination.is_unspecified()
+                || destination.is_multicast()
+            {
+                return Err("ICMPv6 endpoints must be unicast IPv6 addresses");
+            }
+            let payload = &packet[offset..total_len];
+            let pseudo = ipv6_pseudo_header(source, destination, payload.len(), 58)
+                .map_err(|_| "ICMPv6 message length exceeds the supported packet size")?;
+            if internet_checksum(&[&pseudo, payload]) != 0 {
+                return Err("ICMPv6 checksum is invalid");
+            }
+            Ok(ClassifiedPacket::Icmp(ClassifiedIcmp {
+                version: IpVersion::V6,
+                source: IpAddr::V6(source),
+                destination: IpAddr::V6(destination),
+                payload_start: offset,
+                payload_end: total_len,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn parse_ipv6_tcp_segment(
+    packet: &[u8],
+    offset: usize,
+    total_len: usize,
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+) -> std::result::Result<ClassifiedTcp, &'static str> {
+    if total_len < offset + 20 {
+        return Err("IPv6 packet does not contain a TCP header");
+    }
+    let tcp = &packet[offset..total_len];
+    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
+    if tcp_header_len < 20 || tcp_header_len > tcp.len() {
+        return Err("IPv6 TCP header length is invalid");
+    }
+    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+    if !valid_unicast_ip_endpoint(IpAddr::V6(source), source_port)
+        || !valid_unicast_ip_endpoint(IpAddr::V6(destination), destination_port)
+    {
+        return Err("IPv6 TCP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    let flags = tcp[13];
+    let initial_syn = is_initial_syn(flags);
+    if initial_syn {
+        let pseudo_header = ipv6_pseudo_header(source, destination, tcp.len(), 6)
+            .map_err(|_| "IPv6 TCP pseudo-header length exceeds the supported packet size")?;
+        if internet_checksum(&[&pseudo_header, tcp]) != 0 {
+            return Err("IPv6 TCP checksum is invalid");
+        }
+    }
+    Ok(ClassifiedTcp {
+        version: IpVersion::V6,
+        flow: FlowKey {
+            source: SocketAddr::V6(SocketAddrV6::new(source, source_port, 0, 0)),
+            destination: SocketAddr::V6(SocketAddrV6::new(destination, destination_port, 0, 0)),
+        },
+        flags,
+        initial_syn,
+    })
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ParsedTcpPacket {
     pub(super) flow: FlowKey,
     pub(super) initial_syn: bool,
 }
 
+#[cfg(test)]
 pub(super) fn parse_ipv4_tcp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
@@ -900,92 +1537,51 @@ pub(super) fn parse_ipv4_tcp_packet(
     if fragment & 0x3fff != 0 || packet[9] != 6 {
         return Ok(None);
     }
-    if internet_checksum(&[&packet[..ip_header_length]]) != 0 {
-        return Err("IPv4 header checksum is invalid");
-    }
-    if total_length < ip_header_length + 20 {
-        return Err("IPv4 total length does not contain a TCP header");
-    }
-    let tcp = &packet[ip_header_length..total_length];
-    let tcp_header_length = usize::from(tcp[12] >> 4) * 4;
-    if tcp_header_length < 20 || tcp_header_length > tcp.len() {
-        return Err("TCP header length is invalid");
-    }
     let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if !valid_unicast_ip_endpoint(IpAddr::V4(source_ip), source_port)
-        || !valid_unicast_ip_endpoint(IpAddr::V4(destination_ip), destination_port)
-    {
-        return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
-    }
-    let tcp_len =
-        u16::try_from(tcp.len()).map_err(|_| "IPv4 TCP segment exceeds maximum IPv4 length")?;
-    let mut pseudo_header = [0u8; 12];
-    pseudo_header[..4].copy_from_slice(&source_ip.octets());
-    pseudo_header[4..8].copy_from_slice(&destination_ip.octets());
-    pseudo_header[9] = 6;
-    pseudo_header[10..12].copy_from_slice(&tcp_len.to_be_bytes());
-    if internet_checksum(&[&pseudo_header, tcp]) != 0 {
-        return Err("IPv4 TCP checksum is invalid");
-    }
-    let flags = tcp[13];
+    let tcp = parse_ipv4_tcp_segment(
+        packet,
+        ip_header_length,
+        total_length,
+        source_ip,
+        destination_ip,
+    )?;
     Ok(Some(ParsedTcpPacket {
-        flow: FlowKey {
-            source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
-            destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
-        },
-        initial_syn: is_initial_syn(flags),
+        flow: tcp.flow,
+        initial_syn: tcp.initial_syn,
     }))
 }
 
+#[cfg(test)]
 pub(super) fn parse_ipv6_tcp_packet(
     packet: &[u8],
 ) -> std::result::Result<Option<ParsedTcpPacket>, &'static str> {
-    let Some(transport) = parse_ipv6_transport(packet)? else {
+    if packet.first().is_none_or(|byte| byte >> 4 != 6) {
+        return Ok(None);
+    }
+    let Ipv6HeaderWalk::Upper {
+        next_header,
+        offset,
+        total_len,
+    } = walk_ipv6_headers(packet)?
+    else {
         return Ok(None);
     };
-    if transport.next_header != 6 {
+    if next_header != 6 {
         return Ok(None);
     }
-    if transport.total_len < transport.offset + 20 {
-        return Err("IPv6 packet does not contain a TCP header");
-    }
-    let tcp = &packet[transport.offset..transport.total_len];
-    let tcp_header_len = usize::from(tcp[12] >> 4) * 4;
-    if tcp_header_len < 20 || tcp_header_len > tcp.len() {
-        return Err("IPv6 TCP header length is invalid");
-    }
-    let source_port = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let destination_port = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if !valid_unicast_ip_endpoint(IpAddr::V6(transport.source), source_port)
-        || !valid_unicast_ip_endpoint(IpAddr::V6(transport.destination), destination_port)
-    {
-        return Err("IPv6 TCP flow endpoints must be unicast addresses and nonzero ports");
-    }
-    let pseudo_header =
-        ipv6_pseudo_header(transport.source, transport.destination, tcp.len(), 6)
-            .map_err(|_| "IPv6 TCP pseudo-header length exceeds the supported packet size")?;
-    if internet_checksum(&[&pseudo_header, tcp]) != 0 {
-        return Err("IPv6 TCP checksum is invalid");
-    }
+    let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).unwrap());
+    let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).unwrap());
+    let tcp = parse_ipv6_tcp_segment(packet, offset, total_len, source, destination)?;
     Ok(Some(ParsedTcpPacket {
-        flow: FlowKey {
-            source: SocketAddr::V6(SocketAddrV6::new(transport.source, source_port, 0, 0)),
-            destination: SocketAddr::V6(SocketAddrV6::new(
-                transport.destination,
-                destination_port,
-                0,
-                0,
-            )),
-        },
-        initial_syn: is_initial_syn(tcp[13]),
+        flow: tcp.flow,
+        initial_syn: tcp.initial_syn,
     }))
 }
 
 /// Runs one stack turn. Its cost follows the segments, due timers, and flows
 /// with pending work, not the number of open flows.
+#[cfg(any(test, feature = "bench-internals"))]
 pub(super) fn poll_stack(
     shared: &Arc<SharedStack>,
 ) -> Result<(Vec<TunAcceptedConnection>, Duration)> {

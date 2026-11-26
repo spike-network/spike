@@ -971,10 +971,9 @@ fn poll_delay_backs_off_when_due_timer_meets_full_tx_queue() {
     state.push_outbound_packet(Vec::new());
     assert_eq!(state.poll_delay(due), Duration::from_millis(1));
 
-    let mut written = None;
-    let mut pending = None;
-    state.advance_write_batch(&mut written, &mut pending);
-    assert!(pending.is_some());
+    let mut batch = DriverBatchBuffers::new(1, 1);
+    state.drain_egress_batch(&mut batch);
+    assert!(batch.has_tx_ready());
     assert_eq!(state.poll_delay(due), Duration::ZERO);
 }
 
@@ -1176,4 +1175,634 @@ impl CapturedTcp {
         let mut state = self.shared.lock().unwrap();
         state.started = state.started.checked_sub(elapsed).expect("clock start");
     }
+}
+
+fn tcp_data_segment(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    seq_number: u32,
+    ack_number: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, TcpRepr, TcpSeqNumber};
+
+    let tcp = TcpRepr {
+        src_port: source.port(),
+        dst_port: destination.port(),
+        control: TcpControl::None,
+        seq_number: TcpSeqNumber(seq_number as i32),
+        ack_number: Some(TcpSeqNumber(ack_number as i32)),
+        window_len: 64_240,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload,
+    };
+    let ip = Ipv4Repr {
+        src_addr: *source.ip(),
+        dst_addr: *destination.ip(),
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp.buffer_len(),
+        hop_limit: 64,
+    };
+    let checksums = ChecksumCapabilities::default();
+    let mut packet = vec![0; ip.buffer_len() + tcp.buffer_len()];
+    ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet), &checksums);
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(&mut packet[ip.buffer_len()..]),
+        &IpAddress::Ipv4(*source.ip()),
+        &IpAddress::Ipv4(*destination.ip()),
+        &checksums,
+    );
+    packet
+}
+
+fn with_ipv4_options(packet: &[u8], options: [u8; 4]) -> Vec<u8> {
+    let mut extended = Vec::with_capacity(packet.len() + 4);
+    extended.extend_from_slice(&packet[..20]);
+    extended.extend_from_slice(&options);
+    extended.extend_from_slice(&packet[20..]);
+    extended[0] = 0x46;
+    let total_len = u16::try_from(extended.len()).unwrap();
+    extended[2..4].copy_from_slice(&total_len.to_be_bytes());
+    extended[10..12].fill(0);
+    let ip_checksum = internet_checksum(&[&extended[..24]]);
+    extended[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
+    extended
+}
+
+fn wrap_ipv6_extensions(packet: &[u8], headers: &[(u8, usize)]) -> Vec<u8> {
+    let final_next = packet[6];
+    let ext_total: usize = headers.iter().map(|(_, len)| *len).sum();
+    let mut out = Vec::with_capacity(packet.len() + ext_total);
+    out.extend_from_slice(&packet[..40]);
+    if let Some((first, _)) = headers.first() {
+        out[6] = *first;
+    }
+    let payload_len = u16::try_from(packet.len() - 40 + ext_total).unwrap();
+    out[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    for (idx, &(kind, len)) in headers.iter().enumerate() {
+        let next = headers.get(idx + 1).map_or(final_next, |(next, _)| *next);
+        let mut ext = vec![0u8; len];
+        ext[0] = next;
+        ext[1] = if kind == 51 {
+            u8::try_from(len / 4 - 2).unwrap()
+        } else {
+            u8::try_from(len / 8 - 1).unwrap()
+        };
+        out.extend_from_slice(&ext);
+    }
+    out.extend_from_slice(&packet[40..]);
+    out
+}
+
+#[test]
+fn single_pass_classifier_handles_ipv4_and_ipv6_protocols_options_extensions_fragments_and_errors()
+{
+    // IPv4 TCP flags & initial-SYN discrimination.
+    for (flags, expected_syn) in [
+        (0x02, true),
+        (0x02 | 0x40 | 0x80, true),
+        (0x10, false),
+        (0x01, false),
+        (0x04, false),
+        (0x11, false),
+        (0x12, false),
+        (0x06, false),
+        (0x03, false),
+    ] {
+        let ClassifiedPacket::Tcp(tcp) = classify_packet(&tcp_packet(flags)).unwrap() else {
+            panic!("expected IPv4 TCP classification for flags {flags:#x}");
+        };
+        assert_eq!(tcp.version, IpVersion::V4);
+        assert_eq!(tcp.flags, flags);
+        assert_eq!(tcp.initial_syn, expected_syn);
+        assert_eq!(tcp.flow.source, "192.0.2.10:41000".parse().unwrap());
+        assert_eq!(tcp.flow.destination, "198.18.0.2:443".parse().unwrap());
+    }
+
+    // IPv4 with IP options (IHL = 6) and trailing link padding past IP total_len.
+    let mut with_opts = with_ipv4_options(&tcp_packet(0x02), [1, 1, 1, 0]);
+    with_opts.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let ClassifiedPacket::Tcp(tcp_opts) = classify_packet(&with_opts).unwrap() else {
+        panic!("expected IPv4 TCP with options");
+    };
+    assert!(tcp_opts.initial_syn);
+    assert_eq!(tcp_opts.version, IpVersion::V4);
+
+    // IPv6 TCP flags & chained extension headers (HopByHop -> Routing -> DestOpts -> AH -> TCP).
+    for (flags, expected_syn) in [(0x02, true), (0x10, false), (0x01, false), (0x04, false)] {
+        let base = ipv6_tcp_packet(flags);
+        let extended = wrap_ipv6_extensions(&base, &[(0, 8), (43, 8), (60, 16), (51, 12)]);
+        let ClassifiedPacket::Tcp(tcp) = classify_packet(&extended).unwrap() else {
+            panic!("expected IPv6 TCP classification for flags {flags:#x}");
+        };
+        assert_eq!(tcp.version, IpVersion::V6);
+        assert_eq!(tcp.flags, flags);
+        assert_eq!(tcp.initial_syn, expected_syn);
+        assert_eq!(tcp.flow.source, "[2001:db8:1::10]:41000".parse().unwrap());
+        assert_eq!(
+            tcp.flow.destination,
+            "[2001:db8:2::20]:443".parse().unwrap()
+        );
+    }
+
+    // IPv4 UDP (valid checksum, zero checksum, IPv4 options).
+    let v4_udp = with_ipv4_options(&udp_packet(b"udp-v4"), [1, 1, 1, 0]);
+    let ClassifiedPacket::Udp(udp) = classify_packet(&v4_udp).unwrap() else {
+        panic!("expected IPv4 UDP");
+    };
+    assert_eq!(udp.version, IpVersion::V4);
+    assert_eq!(udp.flow.source, "192.0.2.10:41000".parse().unwrap());
+    assert_eq!(udp.flow.destination, "198.18.0.2:53".parse().unwrap());
+    assert_eq!(&v4_udp[udp.payload_start..udp.payload_end], b"udp-v4");
+
+    let mut v4_udp_zero_csum = udp_packet(b"zero");
+    v4_udp_zero_csum[26..28].fill(0);
+    assert!(matches!(
+        classify_packet(&v4_udp_zero_csum).unwrap(),
+        ClassifiedPacket::Udp(ClassifiedUdp {
+            version: IpVersion::V4,
+            ..
+        })
+    ));
+
+    // IPv6 UDP with extension header; zero UDP checksum must be rejected.
+    let v6_udp = wrap_ipv6_extensions(&ipv6_udp_packet(b"udp-v6"), &[(60, 8)]);
+    let ClassifiedPacket::Udp(udp6) = classify_packet(&v6_udp).unwrap() else {
+        panic!("expected IPv6 UDP");
+    };
+    assert_eq!(udp6.version, IpVersion::V6);
+    assert_eq!(&v6_udp[udp6.payload_start..udp6.payload_end], b"udp-v6");
+    let mut bad_v6_udp = ipv6_udp_packet(b"udp-v6");
+    bad_v6_udp[46..48].fill(0);
+    assert!(classify_packet(&bad_v6_udp).is_err());
+
+    // ICMPv4 (with IP options) and ICMPv6 (with extension header).
+    let v4_icmp = with_ipv4_options(&icmp_echo_packet(b"ping4"), [1, 1, 1, 0]);
+    let ClassifiedPacket::Icmp(icmp4) = classify_packet(&v4_icmp).unwrap() else {
+        panic!("expected ICMPv4");
+    };
+    assert_eq!(icmp4.version, IpVersion::V4);
+    assert_eq!(icmp4.source, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)));
+    assert_eq!(v4_icmp[icmp4.payload_start], 8);
+    assert_eq!(
+        &v4_icmp[icmp4.payload_start + 8..icmp4.payload_end],
+        b"ping4"
+    );
+
+    let v6_icmp = wrap_ipv6_extensions(&icmpv6_echo_packet(b"ping6"), &[(0, 8)]);
+    let ClassifiedPacket::Icmp(icmp6) = classify_packet(&v6_icmp).unwrap() else {
+        panic!("expected ICMPv6");
+    };
+    assert_eq!(icmp6.version, IpVersion::V6);
+    assert_eq!(v6_icmp[icmp6.payload_start], 128);
+    assert_eq!(
+        &v6_icmp[icmp6.payload_start + 8..icmp6.payload_end],
+        b"ping6"
+    );
+
+    // IPv4 & IPv6 fragments.
+    let mut v4_mf = udp_packet(b"frag");
+    v4_mf[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+    assert_eq!(
+        classify_packet(&v4_mf).unwrap(),
+        ClassifiedPacket::Fragment(IpVersion::V4)
+    );
+    let mut v4_offset = udp_packet(b"frag");
+    v4_offset[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    assert_eq!(
+        classify_packet(&v4_offset).unwrap(),
+        ClassifiedPacket::Fragment(IpVersion::V4)
+    );
+    let mut v4_df_frag = udp_packet(b"frag");
+    v4_df_frag[6..8].copy_from_slice(&0x6000u16.to_be_bytes());
+    assert!(classify_packet(&v4_df_frag).is_err());
+    let mut v4_reserved = udp_packet(b"frag");
+    v4_reserved[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+    assert!(classify_packet(&v4_reserved).is_err());
+
+    let v6_frags = fragment_ipv6_packet(&ipv6_udp_packet(b"fragmented-payload"), 8, 99, true);
+    assert_eq!(
+        classify_packet(&v6_frags[0]).unwrap(),
+        ClassifiedPacket::Fragment(IpVersion::V6)
+    );
+
+    // Unsupported protocols and unknown IP versions.
+    assert_eq!(
+        classify_packet(&[0x50; 24]).unwrap(),
+        ClassifiedPacket::Unsupported
+    );
+    let mut gre = vec![0u8; 24];
+    gre[0] = 0x45;
+    gre[2..4].copy_from_slice(&24u16.to_be_bytes());
+    gre[9] = 47;
+    assert_eq!(
+        classify_packet(&gre).unwrap(),
+        ClassifiedPacket::Unsupported
+    );
+    let mut v6_esp = ipv6_tcp_packet(0x02);
+    v6_esp[6] = 50;
+    assert_eq!(
+        classify_packet(&v6_esp).unwrap(),
+        ClassifiedPacket::Unsupported
+    );
+    let mut v6_nonext = ipv6_tcp_packet(0x02);
+    v6_nonext[6] = 59;
+    assert_eq!(
+        classify_packet(&v6_nonext).unwrap(),
+        ClassifiedPacket::Unsupported
+    );
+
+    // Malformed & truncated packets.
+    assert!(classify_packet(&[]).is_err());
+    assert!(classify_packet(&[0x45; 19]).is_err());
+    assert!(classify_packet(&[0x44; 40]).is_err());
+    assert!(classify_packet(&[0x4f; 40]).is_err());
+    assert!(classify_packet(&[0x60; 39]).is_err());
+    let mut short_total = tcp_packet(0x02);
+    short_total[2..4].copy_from_slice(&16u16.to_be_bytes());
+    assert!(classify_packet(&short_total).is_err());
+    let mut bad_tcp_off = tcp_packet(0x02);
+    bad_tcp_off[32] = 0x40;
+    assert!(classify_packet(&bad_tcp_off).is_err());
+    let mut zero_port = tcp_packet(0x02);
+    zero_port[20..22].fill(0);
+    assert!(classify_packet(&zero_port).is_err());
+    let mut deep_v6 = wrap_ipv6_extensions(
+        &ipv6_tcp_packet(0x02),
+        &[
+            (60, 8),
+            (60, 8),
+            (60, 8),
+            (60, 8),
+            (60, 8),
+            (60, 8),
+            (60, 8),
+            (60, 8),
+        ],
+    );
+    assert!(classify_packet(&deep_v6).is_err());
+    deep_v6[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+    assert!(classify_packet(&deep_v6).is_err());
+}
+
+#[test]
+fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buffers() {
+    let config = TunDeviceConfig::default();
+    let mtu = config.mtu as usize;
+    let shared = Arc::new(SharedStack::new(&config).unwrap());
+    let semaphore = Arc::new(Semaphore::new(64));
+    let (udp_tx, mut udp_rx) = mpsc::channel(8);
+    let (icmp_tx, mut icmp_rx) = mpsc::channel(8);
+    let mut ipv4_fragments = Ipv4FragmentReassembler::default();
+    let mut ipv6_fragments = Ipv6FragmentReassembler::default();
+    let rules = IpRewriteRules::default();
+    let metrics = RuntimeMetrics::new();
+    let mut batch = DriverBatchBuffers::new(TUN_READ_BATCH, TUN_WRITE_BATCH);
+
+    // Seed local buffer pool with 36 reusable 1500-byte buffers.
+    for _ in 0..36 {
+        batch.recycle_local(Vec::with_capacity(mtu), mtu);
+    }
+    assert_eq!(batch.local_buffer_count(), 36);
+
+    let batch_now = Instant::now();
+    let mut dispatch = IngressDispatchContext {
+        ip_rewrite: &rules,
+        metrics: &metrics,
+        mtu,
+        ipv6_enabled: false,
+        udp_tx: &udp_tx,
+        icmp_tx: &icmp_tx,
+        ipv4_fragments: &mut ipv4_fragments,
+        ipv6_fragments: &mut ipv6_fragments,
+        accepting: true,
+    };
+
+    // Route dropped IPv6-on-IPv4-only TCP/ICMP + forwarded UDP/ICMP + malformed:
+    // every buffer must recycle immediately into `batch` without touching `SharedStack`.
+    shared.reset_lock_count();
+    let non_tcp_inputs = [
+        ipv6_tcp_packet(0x02),
+        icmpv6_echo_packet(b"v6-drop"),
+        udp_packet(b"v4-udp"),
+        icmp_echo_packet(b"v4-icmp"),
+        vec![0x45; 10],
+    ];
+    for raw in non_tcp_inputs {
+        let mut buf = batch.take_rx_buffer();
+        let ptr = buf.as_ptr();
+        buf.extend_from_slice(&raw);
+        let PacketRoute::Handled(Some(recycled)) =
+            route_ingress_packet(&mut dispatch, buf, batch_now)
+        else {
+            panic!("non-TCP / dropped packet must return Handled(Some(buffer))");
+        };
+        assert_eq!(recycled.as_ptr(), ptr, "pooled buffer must not leak");
+        batch.recycle_local(recycled, mtu);
+    }
+    assert_eq!(shared.lock_count(), 0);
+    assert_eq!(batch.local_buffer_count(), 36);
+    assert!(udp_rx.try_recv().is_ok());
+    assert!(icmp_rx.try_recv().is_ok());
+
+    // Stage 32 IPv4 TCP SYNs with zero stack locks.
+    let destination: SocketAddrV4 = "198.51.100.2:443".parse().unwrap();
+    for idx in 0..TUN_READ_BATCH as u16 {
+        let source: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 40_000 + idx);
+        let raw = tcp_segment(
+            source,
+            destination,
+            TcpControl::Syn,
+            1_000 + u32::from(idx),
+            None,
+        );
+        let mut buf = batch.take_rx_buffer();
+        buf.extend_from_slice(&raw);
+        match route_ingress_packet(&mut dispatch, buf, batch_now) {
+            PacketRoute::Tcp { parsed, packet } => batch.stage_tcp(parsed, packet),
+            _ => panic!("expected TCP SYN classification"),
+        }
+    }
+    assert_eq!(shared.lock_count(), 0);
+    assert_eq!(batch.staged_tcp_len(), TUN_READ_BATCH);
+
+    // Lock #1: commit all 32 TCP packets, poll smoltcp once, drain all 32 SYN-ACKs.
+    let outcome = shared
+        .lock()
+        .unwrap()
+        .commit_ingress_batch(&shared, &semaphore, true, &metrics, batch_now, &mut batch);
+    assert_eq!(shared.lock_count(), 1);
+    assert!(outcome.accepted.is_empty());
+    assert_eq!(batch.tx_len(), TUN_READ_BATCH);
+
+    // Write/drain all 32 SYN-ACKs locally with zero stack locks.
+    let mut outbound = Vec::with_capacity(TUN_WRITE_BATCH);
+    while let Some(pkt) = batch.pop_tx() {
+        outbound.push(pkt.clone());
+        batch.recycle_local(pkt, mtu);
+    }
+    assert_eq!(syn_acks(&outbound).len(), TUN_READ_BATCH);
+    assert_eq!(shared.lock_count(), 1);
+
+    // Lock #2: egress batch sync recycles the 32 written buffers back into the pool.
+    let mut pending_udp = None;
+    shared
+        .lock()
+        .unwrap()
+        .sync_driver_turn(&shared, batch_now, true, &mut pending_udp, &mut batch);
+    assert_eq!(shared.lock_count(), 2);
+
+    let state = shared.lock().unwrap();
+    assert_eq!(state.flows.len(), TUN_READ_BATCH);
+    assert_eq!(
+        batch.local_buffer_count() + state.device.pool.borrow().len(),
+        36,
+        "all 36 pooled buffers must be accounted for after a full 32-packet RW cycle"
+    );
+}
+
+#[test]
+fn single_packet_ingress_recycles_pooled_buffers_on_ipv6_drop_udp_icmp_and_syn_rejection() {
+    let mut captured = CapturedTcp::new(0); // 0 permits so SYN admission rejects.
+    let pool_len = |shared: &Arc<SharedStack>| shared.lock().unwrap().device.pool.borrow().len();
+
+    let take_pooled = |shared: &Arc<SharedStack>, raw: &[u8]| {
+        let mut buf = Vec::with_capacity(1500);
+        buf.extend_from_slice(raw);
+        let ptr = buf.as_ptr();
+        assert_eq!(pool_len(shared), 0);
+        (buf, ptr)
+    };
+
+    for (label, raw) in [
+        ("ipv6-tcp-on-ipv4-only", ipv6_tcp_packet(0x02)),
+        ("ipv6-icmp-on-ipv4-only", icmpv6_echo_packet(b"v6")),
+        ("ipv4-udp", udp_packet(b"udp")),
+        ("ipv4-icmp", icmp_echo_packet(b"icmp")),
+        ("malformed", vec![0x45; 10]),
+        ("rejected-syn-no-permit", tcp_packet(0x02)),
+    ] {
+        let (buf, ptr) = take_pooled(&captured.shared, &raw);
+        captured.enqueue(buf);
+        let recycled = captured
+            .shared
+            .lock()
+            .unwrap()
+            .device
+            .try_take_pooled_buffer()
+            .unwrap_or_else(|| panic!("{label}: pooled buffer was leaked instead of recycled"));
+        assert_eq!(
+            recycled.as_ptr(),
+            ptr,
+            "{label}: exact pooled allocation must be returned"
+        );
+    }
+
+    // Full ingress queue must also recycle dropped packets instead of leaking.
+    let flow = FlowKey {
+        source: "192.0.2.10:41000".parse().unwrap(),
+        destination: "198.51.100.2:443".parse().unwrap(),
+    };
+    let mut state = captured.shared.lock().unwrap();
+    for _ in 0..MAX_DEVICE_PACKET_QUEUE {
+        state.enqueue_ingress(flow, Vec::new());
+    }
+    let overflow_buf = Vec::with_capacity(1500);
+    let overflow_ptr = overflow_buf.as_ptr();
+    state.enqueue_ingress(flow, overflow_buf);
+    let recycled = state
+        .device
+        .try_take_pooled_buffer()
+        .expect("overflow ingress packet must be recycled");
+    assert_eq!(recycled.as_ptr(), overflow_ptr);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn driver_batches_32_packet_rw_cycle_without_per_packet_locks() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let config = TunDeviceConfig::default();
+        let mtu = config.mtu as usize;
+        let (device, client) = TunDevice::datagram_pair(config.clone()).unwrap();
+        device.enable_nonblocking_io().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let client = tokio::net::UnixDatagram::from_std(client).unwrap();
+        let shared = Arc::new(SharedStack::new(&config).unwrap());
+        let semaphore = Arc::new(Semaphore::new(64));
+        let (accepted, _accepted_rx) = mpsc::unbounded_channel();
+        let (udp_incoming, _udp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (_replies, udp_outbound) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (icmp_incoming, _icmp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
+        let (cmd_tx, commands) = mpsc::unbounded_channel();
+
+        let driver = tokio::spawn(run_tun_driver(
+            device,
+            Arc::clone(&shared),
+            Arc::clone(&semaphore),
+            || TunIngressPolicy {
+                udp_priority: true,
+                ip_rewrite: Arc::default(),
+            },
+            DriverChannels {
+                accepted,
+                udp_incoming,
+                udp_outbound,
+                icmp_incoming,
+                commands,
+            },
+            TunDriverConfig {
+                mtu,
+                ipv6_enabled: false,
+                metrics: RuntimeMetrics::new(),
+            },
+        ));
+
+        // Let the driver complete its initial idle turn before measuring.
+        tokio::task::yield_now().await;
+        shared.reset_lock_count();
+
+        let destination: SocketAddrV4 = "198.51.100.2:443".parse().unwrap();
+        for idx in 0..TUN_READ_BATCH as u16 {
+            let source = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 45_000 + idx);
+            let syn = tcp_segment(
+                source,
+                destination,
+                TcpControl::Syn,
+                1_000 + u32::from(idx),
+                None,
+            );
+            client.send(&syn).await.unwrap();
+        }
+
+        let mut received = Vec::with_capacity(TUN_READ_BATCH);
+        let mut buf = [0u8; 1500];
+        while received.len() < TUN_READ_BATCH {
+            let len = client.recv(&mut buf).await.unwrap();
+            received.push(buf[..len].to_vec());
+        }
+        assert_eq!(syn_acks(&received).len(), TUN_READ_BATCH);
+
+        let locks = shared.lock_count();
+        assert!(
+            locks <= 8,
+            "batched 32-packet RW cycle took {locks} StackState locks (expected far fewer than 94)"
+        );
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown);
+        driver.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn syn_admission_rejects_bad_checksums_while_established_traffic_flows_cleanly() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Bad-checksum IPv4 SYN and IPv6 SYN are rejected before listener creation.
+        let mut bad_v4_syn = tcp_segment(
+            "192.0.2.20:42000".parse().unwrap(),
+            "198.51.100.5:443".parse().unwrap(),
+            TcpControl::Syn,
+            1_000,
+            None,
+        );
+        bad_v4_syn[36] ^= 0xff;
+        assert!(classify_packet(&bad_v4_syn).is_err());
+
+        let mut bad_v4_ip_syn = tcp_segment(
+            "192.0.2.20:42001".parse().unwrap(),
+            "198.51.100.5:443".parse().unwrap(),
+            TcpControl::Syn,
+            1_000,
+            None,
+        );
+        bad_v4_ip_syn[10] ^= 0xff;
+        assert!(classify_packet(&bad_v4_ip_syn).is_err());
+
+        let mut bad_v6_syn = ipv6_tcp_packet(0x02);
+        bad_v6_syn[56] ^= 0xff;
+        assert!(classify_packet(&bad_v6_syn).is_err());
+
+        let dual_config = TunDeviceConfig {
+            ipv6_address: Some("2001:db8::1/64".parse().unwrap()),
+            ..TunDeviceConfig::default()
+        };
+        let mut stack = CapturedTcp::with_config(2, dual_config);
+        stack.enqueue(bad_v4_syn);
+        stack.enqueue(bad_v4_ip_syn);
+        stack.enqueue(bad_v6_syn);
+        let (accepted, sent) = stack.turn();
+        assert!(accepted.is_empty());
+        assert!(sent.is_empty());
+        assert!(stack.shared.lock().unwrap().flows.is_empty());
+        assert_eq!(stack.semaphore.available_permits(), 2);
+
+        // 2. Unknown-flow non-SYN with bad TCP checksum skips redundant classifier
+        // checksum and is dropped silently by smoltcp (no RST emitted).
+        let mut bad_unknown_ack = tcp_segment(
+            "192.0.2.30:43000".parse().unwrap(),
+            "198.51.100.5:443".parse().unwrap(),
+            TcpControl::None,
+            2_000,
+            Some(9_000),
+        );
+        bad_unknown_ack[36] ^= 0xff;
+        assert!(matches!(
+            classify_packet(&bad_unknown_ack),
+            Ok(ClassifiedPacket::Tcp(ClassifiedTcp {
+                initial_syn: false,
+                ..
+            }))
+        ));
+        let (_, sent) = stack.deliver(bad_unknown_ack);
+        assert!(
+            resets(&sent).is_empty(),
+            "smoltcp must drop bad-checksum ACK"
+        );
+
+        // 3. Valid established connection: bad-checksum data segment is dropped by
+        // smoltcp while valid established payloads flow bidirectionally.
+        let client: SocketAddrV4 = "192.0.2.20:42000".parse().unwrap();
+        let destination: SocketAddrV4 = "198.51.100.5:443".parse().unwrap();
+        let (mut connection, server_next) = stack.connect(client, destination);
+
+        let mut corrupted_data =
+            tcp_data_segment(client, destination, 1_001, server_next, b"corrupted!!");
+        corrupted_data[36] ^= 0xff;
+        assert!(matches!(
+            classify_packet(&corrupted_data),
+            Ok(ClassifiedPacket::Tcp(ClassifiedTcp {
+                initial_syn: false,
+                ..
+            }))
+        ));
+        stack.deliver(corrupted_data);
+        let mut read_buf = [0u8; 32];
+        let mut probe = ReadBuf::new(&mut read_buf);
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut connection.stream).poll_read(&mut cx, &mut probe),
+            Poll::Pending
+        ));
+
+        // Now deliver a valid established segment and read it cleanly.
+        let valid_data = tcp_data_segment(client, destination, 1_001, server_next, b"hello-world");
+        stack.deliver(valid_data);
+        let read = connection.stream.read(&mut read_buf).await.unwrap();
+        assert_eq!(&read_buf[..read], b"hello-world");
+
+        // Write server reply and verify smoltcp emits a valid TCP payload segment.
+        connection.stream.write_all(b"reply-ok").await.unwrap();
+        let (_, sent) = stack.turn();
+        assert_eq!(payloads(&sent), [b"reply-ok".len()]);
+    })
+    .await
+    .unwrap();
 }

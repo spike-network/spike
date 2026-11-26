@@ -6,13 +6,11 @@ use crate::runtime::capture::CaptureSnapshot;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use crate::runtime::capture::tun::TunPacketFraming;
 pub(crate) use crate::runtime::network::tun_packet::TunUdpDatagram;
-#[cfg(all(test, unix))]
 use crate::runtime::network::tun_packet::TunUdpFlow;
 #[cfg(test)]
 pub(crate) use crate::runtime::network::tun_packet::parse_ipv4_udp_packet;
 #[cfg(all(test, unix))]
 use crate::runtime::network::tun_packet::parse_ipv6_udp_packet;
-use crate::runtime::network::tun_packet::parse_udp_packet;
 use crate::runtime::network::tun_packet::{
     Ipv4FragmentKey, TunPacketSink, TunPackets, fragment_ipv4_packet, fragment_ipv6_packet_to_mtu,
     internet_checksum, ipv4_fragment_metadata, ipv6_pseudo_header, parse_ipv6_transport,
@@ -84,6 +82,7 @@ pub mod bench;
 #[cfg(all(test, unix))]
 mod flow_tests;
 mod fragment;
+#[cfg_attr(not(test), allow(dead_code))]
 mod icmp;
 #[cfg(windows)]
 mod icmp_windows;
@@ -364,6 +363,174 @@ impl TunTcpRuntime {
     }
 }
 
+struct IngressDispatchContext<'a> {
+    ip_rewrite: &'a IpRewriteRules,
+    metrics: &'a RuntimeMetrics,
+    mtu: usize,
+    ipv6_enabled: bool,
+    udp_tx: &'a mpsc::Sender<TunUdpDatagram>,
+    icmp_tx: &'a mpsc::Sender<TunIcmpPacket>,
+    ipv4_fragments: &'a mut Ipv4FragmentReassembler,
+    ipv6_fragments: &'a mut Ipv6FragmentReassembler,
+    accepting: bool,
+}
+
+enum PacketRoute {
+    RewriteTx(Vec<u8>),
+    Tcp {
+        parsed: ClassifiedTcp,
+        packet: Vec<u8>,
+    },
+    Handled(Option<Vec<u8>>),
+}
+
+fn route_ingress_packet(
+    ctx: &mut IngressDispatchContext<'_>,
+    mut packet: Vec<u8>,
+    now: Instant,
+) -> PacketRoute {
+    match super::ip_rewrite::apply(&mut packet, ctx.ip_rewrite, ctx.mtu) {
+        Ok(Some(action)) => {
+            ctx.metrics.record_ip_rewrite(action);
+            if packet.is_empty() {
+                return PacketRoute::Handled(Some(packet));
+            }
+            return PacketRoute::RewriteTx(packet);
+        }
+        Ok(None) => {}
+        Err(reason) => {
+            tracing::debug!(reason, "dropping malformed TUN IP rewrite packet");
+            return PacketRoute::Handled(Some(packet));
+        }
+    }
+
+    let classified = match classify_packet(&packet) {
+        Ok(ClassifiedPacket::Fragment(IpVersion::V4)) => {
+            match ctx.ipv4_fragments.push(packet, now) {
+                Ok(Some(reassembled)) => {
+                    packet = reassembled;
+                    match classify_packet(&packet) {
+                        Ok(classified) => classified,
+                        Err(reason) => {
+                            tracing::debug!(reason, "dropping malformed reassembled IPv4 packet");
+                            return PacketRoute::Handled(Some(packet));
+                        }
+                    }
+                }
+                Ok(None) => return PacketRoute::Handled(None),
+                Err(reason) => {
+                    tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
+                    return PacketRoute::Handled(None);
+                }
+            }
+        }
+        Ok(ClassifiedPacket::Fragment(IpVersion::V6)) => {
+            match ctx.ipv6_fragments.push(packet, now) {
+                Ok(Some(reassembled)) => {
+                    packet = reassembled;
+                    match classify_packet(&packet) {
+                        Ok(classified) => classified,
+                        Err(reason) => {
+                            tracing::debug!(reason, "dropping malformed reassembled IPv6 packet");
+                            return PacketRoute::Handled(Some(packet));
+                        }
+                    }
+                }
+                Ok(None) => return PacketRoute::Handled(None),
+                Err(reason) => {
+                    tracing::debug!(reason, "dropping malformed TUN IPv6 fragment");
+                    return PacketRoute::Handled(None);
+                }
+            }
+        }
+        Ok(classified) => classified,
+        Err(reason) => {
+            tracing::debug!(reason, "dropping malformed TUN packet");
+            return PacketRoute::Handled(Some(packet));
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    if matches!(
+        classified,
+        ClassifiedPacket::Tcp(_) | ClassifiedPacket::Udp(_)
+    ) && crate::runtime::capture::peer_host::HostPassthrough::for_metrics(ctx.metrics)
+        .reply(&packet, now)
+    {
+        return PacketRoute::Handled(Some(packet));
+    }
+
+    match classified {
+        ClassifiedPacket::Icmp(icmp) => {
+            if icmp.version == IpVersion::V6 && !ctx.ipv6_enabled {
+                return PacketRoute::Handled(Some(packet));
+            }
+            if ctx.accepting {
+                let payload = packet[icmp.payload_start..icmp.payload_end].to_vec();
+                let message = match (icmp.source, icmp.destination) {
+                    (IpAddr::V4(source), IpAddr::V4(destination)) => TunIcmpPacket::Ipv4 {
+                        source,
+                        destination,
+                        payload,
+                    },
+                    (IpAddr::V6(source), IpAddr::V6(destination)) => TunIcmpPacket::Ipv6 {
+                        source,
+                        destination,
+                        payload,
+                    },
+                    _ => return PacketRoute::Handled(Some(packet)),
+                };
+                match ctx.icmp_tx.try_send(message) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(dropped)) => {
+                        tracing::debug!(
+                            source = %dropped.source(),
+                            destination = %dropped.destination(),
+                            "dropping TUN ICMP packet because the bounded ingress queue is full"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::debug!("dropping TUN ICMP packet because the forwarder stopped");
+                    }
+                }
+            }
+            PacketRoute::Handled(Some(packet))
+        }
+        ClassifiedPacket::Udp(udp) => {
+            if ctx.accepting {
+                let datagram = TunUdpDatagram {
+                    flow: udp.flow,
+                    payload: packet[udp.payload_start..udp.payload_end].to_vec(),
+                };
+                match ctx.udp_tx.try_send(datagram) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(datagram)) => {
+                        tracing::debug!(
+                            source = %datagram.flow.source,
+                            destination = %datagram.flow.destination,
+                            "dropping TUN UDP datagram because the bounded ingress queue is full"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        tracing::debug!("dropping TUN UDP datagram because the relay stopped");
+                    }
+                }
+            }
+            PacketRoute::Handled(Some(packet))
+        }
+        ClassifiedPacket::Tcp(parsed) => {
+            if parsed.version == IpVersion::V6 && !ctx.ipv6_enabled {
+                return PacketRoute::Handled(Some(packet));
+            }
+            PacketRoute::Tcp { parsed, packet }
+        }
+        ClassifiedPacket::Fragment(_) | ClassifiedPacket::Unsupported => {
+            PacketRoute::Handled(Some(packet))
+        }
+    }
+}
+
+#[cfg(any(test, feature = "bench-internals"))]
 struct TunPacketIngress<'a> {
     ip_rewrite: &'a IpRewriteRules,
     metrics: &'a RuntimeMetrics,
@@ -378,6 +545,7 @@ struct TunPacketIngress<'a> {
     accepting: bool,
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 impl TunPacketIngress<'_> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn enqueue_frame(
@@ -399,7 +567,8 @@ impl TunPacketIngress<'_> {
         self.enqueue(buffer)
     }
 
-    fn enqueue(self, mut packet: Vec<u8>) -> Result<()> {
+    fn enqueue(self, packet: Vec<u8>) -> Result<()> {
+        let now = Instant::now();
         let Self {
             shared,
             semaphore,
@@ -413,148 +582,31 @@ impl TunPacketIngress<'_> {
             mtu,
             ipv6_enabled,
         } = self;
-        match super::ip_rewrite::apply(&mut packet, ip_rewrite, mtu) {
-            Ok(Some(action)) => {
-                metrics.record_ip_rewrite(action);
-                shared.lock()?.handle_ip_rewrite_packet(packet, metrics);
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN IP rewrite packet");
-                shared.lock()?.recycle_packet(packet);
-                return Ok(());
-            }
-        }
-        let packet = if packet.first().is_some_and(|byte| byte >> 4 == 4) {
-            match ipv4_fragments.push(packet, Instant::now()) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(()),
-                Err(reason) => {
-                    tracing::debug!(reason, "dropping malformed TUN IPv4 fragment");
-                    return Ok(());
-                }
-            }
-        } else if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-            match ipv6_fragments.push(packet, Instant::now()) {
-                Ok(Some(packet)) => packet,
-                Ok(None) => return Ok(()),
-                Err(reason) => {
-                    tracing::debug!(reason, "dropping malformed TUN IPv6 fragment");
-                    return Ok(());
-                }
-            }
-        } else {
-            packet
+        let mut ctx = IngressDispatchContext {
+            ip_rewrite,
+            metrics,
+            mtu,
+            ipv6_enabled,
+            udp_tx,
+            icmp_tx,
+            ipv4_fragments,
+            ipv6_fragments,
+            accepting,
         };
-        #[cfg(target_os = "macos")]
-        if crate::runtime::capture::peer_host::HostPassthrough::for_metrics(metrics)
-            .reply(&packet, Instant::now())
-        {
-            shared.lock()?.recycle_packet(packet);
-            return Ok(());
+        match route_ingress_packet(&mut ctx, packet, now) {
+            PacketRoute::RewriteTx(response) => {
+                shared.lock()?.handle_ip_rewrite_packet(response, metrics);
+            }
+            PacketRoute::Tcp { parsed, packet } => {
+                let mut state = shared.lock()?;
+                let smol_now = state.smol_now(now);
+                state.admit_and_enqueue_tcp(parsed, packet, semaphore, accepting, smol_now);
+            }
+            PacketRoute::Handled(Some(buffer)) if buffer.capacity() != 0 => {
+                shared.lock()?.recycle_packet(buffer);
+            }
+            PacketRoute::Handled(_) => {}
         }
-        let is_ipv6 = packet.first().is_some_and(|byte| byte >> 4 == 6);
-        let parsed_icmp = if is_ipv6 {
-            if ipv6_enabled {
-                parse_ipv6_icmp_packet(&packet)
-            } else {
-                Ok(None)
-            }
-        } else {
-            parse_ipv4_icmp_packet(&packet)
-        };
-        match parsed_icmp {
-            Ok(Some(icmp)) => {
-                if accepting {
-                    match icmp_tx.try_send(icmp) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(packet)) => {
-                            tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because the bounded ingress queue is full");
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            tracing::debug!(
-                                "dropping TUN ICMP packet because the forwarder stopped"
-                            );
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN ICMP packet");
-                return Ok(());
-            }
-        }
-        match parse_udp_packet(&packet) {
-            Ok(Some(datagram)) => {
-                if accepting {
-                    match udp_tx.try_send(datagram) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(datagram)) => {
-                            tracing::debug!(
-                                source = %datagram.flow.source,
-                                destination = %datagram.flow.destination,
-                                "dropping TUN UDP datagram because the bounded ingress queue is full"
-                            );
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            tracing::debug!("dropping TUN UDP datagram because the relay stopped");
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            Ok(None) => {}
-            Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN UDP packet");
-                return Ok(());
-            }
-        }
-        let parsed_tcp = if is_ipv6 {
-            if !ipv6_enabled {
-                return Ok(());
-            }
-            parse_ipv6_tcp_packet(&packet)
-        } else {
-            parse_ipv4_tcp_packet(&packet)
-        };
-        let parsed = match parsed_tcp {
-            Ok(Some(parsed)) => parsed,
-            Ok(None) => return Ok(()),
-            Err(reason) => {
-                tracing::debug!(reason, "dropping malformed TUN packet");
-                return Ok(());
-            }
-        };
-        let mut state = shared.lock()?;
-        if parsed.initial_syn && !state.has_flow(&parsed.flow) {
-            if !accepting || !state.has_ingress_room() {
-                return Ok(());
-            }
-            let permit = match Arc::clone(semaphore).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        source = %parsed.flow.source,
-                        destination = %parsed.flow.destination,
-                        "connection limit reached, dropping TUN TCP SYN"
-                    );
-                    return Ok(());
-                }
-            };
-            if let Err(error) = state.add_listener(parsed.flow, permit) {
-                tracing::debug!(
-                    source = %parsed.flow.source,
-                    destination = %parsed.flow.destination,
-                    error = %error,
-                    "dropping unaddressable TUN TCP SYN"
-                );
-                return Ok(());
-            }
-        }
-        state.enqueue_ingress(parsed.flow, packet);
         Ok(())
     }
 }
@@ -674,6 +726,24 @@ mod pipe_queue {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn deliver_accepted(
+    accepted_tx: &mpsc::UnboundedSender<TunAcceptedConnection>,
+    accepting: bool,
+    accepted: Vec<TunAcceptedConnection>,
+) -> bool {
+    for connection in accepted {
+        if accepting {
+            if accepted_tx.send(connection).is_err() {
+                return false;
+            }
+        } else {
+            drop(connection);
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,
@@ -706,13 +776,10 @@ async fn run_tun_driver(
         mut commands,
     } = channels;
     let mut read_buffer = vec![0; framing.read_buffer_len(mtu)];
-    // Ingress copies into, and egress returns, buffers from the device pool.
-    let mut ingress_buffer = Vec::new();
-    let mut written_buffer = None;
+    let mut batch = DriverBatchBuffers::new(TUN_READ_BATCH, TUN_WRITE_BATCH);
     let mut accepting = true;
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
-    let mut pending_fifo_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
     let mut ipv4_fragments = Ipv4FragmentReassembler::default();
     let mut ipv6_fragments = Ipv6FragmentReassembler::default();
@@ -720,6 +787,10 @@ async fn run_tun_driver(
     let mut write_retry = TunIoRetry::default();
     let mut bridge_dropped = 0_u64;
     let mut last_drop_log = Instant::now();
+    let mut next_poll_at = last_drop_log;
+    let mut ingress_room = MAX_DEVICE_PACKET_QUEUE;
+    let mut can_enqueue_udp_reply = true;
+    let mut stack_synced = false;
     let driver_sleep = tokio::time::sleep(MAX_DRIVER_SLEEP);
     tokio::pin!(driver_sleep);
     tracing::info!(interface = %interface_name, platform, "TUN forwarding started");
@@ -728,19 +799,6 @@ async fn run_tun_driver(
         // a queue that stays ready would keep the driver running and starve
         // the relay tasks it wakes.
         tokio::task::consume_budget().await;
-        let now = Instant::now();
-        ipv4_fragments.prune_expired(now);
-        ipv6_fragments.prune_expired(now);
-        let (accepted, delay) = poll_stack(&shared)?;
-        for connection in accepted {
-            if accepting {
-                if accepted_tx.send(connection).is_err() {
-                    return Ok(());
-                }
-            } else {
-                drop(connection);
-            }
-        }
         let udp_priority = load_policy().udp_priority;
         if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
             match udp_outbound.try_recv() {
@@ -749,27 +807,42 @@ async fn run_tun_driver(
                 Err(mpsc::error::TryRecvError::Disconnected) => udp_outbound_open = false,
             }
         }
-        let (can_read, can_enqueue_udp_reply) = shared.lock()?.prepare_driver_turn(
-            &mut written_buffer,
-            &mut ingress_buffer,
-            udp_priority,
-            &mut pending_udp_outbound,
-            &mut pending_fifo_outbound,
-        );
+        if !udp_priority && pending_udp_outbound.is_some() {
+            stack_synced = false;
+        }
+        if !stack_synced || shared.is_dirty() {
+            let now = Instant::now();
+            ipv4_fragments.prune_expired(now);
+            ipv6_fragments.prune_expired(now);
+            let outcome = shared.lock()?.sync_driver_turn(
+                &shared,
+                now,
+                udp_priority,
+                &mut pending_udp_outbound,
+                &mut batch,
+            );
+            if !deliver_accepted(&accepted_tx, accepting, outcome.accepted) {
+                return Ok(());
+            }
+            next_poll_at = now + outcome.delay;
+            ingress_room = outcome.ingress_room;
+            can_enqueue_udp_reply = outcome.can_enqueue_udp_reply;
+            stack_synced = true;
+        }
         let egress_class = egress_scheduler.select(
             pending_udp_outbound.is_some(),
-            pending_fifo_outbound.is_some(),
+            batch.has_tx_ready(),
             udp_priority,
         );
-        let outbound = match egress_class {
-            Some(TunEgressClass::Udp) => pending_udp_outbound.as_ref(),
-            Some(TunEgressClass::Tcp) => pending_fifo_outbound.as_ref(),
-            None => None,
-        };
-        let now = tokio::time::Instant::now();
-        let read_ready = read_retry.ready(now);
-        let write_ready = write_retry.ready(now);
-        let mut wake_at = now + delay;
+        let can_read = ingress_room > 0;
+        let (read_ready, write_ready) =
+            if read_retry.retry_at().is_some() || write_retry.retry_at().is_some() {
+                let now = tokio::time::Instant::now();
+                (read_retry.ready(now), write_retry.ready(now))
+            } else {
+                (true, true)
+            };
+        let mut wake_at = tokio::time::Instant::from_std(next_poll_at);
         if let Some(retry_at) = read_retry.retry_at() {
             wake_at = wake_at.min(retry_at);
         }
@@ -787,27 +860,33 @@ async fn run_tun_driver(
                         shared.lock()?.abort_unaccepted();
                         shared.notify_one();
                         let _ = acknowledge.send(());
+                        stack_synced = false;
                     }
                     Some(DriverCommand::Shutdown) | None => break,
                 }
             }
-            readiness = device.writable(), if outbound.is_some() && write_ready => {
+            readiness = device.writable(), if egress_class.is_some() && write_ready => {
                 let mut readiness = readiness.with_context(|| format!("wait to write {platform} TUN packet"))?;
                 let mut class = egress_class.expect("writable branch requires a packet class");
-                // Like reads, queued packets are written as a batch; the stack
-                // runs again once the batch ends.
+                let mut wrote_any = false;
+                // Write the already-drained TX batch without touching the stack
+                // lock; one sync turn at the end of the batch recycles buffers
+                // and drains the next batch.
                 for index in 0..TUN_WRITE_BATCH {
                     if index > 0 {
                         tokio::task::consume_budget().await;
-                        shared
-                            .lock()?
-                            .advance_write_batch(&mut written_buffer, &mut pending_fifo_outbound);
                         if udp_priority && pending_udp_outbound.is_none() && udp_outbound_open {
-                            pending_udp_outbound = udp_outbound.try_recv().ok();
+                            match udp_outbound.try_recv() {
+                                Ok(packet) => pending_udp_outbound = Some(packet),
+                                Err(mpsc::error::TryRecvError::Empty) => {}
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    udp_outbound_open = false;
+                                }
+                            }
                         }
                         match egress_scheduler.select(
                             pending_udp_outbound.is_some(),
-                            pending_fifo_outbound.is_some(),
+                            batch.has_tx_ready(),
                             udp_priority,
                         ) {
                             Some(next) => class = next,
@@ -815,26 +894,32 @@ async fn run_tun_driver(
                         }
                     }
                     let packet = match class {
-                        TunEgressClass::Tcp => pending_fifo_outbound.as_ref(),
+                        TunEgressClass::Tcp => batch.front_tx(),
                         TunEgressClass::Udp => pending_udp_outbound.as_ref(),
                     }
                     .expect("selected egress class has a packet");
                     match readiness.try_io(|inner| inner.get_ref().write_packet(framing, packet)) {
                         Ok(Ok(())) => {
-                            written_buffer = match class {
-                                TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                            if let Some(buffer) = match class {
+                                TunEgressClass::Tcp => batch.pop_tx(),
                                 TunEgressClass::Udp => pending_udp_outbound.take(),
-                            };
+                            } {
+                                batch.recycle_local(buffer, mtu);
+                            }
                             egress_scheduler.record_sent(class);
                             write_retry.reset();
+                            wrote_any = true;
                         }
                         Ok(Err(error)) if packet_bridge_backpressure(framing, &error) => {
-                            written_buffer = match class {
-                                TunEgressClass::Tcp => pending_fifo_outbound.take(),
+                            if let Some(buffer) = match class {
+                                TunEgressClass::Tcp => batch.pop_tx(),
                                 TunEgressClass::Udp => pending_udp_outbound.take(),
-                            };
+                            } {
+                                batch.recycle_local(buffer, mtu);
+                            }
                             egress_scheduler.record_sent(class);
                             write_retry.reset();
+                            wrote_any = true;
                             bridge_dropped = bridge_dropped.saturating_add(1);
                             if bridge_dropped == 1 || last_drop_log.elapsed() >= Duration::from_secs(1) {
                                 tracing::warn!(dropped = bridge_dropped, "packet bridge egress dropped under backpressure");
@@ -858,44 +943,73 @@ async fn run_tun_driver(
                         Err(_) => break,
                     }
                 }
+                if wrote_any {
+                    stack_synced = false;
+                }
             }
             packet = udp_outbound.recv(), if udp_outbound_open && pending_udp_outbound.is_none() && (udp_priority || can_enqueue_udp_reply) => {
                 match packet {
                     Some(packet) if udp_priority => pending_udp_outbound = Some(packet),
-                    Some(packet) => shared.lock()?.push_outbound_packet(packet),
+                    Some(packet) => {
+                        shared.lock()?.push_outbound_packet(packet);
+                        stack_synced = false;
+                    }
                     None => udp_outbound_open = false,
                 }
             }
             readiness = device.readable(), if can_read && read_ready => {
                 let mut readiness = readiness.with_context(|| format!("wait for {platform} TUN packet"))?;
+                let batch_now = Instant::now();
                 let policy = load_policy();
-                // One stack turn per batch instead of per packet. Each extra
-                // frame still draws on the coop budget.
+                ipv4_fragments.prune_expired(batch_now);
+                ipv6_fragments.prune_expired(batch_now);
+                let mut dispatch = IngressDispatchContext {
+                    ip_rewrite: &policy.ip_rewrite,
+                    metrics: &metrics,
+                    mtu,
+                    ipv6_enabled,
+                    udp_tx: &udp_tx,
+                    icmp_tx: &icmp_tx,
+                    ipv4_fragments: &mut ipv4_fragments,
+                    ipv6_fragments: &mut ipv6_fragments,
+                    accepting,
+                };
+                // Read, classify, and stage up to one batch without locking
+                // `StackState`, then commit all TCP/rewrite packets and poll
+                // smoltcp once at the end of the batch.
                 for frame in 0..TUN_READ_BATCH {
+                    if batch.staged_tcp_len() >= ingress_room {
+                        break;
+                    }
                     if frame > 0 {
                         tokio::task::consume_budget().await;
-                        let Some(buffer) = shared.lock()?.next_ingress_buffer_if_ready() else {
-                            break;
-                        };
-                        ingress_buffer = buffer;
                     }
                     match readiness.try_io(|inner| inner.get_ref().read_frame(&mut read_buffer)) {
                         Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
                         Ok(Ok(read)) => {
-                            TunPacketIngress {
-                                ip_rewrite: &policy.ip_rewrite,
-                                metrics: &metrics,
-                                mtu,
-                                ipv6_enabled,
-                                shared: &shared,
-                                semaphore: &semaphore,
-                                udp_tx: &udp_tx,
-                                icmp_tx: &icmp_tx,
-                                ipv4_fragments: &mut ipv4_fragments,
-                                ipv6_fragments: &mut ipv6_fragments,
-                                accepting,
+                            let mut buffer = batch.take_rx_buffer();
+                            match framing.decode(&read_buffer[..read]) {
+                                Ok(packet) => {
+                                    buffer.clear();
+                                    buffer.extend_from_slice(packet);
+                                    match route_ingress_packet(&mut dispatch, buffer, batch_now) {
+                                        PacketRoute::RewriteTx(response) => {
+                                            batch.stage_rewrite(response);
+                                        }
+                                        PacketRoute::Tcp { parsed, packet } => {
+                                            batch.stage_tcp(parsed, packet);
+                                        }
+                                        PacketRoute::Handled(Some(unused)) => {
+                                            batch.recycle_local(unused, mtu);
+                                        }
+                                        PacketRoute::Handled(None) => {}
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%error, "dropping malformed TUN packet frame");
+                                    batch.recycle_local(buffer, mtu);
+                                }
                             }
-                            .enqueue_frame(framing, &read_buffer[..read], std::mem::take(&mut ingress_buffer))?;
                             read_retry.reset();
                         }
                         Ok(Err(error)) => {
@@ -915,9 +1029,32 @@ async fn run_tun_driver(
                         Err(_) => break,
                     }
                 }
+                if batch.has_staged_ingress() {
+                    let outcome = shared.lock()?.commit_ingress_batch(
+                        &shared,
+                        &semaphore,
+                        accepting,
+                        &metrics,
+                        batch_now,
+                        &mut batch,
+                    );
+                    if !deliver_accepted(&accepted_tx, accepting, outcome.accepted) {
+                        return Ok(());
+                    }
+                    next_poll_at = batch_now + outcome.delay;
+                    ingress_room = outcome.ingress_room;
+                    can_enqueue_udp_reply = outcome.can_enqueue_udp_reply;
+                    stack_synced = true;
+                } else if batch_now >= next_poll_at || shared.is_dirty() {
+                    stack_synced = false;
+                }
             }
-            _ = shared.notified() => {}
-            _ = &mut driver_sleep => {}
+            _ = shared.notified() => {
+                stack_synced = false;
+            }
+            _ = &mut driver_sleep => {
+                stack_synced = false;
+            }
         }
     }
     tracing::info!(interface = %interface_name, platform, "TUN forwarding stopped");
