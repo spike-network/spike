@@ -2464,11 +2464,15 @@ async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
     assert_eq!(length, envelope_length);
     let mut sent = length;
     datagram
-        .send("origin.example.test".into(), 443, initial)
+        .send("origin.example.test".into(), 443, initial.clone())
         .await
         .unwrap();
     let (length, next_peer) = server.recv_from(&mut buffer).await.unwrap();
-    assert_eq!(length, envelope_length);
+    assert_eq!(
+        &buffer[..length],
+        initial.as_slice(),
+        "subsequent pre-establishment QPM datagrams on the same socket must be raw QUIC"
+    );
     assert_eq!(
         peer, next_peer,
         "pre-establishment QPM datagrams must keep the same UDP socket"
@@ -4629,6 +4633,79 @@ async fn socks5_session_rejects_bad_versions_and_invalid_credentials() {
             );
             server.await.unwrap();
         }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn session_ss_survives_transient_icmp_connection_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let engine = engine_from_profile(&format!(
+            "[Proxy]\nLeaf = ss, 127.0.0.1, {port}, encrypt-method=none, password=mock-secret, udp-relay=true\n"
+        ));
+        let mut datagram = open_policy_datagram(
+            &engine,
+            "Leaf",
+            "origin.example.test",
+            Vec::new(),
+            Duration::from_secs(2),
+            engine.dial_options(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Send while no listener is bound on `port` to provoke ICMP Port Unreachable
+        // (ConnectionRefused) on the connected UDP socket's recv path.
+        datagram
+            .send("origin.example.test".into(), 53, b"mock-probe".to_vec())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Bind a server on the same port and confirm the same session still relays traffic.
+        let server = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut crypto = SsUdpCrypto::new(SsMethod::None, "").unwrap();
+            let mut buf = [0u8; 2048];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            let (host, target_port, payload) = crypto.open(&buf[..len]).unwrap();
+            assert_eq!(
+                (host.as_str(), target_port, payload.as_slice()),
+                ("origin.example.test", 53, b"mock-after-icmp".as_slice())
+            );
+            let reply = crypto.seal(&host, target_port, b"mock-reply").unwrap();
+            server.send_to(&reply, peer).await.unwrap();
+        });
+
+        // Retry send up to 3 times in case the OS queued a second ECONNREFUSED on send.
+        let mut received = None;
+        for _ in 0..3 {
+            datagram
+                .send(
+                    "origin.example.test".into(),
+                    53,
+                    b"mock-after-icmp".to_vec(),
+                )
+                .await
+                .expect("transient ICMP ConnectionRefused must not tear down Shadowsocks UDP session");
+            if let Ok(reply) = tokio::time::timeout(Duration::from_millis(250), datagram.recv()).await
+            {
+                received = Some(reply.expect("Shadowsocks UDP session failed after ICMP error"));
+                break;
+            }
+        }
+        assert_eq!(
+            received,
+            Some(("origin.example.test".into(), 53, b"mock-reply".to_vec()))
+        );
+        drop(datagram);
+        server_task.await.unwrap();
     })
     .await
     .unwrap();

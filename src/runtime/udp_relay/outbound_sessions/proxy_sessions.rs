@@ -68,6 +68,13 @@ pub(super) struct SsUdpServer<'a> {
     pub(super) password: &'a str,
 }
 
+fn is_transient_udp_recv_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 pub(super) async fn session_ss(
     reply_sink: UdpReplySink,
     endpoint: SsUdpServer<'_>,
@@ -114,7 +121,14 @@ pub(super) async fn session_ss(
                 }
             }
             r = sock.recv(&mut buf) => {
-                let n = r?;
+                let n = match r {
+                    Ok(n) => n,
+                    Err(e) if is_transient_udp_recv_error(&e) => {
+                        debug!(error = %e, "ignoring transient ss udp recv error");
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 match crypto.open(&buf[..n]) {
                     Ok((h, p, data)) => {
                         reply_sink.send_owned(h, p, data).await?;
@@ -1064,12 +1078,14 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                 replies,
             } = flow;
             let mut datagram = underlying.dial().await?;
-            let envelope = snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, false)?;
+            let mut envelope_sent = false;
+            let envelope =
+                snell_v5_quic_proxy_wire(&psk, &host, port, &first_payload, envelope_sent)?;
             datagram
                 .send(server.clone(), sport, envelope)
                 .await
                 .context("send Snell QUIC proxy envelope through underlying-proxy")?;
-            let mut established = false;
+            envelope_sent = true;
             let mut idle = IdleTimer::new(idle_timeout);
             loop {
                 tokio::select! {
@@ -1080,7 +1096,7 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                             &host,
                             port,
                             &payload,
-                            established,
+                            envelope_sent,
                         )?;
                         datagram
                             .send(server.clone(), sport, payload)
@@ -1090,7 +1106,6 @@ pub(super) async fn snell_v5_quic_proxy_flow(
                     received = datagram.recv() => {
                         let (_server, _server_port, payload) = received
                             .context("receive Snell QUIC proxy datagram through underlying-proxy")?;
-                        established = true;
                         try_send_flow_reply(
                             &replies,
                             (host.clone(), port, payload),
@@ -1136,14 +1151,15 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
     let raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
     let socket = metrics.meter_udp_socket(&raw_socket);
-    let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, false)?;
+    let mut envelope_sent = false;
+    let envelope = snell_v5_quic_proxy_wire(psk, host, port, &first_payload, envelope_sent)?;
     socket
         .send(&envelope)
         .await
         .context("send Snell QUIC proxy envelope")?;
+    envelope_sent = true;
 
     let mut buffer = vec![0u8; 65_535];
-    let mut established = false;
     let mut idle = IdleTimer::new(idle_timeout);
     loop {
         tokio::select! {
@@ -1154,7 +1170,7 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
                     host,
                     port,
                     &payload,
-                    established,
+                    envelope_sent,
                 )?;
                 socket
                     .send(&payload)
@@ -1163,7 +1179,6 @@ pub(super) async fn snell_v5_quic_proxy_flow_direct(
             }
             received = socket.recv(&mut buffer) => {
                 let length = received.context("receive Snell QUIC proxy datagram")?;
-                established = true;
                 try_send_flow_reply(
                     &replies,
                     (host.to_string(), port, buffer[..length].to_vec()),
@@ -1201,9 +1216,9 @@ pub(super) fn snell_v5_quic_proxy_wire(
     host: &str,
     port: u16,
     payload: &[u8],
-    established: bool,
+    envelope_sent: bool,
 ) -> Result<Vec<u8>> {
-    if established {
+    if envelope_sent {
         return Ok(payload.to_vec());
     }
     crate::runtime::outbound::snell::encode_quic_proxy_envelope(psk.as_bytes(), host, port, payload)
@@ -1561,20 +1576,29 @@ mod snell_v5_quic_proxy_tests {
     }
 
     #[test]
-    fn unconfirmed_retries_remain_enveloped() {
+    fn only_first_datagram_on_socket_is_enveloped() {
         let payload = b"mock-quic-initial";
-        let initial =
+        let first =
             snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, false)
                 .unwrap();
-        let retry =
-            snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, false)
-                .unwrap();
-        let established =
+        let subsequent =
             snell_v5_quic_proxy_wire("mock-secret", "origin.example.test", 443, payload, true)
                 .unwrap();
 
-        assert_ne!(initial, payload);
-        assert_ne!(retry, payload);
-        assert_eq!(established, payload);
+        assert_ne!(first, payload);
+        assert_eq!(subsequent, payload);
+    }
+
+    #[test]
+    fn transient_udp_recv_error_matches_icmp_unreachable_and_reset() {
+        assert!(super::is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(super::is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(!super::is_transient_udp_recv_error(&std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe
+        )));
     }
 }

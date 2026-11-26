@@ -20,9 +20,11 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MAX_NODES: usize = 128;
+const MAX_CLIENTS: usize = 128;
 const MAX_IDLE: usize = 8;
 const MAX_USES: usize = 32;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const CLIENT_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Config {
@@ -37,6 +39,16 @@ struct Key {
     identity: [u8; 32],
     physical: PhysicalDialIdentity,
 }
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientKey {
+    scope: String,
+    identity: [u8; 32],
+    physical: PhysicalDialIdentity,
+}
+struct CachedClient {
+    ech: Arc<EchClient>,
+    last_used: Instant,
+}
 struct Idle {
     conn: EchConn,
     uses: usize,
@@ -44,15 +56,20 @@ struct Idle {
     route: Vec<String>,
 }
 struct Node {
-    ech: EchClient,
+    ech: Arc<EchClient>,
     idle: Mutex<Vec<Idle>>,
     retired: AtomicBool,
     reaper_running: AtomicBool,
 }
 type Nodes = HashMap<Key, Arc<Node>>;
+type Clients = HashMap<ClientKey, CachedClient>;
 fn nodes() -> &'static Mutex<Nodes> {
     static NODES: OnceLock<Mutex<Nodes>> = OnceLock::new();
     NODES.get_or_init(Default::default)
+}
+fn clients() -> &'static Mutex<Clients> {
+    static CLIENTS: OnceLock<Mutex<Clients>> = OnceLock::new();
+    CLIENTS.get_or_init(Default::default)
 }
 
 impl Node {
@@ -137,13 +154,43 @@ impl Node {
     }
 }
 
-fn node(key: Key, config: &Config) -> Result<Arc<Node>> {
+fn ech_client(key: ClientKey, config: &Config) -> Result<Arc<EchClient>> {
+    ech_client_at(key, config, Instant::now())
+}
+
+fn ech_client_at(key: ClientKey, config: &Config, now: Instant) -> Result<Arc<EchClient>> {
+    let mut all = clients().lock().unwrap();
+    all.retain(|_, entry| now.saturating_duration_since(entry.last_used) < CLIENT_TTL);
+    if let Some(entry) = all.get_mut(&key) {
+        entry.last_used = now;
+        return Ok(Arc::clone(&entry.ech));
+    }
+    let ech = Arc::new(EchClient::new(&config.encoded)?);
+    if all.len() >= MAX_CLIENTS
+        && let Some(oldest_key) = all
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+    {
+        all.remove(&oldest_key);
+    }
+    all.insert(
+        key,
+        CachedClient {
+            ech: Arc::clone(&ech),
+            last_used: now,
+        },
+    );
+    Ok(ech)
+}
+
+fn node_with_ech(key: Key, ech: Arc<EchClient>) -> Arc<Node> {
     let mut all = nodes().lock().unwrap();
     if let Some(node) = all.get(&key) {
-        return Ok(Arc::clone(node));
+        return Arc::clone(node);
     }
     let node = Arc::new(Node {
-        ech: EchClient::new(&config.encoded)?,
+        ech,
         idle: Mutex::new(vec![]),
         retired: false.into(),
         reaper_running: false.into(),
@@ -158,13 +205,26 @@ fn node(key: Key, config: &Config) -> Result<Arc<Node>> {
     if let Some(victim) = victim {
         victim.retire();
     }
-    Ok(node)
+    node
+}
+
+#[cfg(test)]
+fn node(key: Key, config: &Config) -> Result<Arc<Node>> {
+    let ech = ech_client(
+        ClientKey {
+            scope: key.scope.clone(),
+            identity: key.identity,
+            physical: key.physical,
+        },
+        config,
+    )?;
+    Ok(node_with_ech(key, ech))
 }
 
 fn node_for_stored_scope(
     lookup: &Arc<Node>,
     key: Key,
-    config: &Config,
+    _config: &Config,
 ) -> Result<Option<Arc<Node>>> {
     let mut all = nodes().lock().unwrap();
     if lookup.retired.load(Ordering::Acquire) {
@@ -174,7 +234,7 @@ fn node_for_stored_scope(
         return Ok(Some(Arc::clone(existing)));
     }
     let created = Arc::new(Node {
-        ech: EchClient::new(&config.encoded)?,
+        ech: Arc::clone(&lookup.ech),
         idle: Mutex::new(vec![]),
         retired: false.into(),
         reaper_running: false.into(),
@@ -193,17 +253,23 @@ fn node_for_stored_scope(
 }
 
 pub(crate) fn clear_scope(prefix: &str) {
-    let mut all = nodes().lock().unwrap();
-    let keys: Vec<_> = all
-        .keys()
-        .filter(|key| key.scope.starts_with(prefix))
-        .cloned()
-        .collect();
-    let removed: Vec<_> = keys.iter().filter_map(|key| all.remove(key)).collect();
-    for node in &removed {
-        node.retired.store(true, Ordering::Release);
+    let removed = {
+        let mut all = nodes().lock().unwrap();
+        let keys: Vec<_> = all
+            .keys()
+            .filter(|key| key.scope.starts_with(prefix))
+            .cloned()
+            .collect();
+        let removed: Vec<_> = keys.iter().filter_map(|key| all.remove(key)).collect();
+        for node in &removed {
+            node.retired.store(true, Ordering::Release);
+        }
+        removed
+    };
+    {
+        let mut cached = clients().lock().unwrap();
+        cached.retain(|key, _| !key.scope.starts_with(prefix));
     }
-    drop(all);
     for node in removed {
         node.retire();
     }
@@ -235,6 +301,23 @@ impl Options<'_> {
         digest.update(self.config.fingerprint.unwrap_or_default());
         digest.update([u8::from(self.config.fingerprint.is_some())]);
         Key {
+            scope: self.scope.into(),
+            identity: digest.finalize().into(),
+            physical: self.physical,
+        }
+    }
+
+    fn client_key(&self) -> ClientKey {
+        let mut digest = Sha256::new();
+        for field in [self.server, self.sni, &self.config.encoded] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        digest.update(self.port.to_be_bytes());
+        digest.update([u8::from(self.config.skip_verify)]);
+        digest.update(self.config.fingerprint.unwrap_or_default());
+        digest.update([u8::from(self.config.fingerprint.is_some())]);
+        ClientKey {
             scope: self.scope.into(),
             identity: digest.finalize().into(),
             physical: self.physical,
@@ -301,7 +384,7 @@ where
     S: FnOnce(&[String]) -> Option<String> + Send,
 {
     if !options.reuse {
-        let ech = EchClient::new(&options.config.encoded)?;
+        let ech = ech_client(options.client_key(), options.config)?;
         let (raw, exporter, route) = ech_handshake(&ech, &options, connect).await?;
         let conn = tokio::time::timeout(
             options.timeout,
@@ -316,7 +399,8 @@ where
         return Ok(stream);
     }
     let key = options.key();
-    let lookup = node(key.clone(), options.config)?;
+    let ech = ech_client(options.client_key(), options.config)?;
+    let lookup = node_with_ech(key.clone(), ech);
     while let Some(mut idle) = lookup.take() {
         if tokio::time::timeout(options.timeout, idle.conn.begin_reuse(host, port))
             .await
@@ -364,7 +448,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<AnyStream>>,
 {
-    let ech = EchClient::new(&options.config.encoded)?;
+    let ech = ech_client(options.client_key(), options.config)?;
     let (raw, exporter) = tokio::time::timeout(
         options.timeout,
         ech.connect(

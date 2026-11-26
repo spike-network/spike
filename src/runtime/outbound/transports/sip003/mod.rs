@@ -20,12 +20,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
+const MAX_BRIDGED_PLUGIN_INSTANCES: usize = 32;
 
 #[cfg(all(test, target_os = "macos"))]
 mod traffic_tests;
@@ -48,6 +49,7 @@ struct BridgedStream {
 struct PluginBridge {
     streams: mpsc::Sender<BridgedStream>,
     task: JoinHandle<()>,
+    _permit: OwnedSemaphorePermit,
 }
 
 struct PluginInstance {
@@ -117,6 +119,8 @@ impl AsyncWrite for PluginStream {
 
 static PLUGINS: LazyLock<Mutex<HashMap<PluginKey, Weak<PluginInstance>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static BRIDGED_PLUGIN_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_BRIDGED_PLUGIN_INSTANCES)));
 
 /// Open one Shadowsocks byte stream through a SIP003 plugin.
 pub(crate) async fn connect(
@@ -145,7 +149,7 @@ pub(crate) async fn connect(
     // A child may have exited between the weak-cache lookup and the local
     // connect. Evict and restart once before surfacing the failure.
     for _ in 0..2 {
-        let instance = plugin_instance(&key).await?;
+        let instance = plugin_instance(&key, deadline).await?;
         match connect_local(&instance, deadline).await {
             Ok(stream) => {
                 let mut bridge_owner = None;
@@ -215,19 +219,50 @@ async fn send_bridged_stream(
     }
 }
 
-async fn plugin_instance(key: &PluginKey) -> Result<Arc<PluginInstance>> {
+async fn acquire_bridged_permit(
+    limit: &Arc<Semaphore>,
+    deadline: Instant,
+) -> Result<OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(limit).try_acquire_owned() {
+        return Ok(permit);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("SIP003 bridged plugin concurrency limit ({MAX_BRIDGED_PLUGIN_INSTANCES}) reached");
+    }
+    match tokio::time::timeout(remaining, Arc::clone(limit).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => bail!("SIP003 bridged plugin concurrency limiter closed"),
+        Err(_) => bail!(
+            "SIP003 bridged plugin concurrency limit ({MAX_BRIDGED_PLUGIN_INSTANCES}) reached before timeout"
+        ),
+    }
+}
+
+async fn plugin_instance(key: &PluginKey, deadline: Instant) -> Result<Arc<PluginInstance>> {
+    plugin_instance_with_limit(key, deadline, &BRIDGED_PLUGIN_LIMIT).await
+}
+
+async fn plugin_instance_with_limit(
+    key: &PluginKey,
+    deadline: Instant,
+    bridged_limit: &Arc<Semaphore>,
+) -> Result<Arc<PluginInstance>> {
     if key.bridged {
         // Isolate bridged (underlying-proxy) requests in a dedicated plugin
         // instance so concurrent or dropped requests can never cross-pair
-        // preconnected underlying streams on a shared bridge port.
-        return Ok(Arc::new(start_plugin(key).await?));
+        // preconnected underlying streams on a shared bridge port, while
+        // bounding concurrent bridged processes so bursts cannot exhaust
+        // PIDs or file descriptors.
+        let permit = acquire_bridged_permit(bridged_limit, deadline).await?;
+        return Ok(Arc::new(start_plugin(key, Some(permit)).await?));
     }
     let mut plugins = PLUGINS.lock().await;
     plugins.retain(|_, instance| instance.strong_count() > 0);
     if let Some(instance) = plugins.get(key).and_then(Weak::upgrade) {
         return Ok(instance);
     }
-    let instance = Arc::new(start_plugin(key).await?);
+    let instance = Arc::new(start_plugin(key, None).await?);
     plugins.insert(key.clone(), Arc::downgrade(&instance));
     Ok(instance)
 }
@@ -243,11 +278,15 @@ async fn evict(key: &PluginKey, instance: &Arc<PluginInstance>) {
     }
 }
 
-async fn start_plugin(key: &PluginKey) -> Result<PluginInstance> {
+async fn start_plugin(
+    key: &PluginKey,
+    bridged_permit: Option<OwnedSemaphorePermit>,
+) -> Result<PluginInstance> {
     let local_port = reserve_loopback_port()?;
     let local_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
 
     let (plugin_remote_host, plugin_remote_port, bridge) = if key.bridged {
+        let permit = bridged_permit.context("missing SIP003 bridged plugin permit")?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .context("bind SIP003 underlying bridge")?;
@@ -257,7 +296,11 @@ async fn start_plugin(key: &PluginKey) -> Result<PluginInstance> {
         (
             Ipv4Addr::LOCALHOST.to_string(),
             bridge_port,
-            Some(PluginBridge { streams, task }),
+            Some(PluginBridge {
+                streams,
+                task,
+                _permit: permit,
+            }),
         )
     } else {
         (key.remote_host.clone(), key.remote_port, None)
@@ -518,5 +561,82 @@ mod tests {
         })
         .await
         .expect("bounded bridge send test timed out");
+    }
+
+    #[tokio::test]
+    async fn bridged_plugin_concurrency_limit_bounds_spawns_and_releases_on_drop() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES, 32);
+            let limit = Arc::new(Semaphore::new(2));
+            let key = PluginKey {
+                scope: "mock-sip003-limit".into(),
+                executable: "/nonexistent-mock-sip003-plugin-binary".into(),
+                options: None,
+                remote_host: "example.test".into(),
+                remote_port: 8388,
+                bridged: true,
+            };
+
+            // A failed bridged plugin spawn must release its permit immediately.
+            assert!(
+                plugin_instance_with_limit(&key, Instant::now() + Duration::from_secs(1), &limit)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(limit.available_permits(), 2);
+
+            // Two active bridged PluginInstances saturate the semaphore.
+            let p1 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            let p2 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            let (tx1, _rx1) = mpsc::channel(1);
+            let (tx2, _rx2) = mpsc::channel(1);
+            let inst1 = Arc::new(PluginInstance {
+                local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                child: StdMutex::new(None),
+                bridge: Some(PluginBridge {
+                    streams: tx1,
+                    task: tokio::spawn(std::future::pending()),
+                    _permit: p1,
+                }),
+            });
+            let inst2 = Arc::new(PluginInstance {
+                local_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 2)),
+                child: StdMutex::new(None),
+                bridge: Some(PluginBridge {
+                    streams: tx2,
+                    task: tokio::spawn(std::future::pending()),
+                    _permit: p2,
+                }),
+            });
+            assert_eq!(limit.available_permits(), 0);
+
+            // A third bridged request blocks and fails with concurrency-limit timeout
+            // without attempting to spawn a process.
+            let err = plugin_instance_with_limit(
+                &key,
+                Instant::now() + Duration::from_millis(30),
+                &limit,
+            )
+            .await
+            .err()
+            .expect("saturated bridged plugin limiter must reject third spawn");
+            assert!(err.to_string().contains("concurrency limit"), "{err:#}");
+
+            // Dropping one PluginInstance releases its permit cleanly.
+            drop(inst1);
+            assert_eq!(limit.available_permits(), 1);
+            let p3 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            drop(p3);
+            drop(inst2);
+            assert_eq!(limit.available_permits(), 2);
+        })
+        .await
+        .expect("bridged plugin concurrency limit test timed out");
     }
 }

@@ -207,7 +207,89 @@ async fn non_reuse_and_udp_do_not_register_nodes_and_drop_fast_paths() {
         drop(unclosed);
         assert!(pool_node.idle.lock().unwrap().is_empty());
         assert!(!pool_node.reaper_running.load(Ordering::Acquire));
+        clear_scope(non_reuse_scope);
+        clear_scope(udp_scope);
         clear_scope("mock-ech-drop-fast");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_reuse_and_udp_cache_ech_client_with_ttl_and_bounded_capacity() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let config = config();
+        let scope = "mock-ech-client-cache:primary";
+        let unrelated_scope = "mock-ech-client-cache:other";
+        clear_scope("mock-ech-client-cache:");
+
+        let mut non_reuse_opts = options(scope, &config);
+        non_reuse_opts.reuse = false;
+        let reuse_opts = options(scope, &config);
+        let udp_opts = options(scope, &config);
+        assert!(non_reuse_opts.client_key() == reuse_opts.client_key());
+        assert!(non_reuse_opts.client_key() == udp_opts.client_key());
+
+        let _ = dial(
+            non_reuse_opts.clone(),
+            "example.test",
+            443,
+            |_| None,
+            || async { Err(anyhow::anyhow!("mock dial failure")) },
+        )
+        .await;
+        assert!(!nodes().lock().unwrap().contains_key(&non_reuse_opts.key()));
+
+        let cached_after_dial = ech_client(non_reuse_opts.client_key(), &config).unwrap();
+        let _ = udp(udp_opts.clone(), || async {
+            Err(anyhow::anyhow!("mock udp dial failure"))
+        })
+        .await;
+        let cached_after_udp = ech_client(udp_opts.client_key(), &config).unwrap();
+        assert!(
+            Arc::ptr_eq(&cached_after_dial, &cached_after_udp),
+            "non-reused TCP and UDP dials must share the cached EchClient retry state"
+        );
+
+        // Distinct verification / SNI settings never share the cached EchClient.
+        let mut other_sni = non_reuse_opts.clone();
+        other_sni.sni = "other.example.test";
+        let other_client = ech_client(other_sni.client_key(), &config).unwrap();
+        assert!(!Arc::ptr_eq(&cached_after_dial, &other_client));
+
+        // Expired entries are replaced lazily after CLIENT_TTL without spawning reapers.
+        let expired_now = Instant::now() + CLIENT_TTL + Duration::from_secs(1);
+        let refreshed = ech_client_at(non_reuse_opts.client_key(), &config, expired_now).unwrap();
+        assert!(!Arc::ptr_eq(&cached_after_dial, &refreshed));
+
+        // Clear scope removes only matching prefix entries.
+        let unrelated =
+            ech_client(options(unrelated_scope, &config).client_key(), &config).unwrap();
+        clear_scope("mock-ech-client-cache:primary");
+        assert!(
+            !clients()
+                .lock()
+                .unwrap()
+                .contains_key(&non_reuse_opts.client_key())
+        );
+        let still_unrelated =
+            ech_client(options(unrelated_scope, &config).client_key(), &config).unwrap();
+        assert!(Arc::ptr_eq(&unrelated, &still_unrelated));
+
+        // Bounded capacity evicts oldest entries cleanly.
+        let base = Instant::now();
+        for idx in 0..(MAX_CLIENTS + 4) {
+            let mut opts = options("mock-ech-client-cache:cap", &config);
+            opts.port = 10_000 + idx as u16;
+            let _ = ech_client_at(
+                opts.client_key(),
+                &config,
+                base + Duration::from_millis(idx as u64),
+            )
+            .unwrap();
+        }
+        assert!(clients().lock().unwrap().len() <= MAX_CLIENTS);
+        clear_scope("mock-ech-client-cache:");
     })
     .await
     .unwrap();
