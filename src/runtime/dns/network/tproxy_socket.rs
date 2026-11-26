@@ -128,9 +128,9 @@ impl TproxyUdpSourceSocket {
         socket
             .set_reuse_port(true)
             .context("set SO_REUSEPORT on transparent UDP reply socket")?;
-        // Best-effort enlarge SO_SNDBUF so pooled reply sockets absorb bursty
-        // downlink UDP traffic without dropping datagrams under WouldBlock.
-        let _ = socket.set_send_buffer_size(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES);
+        // Best-effort enlarge the send buffer so pooled reply sockets absorb
+        // bursty downlink UDP traffic without dropping datagrams under WouldBlock.
+        configure_tproxy_reply_send_buffer(&socket);
         socket
             .bind(&SockAddr::from(source))
             .with_context(|| format!("bind transparent UDP reply source {source}"))?;
@@ -153,10 +153,142 @@ impl TproxyUdpSourceSocket {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const TPROXY_UDP_REPLY_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_TPROXY_UDP_REPLY_SOURCES: usize = 64;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendBufferOption {
+    Force,
+    Standard,
+    Unchanged,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl SendBufferOption {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Force => "SO_SNDBUFFORCE",
+            Self::Standard => "SO_SNDBUF",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct SendBufferConfiguration {
+    option: SendBufferOption,
+    requested_bytes: usize,
+    actual_bytes: Option<usize>,
+    force_error: Option<std::io::Error>,
+    fallback_error: Option<std::io::Error>,
+    readback_error: Option<std::io::Error>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_reply_send_buffer(
+    requested_bytes: usize,
+    try_force: impl FnOnce(usize) -> std::io::Result<()>,
+    try_standard: impl FnOnce(usize) -> std::io::Result<()>,
+    read_actual: impl FnOnce() -> std::io::Result<usize>,
+) -> SendBufferConfiguration {
+    let mut force_error = None;
+    let mut fallback_error = None;
+    let option = match try_force(requested_bytes) {
+        Ok(()) => SendBufferOption::Force,
+        Err(error) => {
+            force_error = Some(error);
+            match try_standard(requested_bytes) {
+                Ok(()) => SendBufferOption::Standard,
+                Err(standard_error) => {
+                    fallback_error = Some(standard_error);
+                    SendBufferOption::Unchanged
+                }
+            }
+        }
+    };
+    let (actual_bytes, readback_error) = match read_actual() {
+        Ok(bytes) => (Some(bytes), None),
+        Err(error) => (None, Some(error)),
+    };
+    SendBufferConfiguration {
+        option,
+        requested_bytes,
+        actual_bytes,
+        force_error,
+        fallback_error,
+        readback_error,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_send_buffer_size_force(socket: &Socket, requested_bytes: usize) -> std::io::Result<()> {
+    let requested_bytes = libc::c_int::try_from(requested_bytes).unwrap_or(libc::c_int::MAX);
+    // SAFETY: socket is an open descriptor, and requested_bytes points to an
+    // initialized c_int for the duration of setsockopt.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUFFORCE,
+            (&raw const requested_bytes).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_tproxy_reply_send_buffer(socket: &Socket) {
+    let config = apply_reply_send_buffer(
+        TPROXY_UDP_REPLY_SEND_BUFFER_BYTES,
+        |bytes| set_send_buffer_size_force(socket, bytes),
+        |bytes| socket.set_send_buffer_size(bytes),
+        || socket.send_buffer_size(),
+    );
+    match (
+        config.option,
+        config.actual_bytes,
+        config.force_error.as_ref(),
+        config.fallback_error.as_ref(),
+        config.readback_error.as_ref(),
+    ) {
+        (SendBufferOption::Force, Some(actual_bytes), _, _, _) => {
+            tracing::debug!(
+                option = config.option.as_str(),
+                requested_bytes = config.requested_bytes,
+                actual_bytes,
+                "configured transparent UDP reply socket send buffer"
+            );
+        }
+        (SendBufferOption::Standard, Some(actual_bytes), Some(force_error), _, _) => {
+            tracing::debug!(
+                option = config.option.as_str(),
+                requested_bytes = config.requested_bytes,
+                actual_bytes,
+                %force_error,
+                "configured transparent UDP reply socket send buffer via SO_SNDBUF fallback"
+            );
+        }
+        (option, actual_bytes, force_error, fallback_error, readback_error) => {
+            tracing::debug!(
+                option = option.as_str(),
+                requested_bytes = config.requested_bytes,
+                ?actual_bytes,
+                force_error = force_error.map(tracing::field::display),
+                fallback_error = fallback_error.map(tracing::field::display),
+                readback_error = readback_error.map(tracing::field::display),
+                "configured transparent UDP reply socket send buffer with errors"
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct TproxyUdpReplyPool {
@@ -698,4 +830,131 @@ pub(crate) fn sockaddr_in_v6(address: libc::sockaddr_in6) -> std::io::Result<Soc
         address.sin6_flowinfo,
         address.sin6_scope_id,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tproxy_reply_send_buffer_constant_fits_socket_option() {
+        assert_eq!(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES, 2 * 1024 * 1024);
+        assert_eq!(
+            libc::c_int::try_from(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES).ok(),
+            Some(2 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn apply_reply_send_buffer_prefers_force_without_fallback() {
+        let mut fallback_called = false;
+        let configured = apply_reply_send_buffer(
+            TPROXY_UDP_REPLY_SEND_BUFFER_BYTES,
+            |bytes| {
+                assert_eq!(bytes, TPROXY_UDP_REPLY_SEND_BUFFER_BYTES);
+                Ok(())
+            },
+            |_| {
+                fallback_called = true;
+                Ok(())
+            },
+            || Ok(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES * 2),
+        );
+
+        assert!(!fallback_called);
+        assert_eq!(configured.option, SendBufferOption::Force);
+        assert_eq!(configured.option.as_str(), "SO_SNDBUFFORCE");
+        assert_eq!(
+            configured.requested_bytes,
+            TPROXY_UDP_REPLY_SEND_BUFFER_BYTES
+        );
+        assert_eq!(
+            configured.actual_bytes,
+            Some(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES * 2)
+        );
+        assert!(configured.force_error.is_none());
+        assert!(configured.fallback_error.is_none());
+        assert!(configured.readback_error.is_none());
+    }
+
+    #[test]
+    fn apply_reply_send_buffer_falls_back_to_so_sndbuf_on_force_error() {
+        let configured = apply_reply_send_buffer(
+            TPROXY_UDP_REPLY_SEND_BUFFER_BYTES,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "operation not permitted",
+                ))
+            },
+            |bytes| {
+                assert_eq!(bytes, TPROXY_UDP_REPLY_SEND_BUFFER_BYTES);
+                Ok(())
+            },
+            || Ok(425_984),
+        );
+
+        assert_eq!(configured.option, SendBufferOption::Standard);
+        assert_eq!(configured.option.as_str(), "SO_SNDBUF");
+        assert_eq!(configured.actual_bytes, Some(425_984));
+        assert_eq!(
+            configured.force_error.as_ref().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert!(configured.fallback_error.is_none());
+        assert!(configured.readback_error.is_none());
+    }
+
+    #[test]
+    fn apply_reply_send_buffer_records_errors_when_both_options_fail() {
+        let configured = apply_reply_send_buffer(
+            TPROXY_UDP_REPLY_SEND_BUFFER_BYTES,
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "operation not permitted",
+                ))
+            },
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "no buffer space available",
+                ))
+            },
+            || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bad file descriptor",
+                ))
+            },
+        );
+
+        assert_eq!(configured.option, SendBufferOption::Unchanged);
+        assert_eq!(configured.option.as_str(), "unchanged");
+        assert_eq!(configured.actual_bytes, None);
+        assert_eq!(
+            configured.force_error.as_ref().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            configured.fallback_error.as_ref().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::OutOfMemory)
+        );
+        assert_eq!(
+            configured.readback_error.as_ref().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configure_tproxy_reply_send_buffer_sets_non_zero_socket_buffer() {
+        let socket =
+            Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("create UDP socket");
+        configure_tproxy_reply_send_buffer(&socket);
+        let actual_bytes = socket
+            .send_buffer_size()
+            .expect("read back SO_SNDBUF on UDP socket");
+        assert!(actual_bytes > 0);
+    }
 }
