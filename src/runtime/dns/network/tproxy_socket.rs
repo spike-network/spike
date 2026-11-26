@@ -128,6 +128,9 @@ impl TproxyUdpSourceSocket {
         socket
             .set_reuse_port(true)
             .context("set SO_REUSEPORT on transparent UDP reply socket")?;
+        // Best-effort enlarge SO_SNDBUF so pooled reply sockets absorb bursty
+        // downlink UDP traffic without dropping datagrams under WouldBlock.
+        let _ = socket.set_send_buffer_size(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES);
         socket
             .bind(&SockAddr::from(source))
             .with_context(|| format!("bind transparent UDP reply source {source}"))?;
@@ -150,6 +153,8 @@ impl TproxyUdpSourceSocket {
     }
 }
 
+#[cfg(target_os = "linux")]
+const TPROXY_UDP_REPLY_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_TPROXY_UDP_REPLY_SOURCES: usize = 64;
 

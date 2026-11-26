@@ -949,6 +949,35 @@ fn dropped_stream_releases_its_flow_on_the_next_poll() {
     assert_eq!(semaphore.available_permits(), 1);
 }
 
+#[test]
+fn poll_delay_backs_off_when_due_timer_meets_full_tx_queue() {
+    let mut state = StackState::new(&TunDeviceConfig::default()).unwrap();
+    let semaphore = Arc::new(Semaphore::new(1));
+    let permit = semaphore.try_acquire_owned().unwrap();
+    let flow = FlowKey {
+        source: "192.0.2.10:41000".parse().unwrap(),
+        destination: "192.0.2.20:443".parse().unwrap(),
+    };
+    state.add_listener(flow, permit).unwrap();
+    let due = state.now() + smoltcp::time::Duration::from(TCP_HANDSHAKE_TIMEOUT);
+
+    assert_eq!(state.poll_delay(due), Duration::ZERO);
+
+    for _ in 0..MAX_DEVICE_PACKET_QUEUE - 1 {
+        state.push_outbound_packet(Vec::new());
+    }
+    assert_eq!(state.poll_delay(due), Duration::ZERO);
+
+    state.push_outbound_packet(Vec::new());
+    assert_eq!(state.poll_delay(due), Duration::from_millis(1));
+
+    let mut written = None;
+    let mut pending = None;
+    state.advance_write_batch(&mut written, &mut pending);
+    assert!(pending.is_some());
+    assert_eq!(state.poll_delay(due), Duration::ZERO);
+}
+
 /// An option-free IPv4 TCP segment with valid checksums.
 pub(super) fn tcp_segment(
     source: SocketAddrV4,

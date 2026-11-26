@@ -384,7 +384,11 @@ impl StackState {
             .first()
             .map_or(MAX_DRIVER_SLEEP, |&(deadline, _)| {
                 if deadline <= now {
-                    Duration::ZERO
+                    if self.device.is_tx_full() {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::ZERO
+                    }
                 } else {
                     let millis = (deadline - now).total_millis();
                     Duration::from_millis(millis.clamp(1, 1_000))
@@ -718,6 +722,10 @@ impl QueueDevice {
 
     pub(super) fn tx_has_room(&self) -> bool {
         self.tx.len() < MAX_DEVICE_PACKET_QUEUE
+    }
+
+    pub(super) fn is_tx_full(&self) -> bool {
+        !self.tx_has_room()
     }
 
     pub(super) fn push_tx(&mut self, packet: Vec<u8>) {
