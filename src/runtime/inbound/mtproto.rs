@@ -1227,6 +1227,32 @@ impl<S: AsyncRead + Unpin> AsyncRead for ObfuscatedStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> ObfuscatedStream<S> {
+    fn poll_drain_pending(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        zero_msg: &'static str,
+    ) -> Poll<io::Result<()>> {
+        while self.pending_off < self.pending.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_off..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, zero_msg)));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pending_off = self.pending_off.saturating_add(n).min(self.pending.len());
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.pending_off = 0;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -1234,89 +1260,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ObfuscatedStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.pending_off < this.pending.len() {
-            let pending = std::mem::take(&mut this.pending);
-            let mut off = this.pending_off;
-            while off < pending.len() {
-                match Pin::new(&mut this.inner).poll_write(cx, &pending[off..]) {
-                    Poll::Ready(Ok(0)) => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "obfuscated write zero",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => off += n,
-                    Poll::Ready(Err(e)) => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Ready(Err(e));
-                    }
-                    Poll::Pending => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Pending;
-                    }
-                }
-            }
-            this.pending_off = 0;
+        match this.poll_drain_pending(cx, "obfuscated write zero") {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let encrypted = this.encrypt.apply_copy(buf);
-        match Pin::new(&mut this.inner).poll_write(cx, &encrypted) {
-            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "obfuscated write zero",
-            ))),
-            Poll::Ready(Ok(n)) if n < encrypted.len() => {
-                this.pending = encrypted[n..].to_vec();
+        this.pending.clear();
+        this.pending.extend_from_slice(buf);
+        this.encrypt.apply_inplace(&mut this.pending);
+        this.pending_off = 0;
+        match Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
+            Poll::Ready(Ok(0)) => {
+                this.pending.clear();
+                this.pending_off = 0;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "obfuscated write zero",
+                )))
+            }
+            Poll::Ready(Ok(n)) if n < this.pending.len() => {
+                this.pending_off = n;
+                Poll::Ready(Ok(buf.len()))
+            }
+            Poll::Ready(Ok(_)) => {
+                this.pending.clear();
                 this.pending_off = 0;
                 Poll::Ready(Ok(buf.len()))
             }
-            Poll::Ready(Ok(_)) => Poll::Ready(Ok(buf.len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => {
-                this.pending = encrypted;
+            Poll::Ready(Err(e)) => {
+                this.pending.clear();
                 this.pending_off = 0;
-                Poll::Ready(Ok(buf.len()))
+                Poll::Ready(Err(e))
             }
+            Poll::Pending => Poll::Ready(Ok(buf.len())),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.pending_off < this.pending.len() {
-            let pending = std::mem::take(&mut this.pending);
-            let mut off = this.pending_off;
-            while off < pending.len() {
-                match Pin::new(&mut this.inner).poll_write(cx, &pending[off..]) {
-                    Poll::Ready(Ok(0)) => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "obfuscated flush zero",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => off += n,
-                    Poll::Ready(Err(e)) => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Ready(Err(e));
-                    }
-                    Poll::Pending => {
-                        this.pending = pending;
-                        this.pending_off = off;
-                        return Poll::Pending;
-                    }
-                }
-            }
-            this.pending_off = 0;
+        match this.poll_drain_pending(cx, "obfuscated flush zero") {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            other => other,
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1894,5 +1882,99 @@ mod tests {
         let mut wire = init;
         wire[PROTO_TAG_POS..].copy_from_slice(&encrypted[PROTO_TAG_POS..]);
         (wire, encrypt, decrypt)
+    }
+
+    struct FragmentedPendingWriter {
+        written: Vec<u8>,
+        steps: std::collections::VecDeque<Poll<io::Result<usize>>>,
+    }
+
+    impl AsyncWrite for FragmentedPendingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            match self.steps.pop_front() {
+                Some(Poll::Pending) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(Poll::Ready(Ok(limit))) => {
+                    let n = limit.min(buf.len());
+                    self.written.extend_from_slice(&buf[..n]);
+                    Poll::Ready(Ok(n))
+                }
+                Some(Poll::Ready(Err(err))) => Poll::Ready(Err(err)),
+                None => {
+                    self.written.extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn obfuscated_stream_reuses_pending_buffer_and_preserves_encryption_state() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (key, iv) = ([0x5a_u8; 32], [0xa5_u8; 16]);
+            let writer = FragmentedPendingWriter {
+                written: Vec::new(),
+                steps: std::collections::VecDeque::from([
+                    Poll::Ready(Ok(64)),
+                    Poll::Ready(Ok(64)),
+                    Poll::Ready(Ok(11)),
+                    Poll::Pending,
+                    Poll::Ready(Ok(17)),
+                    Poll::Ready(Ok(36)),
+                    Poll::Pending,
+                    Poll::Ready(Ok(9)),
+                    Poll::Ready(Ok(23)),
+                ]),
+            };
+            let mut stream =
+                ObfuscatedStream::new(writer, AesCtr::new(&key, &iv), AesCtr::new(&key, &iv));
+            let (c1, c2) = ([0x11_u8; 64], [0x22_u8; 64]);
+            let (c3, c4): (Vec<u8>, Vec<u8>) = ((0_u8..64).collect(), (100_u8..132).collect());
+
+            stream.write_all(&c1).await.unwrap();
+            let (ptr, cap) = (stream.pending.as_ptr(), stream.pending.capacity());
+            assert!(stream.pending.is_empty() && stream.pending_off == 0 && cap >= 64);
+
+            for (chunk, expected_state) in [
+                (c2.as_slice(), (0, 0)),
+                (c3.as_slice(), (64, 11)),
+                (c4.as_slice(), (32, 0)),
+            ] {
+                stream.write_all(chunk).await.unwrap();
+                assert_eq!((stream.pending.len(), stream.pending_off), expected_state);
+                assert_eq!(
+                    (stream.pending.as_ptr(), stream.pending.capacity()),
+                    (ptr, cap)
+                );
+            }
+            stream.flush().await.unwrap();
+            assert_eq!((stream.pending.len(), stream.pending_off), (0, 0));
+            assert_eq!(
+                (stream.pending.as_ptr(), stream.pending.capacity()),
+                (ptr, cap)
+            );
+
+            let expected = [&c1[..], &c2[..], &c3[..], &c4[..]].concat();
+            assert_eq!(
+                AesCtr::new(&key, &iv).apply_copy(&stream.inner.written),
+                expected
+            );
+        })
+        .await
+        .expect("obfuscated stream reuse test should finish within timeout");
     }
 }

@@ -5,65 +5,686 @@ use crate::runtime::outbound::ResolvedAddresses;
 use anyhow::{Context, Result};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use spike_transport::AnyStream;
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 const MAX_MITM_ORIGIN_CONNECTIONS: usize = 16;
+const MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN: usize = 6;
 const MITM_ORIGIN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct MitmOriginPool {
+    inner: Arc<OriginPoolInner>,
+}
+
+struct OriginPoolInner {
     state: Mutex<PoolState>,
     capacity: Arc<Semaphore>,
+    pool_activity: Notify,
 }
 
 #[derive(Default)]
 struct PoolState {
     sequence: u64,
-    entries: HashMap<InspectOriginKey, PoolEntry>,
+    entries: HashMap<InspectOriginKey, OriginEntry>,
 }
 
-enum PoolEntry {
+enum OriginEntry {
     Connecting {
         completion: watch::Receiver<bool>,
     },
-    Ready {
-        connection: Arc<OriginConnection>,
+    Http2 {
+        connection: H2OriginConnection,
         last_used: u64,
         used_at: Instant,
     },
+    Http1(H1OriginPool),
 }
 
-struct OriginConnection {
-    sender: Mutex<OriginSender>,
-    /// Detached Hyper connection driver; exits naturally once all `SendRequest`
-    /// and streaming `Incoming` response body handles have been dropped.
+/// Shared lifetime and permit anchor for a pooled Hyper connection driver.
+/// Detached Hyper drivers are never aborted on drop so streaming `Incoming`
+/// response bodies finish naturally across idle expiry, LRU eviction, or pool drop.
+struct OriginDriver {
     driver: tokio::task::JoinHandle<()>,
     _permit: OwnedSemaphorePermit,
 }
 
-enum OriginSender {
-    Http1(hyper::client::conn::http1::SendRequest<OriginRequestBody>),
-    Http2(hyper::client::conn::http2::SendRequest<OriginRequestBody>),
+struct H2OriginConnection {
+    sender: hyper::client::conn::http2::SendRequest<OriginRequestBody>,
+    driver: Arc<OriginDriver>,
+}
+
+struct H1OriginConnection {
+    sender: hyper::client::conn::http1::SendRequest<OriginRequestBody>,
+    driver: OriginDriver,
+}
+
+struct IdleH1Connection {
+    connection: H1OriginConnection,
+    last_used: u64,
+    used_at: Instant,
+}
+
+struct InFlightH1Slot {
+    connection: Option<H1OriginConnection>,
+    waker: Option<Waker>,
+}
+
+struct InFlightH1Entry {
+    slot: Arc<std::sync::Mutex<InFlightH1Slot>>,
+    sequence: u64,
+}
+
+enum InFlightPoll {
+    Empty,
+    Busy,
+    Ready(H1OriginConnection),
+}
+
+impl InFlightH1Entry {
+    fn new(
+        connection: H1OriginConnection,
+        sequence: u64,
+    ) -> (Self, Arc<std::sync::Mutex<InFlightH1Slot>>) {
+        let slot = Arc::new(std::sync::Mutex::new(InFlightH1Slot {
+            connection: Some(connection),
+            waker: None,
+        }));
+        (
+            Self {
+                slot: Arc::clone(&slot),
+                sequence,
+            },
+            slot,
+        )
+    }
+
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    fn take_if_ready(&self) -> InFlightPoll {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(conn) = guard.connection.as_ref() else {
+            return InFlightPoll::Empty;
+        };
+        if conn.driver.driver.is_finished() || conn.sender.is_closed() {
+            let _ = guard.connection.take();
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+            return InFlightPoll::Empty;
+        }
+        if conn.sender.is_ready() {
+            let conn = guard
+                .connection
+                .take()
+                .expect("in-flight H1 connection verified present");
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+            return InFlightPoll::Ready(conn);
+        }
+        InFlightPoll::Busy
+    }
+
+    fn detach(&self) -> bool {
+        let mut guard = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        let had_conn = guard.connection.take().is_some();
+        if let Some(waker) = guard.waker.take() {
+            waker.wake();
+        }
+        had_conn
+    }
+}
+
+impl Drop for InFlightH1Entry {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+struct H1OriginPool {
+    idle: VecDeque<IdleH1Connection>,
+    in_flight: Vec<InFlightH1Entry>,
+    active_requests: Arc<AtomicUsize>,
+}
+
+struct H1ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for H1ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl H1OriginPool {
+    fn new() -> Self {
+        Self {
+            idle: VecDeque::new(),
+            in_flight: Vec::new(),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn acquire_active_guard(&self) -> H1ActiveGuard {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
+        H1ActiveGuard(Arc::clone(&self.active_requests))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.idle.is_empty()
+            && self.in_flight.is_empty()
+            && self.active_requests.load(Ordering::Acquire) == 0
+    }
+
+    fn push_idle(&mut self, connection: H1OriginConnection, sequence: u64, now: Instant) {
+        while self.idle.len() >= MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN {
+            self.idle.pop_front();
+        }
+        self.idle.push_back(IdleH1Connection {
+            connection,
+            last_used: sequence,
+            used_at: now,
+        });
+    }
+
+    fn checkout_idle(&mut self) -> Option<H1OriginConnection> {
+        while let Some(idle) = self.idle.pop_back() {
+            if !idle.connection.driver.driver.is_finished() && !idle.connection.sender.is_closed() {
+                return Some(idle.connection);
+            }
+        }
+        None
+    }
+
+    fn oldest_idle_last_used(&self) -> Option<u64> {
+        self.idle.front().map(|front| front.last_used)
+    }
+
+    fn pop_oldest_idle(&mut self) -> bool {
+        self.idle.pop_front().is_some()
+    }
+
+    fn oldest_in_flight(&self) -> Option<(usize, u64)> {
+        self.in_flight
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, item)| item.sequence())
+            .map(|(index, item)| (index, item.sequence()))
+    }
+
+    fn detach_in_flight(&mut self, index: usize) -> bool {
+        if index < self.in_flight.len() {
+            let entry = self.in_flight.remove(index);
+            entry.detach()
+        } else {
+            false
+        }
+    }
+
+    fn push_in_flight(
+        &mut self,
+        connection: H1OriginConnection,
+        sequence: u64,
+    ) -> Arc<std::sync::Mutex<InFlightH1Slot>> {
+        let (entry, slot) = InFlightH1Entry::new(connection, sequence);
+        self.in_flight.push(entry);
+        slot
+    }
+
+    fn prune_idle(&mut self, now: Instant) {
+        self.idle.retain(|idle| {
+            !idle.connection.driver.driver.is_finished()
+                && !idle.connection.sender.is_closed()
+                && now.duration_since(idle.used_at) < MITM_ORIGIN_IDLE_TIMEOUT
+        });
+    }
+
+    fn reclaim_in_flight(&mut self, sequence: &mut u64, now: Instant) {
+        let in_flight = std::mem::take(&mut self.in_flight);
+        for entry in in_flight {
+            match entry.take_if_ready() {
+                InFlightPoll::Empty => {}
+                InFlightPoll::Busy => self.in_flight.push(entry),
+                InFlightPoll::Ready(connection) => {
+                    *sequence = sequence.saturating_add(1);
+                    let seq = *sequence;
+                    self.push_idle(connection, seq, now);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn in_flight_is_empty(&self) -> bool {
+        self.in_flight.is_empty()
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self) -> usize {
+        self.idle.len()
+    }
+}
+
+struct H2Checkout {
+    sender: hyper::client::conn::http2::SendRequest<OriginRequestBody>,
+    driver: Option<Arc<OriginDriver>>,
+    pool: Arc<OriginPoolInner>,
+    from_pool: bool,
+}
+
+enum H2SendOutcome {
+    Retry,
+    Done(Result<OriginResponse>),
+}
+
+impl H2Checkout {
+    fn new(connection: &H2OriginConnection, pool: Arc<OriginPoolInner>, from_pool: bool) -> Self {
+        Self {
+            sender: connection.sender.clone(),
+            driver: Some(Arc::clone(&connection.driver)),
+            pool,
+            from_pool,
+        }
+    }
+
+    async fn send(
+        mut self,
+        key: &InspectOriginKey,
+        request: &mut Option<http::Request<OriginRequestBody>>,
+        allow_retry: bool,
+    ) -> H2SendOutcome {
+        if let Err(error) = self
+            .sender
+            .ready()
+            .await
+            .context("MITM origin HTTP/2 connection is not ready")
+        {
+            let should_retry = self.from_pool && allow_retry;
+            self.invalidate(key).await;
+            drop(self);
+            return if should_retry {
+                H2SendOutcome::Retry
+            } else {
+                H2SendOutcome::Done(Err(error))
+            };
+        }
+        let response = self
+            .sender
+            .send_request(request.take().expect("origin request is sent once"))
+            .await
+            .context("MITM origin HTTP/2 request");
+        if response.is_err() && self.is_closed() {
+            self.invalidate(key).await;
+        }
+        H2SendOutcome::Done(response)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.driver
+            .as_ref()
+            .expect("H2Checkout driver is present until drop")
+            .driver
+            .is_finished()
+            || self.sender.is_closed()
+    }
+
+    async fn invalidate(&self, key: &InspectOriginKey) {
+        let driver = self
+            .driver
+            .as_ref()
+            .expect("H2Checkout driver is present until drop");
+        self.pool.state.lock().await.invalidate_h2(key, driver);
+    }
+}
+
+impl Drop for H2Checkout {
+    fn drop(&mut self) {
+        drop(self.driver.take());
+        self.pool.pool_activity.notify_waiters();
+    }
+}
+
+enum CheckedOutOrigin {
+    Http2(H2Checkout),
+    Http1 {
+        connection: H1OriginConnection,
+        from_pool: bool,
+        _active: H1ActiveGuard,
+    },
+}
+
+enum EstablishedConnection {
+    Http1(H1OriginConnection),
+    Http2(H2OriginConnection),
+}
+
+enum PoolAction {
+    CheckedOut(CheckedOutOrigin),
+    Wait(watch::Receiver<bool>),
+    ConnectInitial(watch::Sender<bool>),
+    ConnectAdditionalH1(H1ActiveGuard),
+}
+
+enum PermitOrH1 {
+    Permit(OwnedSemaphorePermit),
+    Reused(H1OriginConnection),
 }
 
 type OriginResponse = http::Response<hyper::body::Incoming>;
-type OriginResponseFuture = Pin<Box<dyn Future<Output = Result<OriginResponse>> + Send + 'static>>;
 
-enum PoolAction {
-    Ready(Arc<OriginConnection>),
-    Wait(watch::Receiver<bool>),
-    Connect(watch::Sender<bool>),
+impl PoolState {
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence = self.sequence.saturating_add(1);
+        self.sequence
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        let sequence = &mut self.sequence;
+        self.entries.retain(|_, entry| match entry {
+            // A connecting task that was cancelled drops its sender without
+            // publishing completion; drop the entry so waiters retry.
+            OriginEntry::Connecting { completion } => completion.has_changed().is_ok(),
+            OriginEntry::Http2 {
+                connection,
+                used_at,
+                ..
+            } => {
+                !connection.driver.driver.is_finished()
+                    && !connection.sender.is_closed()
+                    && now.duration_since(*used_at) < MITM_ORIGIN_IDLE_TIMEOUT
+            }
+            OriginEntry::Http1(h1_pool) => {
+                h1_pool.prune_idle(now);
+                h1_pool.reclaim_in_flight(sequence, now);
+                !h1_pool.is_empty()
+            }
+        });
+    }
+
+    fn evict_one_for_permit(&mut self) -> bool {
+        enum EvictCandidate {
+            Http2(InspectOriginKey),
+            Http1Idle(InspectOriginKey),
+            Http1InFlight(InspectOriginKey, usize),
+        }
+
+        let mut oldest_idle: Option<(u64, EvictCandidate)> = None;
+        for (key, entry) in &self.entries {
+            match entry {
+                OriginEntry::Connecting { .. } => {}
+                OriginEntry::Http2 {
+                    connection,
+                    last_used,
+                    ..
+                } => {
+                    if Arc::strong_count(&connection.driver) == 1
+                        && oldest_idle
+                            .as_ref()
+                            .is_none_or(|(best, _)| *last_used < *best)
+                    {
+                        oldest_idle = Some((*last_used, EvictCandidate::Http2(key.clone())));
+                    }
+                }
+                OriginEntry::Http1(h1_pool) => {
+                    if let Some(last_used) = h1_pool.oldest_idle_last_used()
+                        && oldest_idle
+                            .as_ref()
+                            .is_none_or(|(best, _)| last_used < *best)
+                    {
+                        oldest_idle = Some((last_used, EvictCandidate::Http1Idle(key.clone())));
+                    }
+                }
+            }
+        }
+
+        let chosen = oldest_idle.or_else(|| {
+            let mut oldest_in_flight: Option<(u64, EvictCandidate)> = None;
+            for (key, entry) in &self.entries {
+                if let OriginEntry::Http1(h1_pool) = entry
+                    && let Some((index, sequence)) = h1_pool.oldest_in_flight()
+                    && oldest_in_flight
+                        .as_ref()
+                        .is_none_or(|(best, _)| sequence < *best)
+                {
+                    oldest_in_flight =
+                        Some((sequence, EvictCandidate::Http1InFlight(key.clone(), index)));
+                }
+            }
+            oldest_in_flight
+        });
+
+        match chosen {
+            Some((_, EvictCandidate::Http2(key))) => self.entries.remove(&key).is_some(),
+            Some((_, EvictCandidate::Http1Idle(key))) => {
+                let mut evicted = false;
+                let mut remove_key = false;
+                if let Some(OriginEntry::Http1(h1_pool)) = self.entries.get_mut(&key) {
+                    evicted = h1_pool.pop_oldest_idle();
+                    remove_key = h1_pool.is_empty();
+                }
+                if remove_key {
+                    self.entries.remove(&key);
+                }
+                evicted
+            }
+            Some((_, EvictCandidate::Http1InFlight(key, index))) => {
+                let mut evicted = false;
+                let mut remove_key = false;
+                if let Some(OriginEntry::Http1(h1_pool)) = self.entries.get_mut(&key) {
+                    evicted = h1_pool.detach_in_flight(index);
+                    remove_key = h1_pool.is_empty();
+                }
+                if remove_key {
+                    self.entries.remove(&key);
+                }
+                evicted
+            }
+            None => false,
+        }
+    }
+
+    fn try_checkout(
+        &mut self,
+        key: &InspectOriginKey,
+        pool: &Arc<OriginPoolInner>,
+        now: Instant,
+    ) -> PoolAction {
+        self.prune_expired(now);
+        let sequence = self.next_sequence();
+        match self.entries.get_mut(key) {
+            Some(OriginEntry::Connecting { completion }) => PoolAction::Wait(completion.clone()),
+            Some(OriginEntry::Http2 {
+                connection,
+                last_used,
+                used_at,
+            }) => {
+                *last_used = sequence;
+                *used_at = now;
+                PoolAction::CheckedOut(CheckedOutOrigin::Http2(H2Checkout::new(
+                    connection,
+                    Arc::clone(pool),
+                    true,
+                )))
+            }
+            Some(OriginEntry::Http1(h1_pool)) => {
+                let guard = h1_pool.acquire_active_guard();
+                if let Some(connection) = h1_pool.checkout_idle() {
+                    PoolAction::CheckedOut(CheckedOutOrigin::Http1 {
+                        connection,
+                        from_pool: true,
+                        _active: guard,
+                    })
+                } else {
+                    PoolAction::ConnectAdditionalH1(guard)
+                }
+            }
+            None => {
+                let (completion, receiver) = watch::channel(false);
+                self.entries.insert(
+                    key.clone(),
+                    OriginEntry::Connecting {
+                        completion: receiver,
+                    },
+                );
+                PoolAction::ConnectInitial(completion)
+            }
+        }
+    }
+
+    fn insert_h2(
+        &mut self,
+        key: InspectOriginKey,
+        connection: H2OriginConnection,
+        pool: Arc<OriginPoolInner>,
+        now: Instant,
+    ) -> H2Checkout {
+        let sequence = self.next_sequence();
+        let checkout = H2Checkout::new(&connection, pool, false);
+        self.entries.insert(
+            key,
+            OriginEntry::Http2 {
+                connection,
+                last_used: sequence,
+                used_at: now,
+            },
+        );
+        checkout
+    }
+
+    fn insert_h1(&mut self, key: InspectOriginKey) -> H1ActiveGuard {
+        let h1_pool = H1OriginPool::new();
+        let guard = h1_pool.acquire_active_guard();
+        self.entries.insert(key, OriginEntry::Http1(h1_pool));
+        guard
+    }
+
+    fn remove(&mut self, key: &InspectOriginKey) {
+        self.entries.remove(key);
+    }
+
+    fn take_idle_h1(&mut self, key: &InspectOriginKey) -> Option<H1OriginConnection> {
+        match self.entries.get_mut(key) {
+            Some(OriginEntry::Http1(h1_pool)) => h1_pool.checkout_idle(),
+            _ => None,
+        }
+    }
+
+    fn invalidate_h2(&mut self, key: &InspectOriginKey, failed: &Arc<OriginDriver>) {
+        if matches!(
+            self.entries.get(key),
+            Some(OriginEntry::Http2 { connection, .. }) if Arc::ptr_eq(&connection.driver, failed)
+        ) {
+            self.entries.remove(key);
+        }
+    }
+
+    fn track_in_flight_h1(
+        &mut self,
+        key: &InspectOriginKey,
+        connection: H1OriginConnection,
+        now: Instant,
+    ) -> Option<Arc<std::sync::Mutex<InFlightH1Slot>>> {
+        self.prune_expired(now);
+        let sequence = self.next_sequence();
+        let h1_pool = match self.entries.get_mut(key) {
+            Some(OriginEntry::Http1(pool)) => pool,
+            Some(OriginEntry::Http2 { .. } | OriginEntry::Connecting { .. }) => return None,
+            None => {
+                self.entries
+                    .insert(key.clone(), OriginEntry::Http1(H1OriginPool::new()));
+                match self.entries.get_mut(key) {
+                    Some(OriginEntry::Http1(pool)) => pool,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        Some(h1_pool.push_in_flight(connection, sequence))
+    }
+
+    fn return_idle_h1(
+        &mut self,
+        key: InspectOriginKey,
+        connection: H1OriginConnection,
+        now: Instant,
+    ) -> bool {
+        self.prune_expired(now);
+        let sequence = self.next_sequence();
+        match self.entries.get_mut(&key) {
+            Some(OriginEntry::Http1(h1_pool)) => {
+                h1_pool.push_idle(connection, sequence, now);
+                true
+            }
+            Some(OriginEntry::Http2 { .. } | OriginEntry::Connecting { .. }) => false,
+            None => {
+                let mut h1_pool = H1OriginPool::new();
+                h1_pool.push_idle(connection, sequence, now);
+                self.entries.insert(key, OriginEntry::Http1(h1_pool));
+                true
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_test_h2(
+        &mut self,
+        key: InspectOriginKey,
+        connection: H2OriginConnection,
+        now: Instant,
+    ) {
+        let sequence = self.next_sequence();
+        self.entries.insert(
+            key,
+            OriginEntry::Http2 {
+                connection,
+                last_used: sequence,
+                used_at: now,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn has_h2_driver(&self, key: &InspectOriginKey, expected: &Arc<OriginDriver>) -> bool {
+        matches!(
+            self.entries.get(key),
+            Some(OriginEntry::Http2 { connection, .. }) if Arc::ptr_eq(&connection.driver, expected)
+        )
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &InspectOriginKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn h1_in_flight_is_empty(&self, key: &InspectOriginKey) -> bool {
+        matches!(
+            self.entries.get(key),
+            Some(OriginEntry::Http1(h1)) if h1.in_flight_is_empty()
+        )
+    }
+
+    #[cfg(test)]
+    fn h1_idle_len(&self, key: &InspectOriginKey) -> Option<usize> {
+        match self.entries.get(key) {
+            Some(OriginEntry::Http1(h1)) => Some(h1.idle_len()),
+            _ => None,
+        }
+    }
 }
 
 impl MitmOriginPool {
     pub(super) fn new() -> Self {
         Self {
-            state: Mutex::new(PoolState::default()),
-            capacity: Arc::new(Semaphore::new(MAX_MITM_ORIGIN_CONNECTIONS)),
+            inner: Arc::new(OriginPoolInner {
+                state: Mutex::new(PoolState::default()),
+                capacity: Arc::new(Semaphore::new(MAX_MITM_ORIGIN_CONNECTIONS)),
+                pool_activity: Notify::new(),
+            }),
         }
     }
 
@@ -76,32 +697,64 @@ impl MitmOriginPool {
         request: http::Request<OriginRequestBody>,
     ) -> Result<OriginResponse> {
         let mut request = Some(request);
-        for readiness_attempt in 0..=1 {
-            let connection = self
+        let max_readiness_attempts = MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN + 2;
+        for attempt in 0..max_readiness_attempts {
+            match self
                 .get_or_connect(ctx, engine, &key, resolved_addresses.clone())
-                .await?;
-            let mut sender = connection.sender.lock().await;
-            if let Err(error) = sender.ready().await {
-                drop(sender);
-                self.invalidate(&key, &connection).await;
-                if readiness_attempt == 0 {
-                    continue;
+                .await?
+            {
+                CheckedOutOrigin::Http2(h2) => {
+                    match h2
+                        .send(&key, &mut request, attempt + 1 < max_readiness_attempts)
+                        .await
+                    {
+                        H2SendOutcome::Retry => continue,
+                        H2SendOutcome::Done(result) => return result,
+                    }
                 }
-                return Err(error);
-            }
-            let h2_sender = sender.h2_handle();
-            let response =
-                sender.start_request(request.take().expect("origin request is sent once"))?;
-            drop(sender);
-            let response = response.await;
-            if response.is_err() {
-                let connection_closed = connection.driver.is_finished()
-                    || h2_sender.is_none_or(|sender| sender.is_closed());
-                if connection_closed {
-                    self.invalidate(&key, &connection).await;
+                CheckedOutOrigin::Http1 {
+                    mut connection,
+                    from_pool,
+                    _active,
+                } => {
+                    if let Err(error) = connection
+                        .sender
+                        .ready()
+                        .await
+                        .context("MITM origin HTTP/1.1 connection is not ready")
+                    {
+                        drop(connection);
+                        if from_pool && attempt + 1 < max_readiness_attempts {
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    let prepared = match prepare_h1_request(
+                        request.take().expect("origin request is sent once"),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            self.inner.return_h1(key, connection).await;
+                            return Err(error);
+                        }
+                    };
+                    let response = connection
+                        .sender
+                        .send_request(prepared)
+                        .await
+                        .context("MITM origin HTTP/1.1 request");
+                    match response {
+                        Ok(response) => {
+                            self.inner.finish_h1_checkout(key, connection).await;
+                            return Ok(response);
+                        }
+                        Err(error) => {
+                            drop(connection);
+                            return Err(error);
+                        }
+                    }
                 }
             }
-            return response;
         }
         unreachable!("origin readiness attempts are bounded")
     }
@@ -112,113 +765,99 @@ impl MitmOriginPool {
         engine: &Arc<PolicyEngine>,
         key: &InspectOriginKey,
         resolved_addresses: ResolvedAddresses,
-    ) -> Result<Arc<OriginConnection>> {
+    ) -> Result<CheckedOutOrigin> {
         loop {
             let action = {
-                let mut state = self.state.lock().await;
-                let now = Instant::now();
-                state.entries.retain(|_, entry| match entry {
-                    // A connecting task that was cancelled drops its sender without
-                    // publishing completion; drop the entry so waiters retry.
-                    PoolEntry::Connecting { completion } => completion.has_changed().is_ok(),
-                    PoolEntry::Ready {
-                        connection,
-                        used_at,
-                        ..
-                    } => {
-                        !connection.driver.is_finished()
-                            && now.duration_since(*used_at) < MITM_ORIGIN_IDLE_TIMEOUT
-                    }
-                });
-                state.sequence = state.sequence.saturating_add(1);
-                let sequence = state.sequence;
-                if let Some(entry) = state.entries.get_mut(key) {
-                    match entry {
-                        PoolEntry::Connecting { completion } => {
-                            PoolAction::Wait(completion.clone())
-                        }
-                        PoolEntry::Ready {
-                            connection,
-                            last_used,
-                            used_at,
-                        } => {
-                            *last_used = sequence;
-                            *used_at = now;
-                            PoolAction::Ready(Arc::clone(connection))
-                        }
-                    }
-                } else if state.entries.len() >= MAX_MITM_ORIGIN_CONNECTIONS {
-                    if let Some(oldest) = state
-                        .entries
-                        .iter()
-                        .filter_map(|(key, entry)| match entry {
-                            PoolEntry::Ready { last_used, .. } => Some((key.clone(), *last_used)),
-                            PoolEntry::Connecting { .. } => None,
-                        })
-                        .min_by_key(|(_, last_used)| *last_used)
-                        .map(|(key, _)| key)
-                    {
-                        state.entries.remove(&oldest);
-                        let (completion, receiver) = watch::channel(false);
-                        state.entries.insert(
-                            key.clone(),
-                            PoolEntry::Connecting {
-                                completion: receiver,
-                            },
-                        );
-                        PoolAction::Connect(completion)
-                    } else {
-                        let receiver = state
-                            .entries
-                            .values()
-                            .find_map(|entry| match entry {
-                                PoolEntry::Connecting { completion } => Some(completion.clone()),
-                                PoolEntry::Ready { .. } => None,
-                            })
-                            .expect("a full pool without ready entries is connecting");
-                        PoolAction::Wait(receiver)
-                    }
-                } else {
-                    let (completion, receiver) = watch::channel(false);
-                    state.entries.insert(
-                        key.clone(),
-                        PoolEntry::Connecting {
-                            completion: receiver,
-                        },
-                    );
-                    PoolAction::Connect(completion)
-                }
+                let mut state = self.inner.state.lock().await;
+                state.try_checkout(key, &self.inner, Instant::now())
             };
 
             match action {
-                PoolAction::Ready(connection) => return Ok(connection),
+                PoolAction::CheckedOut(checked_out) => return Ok(checked_out),
                 PoolAction::Wait(mut completion) => {
                     if !*completion.borrow() {
                         let _ = completion.changed().await;
                     }
                 }
-                PoolAction::Connect(completion) => {
-                    let result = self.connect(ctx, engine, key, resolved_addresses).await;
-                    let mut state = self.state.lock().await;
+                PoolAction::ConnectInitial(completion) => {
+                    let result = async {
+                        let permit = self.acquire_permit().await?;
+                        self.connect_with_permit(
+                            ctx,
+                            engine,
+                            key,
+                            resolved_addresses.clone(),
+                            permit,
+                        )
+                        .await
+                    }
+                    .await;
+                    let mut state = self.inner.state.lock().await;
                     match result {
-                        Ok(connection) => {
-                            state.sequence = state.sequence.saturating_add(1);
-                            let sequence = state.sequence;
-                            state.entries.insert(
+                        Ok(EstablishedConnection::Http2(connection)) => {
+                            let checkout = state.insert_h2(
                                 key.clone(),
-                                PoolEntry::Ready {
-                                    connection: Arc::clone(&connection),
-                                    last_used: sequence,
-                                    used_at: Instant::now(),
-                                },
+                                connection,
+                                Arc::clone(&self.inner),
+                                Instant::now(),
                             );
                             let _ = completion.send(true);
-                            return Ok(connection);
+                            return Ok(CheckedOutOrigin::Http2(checkout));
+                        }
+                        Ok(EstablishedConnection::Http1(connection)) => {
+                            let guard = state.insert_h1(key.clone());
+                            let _ = completion.send(true);
+                            return Ok(CheckedOutOrigin::Http1 {
+                                connection,
+                                from_pool: false,
+                                _active: guard,
+                            });
                         }
                         Err(error) => {
-                            state.entries.remove(key);
+                            state.remove(key);
                             let _ = completion.send(true);
                             return Err(error);
+                        }
+                    }
+                }
+                PoolAction::ConnectAdditionalH1(guard) => {
+                    match self.acquire_permit_or_checkout_h1(key).await? {
+                        PermitOrH1::Reused(connection) => {
+                            return Ok(CheckedOutOrigin::Http1 {
+                                connection,
+                                from_pool: true,
+                                _active: guard,
+                            });
+                        }
+                        PermitOrH1::Permit(permit) => {
+                            match self
+                                .connect_with_permit(
+                                    ctx,
+                                    engine,
+                                    key,
+                                    resolved_addresses.clone(),
+                                    permit,
+                                )
+                                .await?
+                            {
+                                EstablishedConnection::Http1(connection) => {
+                                    return Ok(CheckedOutOrigin::Http1 {
+                                        connection,
+                                        from_pool: false,
+                                        _active: guard,
+                                    });
+                                }
+                                EstablishedConnection::Http2(connection) => {
+                                    let mut state = self.inner.state.lock().await;
+                                    let checkout = state.insert_h2(
+                                        key.clone(),
+                                        connection,
+                                        Arc::clone(&self.inner),
+                                        Instant::now(),
+                                    );
+                                    return Ok(CheckedOutOrigin::Http2(checkout));
+                                }
+                            }
                         }
                     }
                 }
@@ -226,17 +865,85 @@ impl MitmOriginPool {
         }
     }
 
-    async fn connect(
+    async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit> {
+        loop {
+            if let Ok(permit) = Arc::clone(&self.inner.capacity).try_acquire_owned() {
+                return Ok(permit);
+            }
+            let notified = self.inner.pool_activity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let evicted = {
+                let mut state = self.inner.state.lock().await;
+                state.prune_expired(Instant::now());
+                state.evict_one_for_permit()
+            };
+            if evicted {
+                continue;
+            }
+            if let Ok(permit) = Arc::clone(&self.inner.capacity).try_acquire_owned() {
+                return Ok(permit);
+            }
+            tokio::select! {
+                permit = Arc::clone(&self.inner.capacity).acquire_owned() => {
+                    return permit.context("MITM origin pool is closed");
+                }
+                () = notified => continue,
+            }
+        }
+    }
+
+    async fn acquire_permit_or_checkout_h1(&self, key: &InspectOriginKey) -> Result<PermitOrH1> {
+        loop {
+            if let Ok(permit) = Arc::clone(&self.inner.capacity).try_acquire_owned() {
+                return Ok(PermitOrH1::Permit(permit));
+            }
+            let notified = self.inner.pool_activity.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            enum Step {
+                Reused(H1OriginConnection),
+                Evicted,
+                Wait,
+            }
+            let step = {
+                let mut state = self.inner.state.lock().await;
+                state.prune_expired(Instant::now());
+                if let Some(connection) = state.take_idle_h1(key) {
+                    Step::Reused(connection)
+                } else if state.evict_one_for_permit() {
+                    Step::Evicted
+                } else {
+                    Step::Wait
+                }
+            };
+            match step {
+                Step::Reused(connection) => return Ok(PermitOrH1::Reused(connection)),
+                Step::Evicted => continue,
+                Step::Wait => {}
+            }
+            if let Ok(permit) = Arc::clone(&self.inner.capacity).try_acquire_owned() {
+                return Ok(PermitOrH1::Permit(permit));
+            }
+            tokio::select! {
+                permit = Arc::clone(&self.inner.capacity).acquire_owned() => {
+                    return Ok(PermitOrH1::Permit(permit.context("MITM origin pool is closed")?));
+                }
+                () = notified => continue,
+            }
+        }
+    }
+
+    async fn connect_with_permit(
         &self,
         ctx: &InboundCtx,
         engine: &Arc<PolicyEngine>,
         key: &InspectOriginKey,
         resolved_addresses: ResolvedAddresses,
-    ) -> Result<Arc<OriginConnection>> {
-        let permit = Arc::clone(&self.capacity)
-            .acquire_owned()
-            .await
-            .context("MITM origin pool is closed")?;
+        permit: OwnedSemaphorePermit,
+    ) -> Result<EstablishedConnection> {
         let stream = engine
             .dial_with_resolution(
                 &key.policy,
@@ -248,28 +955,23 @@ impl MitmOriginPool {
             )
             .await?;
         let setup_timeout = engine.dial_options().timeout;
-        let (sender, driver) =
-            tokio::time::timeout(setup_timeout, Self::handshake(ctx, key, stream))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "MITM origin {}:{} setup timed out after {setup_timeout:?}",
-                        key.host,
-                        key.port
-                    )
-                })??;
-        Ok(Arc::new(OriginConnection {
-            sender: Mutex::new(sender),
-            driver,
-            _permit: permit,
-        }))
+        tokio::time::timeout(setup_timeout, Self::handshake(ctx, key, stream, permit))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "MITM origin {}:{} setup timed out after {setup_timeout:?}",
+                    key.host,
+                    key.port
+                )
+            })?
     }
 
     async fn handshake(
         ctx: &InboundCtx,
         key: &InspectOriginKey,
         stream: AnyStream,
-    ) -> Result<(OriginSender, tokio::task::JoinHandle<()>)> {
+        permit: OwnedSemaphorePermit,
+    ) -> Result<EstablishedConnection> {
         let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
             &key.host,
@@ -279,7 +981,7 @@ impl MitmOriginPool {
         )
         .await?;
         let stream = ActivityStream::remote(stream, ctx.activity.clone());
-        let (sender, driver) = if negotiated.as_deref() == Some(b"h2") {
+        if negotiated.as_deref() == Some(b"h2") {
             let (sender, connection) =
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                     .await
@@ -289,7 +991,13 @@ impl MitmOriginPool {
                     tracing::debug!(%error, "MITM origin HTTP/2 connection ended");
                 }
             });
-            (OriginSender::Http2(sender), driver)
+            Ok(EstablishedConnection::Http2(H2OriginConnection {
+                sender,
+                driver: Arc::new(OriginDriver {
+                    driver,
+                    _permit: permit,
+                }),
+            }))
         } else {
             let (sender, connection) = hyper::client::conn::http1::Builder::new()
                 .handshake(TokioIo::new(stream))
@@ -300,83 +1008,111 @@ impl MitmOriginPool {
                     tracing::debug!(%error, "MITM origin HTTP/1.1 connection ended");
                 }
             });
-            (OriginSender::Http1(sender), driver)
-        };
-        Ok((sender, driver))
+            Ok(EstablishedConnection::Http1(H1OriginConnection {
+                sender,
+                driver: OriginDriver {
+                    driver,
+                    _permit: permit,
+                },
+            }))
+        }
     }
 
-    async fn invalidate(&self, key: &InspectOriginKey, failed: &Arc<OriginConnection>) {
-        let mut state = self.state.lock().await;
-        if matches!(
-            state.entries.get(key),
-            Some(PoolEntry::Ready { connection, .. }) if Arc::ptr_eq(connection, failed)
-        ) {
-            state.entries.remove(key);
+    #[cfg(test)]
+    async fn invalidate_h2(&self, key: &InspectOriginKey, failed: &Arc<OriginDriver>) {
+        self.inner.state.lock().await.invalidate_h2(key, failed);
+    }
+}
+
+impl OriginPoolInner {
+    async fn finish_h1_checkout(
+        self: &Arc<Self>,
+        key: InspectOriginKey,
+        connection: H1OriginConnection,
+    ) {
+        if connection.driver.driver.is_finished() || connection.sender.is_closed() {
+            return;
+        }
+        if connection.sender.is_ready() {
+            self.return_h1(key, connection).await;
+            return;
+        }
+        let slot = {
+            let mut state = self.state.lock().await;
+            state.track_in_flight_h1(&key, connection, Instant::now())
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        let weak: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let ready_conn = std::future::poll_fn(|cx| {
+                let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(conn) = guard.connection.as_mut() else {
+                    return Poll::Ready(None);
+                };
+                if conn.driver.driver.is_finished() || conn.sender.is_closed() {
+                    let _ = guard.connection.take();
+                    return Poll::Ready(None);
+                }
+                match conn.sender.poll_ready(cx) {
+                    Poll::Pending => {
+                        guard.waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    Poll::Ready(Ok(())) => Poll::Ready(guard.connection.take()),
+                    Poll::Ready(Err(_)) => {
+                        let _ = guard.connection.take();
+                        Poll::Ready(None)
+                    }
+                }
+            })
+            .await;
+            if let Some(connection) = ready_conn
+                && let Some(inner) = weak.upgrade()
+            {
+                inner.return_h1(key, connection).await;
+            }
+        });
+    }
+
+    async fn return_h1(&self, key: InspectOriginKey, connection: H1OriginConnection) {
+        if connection.driver.driver.is_finished() || connection.sender.is_closed() {
+            return;
+        }
+        let notify = {
+            let mut state = self.state.lock().await;
+            state.return_idle_h1(key, connection, Instant::now())
+        };
+        if notify {
+            self.pool_activity.notify_waiters();
         }
     }
 }
 
-impl OriginSender {
-    fn h2_handle(&self) -> Option<hyper::client::conn::http2::SendRequest<OriginRequestBody>> {
-        match self {
-            Self::Http1(_) => None,
-            Self::Http2(sender) => Some(sender.clone()),
-        }
-    }
-
-    async fn ready(&mut self) -> Result<()> {
-        match self {
-            Self::Http1(sender) => sender
-                .ready()
-                .await
-                .map(|_| ())
-                .context("MITM origin HTTP/1.1 connection is not ready"),
-            Self::Http2(sender) => sender
-                .ready()
-                .await
-                .map(|_| ())
-                .context("MITM origin HTTP/2 connection is not ready"),
-        }
-    }
-
-    fn start_request(
-        &mut self,
-        mut request: http::Request<OriginRequestBody>,
-    ) -> Result<OriginResponseFuture> {
-        match self {
-            Self::Http1(sender) => {
-                let authority = request
-                    .uri()
-                    .authority()
-                    .context("MITM origin HTTP/1.1 request URI has no authority")?
-                    .as_str()
-                    .to_string();
-                let path = request
-                    .uri()
-                    .path_and_query()
-                    .map(|path| path.as_str())
-                    .unwrap_or("/")
-                    .parse()
-                    .context("MITM origin HTTP/1.1 path is invalid")?;
-                *request.uri_mut() = path;
-                request.headers_mut().insert(
-                    http::header::HOST,
-                    http::HeaderValue::from_str(&authority)
-                        .context("MITM origin HTTP/1.1 authority is invalid")?,
-                );
-                let response = sender.send_request(request);
-                Ok(Box::pin(async move {
-                    response.await.context("MITM origin HTTP/1.1 request")
-                }))
-            }
-            Self::Http2(sender) => {
-                let response = sender.send_request(request);
-                Ok(Box::pin(async move {
-                    response.await.context("MITM origin HTTP/2 request")
-                }))
-            }
-        }
-    }
+fn prepare_h1_request(
+    mut request: http::Request<OriginRequestBody>,
+) -> Result<http::Request<OriginRequestBody>> {
+    let authority = request
+        .uri()
+        .authority()
+        .context("MITM origin HTTP/1.1 request URI has no authority")?
+        .as_str()
+        .to_string();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str())
+        .unwrap_or("/")
+        .parse()
+        .context("MITM origin HTTP/1.1 path is invalid")?;
+    *request.uri_mut() = path;
+    request.headers_mut().insert(
+        http::header::HOST,
+        http::HeaderValue::from_str(&authority)
+            .context("MITM origin HTTP/1.1 authority is invalid")?,
+    );
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -397,7 +1133,7 @@ mod tests {
     use http_body_util::BodyExt;
     use std::path::PathBuf;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::Notify;
+    use tokio::sync::{Barrier, Notify};
 
     fn test_pool_deps() -> (InboundCtx, Arc<PolicyEngine>) {
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
@@ -434,6 +1170,23 @@ mod tests {
             tls: true,
             skip_cert_verify: true,
         }
+    }
+
+    fn test_tls_acceptor(host: &str, alpn: &[&[u8]]) -> tokio_rustls::TlsAcceptor {
+        let certified = rcgen::generate_simple_self_signed(vec![host.into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        config.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
     }
 
     #[tokio::test]
@@ -479,21 +1232,23 @@ mod tests {
             });
 
             let pool = MitmOriginPool::new();
-            let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+            let permit = Arc::clone(&pool.inner.capacity)
+                .acquire_owned()
+                .await
+                .unwrap();
             let key = test_key("stream-h2.example.test");
-            let origin_conn = Arc::new(OriginConnection {
-                sender: Mutex::new(OriginSender::Http2(sender)),
-                driver,
-                _permit: permit,
-            });
-            pool.state.lock().await.entries.insert(
-                key.clone(),
-                PoolEntry::Ready {
-                    connection: origin_conn,
-                    last_used: 1,
-                    used_at: Instant::now(),
-                },
-            );
+            let origin_conn = H2OriginConnection {
+                sender,
+                driver: Arc::new(OriginDriver {
+                    driver,
+                    _permit: permit,
+                }),
+            };
+            pool.inner
+                .state
+                .lock()
+                .await
+                .insert_test_h2(key.clone(), origin_conn, Instant::now());
 
             let request = http::Request::builder()
                 .uri("https://stream-h2.example.test/events")
@@ -514,7 +1269,7 @@ mod tests {
             .unwrap();
 
             // Simulate idle eviction / LRU eviction / pool drop while body is still open.
-            pool.state.lock().await.entries.remove(&key);
+            pool.inner.state.lock().await.remove(&key);
             drop(pool);
             tokio::task::yield_now().await;
 
@@ -567,20 +1322,21 @@ mod tests {
             });
 
             let pool = MitmOriginPool::new();
-            let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+            let permit = Arc::clone(&pool.inner.capacity)
+                .acquire_owned()
+                .await
+                .unwrap();
             let key = test_key("stream-h1.example.test");
-            let origin_conn = Arc::new(OriginConnection {
-                sender: Mutex::new(OriginSender::Http1(sender)),
-                driver,
-                _permit: permit,
-            });
-            pool.state.lock().await.entries.insert(
+            pool.inner.state.lock().await.return_idle_h1(
                 key.clone(),
-                PoolEntry::Ready {
-                    connection: origin_conn,
-                    last_used: 1,
-                    used_at: Instant::now(),
+                H1OriginConnection {
+                    sender,
+                    driver: OriginDriver {
+                        driver,
+                        _permit: permit,
+                    },
                 },
+                Instant::now(),
             );
 
             let request = http::Request::builder()
@@ -601,7 +1357,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            pool.state.lock().await.entries.remove(&key);
+            pool.inner.state.lock().await.remove(&key);
             drop(pool);
             tokio::task::yield_now().await;
 
@@ -677,20 +1433,23 @@ mod tests {
         });
 
         let pool = MitmOriginPool::new();
-        let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+        let permit = Arc::clone(&pool.inner.capacity)
+            .acquire_owned()
+            .await
+            .unwrap();
         let key = test_key("h2-mux.example.test");
-        let original = Arc::new(OriginConnection {
-            sender: Mutex::new(OriginSender::Http2(sender)),
+        let original_driver = Arc::new(OriginDriver {
             driver,
             _permit: permit,
         });
-        pool.state.lock().await.entries.insert(
+        let original_sender = sender.clone();
+        pool.inner.state.lock().await.insert_test_h2(
             key.clone(),
-            PoolEntry::Ready {
-                connection: Arc::clone(&original),
-                last_used: 1,
-                used_at: Instant::now(),
+            H2OriginConnection {
+                sender,
+                driver: Arc::clone(&original_driver),
             },
+            Instant::now(),
         );
 
         let build_req = |path: &str| {
@@ -730,15 +1489,14 @@ mod tests {
         assert!(format!("{reset_err:#}").contains("HTTP/2"), "{reset_err:#}");
 
         // The healthy H2 connection must remain pooled after a stream-level reset.
-        {
-            let state = pool.state.lock().await;
-            match state.entries.get(&key) {
-                Some(PoolEntry::Ready { connection, .. }) => {
-                    assert!(Arc::ptr_eq(connection, &original));
-                }
-                _ => panic!("healthy HTTP/2 connection was evicted on stream-scoped error"),
-            }
-        }
+        assert!(
+            pool.inner
+                .state
+                .lock()
+                .await
+                .has_h2_driver(&key, &original_driver),
+            "healthy HTTP/2 connection was evicted on stream-scoped error"
+        );
 
         let after_response = tokio::time::timeout(
             Duration::from_secs(2),
@@ -773,24 +1531,326 @@ mod tests {
         // Now close the server connection and confirm a closed H2 connection IS invalidated.
         drop_conn.notify_one();
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-        // Wait briefly for the client driver to observe EOF.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !original.driver.is_finished() {
+            while !original_driver.driver.is_finished() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
-        // Manually check that `invalidate` triggers when the connection is closed.
-        let closed = original
-            .sender
-            .lock()
+        assert!(original_sender.is_closed() || original_driver.driver.is_finished());
+        pool.invalidate_h2(&key, &original_driver).await;
+        assert!(!pool.inner.state.lock().await.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn concurrent_h2_requests_multiplex_without_mutex_serialization() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ctx, engine) = test_pool_deps();
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let concurrent_count = 4usize;
+            let barrier = Arc::new(Barrier::new(concurrent_count));
+            let server_barrier = Arc::clone(&barrier);
+
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let mut handlers = Vec::new();
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let path = req.uri().path().to_string();
+                    let barrier = Arc::clone(&server_barrier);
+                    handlers.push(tokio::spawn(async move {
+                        // Do not send response headers until all concurrent requests
+                        // arrive on this single multiplexed H2 connection.
+                        barrier.wait().await;
+                        let mut send = respond
+                            .send_response(http::Response::new(()), false)
+                            .unwrap();
+                        send.send_data(Bytes::from(format!("ok:{path}")), true)
+                            .unwrap();
+                    }));
+                    if handlers.len() == concurrent_count {
+                        break;
+                    }
+                }
+                for handler in handlers {
+                    handler.await.unwrap();
+                }
+                // Keep the H2 driver ticking while clients finish reading frames.
+                while let Some(Ok(_)) = conn.accept().await {}
+            });
+
+            let (sender, connection) = hyper::client::conn::http2::handshake(
+                TokioExecutor::new(),
+                TokioIo::new(client_io),
+            )
             .await
-            .h2_handle()
-            .unwrap()
-            .is_closed();
-        assert!(closed || original.driver.is_finished());
-        pool.invalidate(&key, &original).await;
-        assert!(!pool.state.lock().await.entries.contains_key(&key));
+            .unwrap();
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+
+            let pool = MitmOriginPool::new();
+            let permit = Arc::clone(&pool.inner.capacity)
+                .acquire_owned()
+                .await
+                .unwrap();
+            let key = test_key("h2-concurrent.example.test");
+            let original_driver = Arc::new(OriginDriver {
+                driver,
+                _permit: permit,
+            });
+            // H2 `SendRequest` is stored directly (Clone + lock-free, no Mutex wrapper).
+            let direct_sender: hyper::client::conn::http2::SendRequest<OriginRequestBody> =
+                sender.clone();
+            assert!(!direct_sender.is_closed());
+            pool.inner.state.lock().await.insert_test_h2(
+                key.clone(),
+                H2OriginConnection {
+                    sender,
+                    driver: Arc::clone(&original_driver),
+                },
+                Instant::now(),
+            );
+
+            let mut futures = Vec::with_capacity(concurrent_count);
+            for idx in 0..concurrent_count {
+                let pool_ref = &pool;
+                let ctx_ref = &ctx;
+                let engine_ref = &engine;
+                let key_clone = key.clone();
+                futures.push(async move {
+                    let req = http::Request::builder()
+                        .uri(format!("https://h2-concurrent.example.test/item-{idx}"))
+                        .body(full_origin_body(Vec::new()))
+                        .unwrap();
+                    let resp = pool_ref
+                        .send(
+                            ctx_ref,
+                            engine_ref,
+                            key_clone,
+                            ResolvedAddresses::Unresolved,
+                            req,
+                        )
+                        .await
+                        .unwrap();
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    (idx, body)
+                });
+            }
+
+            let results = futures_util::future::join_all(futures).await;
+            for (idx, body) in results {
+                assert_eq!(body.as_ref(), format!("ok:/item-{idx}").as_bytes());
+            }
+
+            // Still using the exact same single pooled H2 connection.
+            assert!(
+                pool.inner
+                    .state
+                    .lock()
+                    .await
+                    .has_h2_driver(&key, &original_driver),
+                "expected pooled H2 connection to remain present"
+            );
+            drop(direct_sender);
+            drop(pool);
+            let _ = server.await;
+        })
+        .await
+        .expect("concurrent H2 requests should multiplex without timeout");
+    }
+
+    #[tokio::test]
+    async fn h1_pool_supports_concurrent_requests_reuse_and_bounded_idle_cap() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ctx, engine) = test_pool_deps();
+            let host = "h1-pool.example.test";
+            let acceptor = test_tls_acceptor(host, &[b"http/1.1"]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let accepted_conns = Arc::new(AtomicUsize::new(0));
+            let wave1_barrier = Arc::new(Barrier::new(2));
+            let wave2_barrier = Arc::new(Barrier::new(2));
+            let cap_count = MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN + 2;
+            let wave3_barrier = Arc::new(Barrier::new(cap_count));
+
+            let server_conns = Arc::clone(&accepted_conns);
+            let server_w1 = Arc::clone(&wave1_barrier);
+            let server_w2 = Arc::clone(&wave2_barrier);
+            let server_w3 = Arc::clone(&wave3_barrier);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_id = server_conns.fetch_add(1, Ordering::SeqCst) + 1;
+                    let acceptor = acceptor.clone();
+                    let w1 = Arc::clone(&server_w1);
+                    let w2 = Arc::clone(&server_w2);
+                    let w3 = Arc::clone(&server_w3);
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        loop {
+                            let mut head = Vec::new();
+                            while !head.ends_with(b"\r\n\r\n") {
+                                match tls.read_u8().await {
+                                    Ok(byte) => head.push(byte),
+                                    Err(_) => return,
+                                }
+                            }
+                            let head_str = String::from_utf8_lossy(&head);
+                            let path = head_str
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/wave1/") {
+                                w1.wait().await;
+                            } else if path.starts_with("/wave2/") {
+                                w2.wait().await;
+                            } else if path.starts_with("/wave3/") {
+                                w3.wait().await;
+                            }
+                            let close = path == "/close";
+                            let payload = format!("conn={conn_id};path={path}");
+                            let conn_header = if close { "close" } else { "keep-alive" };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_header}\r\n\r\n{payload}",
+                                payload.len()
+                            );
+                            if tls.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let _ = tls.flush().await;
+                            if close {
+                                let _ = tls.shutdown().await;
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let pool = MitmOriginPool::new();
+            let resolved = ResolvedAddresses::selected_endpoint(addr.ip());
+            let key = InspectOriginKey {
+                host: host.into(),
+                port: addr.port(),
+                policy: "DIRECT".into(),
+                resolved_addresses: InspectResolvedAddressesKey::from_resolved(&resolved),
+                proxy_target: None,
+                tls: true,
+                skip_cert_verify: true,
+            };
+
+            let send_get = |path: String| {
+                let pool_ref = &pool;
+                let ctx_ref = &ctx;
+                let engine_ref = &engine;
+                let key_clone = key.clone();
+                let resolved_clone = resolved.clone();
+                async move {
+                    let req = http::Request::builder()
+                        .uri(format!("https://{host}:{}{path}", addr.port()))
+                        .body(full_origin_body(Vec::new()))
+                        .unwrap();
+                    let resp = pool_ref
+                        .send(ctx_ref, engine_ref, key_clone, resolved_clone, req)
+                        .await
+                        .unwrap();
+                    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                    String::from_utf8(bytes.to_vec()).unwrap()
+                }
+            };
+
+            // Wave 1: two concurrent H1 requests must proceed simultaneously across
+            // two separate connections (a 1-connection serialized pool would deadlock
+            // on the 2-party server barrier).
+            let (r1, r2) = tokio::join!(
+                send_get("/wave1/a".into()),
+                send_get("/wave1/b".into()),
+            );
+            assert!(r1.ends_with(";path=/wave1/a"), "{r1}");
+            assert!(r2.ends_with(";path=/wave1/b"), "{r2}");
+            assert_eq!(accepted_conns.load(Ordering::SeqCst), 2);
+
+            // Wave 2: two more concurrent requests reuse the 2 keep-alive connections
+            // with ZERO new dials.
+            let (r3, r4) = tokio::join!(
+                send_get("/wave2/a".into()),
+                send_get("/wave2/b".into()),
+            );
+            assert!(r3.ends_with(";path=/wave2/a"), "{r3}");
+            assert!(r4.ends_with(";path=/wave2/b"), "{r4}");
+            assert_eq!(
+                accepted_conns.load(Ordering::SeqCst),
+                2,
+                "concurrent keep-alive H1 requests should reuse pooled connections"
+            );
+
+            // Immediate sequential requests also reuse keep-alive connections without
+            // opening any new TCP/TLS connection.
+            let s1 = send_get("/seq/1".into()).await;
+            let s2 = send_get("/seq/2".into()).await;
+            assert!(s1.ends_with(";path=/seq/1"), "{s1}");
+            assert!(s2.ends_with(";path=/seq/2"), "{s2}");
+            assert_eq!(accepted_conns.load(Ordering::SeqCst), 2);
+
+            // A `Connection: close` response drops only that one H1 connection,
+            // leaving the healthy sibling connection reusable.
+            let closed = send_get("/close".into()).await;
+            assert!(closed.ends_with(";path=/close"), "{closed}");
+            let after_close = send_get("/seq/after-close".into()).await;
+            assert!(after_close.ends_with(";path=/seq/after-close"), "{after_close}");
+            assert_eq!(
+                accepted_conns.load(Ordering::SeqCst),
+                2,
+                "closing one H1 connection must leave its healthy sibling reusable"
+            );
+
+            // Wave 3: more concurrent requests than MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN
+            // all run concurrently, and returned idle connections are bounded by
+            // MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN without leaking semaphore permits.
+            let wave3_futs: Vec<_> = (0..cap_count)
+                .map(|idx| send_get(format!("/wave3/{idx}")))
+                .collect();
+            let wave3_results = futures_util::future::join_all(wave3_futs).await;
+            for (idx, body) in wave3_results.iter().enumerate() {
+                assert!(body.ends_with(&format!(";path=/wave3/{idx}")), "{body}");
+            }
+
+            // Wait briefly for background returner tasks to settle idle/in-flight state.
+            loop {
+                let settled = {
+                    let mut state = pool.inner.state.lock().await;
+                    state.prune_expired(Instant::now());
+                    state.h1_in_flight_is_empty(&key)
+                };
+                if settled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let idle_len = pool
+                .inner
+                .state
+                .lock()
+                .await
+                .h1_idle_len(&key)
+                .expect("expected H1 pool entry");
+            assert_eq!(idle_len, MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN);
+            assert_eq!(
+                pool.inner.capacity.available_permits(),
+                MAX_MITM_ORIGIN_CONNECTIONS - idle_len
+            );
+
+            server.abort();
+        })
+        .await
+        .expect("H1 multi-connection pool test should complete without timeout");
     }
 }
