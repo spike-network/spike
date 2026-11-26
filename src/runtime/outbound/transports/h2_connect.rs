@@ -29,7 +29,12 @@ use tracing::debug;
 const DEFAULT_MAX_STREAMS: usize = 3;
 const MAX_POOL_KEYS: usize = 128;
 const MAX_SESSIONS_PER_KEY: usize = 16;
-const WRITE_CHUNK: usize = 16 * 1024;
+const WRITE_CHUNK: usize = 32 * 1024;
+const H2_INITIAL_STREAM_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
+const H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
+const H2_MAX_FRAME_SIZE: u32 = 32 * 1024;
+const H2_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const H2_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -267,9 +272,17 @@ static POOL: std::sync::OnceLock<Mutex<std::collections::HashMap<PoolKey, VecDeq
 static CREATION_GATES: std::sync::OnceLock<
     Mutex<std::collections::HashMap<PoolKey, Weak<AsyncMutex<()>>>>,
 > = std::sync::OnceLock::new();
+static POOLED_SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn pool() -> &'static Mutex<std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>> {
     POOL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn publish_pool_metrics(keys: usize) {
+    let sessions = POOLED_SESSIONS.load(std::sync::atomic::Ordering::Relaxed);
+    let active = ACTIVE_STREAMS.load(std::sync::atomic::Ordering::Relaxed);
+    super::pool_metrics::telemetry("h2-connect").set_current(keys, sessions, active);
 }
 
 fn creation_gate(key: &PoolKey) -> Arc<AsyncMutex<()>> {
@@ -288,34 +301,48 @@ fn pooled_session_with_capacity(
     key: &PoolKey,
     max_streams: usize,
 ) -> Option<(Arc<H2Session>, H2StreamReservation)> {
-    let mut map = pool().lock().unwrap();
-    let queue = map.get_mut(key)?;
-    let entries = queue.len();
-    for _ in 0..entries {
-        let mut entry = queue.pop_front()?;
-        if !entry.session.alive() {
-            continue;
+    let mut removed = 0usize;
+    let mut found = None;
+    {
+        let mut map = pool().lock().unwrap();
+        let mut remove_empty_key = false;
+        if let Some(queue) = map.get_mut(key) {
+            let entries = queue.len();
+            for _ in 0..entries {
+                let Some(mut entry) = queue.pop_front() else {
+                    break;
+                };
+                if !entry.session.alive() {
+                    removed += 1;
+                    continue;
+                }
+                let reservation = entry.session.try_reserve(max_streams);
+                let session = Arc::clone(&entry.session);
+                if reservation.is_some() {
+                    entry.last_used = Instant::now();
+                }
+                queue.push_back(entry);
+                if let Some(reservation) = reservation {
+                    found = Some((session, reservation));
+                    break;
+                }
+            }
+            remove_empty_key = queue.is_empty();
         }
-        let reservation = entry.session.try_reserve(max_streams);
-        let session = Arc::clone(&entry.session);
-        if reservation.is_some() {
-            entry.last_used = Instant::now();
+        if remove_empty_key {
+            map.remove(key);
         }
-        queue.push_back(entry);
-        if let Some(reservation) = reservation {
-            let session = Arc::clone(&session);
-            super::pool_metrics::telemetry("h2-connect").record_reuse();
-            sync_pool_metrics(&map);
-            return Some((session, reservation));
+        if removed > 0 || remove_empty_key {
+            if removed > 0 {
+                POOLED_SESSIONS.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+            }
+            publish_pool_metrics(map.len());
         }
     }
-    sync_pool_metrics(&map);
-    None
-}
-
-fn sync_pool_metrics(map: &std::collections::HashMap<PoolKey, VecDeque<PoolEntry>>) {
-    super::pool_metrics::telemetry("h2-connect")
-        .sync_from_pool_iter(map.values().map(VecDeque::len), std::iter::empty());
+    if found.is_some() {
+        super::pool_metrics::telemetry("h2-connect").record_reuse();
+    }
+    found
 }
 
 fn pool_key(
@@ -374,23 +401,31 @@ async fn get_or_create_session(
         .inspect_err(|_| telemetry.record_failure(super::pool_metrics::PoolFailure::Capacity))?;
     {
         let mut map = pool().lock().unwrap();
+        let mut removed = 0usize;
         if !map.contains_key(&key)
             && map.len() >= MAX_POOL_KEYS
             && let Some(evicted) = eviction_candidate(&map)
+            && let Some(evicted_queue) = map.remove(&evicted)
         {
-            map.remove(&evicted);
+            removed += evicted_queue.len();
             telemetry.record_eviction();
         }
         let queue = map.entry(key).or_default();
         while queue.len() >= MAX_SESSIONS_PER_KEY {
             queue.pop_front();
+            removed += 1;
             telemetry.record_eviction();
         }
         queue.push_back(PoolEntry {
             session: session.clone(),
             last_used: Instant::now(),
         });
-        sync_pool_metrics(&map);
+        if removed == 0 {
+            POOLED_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if removed > 1 {
+            POOLED_SESSIONS.fetch_sub(removed - 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        publish_pool_metrics(map.len());
     }
     telemetry.record_created();
     Ok((session, reservation))
@@ -416,8 +451,29 @@ fn eviction_candidate(
 
 pub(crate) fn clear_session_scopes(prefix: &str) {
     let mut map = pool().lock().unwrap();
-    map.retain(|key, _| !key.reuse_scope.starts_with(prefix));
-    sync_pool_metrics(&map);
+    let mut removed = 0usize;
+    map.retain(|key, queue| {
+        if key.reuse_scope.starts_with(prefix) {
+            removed += queue.len();
+            false
+        } else {
+            true
+        }
+    });
+    if removed > 0 {
+        POOLED_SESSIONS.fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+    }
+    publish_pool_metrics(map.len());
+}
+
+fn h2_client_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(H2_INITIAL_STREAM_WINDOW_SIZE)
+        .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .enable_push(false);
+    builder
 }
 
 struct H2Session {
@@ -482,14 +538,63 @@ impl H2Session {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (sender, conn) = h2::client::handshake(io).await.context("h2 handshake")?;
+        Self::from_h2_io_with_keepalive(cfg, io, H2_PING_INTERVAL, H2_PING_TIMEOUT).await
+    }
+
+    async fn from_h2_io_with_keepalive<T>(
+        cfg: &H2ConnectConfig,
+        io: T,
+        ping_interval: std::time::Duration,
+        ping_timeout: std::time::Duration,
+    ) -> Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, mut conn) = h2_client_builder()
+            .handshake(io)
+            .await
+            .context("h2 handshake")?;
+        let ping_pong = conn.ping_pong();
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
         let driver = crate::runtime::dns::spawn_connector_task(async move {
-            let result = conn.await;
-            driver_dead.store(true, std::sync::atomic::Ordering::Release);
-            if let Err(e) = result {
-                debug!(error = %e, "h2 connection closed");
+            let ping_loop = async move {
+                let Some(mut ping_pong) = ping_pong else {
+                    std::future::pending::<()>().await;
+                    return Ok(());
+                };
+                let mut ticker = tokio::time::interval(ping_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Wait one full interval before emitting the first keepalive PING.
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    match tokio::time::timeout(ping_timeout, ping_pong.ping(h2::Ping::opaque()))
+                        .await
+                    {
+                        Ok(Ok(_pong)) => {}
+                        Ok(Err(error)) => return Err(error),
+                        Err(_) => {
+                            debug!(?ping_timeout, "h2 keepalive PING timed out");
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut conn => {
+                    driver_dead.store(true, std::sync::atomic::Ordering::Release);
+                    if let Err(e) = result {
+                        debug!(error = %e, "h2 connection closed");
+                    }
+                }
+                ping_result = ping_loop => {
+                    driver_dead.store(true, std::sync::atomic::Ordering::Release);
+                    if let Err(e) = ping_result {
+                        debug!(error = %e, "h2 keepalive PING failed");
+                    }
+                }
             }
         });
 
@@ -504,6 +609,11 @@ impl H2Session {
             password: cfg.password.clone(),
             trust_tunnel: cfg.trust_tunnel,
         })
+    }
+
+    #[cfg(test)]
+    fn into_driver(self) -> tokio::task::JoinHandle<()> {
+        self._driver
     }
 
     fn alive(&self) -> bool {
@@ -533,8 +643,10 @@ impl H2Session {
                 std::sync::atomic::Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    ACTIVE_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Some(H2StreamReservation {
                         active: Arc::clone(&self.active),
+                        counted: true,
                     });
                 }
                 Err(current) => active = current,
@@ -768,12 +880,16 @@ fn base64_basic(s: &str) -> String {
 
 struct H2StreamReservation {
     active: Arc<std::sync::atomic::AtomicUsize>,
+    counted: bool,
 }
 
 impl Drop for H2StreamReservation {
     fn drop(&mut self) {
         self.active
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if self.counted {
+            ACTIVE_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1238,6 +1354,7 @@ mod tests {
                 read_pos: 0,
                 _reservation: H2StreamReservation {
                     active: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                    counted: false,
                 },
             };
             let waker = Waker::noop();
@@ -1406,5 +1523,215 @@ mod tests {
         })
         .await
         .expect("timeout test exceeded outer bound");
+    }
+
+    #[tokio::test]
+    async fn high_bdp_windows_allow_large_in_flight_transfer_before_client_reads() {
+        use tokio::io::AsyncReadExt;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // Transfer 512 KiB before the client starts reading; default 64 KiB
+            // HTTP/2 windows would stall here, whereas our 2 MiB stream / 8 MiB
+            // connection window admits the entire payload immediately.
+            let payload_len = 512 * 1024;
+            let payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+            let server_payload = payload.clone();
+            let (client_io, server_io) = tokio::io::duplex(payload_len + 64 * 1024);
+            let (sent_all_tx, sent_all_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let handler = tokio::spawn(async move {
+                    let response = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+                    let mut remaining = Bytes::from(server_payload);
+                    while !remaining.is_empty() {
+                        send.reserve_capacity(remaining.len());
+                        let cap = poll_fn(|cx| send.poll_capacity(cx)).await.unwrap().unwrap();
+                        let piece = remaining.split_to(cap.min(remaining.len()));
+                        send.send_data(piece, remaining.is_empty()).unwrap();
+                    }
+                    let _ = sent_all_tx.send(());
+                });
+                while connection.accept().await.is_some() {}
+                handler.await.unwrap();
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
+            let reservation = session.try_reserve(3).unwrap();
+            let mut tunnel = session
+                .open_tunnel(
+                    "target.example.test",
+                    443,
+                    reservation,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+
+            // Server must be able to push all 512 KiB BEFORE the client calls read().
+            sent_all_rx
+                .await
+                .expect("server stalled on flow control window < 512 KiB");
+
+            let mut received = Vec::with_capacity(payload_len);
+            tunnel.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+
+            drop(tunnel);
+            let driver = session.into_driver();
+            driver.await.unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .expect("high-BDP window transfer test timed out");
+    }
+
+    #[tokio::test]
+    async fn keepalive_pings_healthy_peer_and_exits_cleanly_when_senders_drop() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                while connection.accept().await.is_some() {}
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io_with_keepalive(
+                &config,
+                client_io,
+                std::time::Duration::from_millis(25),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+
+            // Survive multiple keepalive PING/PONG intervals while idle.
+            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            assert!(
+                session.alive(),
+                "healthy session should remain alive across keepalive PING/PONG rounds"
+            );
+
+            // Dropping all senders must let the background driver exit immediately
+            // without waiting for another keepalive interval.
+            let driver = session.into_driver();
+            tokio::time::timeout(std::time::Duration::from_secs(1), driver)
+                .await
+                .expect("h2 driver with keepalive hung after senders dropped")
+                .unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .expect("keepalive healthy + clean exit test timed out");
+    }
+
+    #[tokio::test]
+    async fn keepalive_marks_session_dead_on_ping_timeout() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let server = tokio::spawn(async move {
+                let _connection = h2::server::handshake(server_io).await.unwrap();
+                // Deliberately stop polling `_connection` to blackhole keepalive PINGs.
+                let _ = release_rx.await;
+            });
+
+            let config = test_config();
+            let session = H2Session::from_h2_io_with_keepalive(
+                &config,
+                client_io,
+                std::time::Duration::from_millis(20),
+                std::time::Duration::from_millis(60),
+            )
+            .await
+            .unwrap();
+
+            while session.alive() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(!session.alive());
+
+            let _ = release_tx.send(());
+            drop(session);
+            server.await.unwrap();
+        })
+        .await
+        .expect("keepalive ping timeout test timed out");
+    }
+
+    #[tokio::test]
+    async fn atomic_pool_counters_track_inserts_pruning_and_scope_clear() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let scope = format!("mock-atomic-metrics-{}", rand::random::<u64>());
+            let (c1, s1) = tokio::io::duplex(16 * 1024);
+            let h1 = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(s1).await.unwrap();
+                let _ = conn.accept().await;
+            });
+
+            let config = test_config();
+            let opts = crate::runtime::outbound::DialOptions::default();
+            let key = pool_key(&config, opts, &scope);
+            let session = Arc::new(H2Session::from_h2_io(&config, c1).await.unwrap());
+
+            {
+                let mut map = pool().lock().unwrap();
+                map.entry(key.clone()).or_default().push_back(PoolEntry {
+                    session: Arc::clone(&session),
+                    last_used: Instant::now(),
+                });
+                POOLED_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                publish_pool_metrics(map.len());
+            }
+
+            let (reused, reservation) = pooled_session_with_capacity(&key, 3).unwrap();
+            assert!(Arc::ptr_eq(&reused, &session));
+            assert_eq!(session.active.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert!(ACTIVE_STREAMS.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+            drop(reservation);
+            assert_eq!(session.active.load(std::sync::atomic::Ordering::Acquire), 0);
+
+            // Marking dead causes lookup to prune the session and decrement POOLED_SESSIONS.
+            session.mark_dead();
+            assert!(pooled_session_with_capacity(&key, 3).is_none());
+            {
+                let map = pool().lock().unwrap();
+                assert!(!map.contains_key(&key));
+                let expected_total: usize = map.values().map(VecDeque::len).sum();
+                assert_eq!(
+                    POOLED_SESSIONS.load(std::sync::atomic::Ordering::Relaxed),
+                    expected_total
+                );
+            }
+
+            // Re-insert and confirm `clear_session_scopes` removes the scope and updates POOLED_SESSIONS.
+            {
+                let mut map = pool().lock().unwrap();
+                map.entry(key.clone()).or_default().push_back(PoolEntry {
+                    session: Arc::clone(&session),
+                    last_used: Instant::now(),
+                });
+                POOLED_SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                publish_pool_metrics(map.len());
+            }
+            clear_session_scopes(&scope);
+            {
+                let map = pool().lock().unwrap();
+                assert!(!map.contains_key(&key));
+                let expected_total: usize = map.values().map(VecDeque::len).sum();
+                assert_eq!(
+                    POOLED_SESSIONS.load(std::sync::atomic::Ordering::Relaxed),
+                    expected_total
+                );
+            }
+            drop(reused);
+            drop(session);
+            h1.await.unwrap();
+        })
+        .await
+        .expect("atomic pool metrics test timed out");
     }
 }

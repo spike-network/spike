@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use rand::Rng;
 use spike_transport::AnyStream;
-use std::io;
+use std::io::{self, Write as _};
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -56,50 +56,203 @@ pub async fn wrap_obfs(
     }
 }
 
-// ---------- HTTP simple-obfs ----------
+// ---------- Shared reusable write buffer ----------
 
-fn poll_pending_write(
-    inner: &mut AnyStream,
-    pending: &mut Vec<u8>,
-    pending_pos: &mut usize,
-    cx: &mut TaskContext<'_>,
-) -> Poll<io::Result<()>> {
-    while *pending_pos < pending.len() {
-        match Pin::new(&mut *inner).poll_write(cx, &pending[*pending_pos..]) {
-            Poll::Ready(Ok(0)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "simple-obfs write zero",
-                )));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlainWriteState {
+    Idle,
+    Pending,
+    Flushed,
+}
+
+struct WriteBuffer {
+    wire: Vec<u8>,
+    wire_pos: usize,
+    plain: Vec<u8>,
+    plain_state: PlainWriteState,
+}
+
+impl WriteBuffer {
+    fn new() -> Self {
+        Self {
+            wire: Vec::new(),
+            wire_pos: 0,
+            plain: Vec::new(),
+            plain_state: PlainWriteState::Idle,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.wire_pos >= self.wire.len() && self.plain_state == PlainWriteState::Idle
+    }
+
+    fn poll_drain<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.wire_pos < self.wire.len() {
+            match Pin::new(&mut *inner).poll_write(cx, &self.wire[self.wire_pos..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "simple-obfs write zero",
+                    )));
+                }
+                Poll::Ready(Ok(written)) => {
+                    self.wire_pos += written;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Ready(Ok(written)) => {
-                *pending_pos += written;
+        }
+        self.wire.clear();
+        self.wire_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    fn finish_pending(&mut self, buf: &[u8], protocol: &str) -> io::Result<usize> {
+        debug_assert_eq!(self.plain_state, PlainWriteState::Pending);
+        if !buf.starts_with(&self.plain) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{protocol} write buffer changed while a previous write was pending"),
+            ));
+        }
+        let accepted = self.plain.len();
+        self.plain.clear();
+        self.plain_state = PlainWriteState::Idle;
+        Ok(accepted)
+    }
+
+    fn take_matching_flushed(&mut self, buf: &[u8]) -> Option<usize> {
+        if self.plain_state != PlainWriteState::Flushed {
+            return None;
+        }
+        self.plain_state = PlainWriteState::Idle;
+        let matched = buf.starts_with(&self.plain).then_some(self.plain.len());
+        self.plain.clear();
+        matched
+    }
+
+    fn stage_wire(&mut self, encode: impl FnOnce(&mut Vec<u8>)) {
+        self.wire.clear();
+        self.wire_pos = 0;
+        encode(&mut self.wire);
+    }
+
+    fn try_stage_wire<E>(
+        &mut self,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.wire.clear();
+        self.wire_pos = 0;
+        if let Err(error) = encode(&mut self.wire) {
+            self.wire.clear();
+            self.wire_pos = 0;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn poll_prepare_write<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+        protocol: &str,
+    ) -> Poll<io::Result<Option<usize>>> {
+        match self.poll_drain(inner, cx) {
+            Poll::Ready(Ok(())) => {
+                if self.plain_state == PlainWriteState::Pending {
+                    return Poll::Ready(self.finish_pending(buf, protocol).map(Some));
+                }
             }
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(Some(0)));
+        }
+        if let Some(flushed_len) = self.take_matching_flushed(buf) {
+            return Poll::Ready(Ok(Some(flushed_len)));
+        }
+        Poll::Ready(Ok(None))
     }
-    pending.clear();
-    *pending_pos = 0;
-    Poll::Ready(Ok(()))
+
+    fn poll_write_framed<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut TaskContext<'_>,
+        plain: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.poll_drain(inner, cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(plain.len())),
+            Poll::Ready(Err(error)) => {
+                self.plain.clear();
+                self.plain.extend_from_slice(plain);
+                self.plain_state = PlainWriteState::Pending;
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => {
+                self.plain.clear();
+                self.plain.extend_from_slice(plain);
+                self.plain_state = PlainWriteState::Pending;
+                Poll::Pending
+            }
+        }
+    }
+
+    fn poll_flush<S: AsyncWrite + Unpin>(
+        &mut self,
+        inner: &mut S,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.poll_drain(inner, cx) {
+            Poll::Ready(Ok(())) => {
+                if self.plain_state == PlainWriteState::Pending {
+                    self.plain_state = PlainWriteState::Flushed;
+                }
+                Pin::new(inner).poll_flush(cx)
+            }
+            other => other,
+        }
+    }
+
+    fn clear_flushed(&mut self) {
+        if self.plain_state == PlainWriteState::Flushed {
+            self.plain.clear();
+            self.plain_state = PlainWriteState::Idle;
+        }
+    }
+
+    #[cfg(test)]
+    fn wire_allocation(&self) -> (*const u8, usize) {
+        (self.wire.as_ptr(), self.wire.capacity())
+    }
+
+    #[cfg(test)]
+    fn has_plain_backup(&self) -> bool {
+        !self.plain.is_empty()
+    }
 }
 
-struct HttpObfs {
-    inner: AnyStream,
+// ---------- HTTP simple-obfs ----------
+
+struct HttpObfs<S = AnyStream> {
+    inner: S,
     host_hdr: String,
     uri: String,
     first_write: bool,
     first_read: bool,
-    write_pending: Vec<u8>,
-    write_pending_pos: usize,
-    write_plain: Option<Vec<u8>>,
-    flushed_write_plain: Option<Vec<u8>>,
+    write_buf: WriteBuffer,
     read_pending: Vec<u8>,
     read_pos: usize,
 }
 
-impl HttpObfs {
-    fn new(inner: AnyStream, host: &str, port: u16, uri: Option<&str>) -> Result<Self> {
+impl<S> HttpObfs<S> {
+    fn new(inner: S, host: &str, port: u16, uri: Option<&str>) -> Result<Self> {
         let host_hdr = format_http_host_header(host, port)?;
         let uri = normalize_http_uri(uri)?;
         Ok(Self {
@@ -108,49 +261,28 @@ impl HttpObfs {
             uri,
             first_write: true,
             first_read: true,
-            write_pending: Vec::new(),
-            write_pending_pos: 0,
-            write_plain: None,
-            flushed_write_plain: None,
+            write_buf: WriteBuffer::new(),
             read_pending: Vec::new(),
             read_pos: 0,
         })
     }
 }
 
-impl AsyncWrite for HttpObfs {
+impl<S: AsyncWrite + Unpin> AsyncWrite for HttpObfs<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                if this.write_plain.is_some() {
-                    return Poll::Ready(spike_transport::finish_pending_write(
-                        &mut this.write_plain,
-                        buf,
-                        "obfs-http",
-                    ));
-                }
-            }
+        match this
+            .write_buf
+            .poll_prepare_write(&mut this.inner, cx, buf, "obfs-http")
+        {
+            Poll::Ready(Ok(Some(accepted))) => return Poll::Ready(Ok(accepted)),
+            Poll::Ready(Ok(None)) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
-        }
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(flushed) = this.flushed_write_plain.take()
-            && buf.starts_with(&flushed)
-        {
-            return Poll::Ready(Ok(flushed.len()));
         }
         if !this.first_write {
             return Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -161,8 +293,11 @@ impl AsyncWrite for HttpObfs {
         let key_b64 = b64_encode(&key);
         let ua_minor = rand::random::<u8>() % 54;
         let ua_patch = rand::random::<u8>() % 2;
-        let request = format!(
-            "GET {} HTTP/1.1\r\n\
+        this.write_buf.stage_wire(|wire| {
+            wire.reserve(256 + this.uri.len() + this.host_hdr.len() + buf.len());
+            let _ = write!(
+                wire,
+                "GET {} HTTP/1.1\r\n\
 Host: {}\r\n\
 User-Agent: curl/7.{ua_minor}.{ua_patch}\r\n\
 Upgrade: websocket\r\n\
@@ -170,55 +305,46 @@ Connection: Upgrade\r\n\
 Sec-WebSocket-Key: {key_b64}\r\n\
 Content-Length: {}\r\n\
 \r\n",
-            this.uri,
-            this.host_hdr,
-            buf.len()
-        );
-        this.write_pending.clear();
-        this.write_pending_pos = 0;
-        this.write_pending.reserve(request.len() + buf.len());
-        this.write_pending.extend_from_slice(request.as_bytes());
-        this.write_pending.extend_from_slice(buf);
-        this.write_plain = Some(buf.to_vec());
+                this.uri,
+                this.host_hdr,
+                buf.len()
+            );
+            wire.extend_from_slice(buf);
+        });
         this.first_write = false;
 
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                this.write_plain = None;
-                Poll::Ready(Ok(buf.len()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
+        this.write_buf.poll_write_framed(&mut this.inner, cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if !this.first_write && this.write_buf.is_idle() {
+            return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         }
+        let buf = bufs
+            .iter()
+            .find(|slice| !slice.is_empty())
+            .map_or(&[][..], |slice| &**slice);
+        self.poll_write(cx, buf)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        !self.first_write && self.write_buf.is_idle() && self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                if let Some(plain) = this.write_plain.take() {
-                    this.flushed_write_plain = Some(plain);
-                }
-                Pin::new(&mut this.inner).poll_flush(cx)
-            }
-            other => other,
-        }
+        this.write_buf.poll_flush(&mut this.inner, cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.flushed_write_plain = None;
+                self.write_buf.clear_flushed();
                 Pin::new(&mut self.inner).poll_shutdown(cx)
             }
             other => other,
@@ -271,7 +397,7 @@ fn normalize_http_uri(uri: Option<&str>) -> Result<String> {
     }
 }
 
-impl AsyncRead for HttpObfs {
+impl<S: AsyncRead + Unpin> AsyncRead for HttpObfs<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -287,7 +413,7 @@ impl AsyncRead for HttpObfs {
                 buf.put_slice(&self.read_pending[self.read_pos..self.read_pos + n]);
                 self.read_pos += n;
                 if self.read_pos >= self.read_pending.len() {
-                    self.read_pending.clear();
+                    self.read_pending = Vec::new();
                     self.read_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -308,7 +434,12 @@ impl AsyncRead for HttpObfs {
                 Poll::Ready(Ok(())) => {
                     self.read_pending.extend_from_slice(read_buf.filled());
                     if let Some(header_end) = find_header_end(&self.read_pending) {
-                        self.read_pending.drain(..header_end);
+                        if header_end >= self.read_pending.len() {
+                            self.read_pending = Vec::new();
+                            self.read_pos = 0;
+                        } else {
+                            self.read_pos = header_end;
+                        }
                         self.first_read = false;
                     } else if self.read_pending.len() > 64 * 1024 {
                         return Poll::Ready(Err(io::Error::new(
@@ -332,131 +463,84 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 const TLS_CHUNK: usize = 16 * 1024;
 
-struct TlsObfs {
-    inner: AnyStream,
+struct TlsObfs<S = AnyStream> {
+    inner: S,
     server: String,
     first_write: bool,
     first_read: bool,
     remain: usize,
-    write_pending: Vec<u8>,
-    write_pending_pos: usize,
-    write_plain: Option<Vec<u8>>,
-    flushed_write_plain: Option<Vec<u8>>,
-    read_header: Vec<u8>,
+    write_buf: WriteBuffer,
+    read_header: [u8; TLS_SERVER_PREFIX_LEN],
+    read_header_len: usize,
 }
 
-impl TlsObfs {
-    fn new(inner: AnyStream, server: &str) -> Self {
+impl<S> TlsObfs<S> {
+    fn new(inner: S, server: &str) -> Self {
         Self {
             inner,
             server: server.to_string(),
             first_write: true,
             first_read: true,
             remain: 0,
-            write_pending: Vec::new(),
-            write_pending_pos: 0,
-            write_plain: None,
-            flushed_write_plain: None,
-            read_header: Vec::new(),
+            write_buf: WriteBuffer::new(),
+            read_header: [0u8; TLS_SERVER_PREFIX_LEN],
+            read_header_len: 0,
         }
     }
 }
 
-impl AsyncWrite for TlsObfs {
+impl<S: AsyncWrite + Unpin> AsyncWrite for TlsObfs<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                if this.write_plain.is_some() {
-                    return Poll::Ready(spike_transport::finish_pending_write(
-                        &mut this.write_plain,
-                        buf,
-                        "obfs-tls",
-                    ));
-                }
-            }
+        match this
+            .write_buf
+            .poll_prepare_write(&mut this.inner, cx, buf, "obfs-tls")
+        {
+            Poll::Ready(Ok(Some(accepted))) => return Poll::Ready(Ok(accepted)),
+            Poll::Ready(Ok(None)) => {}
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
-        }
-
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(flushed) = this.flushed_write_plain.take()
-            && buf.starts_with(&flushed)
-        {
-            return Poll::Ready(Ok(flushed.len()));
         }
         let accepted = if this.first_write {
             let max_first = TLS_CHUNK.min(
                 (u16::MAX as usize).saturating_sub(212usize.saturating_add(this.server.len())),
             );
             let accepted = buf.len().min(max_first.max(1));
-            this.write_pending = match make_client_hello(&buf[..accepted], &this.server) {
-                Ok(client_hello) => client_hello,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            this.write_pending_pos = 0;
+            if let Err(error) = this
+                .write_buf
+                .try_stage_wire(|wire| write_client_hello(wire, &buf[..accepted], &this.server))
+            {
+                return Poll::Ready(Err(error));
+            }
             this.first_write = false;
             accepted
         } else {
             let accepted = buf.len().min(TLS_CHUNK);
-            this.write_pending.clear();
-            this.write_pending_pos = 0;
-            this.write_pending.reserve(TLS_RECORD_HEADER_LEN + accepted);
-            this.write_pending.extend_from_slice(&[0x17, 0x03, 0x03]);
-            this.write_pending
-                .extend_from_slice(&(accepted as u16).to_be_bytes());
-            this.write_pending.extend_from_slice(&buf[..accepted]);
+            this.write_buf.stage_wire(|wire| {
+                wire.reserve(TLS_RECORD_HEADER_LEN + accepted);
+                wire.extend_from_slice(&[0x17, 0x03, 0x03]);
+                wire.extend_from_slice(&(accepted as u16).to_be_bytes());
+                wire.extend_from_slice(&buf[..accepted]);
+            });
             accepted
         };
-        this.write_plain = Some(buf[..accepted].to_vec());
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                this.write_plain = None;
-                Poll::Ready(Ok(accepted))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        this.write_buf
+            .poll_write_framed(&mut this.inner, cx, &buf[..accepted])
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        match poll_pending_write(
-            &mut this.inner,
-            &mut this.write_pending,
-            &mut this.write_pending_pos,
-            cx,
-        ) {
-            Poll::Ready(Ok(())) => {
-                if let Some(plain) = this.write_plain.take() {
-                    this.flushed_write_plain = Some(plain);
-                }
-                Pin::new(&mut this.inner).poll_flush(cx)
-            }
-            other => other,
-        }
+        this.write_buf.poll_flush(&mut this.inner, cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.as_mut().poll_flush(cx) {
             Poll::Ready(Ok(())) => {
-                self.flushed_write_plain = None;
+                self.write_buf.clear_flushed();
                 Pin::new(&mut self.inner).poll_shutdown(cx)
             }
             other => other,
@@ -464,50 +548,57 @@ impl AsyncWrite for TlsObfs {
     }
 }
 
-impl AsyncRead for TlsObfs {
+impl<S: AsyncRead + Unpin> AsyncRead for TlsObfs<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
         loop {
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
 
-            if self.remain > 0 {
-                let want = self.remain.min(buf.remaining()).min(TLS_CHUNK);
-                let mut tmp = [0u8; TLS_CHUNK];
-                let mut read_buf = ReadBuf::new(&mut tmp[..want]);
-                return match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
-                        Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "obfs-tls EOF in record payload",
-                        )))
-                    }
+            if this.remain > 0 {
+                let mut limited = buf.take(this.remain);
+                let buf_ptr = limited.filled().as_ptr();
+                return match Pin::new(&mut this.inner).poll_read(cx, &mut limited) {
                     Poll::Ready(Ok(())) => {
-                        self.remain -= read_buf.filled().len();
-                        buf.put_slice(read_buf.filled());
-                        Poll::Ready(Ok(()))
+                        assert_eq!(limited.filled().as_ptr(), buf_ptr);
+                        let n = limited.filled().len();
+                        if n == 0 {
+                            Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "obfs-tls EOF in record payload",
+                            )))
+                        } else {
+                            // SAFETY: `limited` borrows `buf`'s unfilled slice starting at
+                            // `buf_ptr`, and `poll_read` initialized its first `n` bytes.
+                            unsafe {
+                                buf.assume_init(n);
+                            }
+                            buf.advance(n);
+                            this.remain -= n;
+                            Poll::Ready(Ok(()))
+                        }
                     }
                     Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                     Poll::Pending => Poll::Pending,
                 };
             }
 
-            let header_len = if self.first_read {
+            let header_len = if this.first_read {
                 TLS_SERVER_PREFIX_LEN
             } else {
                 TLS_RECORD_HEADER_LEN
             };
-            while self.read_header.len() < header_len {
-                let mut tmp = [0u8; TLS_SERVER_PREFIX_LEN];
-                let want = header_len - self.read_header.len();
-                let mut read_buf = ReadBuf::new(&mut tmp[..want]);
-                match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
+            while this.read_header_len < header_len {
+                let pos = this.read_header_len;
+                let mut read_buf = ReadBuf::new(&mut this.read_header[pos..header_len]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
-                        if !self.first_read && self.read_header.is_empty() {
+                        if !this.first_read && this.read_header_len == 0 {
                             return Poll::Ready(Ok(()));
                         }
                         return Poll::Ready(Err(io::Error::new(
@@ -516,20 +607,21 @@ impl AsyncRead for TlsObfs {
                         )));
                     }
                     Poll::Ready(Ok(())) => {
-                        self.read_header.extend_from_slice(read_buf.filled());
+                        this.read_header_len += read_buf.filled().len();
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
 
-            self.remain = if self.first_read {
-                self.first_read = false;
-                parse_tls_server_prefix(&self.read_header)
+            let header = &this.read_header[..header_len];
+            this.remain = if this.first_read {
+                this.first_read = false;
+                parse_tls_server_prefix(header)
             } else {
-                parse_tls_record_header(&self.read_header)
+                parse_tls_record_header(header)
             }?;
-            self.read_header.clear();
+            this.read_header_len = 0;
         }
     }
 }
@@ -569,7 +661,7 @@ fn parse_tls_record_header(header: &[u8]) -> io::Result<usize> {
     Ok(len)
 }
 
-fn make_client_hello(data: &[u8], server: &str) -> io::Result<Vec<u8>> {
+fn write_client_hello(buf: &mut Vec<u8>, data: &[u8], server: &str) -> io::Result<()> {
     let length = 212usize
         .checked_add(data.len())
         .and_then(|length| length.checked_add(server.len()))
@@ -585,7 +677,8 @@ fn make_client_hello(data: &[u8], server: &str) -> io::Result<Vec<u8>> {
     rand::rng().fill_bytes(&mut random);
     rand::rng().fill_bytes(&mut session_id);
 
-    let mut buf = Vec::with_capacity(256 + data.len() + server.len());
+    buf.clear();
+    buf.reserve(256 + data.len() + server.len());
     // TLS record: Handshake
     buf.push(22);
     buf.extend_from_slice(&[0x03, 0x01]);
@@ -639,6 +732,13 @@ fn make_client_hello(data: &[u8], server: &str) -> io::Result<Vec<u8>> {
     ]);
     buf.extend_from_slice(&[0x00, 0x16, 0x00, 0x00]);
     buf.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+    Ok(())
+}
+
+#[cfg(test)]
+fn make_client_hello(data: &[u8], server: &str) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    write_client_hello(&mut buf, data, server)?;
     Ok(buf)
 }
 
@@ -954,5 +1054,181 @@ mod tests {
         })
         .await
         .expect("obfs pending flush retry test timed out");
+    }
+
+    #[derive(Default)]
+    struct VectoredRecorder {
+        written: Vec<u8>,
+        vectored_calls: usize,
+        max_per_write: Option<usize>,
+    }
+
+    impl AsyncWrite for VectoredRecorder {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let limit = self.max_per_write.unwrap_or(buf.len());
+            if limit == 0 {
+                return Poll::Pending;
+            }
+            let take = buf.len().min(limit);
+            self.written.extend_from_slice(&buf[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls += 1;
+            let mut total = 0;
+            for slice in bufs {
+                self.written.extend_from_slice(slice);
+                total += slice.len();
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn http_obfs_forwards_vectored_writes_only_after_headers_are_flushed() {
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+
+        let recorder = VectoredRecorder {
+            max_per_write: Some(0),
+            ..Default::default()
+        };
+        let mut http = HttpObfs::new(recorder, "cover.example.test", 80, Some("/v")).unwrap();
+
+        // Before headers are sent, vectored passthrough must stay disabled.
+        assert!(!http.is_write_vectored());
+        let first_slices = [
+            io::IoSlice::new(b""),
+            io::IoSlice::new(b"first-part"),
+            io::IoSlice::new(b"second-part"),
+        ];
+        // First write blocks inside inner transport; stays non-vectored while pending.
+        assert!(
+            Pin::new(&mut http)
+                .poll_write_vectored(&mut cx, &first_slices)
+                .is_pending()
+        );
+        assert!(!http.is_write_vectored());
+
+        // Unblock inner transport and flush: state is Flushed (awaiting retry check), still non-vectored.
+        http.inner.max_per_write = None;
+        assert!(matches!(
+            Pin::new(&mut http).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!http.is_write_vectored());
+
+        // Retrying the same first slice acknowledges without re-sending and transitions to Idle.
+        assert!(matches!(
+            Pin::new(&mut http).poll_write_vectored(&mut cx, &first_slices),
+            Poll::Ready(Ok(10))
+        ));
+        assert!(http.is_write_vectored());
+        assert_eq!(http.inner.vectored_calls, 0);
+
+        // Subsequent vectored write forwards all IoSlices directly to inner.
+        let tail_slices = [io::IoSlice::new(b"-alpha"), io::IoSlice::new(b"-beta")];
+        assert!(matches!(
+            Pin::new(&mut http).poll_write_vectored(&mut cx, &tail_slices),
+            Poll::Ready(Ok(11))
+        ));
+        assert_eq!(http.inner.vectored_calls, 1);
+
+        let body_start = find_header_end(&http.inner.written).unwrap();
+        assert_eq!(&http.inner.written[body_start..], b"first-part-alpha-beta");
+    }
+
+    #[tokio::test]
+    async fn tls_obfs_reads_into_uninit_read_buf_and_reuses_write_buffer() {
+        use std::mem::MaybeUninit;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (transport, mut peer) = tokio::io::duplex(64 * 1024);
+            let mut tls = TlsObfs::new(AnyStream::new(transport), "cover.example.test");
+
+            // Seed write buffer with ClientHello + one 16 KiB app-data record.
+            let chunk = vec![0x42u8; TLS_CHUNK];
+            let server = tokio::spawn(async move {
+                let mut hdr = [0u8; 5];
+                peer.read_exact(&mut hdr).await.unwrap();
+                let ch_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                let mut ch = vec![0u8; ch_len];
+                peer.read_exact(&mut ch).await.unwrap();
+
+                for _ in 0..3 {
+                    peer.read_exact(&mut hdr).await.unwrap();
+                    assert_eq!(&hdr[..3], &[0x17, 0x03, 0x03]);
+                    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                    let mut body = vec![0u8; len];
+                    peer.read_exact(&mut body).await.unwrap();
+                    assert_eq!(len, TLS_CHUNK);
+                }
+
+                // Send server prefix carrying 11 bytes + second app-data record carrying 6 bytes.
+                let mut prefix = vec![0u8; TLS_SERVER_PREFIX_LEN];
+                prefix[..3].copy_from_slice(&[0x16, 0x03, 0x01]);
+                prefix[5] = 0x02;
+                prefix[96..102].copy_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+                prefix[102..105].copy_from_slice(&[0x16, 0x03, 0x03]);
+                prefix[105..107].copy_from_slice(&11u16.to_be_bytes());
+                peer.write_all(&prefix).await.unwrap();
+                peer.write_all(b"hello-unini").await.unwrap();
+                peer.write_all(&[0x17, 0x03, 0x03, 0x00, 0x06])
+                    .await
+                    .unwrap();
+                peer.write_all(b"t-data").await.unwrap();
+                peer.shutdown().await.unwrap();
+            });
+
+            tls.write_all(b"init").await.unwrap();
+            tls.write_all(&chunk).await.unwrap();
+            let (stable_ptr, stable_cap) = tls.write_buf.wire_allocation();
+            assert!(stable_cap >= TLS_RECORD_HEADER_LEN + TLS_CHUNK);
+
+            // Subsequent full-chunk writes reuse the exact same allocation without reallocating.
+            tls.write_all(&chunk).await.unwrap();
+            tls.write_all(&chunk).await.unwrap();
+            assert_eq!(tls.write_buf.wire_allocation(), (stable_ptr, stable_cap));
+            assert!(!tls.write_buf.has_plain_backup());
+
+            // Read directly into an uninitialized ReadBuf across both TLS records (with partial cap).
+            let mut raw = [MaybeUninit::<u8>::uninit(); 32];
+            let mut collected = Vec::new();
+            loop {
+                let mut read_buf = ReadBuf::uninit(&mut raw[..7]);
+                std::future::poll_fn(|cx| Pin::new(&mut tls).poll_read(cx, &mut read_buf))
+                    .await
+                    .unwrap();
+                if read_buf.filled().is_empty() {
+                    break;
+                }
+                collected.extend_from_slice(read_buf.filled());
+            }
+            assert_eq!(collected, b"hello-uninit-data");
+            server.await.unwrap();
+        })
+        .await
+        .expect("tls_obfs direct read and buffer reuse test timed out");
     }
 }

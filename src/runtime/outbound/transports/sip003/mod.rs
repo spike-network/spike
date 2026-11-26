@@ -26,7 +26,7 @@ use tracing::{debug, warn};
 
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
-const MAX_BRIDGED_PLUGIN_INSTANCES: usize = 32;
+const MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY: usize = 128;
 
 #[cfg(all(test, target_os = "macos"))]
 mod traffic_tests;
@@ -108,6 +108,18 @@ impl AsyncWrite for PluginStream {
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
@@ -117,10 +129,56 @@ impl AsyncWrite for PluginStream {
     }
 }
 
+struct BridgedPluginLimiter {
+    max_per_key: usize,
+    limits: StdMutex<HashMap<PluginKey, Arc<Semaphore>>>,
+}
+
+impl BridgedPluginLimiter {
+    fn new(max_per_key: usize) -> Self {
+        Self {
+            max_per_key,
+            limits: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn semaphore_for(&self, key: &PluginKey) -> Arc<Semaphore> {
+        let mut limits = self
+            .limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Entries with strong_count == 1 are referenced solely by this map (zero active
+        // permits and zero waiters), so pruning them keeps the map bounded without races.
+        limits.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+        Arc::clone(
+            limits
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_key))),
+        )
+    }
+
+    #[cfg(test)]
+    fn prune(&self) {
+        let mut limits = self
+            .limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        limits.retain(|_, semaphore| Arc::strong_count(semaphore) > 1);
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
 static PLUGINS: LazyLock<Mutex<HashMap<PluginKey, Weak<PluginInstance>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static BRIDGED_PLUGIN_LIMIT: LazyLock<Arc<Semaphore>> =
-    LazyLock::new(|| Arc::new(Semaphore::new(MAX_BRIDGED_PLUGIN_INSTANCES)));
+static BRIDGED_PLUGIN_LIMITS: LazyLock<BridgedPluginLimiter> =
+    LazyLock::new(|| BridgedPluginLimiter::new(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY));
 
 /// Open one Shadowsocks byte stream through a SIP003 plugin.
 pub(crate) async fn connect(
@@ -220,41 +278,64 @@ async fn send_bridged_stream(
 }
 
 async fn acquire_bridged_permit(
-    limit: &Arc<Semaphore>,
+    key: &PluginKey,
+    limiter: &BridgedPluginLimiter,
     deadline: Instant,
 ) -> Result<OwnedSemaphorePermit> {
-    if let Ok(permit) = Arc::clone(limit).try_acquire_owned() {
+    let limit = limiter.semaphore_for(key);
+    if let Ok(permit) = Arc::clone(&limit).try_acquire_owned() {
         return Ok(permit);
     }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        bail!("SIP003 bridged plugin concurrency limit ({MAX_BRIDGED_PLUGIN_INSTANCES}) reached");
+        warn!(
+            scope = %key.scope,
+            plugin = %key.executable,
+            remote_host = %key.remote_host,
+            remote_port = key.remote_port,
+            limit = limiter.max_per_key,
+            "SIP003 bridged plugin key saturated with no time remaining to wait"
+        );
+        bail!(
+            "SIP003 bridged plugin concurrency limit ({}) reached",
+            limiter.max_per_key
+        );
     }
-    match tokio::time::timeout(remaining, Arc::clone(limit).acquire_owned()).await {
+    warn!(
+        scope = %key.scope,
+        plugin = %key.executable,
+        remote_host = %key.remote_host,
+        remote_port = key.remote_port,
+        limit = limiter.max_per_key,
+        wait_ms = remaining.as_millis() as u64,
+        "SIP003 bridged plugin key saturated; waiting for an active bridged stream to close"
+    );
+    match tokio::time::timeout(remaining, limit.acquire_owned()).await {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(_)) => bail!("SIP003 bridged plugin concurrency limiter closed"),
         Err(_) => bail!(
-            "SIP003 bridged plugin concurrency limit ({MAX_BRIDGED_PLUGIN_INSTANCES}) reached before timeout"
+            "SIP003 bridged plugin concurrency limit ({}) reached before timeout",
+            limiter.max_per_key
         ),
     }
 }
 
 async fn plugin_instance(key: &PluginKey, deadline: Instant) -> Result<Arc<PluginInstance>> {
-    plugin_instance_with_limit(key, deadline, &BRIDGED_PLUGIN_LIMIT).await
+    plugin_instance_with_limiter(key, deadline, &BRIDGED_PLUGIN_LIMITS).await
 }
 
-async fn plugin_instance_with_limit(
+async fn plugin_instance_with_limiter(
     key: &PluginKey,
     deadline: Instant,
-    bridged_limit: &Arc<Semaphore>,
+    bridged_limiter: &BridgedPluginLimiter,
 ) -> Result<Arc<PluginInstance>> {
     if key.bridged {
         // Isolate bridged (underlying-proxy) requests in a dedicated plugin
         // instance so concurrent or dropped requests can never cross-pair
         // preconnected underlying streams on a shared bridge port, while
-        // bounding concurrent bridged processes so bursts cannot exhaust
-        // PIDs or file descriptors.
-        let permit = acquire_bridged_permit(bridged_limit, deadline).await?;
+        // bounding concurrent bridged processes per PluginKey so bursts on
+        // one node cannot exhaust PIDs/FDs or starve other nodes.
+        let permit = acquire_bridged_permit(key, bridged_limiter, deadline).await?;
         return Ok(Arc::new(start_plugin(key, Some(permit)).await?));
     }
     let mut plugins = PLUGINS.lock().await;
@@ -341,6 +422,10 @@ fn reserve_loopback_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+fn configure_loopback_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+}
+
 async fn connect_local(instance: &PluginInstance, deadline: Instant) -> Result<TcpStream> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -352,6 +437,7 @@ async fn connect_local(instance: &PluginInstance, deadline: Instant) -> Result<T
                 if let Some(status) = instance.exited()? {
                     bail!("SIP003 plugin exited before accepting connections: {status}");
                 }
+                configure_loopback_socket(&stream);
                 return Ok(stream);
             }
             Err(error) => {
@@ -377,6 +463,7 @@ async fn run_bridge(listener: TcpListener, mut streams: mpsc::Receiver<BridgedSt
                 return;
             }
         };
+        configure_loopback_socket(&plugin);
         let Some(mut underlying) = recv_live_bridged_stream(&mut streams).await else {
             return;
         };
@@ -564,34 +651,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bridged_plugin_concurrency_limit_bounds_spawns_and_releases_on_drop() {
+    async fn bridged_plugin_concurrency_limit_is_per_key_releases_on_drop_and_prunes() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES, 32);
-            let limit = Arc::new(Semaphore::new(2));
-            let key = PluginKey {
+            assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY, 128);
+            let limiter = BridgedPluginLimiter::new(2);
+            let key_a = PluginKey {
                 scope: "mock-sip003-limit".into(),
                 executable: "/nonexistent-mock-sip003-plugin-binary".into(),
                 options: None,
-                remote_host: "example.test".into(),
+                remote_host: "node-a.example.test".into(),
                 remote_port: 8388,
                 bridged: true,
             };
+            let key_b = PluginKey {
+                remote_host: "node-b.example.test".into(),
+                ..key_a.clone()
+            };
 
-            // A failed bridged plugin spawn must release its permit immediately.
+            // A failed bridged plugin spawn must release its permit immediately, leaving
+            // the key unreferenced so subsequent pruning removes it.
             assert!(
-                plugin_instance_with_limit(&key, Instant::now() + Duration::from_secs(1), &limit)
-                    .await
-                    .is_err()
+                plugin_instance_with_limiter(
+                    &key_a,
+                    Instant::now() + Duration::from_secs(1),
+                    &limiter,
+                )
+                .await
+                .is_err()
             );
-            assert_eq!(limit.available_permits(), 2);
+            limiter.prune();
+            assert_eq!(limiter.entry_count(), 0);
 
-            // Two active bridged PluginInstances saturate the semaphore.
-            let p1 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
-                .await
-                .unwrap();
-            let p2 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
-                .await
-                .unwrap();
+            // Two active bridged PluginInstances saturate key_a's semaphore.
+            let p1 =
+                acquire_bridged_permit(&key_a, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            let p2 =
+                acquire_bridged_permit(&key_a, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
             let (tx1, _rx1) = mpsc::channel(1);
             let (tx2, _rx2) = mpsc::channel(1);
             let inst1 = Arc::new(PluginInstance {
@@ -612,31 +711,128 @@ mod tests {
                     _permit: p2,
                 }),
             });
-            assert_eq!(limit.available_permits(), 0);
+            assert_eq!(limiter.semaphore_for(&key_a).available_permits(), 0);
 
-            // A third bridged request blocks and fails with concurrency-limit timeout
-            // without attempting to spawn a process.
-            let err = plugin_instance_with_limit(
-                &key,
+            // Saturating key_a must not starve key_b (different node gets its own semaphore).
+            let pb1 =
+                acquire_bridged_permit(&key_b, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            let pb2 =
+                acquire_bridged_permit(&key_b, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            assert_eq!(limiter.entry_count(), 2);
+
+            // A third bridged request on key_a blocks, warns, and fails with concurrency-limit
+            // timeout without attempting to spawn a process.
+            let err = plugin_instance_with_limiter(
+                &key_a,
                 Instant::now() + Duration::from_millis(30),
-                &limit,
+                &limiter,
             )
             .await
             .err()
-            .expect("saturated bridged plugin limiter must reject third spawn");
+            .expect("saturated bridged plugin limiter must reject third spawn on key_a");
             assert!(err.to_string().contains("concurrency limit"), "{err:#}");
 
-            // Dropping one PluginInstance releases its permit cleanly.
+            // Dropping one PluginInstance on key_a releases its permit cleanly.
             drop(inst1);
-            assert_eq!(limit.available_permits(), 1);
-            let p3 = acquire_bridged_permit(&limit, Instant::now() + Duration::from_secs(1))
-                .await
-                .unwrap();
+            assert_eq!(limiter.semaphore_for(&key_a).available_permits(), 1);
+            let p3 =
+                acquire_bridged_permit(&key_a, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
             drop(p3);
             drop(inst2);
-            assert_eq!(limit.available_permits(), 2);
+
+            // Once all permits for key_a are dropped, accessing key_b automatically prunes key_a.
+            let _sem_b = limiter.semaphore_for(&key_b);
+            assert_eq!(limiter.entry_count(), 1);
+            drop(_sem_b);
+            drop(pb1);
+            drop(pb2);
+
+            // Once all permits across all keys are dropped, pruning leaves the map empty.
+            limiter.prune();
+            assert_eq!(limiter.entry_count(), 0);
         })
         .await
         .expect("bridged plugin concurrency limit test timed out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn loopback_client_socket_enables_nodelay_and_plugin_stream_forwards_vectored_writes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let instance = Arc::new(PluginInstance {
+                local_addr: addr,
+                child: StdMutex::new(Some(ManagedChild::spawn(&mut command, false).unwrap())),
+                bridge: None,
+            });
+
+            let accept = tokio::spawn(async move {
+                let (mut accepted, _) = listener.accept().await.unwrap();
+                configure_loopback_socket(&accepted);
+                assert!(accepted.nodelay().unwrap());
+                let mut received = Vec::new();
+                accepted.read_to_end(&mut received).await.unwrap();
+                received
+            });
+
+            let tcp = connect_local(&instance, Instant::now() + Duration::from_secs(1))
+                .await
+                .unwrap();
+            assert!(tcp.nodelay().unwrap());
+
+            let mut plugin_stream = PluginStream {
+                stream: spike_transport::TcpTrafficContext::capture().meter(tcp),
+                _instance: Arc::clone(&instance),
+                _bridge_owner: None,
+            };
+            assert!(plugin_stream.is_write_vectored());
+
+            let mut parts: [&[u8]; 3] = [b"hello-", b"vectored-", b"sip003"];
+            let mut offset = 0usize;
+            let total_len: usize = parts.iter().map(|s| s.len()).sum();
+            while offset < total_len {
+                let slices = [
+                    io::IoSlice::new(parts[0]),
+                    io::IoSlice::new(parts[1]),
+                    io::IoSlice::new(parts[2]),
+                ];
+                let mut written = std::future::poll_fn(|cx| {
+                    Pin::new(&mut plugin_stream).poll_write_vectored(cx, &slices)
+                })
+                .await
+                .unwrap();
+                assert!(written > 0);
+                offset += written;
+                for part in &mut parts {
+                    let consume = written.min(part.len());
+                    *part = &part[consume..];
+                    written -= consume;
+                }
+            }
+            plugin_stream.shutdown().await.unwrap();
+
+            let received = accept.await.unwrap();
+            assert_eq!(received, b"hello-vectored-sip003");
+            drop(plugin_stream);
+            let mut child = instance.child.lock().unwrap().take().unwrap();
+            child.kill().await.unwrap();
+            child.wait().await.unwrap();
+        })
+        .await
+        .expect("sip003 nodelay and vectored write test timed out");
     }
 }

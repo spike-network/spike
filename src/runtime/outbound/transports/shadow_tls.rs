@@ -34,6 +34,7 @@ const SUPPORTED_VERSIONS_EXTENSION: u16 = 43;
 const V2_SIGNATURE_LEN: usize = 8;
 const V3_SIGNATURE_LEN: usize = 4;
 const MAX_TLS_APPLICATION_DATA: usize = 16 * 1024;
+const WIRE_READ_COMPACT_THRESHOLD: usize = 32 * 1024;
 /// RFC 8446 Section 4.1.3 HelloRetryRequest sentinel random.
 const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
@@ -163,6 +164,18 @@ impl ShadowHmac {
     fn verifies(&self, tag: &[u8]) -> bool {
         self.0.clone().verify_truncated_left(tag).is_ok()
     }
+
+    fn verify_and_truncate<const N: usize>(&self, tag: &[u8]) -> Option<[u8; N]> {
+        if tag.len() != N {
+            return None;
+        }
+        let digest = self.truncated::<N>();
+        let mut diff = 0u8;
+        for (&a, &b) in digest.iter().zip(tag.iter()) {
+            diff |= a ^ b;
+        }
+        (std::hint::black_box(diff) == 0).then_some(digest)
+    }
 }
 
 /// Establish the ShadowTLS camouflage handshake over an already-connected
@@ -233,6 +246,18 @@ impl AsyncWrite for HashedReadStream {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(cx, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -717,6 +742,7 @@ struct ShadowTlsStream {
     read_mode: ReadMode,
     write_mode: WriteMode,
     wire_read: Vec<u8>,
+    wire_read_offset: usize,
     plain_read: Vec<u8>,
     plain_read_offset: usize,
     wire_write: Vec<u8>,
@@ -739,6 +765,7 @@ impl ShadowTlsStream {
                 signature: Some(signature),
             },
             wire_read: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
+            wire_read_offset: 0,
             plain_read: Vec::new(),
             plain_read_offset: 0,
             wire_write: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
@@ -765,6 +792,7 @@ impl ShadowTlsStream {
             })),
             write_mode: WriteMode::V3 { hmac: write_hmac },
             wire_read: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
+            wire_read_offset: 0,
             plain_read: Vec::new(),
             plain_read_offset: 0,
             wire_write: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
@@ -843,11 +871,12 @@ impl ShadowTlsStream {
         }
     }
 
-    fn take_complete_record(&mut self) -> io::Result<Option<Vec<u8>>> {
-        if self.wire_read.len() < TLS_HEADER_LEN {
+    fn complete_record_len(&self) -> io::Result<Option<usize>> {
+        let unread = &self.wire_read[self.wire_read_offset..];
+        if unread.len() < TLS_HEADER_LEN {
             return Ok(None);
         }
-        let payload_len = u16::from_be_bytes([self.wire_read[3], self.wire_read[4]]) as usize;
+        let payload_len = u16::from_be_bytes([unread[3], unread[4]]) as usize;
         if payload_len > TLS_MAX_RECORD_PAYLOAD {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -855,72 +884,39 @@ impl ShadowTlsStream {
             ));
         }
         let total_len = TLS_HEADER_LEN + payload_len;
-        if self.wire_read.len() < total_len {
+        if unread.len() < total_len {
             return Ok(None);
         }
-        let record = self.wire_read[..total_len].to_vec();
-        self.wire_read.copy_within(total_len.., 0);
-        self.wire_read.truncate(self.wire_read.len() - total_len);
-        Ok(Some(record))
+        Ok(Some(total_len))
     }
 
-    fn process_record(&mut self, record: &[u8]) -> io::Result<()> {
-        let payload = &record[TLS_HEADER_LEN..];
-        match &mut self.read_mode {
-            ReadMode::V2 { session } => {
-                if let Some(active_session) = session {
-                    if feed_tls_record(active_session.as_mut(), record).is_ok() {
-                        return Ok(());
-                    }
-                    *session = None;
-                }
-                if record[0] == TLS_ALERT {
-                    self.eof = true;
-                    return Ok(());
-                }
-                if record[0] != TLS_APPLICATION_DATA {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ShadowTLS v2 received a non-application-data record",
-                    ));
-                }
-                self.plain_read.extend_from_slice(payload);
-            }
-            ReadMode::V3(state) => {
-                if record[0] == TLS_ALERT {
-                    self.eof = true;
-                    return Ok(());
-                }
-                if record[0] != TLS_APPLICATION_DATA || payload.len() < V3_SIGNATURE_LEN {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ShadowTLS v3 received an invalid application-data record",
-                    ));
-                }
-                let (tag, body) = payload.split_at(V3_SIGNATURE_LEN);
-                if let Some(mut candidate) = state.handshake_hmac.clone() {
-                    candidate.update(body);
-                    if candidate.verifies(tag) {
-                        state.handshake_hmac = Some(candidate);
-                        return Ok(());
-                    }
-                    state.handshake_hmac = None;
-                }
-                let mut candidate = state.data_hmac.clone();
-                candidate.update(body);
-                if !candidate.verifies(tag) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "ShadowTLS v3 server frame HMAC verification failed",
-                    ));
-                }
-                let digest = candidate.truncated::<V3_SIGNATURE_LEN>();
-                candidate.update(&digest);
-                state.data_hmac = candidate;
-                self.plain_read.extend_from_slice(body);
-            }
+    fn advance_wire_read(&mut self, consumed: usize) {
+        self.wire_read_offset += consumed;
+        if self.wire_read_offset >= self.wire_read.len() {
+            self.wire_read.clear();
+            self.wire_read_offset = 0;
+        } else if self.wire_read_offset >= WIRE_READ_COMPACT_THRESHOLD {
+            let remaining = self.wire_read.len() - self.wire_read_offset;
+            self.wire_read.copy_within(self.wire_read_offset.., 0);
+            self.wire_read.truncate(remaining);
+            self.wire_read_offset = 0;
         }
-        Ok(())
+    }
+
+    fn process_next_record(&mut self) -> io::Result<bool> {
+        let Some(total_len) = self.complete_record_len()? else {
+            return Ok(false);
+        };
+        let record = &self.wire_read[self.wire_read_offset..self.wire_read_offset + total_len];
+        let result = process_record(
+            &mut self.read_mode,
+            &mut self.plain_read,
+            &mut self.eof,
+            record,
+        );
+        self.advance_wire_read(total_len);
+        result?;
+        Ok(true)
     }
 
     fn encode_write(&mut self, buffer: &[u8]) -> usize {
@@ -982,15 +978,9 @@ impl AsyncRead for ShadowTlsStream {
             if self.eof {
                 return Poll::Ready(Ok(()));
             }
-            match self.take_complete_record() {
-                Ok(Some(record)) => {
-                    if let Err(error) = self.process_record(&record) {
-                        let send_alert = matches!(self.read_mode, ReadMode::V3(_));
-                        self.fail_read(error, send_alert);
-                    }
-                    continue;
-                }
-                Ok(None) => {}
+            match self.process_next_record() {
+                Ok(true) => continue,
+                Ok(false) => {}
                 Err(error) => {
                     let send_alert = matches!(self.read_mode, ReadMode::V3(_));
                     self.fail_read(error, send_alert);
@@ -1004,7 +994,7 @@ impl AsyncRead for ShadowTlsStream {
                 Poll::Ready(Ok(())) => {
                     let bytes = read_buffer.filled();
                     if bytes.is_empty() {
-                        if self.wire_read.is_empty() {
+                        if self.wire_read_offset >= self.wire_read.len() {
                             self.eof = true;
                         } else {
                             self.fail_read(
@@ -1024,6 +1014,69 @@ impl AsyncRead for ShadowTlsStream {
             }
         }
     }
+}
+
+fn process_record(
+    read_mode: &mut ReadMode,
+    plain_read: &mut Vec<u8>,
+    eof: &mut bool,
+    record: &[u8],
+) -> io::Result<()> {
+    let payload = &record[TLS_HEADER_LEN..];
+    match read_mode {
+        ReadMode::V2 { session } => {
+            if let Some(active_session) = session {
+                if feed_tls_record(active_session.as_mut(), record).is_ok() {
+                    return Ok(());
+                }
+                *session = None;
+            }
+            if record[0] == TLS_ALERT {
+                *eof = true;
+                return Ok(());
+            }
+            if record[0] != TLS_APPLICATION_DATA {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ShadowTLS v2 received a non-application-data record",
+                ));
+            }
+            plain_read.extend_from_slice(payload);
+        }
+        ReadMode::V3(state) => {
+            if record[0] == TLS_ALERT {
+                *eof = true;
+                return Ok(());
+            }
+            if record[0] != TLS_APPLICATION_DATA || payload.len() < V3_SIGNATURE_LEN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ShadowTLS v3 received an invalid application-data record",
+                ));
+            }
+            let (tag, body) = payload.split_at(V3_SIGNATURE_LEN);
+            if let Some(mut candidate) = state.handshake_hmac.clone() {
+                candidate.update(body);
+                if candidate.verifies(tag) {
+                    state.handshake_hmac = Some(candidate);
+                    return Ok(());
+                }
+                state.handshake_hmac = None;
+            }
+            let mut candidate = state.data_hmac.clone();
+            candidate.update(body);
+            let Some(digest) = candidate.verify_and_truncate::<V3_SIGNATURE_LEN>(tag) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ShadowTLS v3 server frame HMAC verification failed",
+                ));
+            };
+            candidate.update(&digest);
+            state.data_hmac = candidate;
+            plain_read.extend_from_slice(body);
+        }
+    }
+    Ok(())
 }
 
 impl AsyncWrite for ShadowTlsStream {
@@ -1575,5 +1628,100 @@ mod tests {
         })
         .await
         .expect("v3 HRR handshake test timed out");
+    }
+
+    #[tokio::test]
+    async fn v3_wire_read_cursor_handles_coalesced_records_compaction_and_truncated_eof() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = b"mock-shadow-secret";
+            let server_random = [0x99; 32];
+            let (transport, mut peer) = tokio::io::duplex(128 * 1024);
+            let mut stream = ShadowTlsStream::v3(
+                AnyStream::new(transport),
+                ShadowHmac::with_initial(password, &[&server_random, b"S"]),
+                ShadowHmac::with_initial(password, &[&server_random, b"C"]),
+                ShadowHmac::with_initial(password, &[&server_random]),
+            );
+
+            // Build >40 KiB of unaligned V3 records (crossing WIRE_READ_COMPACT_THRESHOLD)
+            // plus a trailing partial record to verify compaction and truncated EOF detection.
+            let mut server_hmac = ShadowHmac::with_initial(password, &[&server_random, b"S"]);
+            let mut wire = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..40usize {
+                let body = vec![(i as u8).wrapping_mul(7).wrapping_add(1); 1021];
+                server_hmac.update(&body);
+                let tag = server_hmac.truncated::<V3_SIGNATURE_LEN>();
+                server_hmac.update(&tag);
+                let payload_len = (tag.len() + body.len()) as u16;
+                wire.extend_from_slice(&[TLS_APPLICATION_DATA, 0x03, 0x03]);
+                wire.extend_from_slice(&payload_len.to_be_bytes());
+                wire.extend_from_slice(&tag);
+                wire.extend_from_slice(&body);
+                expected.extend_from_slice(&body);
+            }
+
+            let writer = tokio::spawn(async move {
+                // Deliver in odd-sized chunks so records remain unaligned across reads,
+                // triggering wire_read_offset compaction rather than draining to zero every time.
+                for chunk in wire.chunks(3333) {
+                    peer.write_all(chunk).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+                // Trailing truncated record header + partial payload before EOF.
+                peer.write_all(&[TLS_APPLICATION_DATA, 0x03, 0x03, 0, 10, 1, 2])
+                    .await
+                    .unwrap();
+                peer.shutdown().await.unwrap();
+            });
+
+            let mut received = vec![0u8; expected.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+
+            let mut extra = [0u8; 1];
+            let err = stream.read(&mut extra).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            writer.await.unwrap();
+        })
+        .await
+        .expect("v3 wire_read cursor compaction test timed out");
+    }
+
+    #[tokio::test]
+    async fn v3_wire_read_cursor_resets_on_drain_and_allows_clean_eof() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = b"mock-shadow-secret";
+            let server_random = [0x55; 32];
+            let (transport, mut peer) = tokio::io::duplex(4096);
+            let mut stream = ShadowTlsStream::v3(
+                AnyStream::new(transport),
+                ShadowHmac::with_initial(password, &[&server_random, b"S"]),
+                ShadowHmac::with_initial(password, &[&server_random, b"C"]),
+                ShadowHmac::with_initial(password, &[&server_random]),
+            );
+
+            let mut server_hmac = ShadowHmac::with_initial(password, &[&server_random, b"S"]);
+            let mut coalesced = Vec::new();
+            for body in [b"alpha".as_slice(), b"beta".as_slice(), b"gamma".as_slice()] {
+                server_hmac.update(body);
+                let tag = server_hmac.truncated::<V3_SIGNATURE_LEN>();
+                server_hmac.update(&tag);
+                coalesced.extend_from_slice(&[TLS_APPLICATION_DATA, 0x03, 0x03]);
+                coalesced.extend_from_slice(&((tag.len() + body.len()) as u16).to_be_bytes());
+                coalesced.extend_from_slice(&tag);
+                coalesced.extend_from_slice(body);
+            }
+            peer.write_all(&coalesced).await.unwrap();
+            peer.shutdown().await.unwrap();
+
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, b"alphabetagamma");
+            assert_eq!(stream.wire_read_offset, 0);
+            assert!(stream.wire_read.is_empty());
+        })
+        .await
+        .expect("v3 wire_read cursor drain test timed out");
     }
 }
