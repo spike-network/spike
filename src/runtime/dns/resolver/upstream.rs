@@ -676,11 +676,22 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doh3_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
-                match doh3_exchange(&session.sender, &url, query).await {
-                    Ok(response) => return Ok(response),
-                    Err(Doh3ExchangeError::Application(error)) => return Err(error),
-                    Err(Doh3ExchangeError::Transport(error)) => {
+                match tokio::time::timeout(
+                    POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                    doh3_exchange(&session.sender, &url, query),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => return Ok(response),
+                    Ok(Err(Doh3ExchangeError::Application(error))) => return Err(error),
+                    Ok(Err(Doh3ExchangeError::Transport(error))) => {
                         debug!(%error, "pooled DoH3 outbound exchange failed; redialing");
+                        self.doh3_pool.remove_if(&lookup_key, &cell);
+                    }
+                    Err(_) => {
+                        debug!(
+                            "pooled DoH3 outbound exchange timed out; evicting session and redialing"
+                        );
                         self.doh3_pool.remove_if(&lookup_key, &cell);
                     }
                 }
@@ -718,22 +729,61 @@ impl DnsResolver {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
     {
+        self.doh3_exchange_cached_with_reuse_timeout(
+            key,
+            url,
+            query,
+            POOLED_QUIC_DNS_REUSE_TIMEOUT,
+            connect,
+        )
+        .await
+    }
+
+    pub(in crate::runtime::dns) async fn doh3_exchange_cached_with_reuse_timeout<F, Fut>(
+        &self,
+        key: Doh3SessionKey,
+        url: &reqwest::Url,
+        query: &[u8],
+        reuse_timeout: Duration,
+        connect: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
+    {
         for attempt in 0..2 {
             let cached = self
                 .doh3_pool
                 .get(&key)
                 .filter(|(_, session)| session.connection.close_reason().is_none());
-            let (cell, session) = if let Some(cached) = cached {
-                cached
+            let (cell, session, reused) = if let Some((cell, session)) = cached {
+                (cell, session, true)
             } else {
                 if let Some((cell, _)) = self.doh3_pool.get(&key) {
                     self.doh3_pool.remove_if(&key, &cell);
                 }
-                self.doh3_pool
+                let (cell, session) = self
+                    .doh3_pool
                     .get_or_try_init(key.clone(), &connect)
-                    .await?
+                    .await?;
+                (cell, session, false)
             };
-            match doh3_exchange(&session.sender, url, query).await {
+            let result = if reused {
+                match tokio::time::timeout(
+                    reuse_timeout,
+                    doh3_exchange(&session.sender, url, query),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(Doh3ExchangeError::Transport(anyhow::anyhow!(
+                        "pooled DoH3 session timed out after {reuse_timeout:?}"
+                    ))),
+                }
+            } else {
+                doh3_exchange(&session.sender, url, query).await
+            };
+            match result {
                 Ok(response) => return Ok(response),
                 Err(Doh3ExchangeError::Application(error)) => return Err(error),
                 Err(Doh3ExchangeError::Transport(error)) => {
@@ -792,10 +842,21 @@ impl DnsResolver {
         };
         if let Some((cell, session)) = self.doq_pool.get(&lookup_key) {
             if session.connection.close_reason().is_none() {
-                match doq_exchange(&session.connection, query).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) => {
+                match tokio::time::timeout(
+                    POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                    doq_exchange(&session.connection, query),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => return Ok(response),
+                    Ok(Err(error)) => {
                         debug!(%error, "pooled DoQ outbound exchange failed; redialing");
+                        self.doq_pool.remove_if(&lookup_key, &cell);
+                    }
+                    Err(_) => {
+                        debug!(
+                            "pooled DoQ outbound exchange timed out; evicting session and redialing"
+                        );
                         self.doq_pool.remove_if(&lookup_key, &cell);
                     }
                 }
@@ -832,20 +893,53 @@ impl DnsResolver {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
     {
+        self.doq_exchange_cached_with_reuse_timeout(
+            key,
+            query,
+            POOLED_QUIC_DNS_REUSE_TIMEOUT,
+            connect,
+        )
+        .await
+    }
+
+    pub(in crate::runtime::dns) async fn doq_exchange_cached_with_reuse_timeout<F, Fut>(
+        &self,
+        key: DoqSessionKey,
+        query: &[u8],
+        reuse_timeout: Duration,
+        connect: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
+    {
         for attempt in 0..2 {
             let cached = self
                 .doq_pool
                 .get(&key)
                 .filter(|(_, session)| session.connection.close_reason().is_none());
-            let (cell, session) = if let Some(cached) = cached {
-                cached
+            let (cell, session, reused) = if let Some((cell, session)) = cached {
+                (cell, session, true)
             } else {
                 if let Some((cell, _)) = self.doq_pool.get(&key) {
                     self.doq_pool.remove_if(&key, &cell);
                 }
-                self.doq_pool.get_or_try_init(key.clone(), &connect).await?
+                let (cell, session) = self.doq_pool.get_or_try_init(key.clone(), &connect).await?;
+                (cell, session, false)
             };
-            match doq_exchange(&session.connection, query).await {
+            let result = if reused {
+                match tokio::time::timeout(reuse_timeout, doq_exchange(&session.connection, query))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "pooled DoQ session timed out after {reuse_timeout:?}"
+                    )),
+                }
+            } else {
+                doq_exchange(&session.connection, query).await
+            };
+            match result {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     self.doq_pool.remove_if(&key, &cell);

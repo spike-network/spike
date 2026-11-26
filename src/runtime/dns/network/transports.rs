@@ -394,6 +394,10 @@ pub(crate) type Doh3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Byte
 
 pub(super) const DOQ_POOL_CAPACITY: usize = 128;
 pub(super) const DOH3_POOL_CAPACITY: usize = 128;
+pub(in crate::runtime::dns) const DNS_QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(in crate::runtime::dns) const DNS_QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+pub(in crate::runtime::dns) const POOLED_QUIC_DNS_REUSE_TIMEOUT: Duration =
+    Duration::from_millis(1500);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DoqSessionKey {
@@ -803,6 +807,15 @@ pub(crate) async fn connect_doq_session(
     })
 }
 
+pub(in crate::runtime::dns) fn dns_quic_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(DNS_QUIC_KEEP_ALIVE_INTERVAL));
+    transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
+        DNS_QUIC_MAX_IDLE_TIMEOUT.as_millis() as u32,
+    ))));
+    transport
+}
+
 pub(crate) async fn connect_quic_client(
     server_name: &str,
     peer: SocketAddr,
@@ -847,7 +860,9 @@ pub(crate) async fn connect_quic_client(
     )?;
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|error| anyhow::anyhow!("{label} TLS config: {error}"))?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_tls)));
+    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
+    client_config.transport_config(Arc::new(dns_quic_transport_config()));
+    endpoint.set_default_client_config(client_config);
     let connection = endpoint
         .connect(peer, server_name)
         .with_context(|| format!("set up {label} connection to {peer}"))?

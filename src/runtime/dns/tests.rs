@@ -5794,3 +5794,504 @@ async fn quic_candidates_stagger_past_blackholed_ipv6_to_reachable_ipv4() {
     .await
     .unwrap();
 }
+
+#[test]
+fn dns_quic_transport_config_sets_liveness_bounds() {
+    assert_eq!(DNS_QUIC_MAX_IDLE_TIMEOUT, Duration::from_secs(15));
+    assert_eq!(DNS_QUIC_KEEP_ALIVE_INTERVAL, Duration::from_secs(5));
+    assert_eq!(POOLED_QUIC_DNS_REUSE_TIMEOUT, Duration::from_millis(1500));
+    let _config = dns_quic_transport_config();
+}
+
+#[tokio::test]
+async fn doq_blackholed_pooled_session_evicts_and_redials_while_cancel_keeps_session() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = encrypted_quic_test_endpoint("mock-doq-blackhole.example.test", b"doq");
+        let port = endpoint.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+        let cancelled_started = Arc::new(tokio::sync::Notify::new());
+        let server_notify = Arc::clone(&cancelled_started);
+
+        let server = tokio::spawn(async move {
+            let incoming1 = endpoint.accept().await.expect("first DoQ client");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let conn1 = incoming1.await.expect("first DoQ handshake");
+            let mut held_streams = Vec::new();
+            // Serve warm, hold cancelled, serve still-pooled, then blackhole blackholed.
+            loop {
+                let (mut send, mut receive) = conn1.accept_bi().await.unwrap();
+                let length = receive.read_u16().await.unwrap() as usize;
+                let mut query = vec![0; length];
+                receive.read_exact(&mut query).await.unwrap();
+                let name = parse_dns_question(&query).unwrap().name;
+                if name == "cancelled.example.test" {
+                    server_notify.notify_one();
+                    held_streams.push((send, receive));
+                    continue;
+                }
+                if name == "blackholed.example.test" {
+                    // Simulate NAT-blackholed session: never respond on conn1.
+                    held_streams.push((send, receive));
+                    break;
+                }
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 54));
+                send.write_all(&(response.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                send.write_all(&response).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            }
+
+            // Fresh redialed connection serves the retried query immediately.
+            let incoming2 = endpoint.accept().await.expect("second DoQ client");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let conn2 = incoming2.await.expect("second DoQ handshake");
+            let (mut send, mut receive) = conn2.accept_bi().await.unwrap();
+            let length = receive.read_u16().await.unwrap() as usize;
+            let mut query = vec![0; length];
+            receive.read_exact(&mut query).await.unwrap();
+            let retried_name = parse_dns_question(&query).unwrap().name;
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 64));
+            send.write_all(&(response.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            send.write_all(&response).await.unwrap();
+            send.finish().unwrap();
+            let _ = send.stopped().await;
+            (retried_name, endpoint, conn1, conn2, held_streams)
+        });
+
+        let upstream = EncryptedUpstream::Doq {
+            host: "mock-doq-blackhole.example.test".into(),
+            port,
+        };
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![upstream.clone()],
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "mock-doq-blackhole.example.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        });
+
+        // 1. Warm the pool.
+        let warm = build_query("warm.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &warm, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 54])]);
+
+        // 2. External cancellation before reuse timeout keeps healthy session pooled.
+        let cancelled = build_query("cancelled.example.test", 1).unwrap();
+        {
+            let fut = resolver.exchange_validated(&upstream, &cancelled, 1);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("cancelled query must not finish"),
+                _ = cancelled_started.notified() => {}
+            }
+        }
+        let still_pooled = build_query("still-pooled.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &still_pooled, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 54])]);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // 3. Blackholed pooled session hits reuse timeout (~1.5s), evicts, and redials cleanly.
+        let started = Instant::now();
+        let blackholed = build_query("blackholed.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &blackholed, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 64])]);
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "blackholed DoQ reuse should recover quickly, took {:?}",
+            started.elapsed()
+        );
+        let (retried_name, _ep, _c1, _c2, _held) = server.await.unwrap();
+        assert_eq!(retried_name, "blackholed.example.test");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn doh3_blackholed_pooled_session_evicts_and_redials_while_cancel_keeps_session() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = encrypted_quic_test_endpoint("mock-doh3-blackhole.example.test", b"h3");
+        let port = endpoint.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = Arc::clone(&connections);
+        let cancelled_started = Arc::new(tokio::sync::Notify::new());
+        let server_notify = Arc::clone(&cancelled_started);
+
+        let server = tokio::spawn(async move {
+            let incoming1 = endpoint.accept().await.expect("first DoH3 client");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let conn1 = incoming1.await.expect("first DoH3 handshake");
+            let conn1_guard = conn1.clone();
+            let mut h3_1 = h3::server::Connection::new(h3_quinn::Connection::new(conn1))
+                .await
+                .unwrap();
+            let mut held_streams = Vec::new();
+            loop {
+                let resolver = h3_1.accept().await.unwrap().expect("missing DoH3 request");
+                let (_request, mut stream) = resolver.resolve_request().await.unwrap();
+                let mut query = Vec::new();
+                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let bytes = chunk.chunk();
+                        query.extend_from_slice(bytes);
+                        let length = bytes.len();
+                        chunk.advance(length);
+                    }
+                }
+                let name = parse_dns_question(&query).unwrap().name;
+                if name == "cancelled.example.test" {
+                    server_notify.notify_one();
+                    held_streams.push(stream);
+                    continue;
+                }
+                if name == "blackholed.example.test" {
+                    held_streams.push(stream);
+                    break;
+                }
+                let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 55));
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.send_data(Bytes::from(response)).await.unwrap();
+                stream.finish().await.unwrap();
+            }
+
+            let incoming2 = endpoint.accept().await.expect("second DoH3 client");
+            server_connections.fetch_add(1, Ordering::SeqCst);
+            let conn2 = incoming2.await.expect("second DoH3 handshake");
+            let conn2_guard = conn2.clone();
+            let mut h3_2 = h3::server::Connection::new(h3_quinn::Connection::new(conn2))
+                .await
+                .unwrap();
+            let resolver = h3_2.accept().await.unwrap().expect("retried DoH3 request");
+            let (_request, mut stream) = resolver.resolve_request().await.unwrap();
+            let mut query = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                while chunk.has_remaining() {
+                    let bytes = chunk.chunk();
+                    query.extend_from_slice(bytes);
+                    let length = bytes.len();
+                    chunk.advance(length);
+                }
+            }
+            let retried_name = parse_dns_question(&query).unwrap().name;
+            let response = a_response(&query, Ipv4Addr::new(203, 0, 113, 65));
+            stream
+                .send_response(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.send_data(Bytes::from(response)).await.unwrap();
+            stream.finish().await.unwrap();
+            (
+                retried_name,
+                endpoint,
+                conn1_guard,
+                h3_1,
+                conn2_guard,
+                h3_2,
+                held_streams,
+            )
+        });
+
+        let upstream = EncryptedUpstream::Doh3 {
+            url: format!("h3://mock-doh3-blackhole.example.test:{port}/dns-query"),
+        };
+        let resolver = DnsResolver::new(DnsConfig {
+            encrypted: vec![upstream.clone()],
+            skip_cert_verify: true,
+            read_etc_hosts: false,
+            static_hosts: HashMap::from([(
+                "mock-doh3-blackhole.example.test".into(),
+                vec![Ipv4Addr::LOCALHOST.into()],
+            )]),
+            ..Default::default()
+        });
+
+        // 1. Warm the pool.
+        let warm = build_query("warm.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &warm, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 55])]);
+
+        // 2. External cancellation before reuse timeout keeps healthy session pooled.
+        let cancelled = build_query("cancelled.example.test", 1).unwrap();
+        {
+            let fut = resolver.exchange_validated(&upstream, &cancelled, 1);
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("cancelled DoH3 query must not finish"),
+                _ = cancelled_started.notified() => {}
+            }
+        }
+        let still_pooled = build_query("still-pooled.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &still_pooled, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 55])]);
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        // 3. Blackholed pooled session hits reuse timeout (~1.5s), evicts, and redials cleanly.
+        let started = Instant::now();
+        let blackholed = build_query("blackholed.example.test", 1).unwrap();
+        let answer = resolver
+            .exchange_validated(&upstream, &blackholed, 1)
+            .await
+            .unwrap();
+        assert_eq!(answer.ips, vec![IpAddr::from([203, 0, 113, 65])]);
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "blackholed DoH3 reuse should recover quickly, took {:?}",
+            started.elapsed()
+        );
+        let (retried_name, _ep, _c1, _h1, _c2, _h2, _held) = server.await.unwrap();
+        assert_eq!(retried_name, "blackholed.example.test");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn outbound_pooled_doq_and_doh3_evict_blackholed_sessions_and_redial() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let doq_test = async {
+            let endpoint = encrypted_quic_test_endpoint("mock-outbound-doq.example.test", b"doq");
+            let port = endpoint.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_connections = Arc::clone(&connections);
+            let server = tokio::spawn(async move {
+                let incoming1 = endpoint.accept().await.expect("first outbound DoQ");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn1 = incoming1.await.unwrap();
+                let (mut send1, mut recv1) = conn1.accept_bi().await.unwrap();
+                let len1 = recv1.read_u16().await.unwrap() as usize;
+                let mut q1 = vec![0; len1];
+                recv1.read_exact(&mut q1).await.unwrap();
+                let r1 = a_response(&q1, Ipv4Addr::new(198, 51, 100, 71));
+                send1
+                    .write_all(&(r1.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                send1.write_all(&r1).await.unwrap();
+                send1.finish().unwrap();
+                let _ = send1.stopped().await;
+
+                // Accept second query on conn1 and hold it silently (blackhole).
+                let held = conn1.accept_bi().await.unwrap();
+
+                let incoming2 = endpoint.accept().await.expect("second outbound DoQ");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn2 = incoming2.await.unwrap();
+                let (mut send2, mut recv2) = conn2.accept_bi().await.unwrap();
+                let len2 = recv2.read_u16().await.unwrap() as usize;
+                let mut q2 = vec![0; len2];
+                recv2.read_exact(&mut q2).await.unwrap();
+                let r2 = a_response(&q2, Ipv4Addr::new(198, 51, 100, 72));
+                send2
+                    .write_all(&(r2.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                send2.write_all(&r2).await.unwrap();
+                send2.finish().unwrap();
+                let _ = send2.stopped().await;
+                (endpoint, conn1, conn2, held)
+            });
+
+            let upstream = EncryptedUpstream::Doq {
+                host: "mock-outbound-doq.example.test".into(),
+                port,
+            };
+            let resolver = outbound_resolver(
+                DnsConfig {
+                    read_etc_hosts: false,
+                    encrypted: vec![upstream.clone()],
+                    follow_outbound: true,
+                    skip_cert_verify: true,
+                    static_hosts: HashMap::from([(
+                        "mock-outbound-doq.example.test".into(),
+                        vec![Ipv4Addr::LOCALHOST.into()],
+                    )]),
+                    ..Default::default()
+                },
+                "[Rule]\nPROTOCOL,DOQ,DIRECT\nFINAL,REJECT\n",
+                None,
+            )
+            .await;
+
+            let q1 = build_query("outbound-doq-warm.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q1, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([198, 51, 100, 71])]
+            );
+            let q2 = build_query("outbound-doq-blackhole.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q2, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([198, 51, 100, 72])]
+            );
+            let _keep = server.await.unwrap();
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+        };
+
+        let doh3_test = async {
+            let endpoint = encrypted_quic_test_endpoint("mock-outbound-doh3.example.test", b"h3");
+            let port = endpoint.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let server_connections = Arc::clone(&connections);
+            let server = tokio::spawn(async move {
+                let incoming1 = endpoint.accept().await.expect("first outbound DoH3");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn1 = incoming1.await.unwrap();
+                let conn1_guard = conn1.clone();
+                let mut h3_1 = h3::server::Connection::new(h3_quinn::Connection::new(conn1))
+                    .await
+                    .unwrap();
+                let req1 = h3_1.accept().await.unwrap().unwrap();
+                let (_r, mut s1) = req1.resolve_request().await.unwrap();
+                let mut q1 = Vec::new();
+                while let Some(mut chunk) = s1.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let bytes = chunk.chunk();
+                        q1.extend_from_slice(bytes);
+                        let len = bytes.len();
+                        chunk.advance(len);
+                    }
+                }
+                let r1 = a_response(&q1, Ipv4Addr::new(198, 51, 100, 81));
+                s1.send_response(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                s1.send_data(Bytes::from(r1)).await.unwrap();
+                s1.finish().await.unwrap();
+
+                // Accept second query on conn1 and hold it silently (blackhole).
+                let held = h3_1.accept().await.unwrap().unwrap();
+                let (_r2, held_stream) = held.resolve_request().await.unwrap();
+
+                let incoming2 = endpoint.accept().await.expect("second outbound DoH3");
+                server_connections.fetch_add(1, Ordering::SeqCst);
+                let conn2 = incoming2.await.unwrap();
+                let conn2_guard = conn2.clone();
+                let mut h3_2 = h3::server::Connection::new(h3_quinn::Connection::new(conn2))
+                    .await
+                    .unwrap();
+                let req2 = h3_2.accept().await.unwrap().unwrap();
+                let (_r3, mut s2) = req2.resolve_request().await.unwrap();
+                let mut q2 = Vec::new();
+                while let Some(mut chunk) = s2.recv_data().await.unwrap() {
+                    while chunk.has_remaining() {
+                        let bytes = chunk.chunk();
+                        q2.extend_from_slice(bytes);
+                        let len = bytes.len();
+                        chunk.advance(len);
+                    }
+                }
+                let r2 = a_response(&q2, Ipv4Addr::new(198, 51, 100, 82));
+                s2.send_response(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                s2.send_data(Bytes::from(r2)).await.unwrap();
+                s2.finish().await.unwrap();
+                (endpoint, conn1_guard, h3_1, conn2_guard, h3_2, held_stream)
+            });
+
+            let upstream = EncryptedUpstream::Doh3 {
+                url: format!("h3://mock-outbound-doh3.example.test:{port}/dns-query"),
+            };
+            let resolver = outbound_resolver(
+                DnsConfig {
+                    read_etc_hosts: false,
+                    encrypted: vec![upstream.clone()],
+                    follow_outbound: true,
+                    skip_cert_verify: true,
+                    static_hosts: HashMap::from([(
+                        "mock-outbound-doh3.example.test".into(),
+                        vec![Ipv4Addr::LOCALHOST.into()],
+                    )]),
+                    ..Default::default()
+                },
+                "[Rule]\nPROTOCOL,DOH3,DIRECT\nFINAL,REJECT\n",
+                None,
+            )
+            .await;
+
+            let q1 = build_query("outbound-doh3-warm.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q1, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([198, 51, 100, 81])]
+            );
+            let q2 = build_query("outbound-doh3-blackhole.example.test", 1).unwrap();
+            assert_eq!(
+                resolver
+                    .exchange_validated(&upstream, &q2, 1)
+                    .await
+                    .unwrap()
+                    .ips,
+                vec![IpAddr::from([198, 51, 100, 82])]
+            );
+            let _keep = server.await.unwrap();
+            assert_eq!(connections.load(Ordering::SeqCst), 2);
+        };
+
+        tokio::join!(doq_test, doh3_test);
+    })
+    .await
+    .unwrap();
+}
