@@ -27,6 +27,10 @@ use tracing::{debug, warn};
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 const BRIDGE_QUEUE_CAPACITY: usize = 128;
 const MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY: usize = 128;
+const MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL: usize = 256;
+const ENV_MAX_BRIDGES_PER_KEY: &str = "SPIKE_SIP003_MAX_BRIDGES_PER_KEY";
+const ENV_MAX_BRIDGES_GLOBAL: &str = "SPIKE_SIP003_MAX_BRIDGES";
+const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 #[cfg(all(test, target_os = "macos"))]
 mod traffic_tests;
@@ -46,10 +50,17 @@ struct BridgedStream {
     owner: Weak<()>,
 }
 
+struct BridgedPluginPermit {
+    // Drop global before per-key (reverse of acquisition order) so waiters
+    // already holding a per-key slot can advance immediately.
+    _global: OwnedSemaphorePermit,
+    _per_key: OwnedSemaphorePermit,
+}
+
 struct PluginBridge {
     streams: mpsc::Sender<BridgedStream>,
     task: JoinHandle<()>,
-    _permit: OwnedSemaphorePermit,
+    _permit: BridgedPluginPermit,
 }
 
 struct PluginInstance {
@@ -129,16 +140,115 @@ impl AsyncWrite for PluginStream {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SaturationScope {
+    PerKey,
+    Global,
+}
+
+struct SaturationWarnState {
+    last_warned: Instant,
+    suppressed: usize,
+}
+
+impl SaturationWarnState {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_warned: now,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, now: Instant) -> Option<usize> {
+        if now.saturating_duration_since(self.last_warned) < SATURATION_WARN_INTERVAL {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        } else {
+            let suppressed = std::mem::replace(&mut self.suppressed, 0);
+            self.last_warned = now;
+            Some(suppressed)
+        }
+    }
+}
+
+#[derive(Default)]
+struct SaturationWarnTracker {
+    global: Option<SaturationWarnState>,
+    per_key: HashMap<PluginKey, SaturationWarnState>,
+}
+
+impl SaturationWarnTracker {
+    fn record(&mut self, scope: SaturationScope, key: &PluginKey, now: Instant) -> Option<usize> {
+        match scope {
+            SaturationScope::Global => match &mut self.global {
+                Some(state) => state.record(now),
+                None => {
+                    self.global = Some(SaturationWarnState::new(now));
+                    Some(0)
+                }
+            },
+            SaturationScope::PerKey => {
+                let stale_ttl = SATURATION_WARN_INTERVAL.saturating_mul(10);
+                self.per_key.retain(|existing, state| {
+                    let elapsed = now.saturating_duration_since(state.last_warned);
+                    existing == key
+                        || elapsed < SATURATION_WARN_INTERVAL
+                        || (state.suppressed > 0 && elapsed < stale_ttl)
+                });
+                match self.per_key.get_mut(key) {
+                    Some(state) => state.record(now),
+                    None => {
+                        self.per_key
+                            .insert(key.clone(), SaturationWarnState::new(now));
+                        Some(0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_positive_usize(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&parsed| parsed > 0)
+        .map(|parsed| parsed.min(Semaphore::MAX_PERMITS))
+}
+
+fn resolve_bridged_limits(per_key_env: Option<&str>, global_env: Option<&str>) -> (usize, usize) {
+    let max_per_key =
+        parse_positive_usize(per_key_env).unwrap_or(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY);
+    let max_global = parse_positive_usize(global_env)
+        .unwrap_or_else(|| MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL.max(max_per_key));
+    (max_per_key, max_global)
+}
+
 struct BridgedPluginLimiter {
     max_per_key: usize,
+    max_global: usize,
+    global: Arc<Semaphore>,
     limits: StdMutex<HashMap<PluginKey, Arc<Semaphore>>>,
+    warn_tracker: StdMutex<SaturationWarnTracker>,
 }
 
 impl BridgedPluginLimiter {
-    fn new(max_per_key: usize) -> Self {
+    fn from_env() -> Self {
+        let per_key_env = std::env::var(ENV_MAX_BRIDGES_PER_KEY).ok();
+        let global_env = std::env::var(ENV_MAX_BRIDGES_GLOBAL).ok();
+        let (max_per_key, max_global) =
+            resolve_bridged_limits(per_key_env.as_deref(), global_env.as_deref());
+        Self::new(max_per_key, max_global)
+    }
+
+    fn new(max_per_key: usize, max_global: usize) -> Self {
+        let max_per_key = max_per_key.clamp(1, Semaphore::MAX_PERMITS);
+        let max_global = max_global.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             max_per_key,
+            max_global,
+            global: Arc::new(Semaphore::new(max_global)),
             limits: StdMutex::new(HashMap::new()),
+            warn_tracker: StdMutex::new(SaturationWarnTracker::default()),
         }
     }
 
@@ -155,6 +265,18 @@ impl BridgedPluginLimiter {
                 .entry(key.clone())
                 .or_insert_with(|| Arc::new(Semaphore::new(self.max_per_key))),
         )
+    }
+
+    fn record_saturation_warn(
+        &self,
+        scope: SaturationScope,
+        key: &PluginKey,
+        now: Instant,
+    ) -> Option<usize> {
+        self.warn_tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(scope, key, now)
     }
 
     #[cfg(test)]
@@ -178,7 +300,7 @@ impl BridgedPluginLimiter {
 static PLUGINS: LazyLock<Mutex<HashMap<PluginKey, Weak<PluginInstance>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static BRIDGED_PLUGIN_LIMITS: LazyLock<BridgedPluginLimiter> =
-    LazyLock::new(|| BridgedPluginLimiter::new(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY));
+    LazyLock::new(BridgedPluginLimiter::from_env);
 
 /// Open one Shadowsocks byte stream through a SIP003 plugin.
 pub(crate) async fn connect(
@@ -277,47 +399,102 @@ async fn send_bridged_stream(
     }
 }
 
+impl BridgedPluginLimiter {
+    async fn acquire_scoped_permit(
+        &self,
+        semaphore: Arc<Semaphore>,
+        limit: usize,
+        scope: SaturationScope,
+        key: &PluginKey,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit> {
+        if let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() {
+            return Ok(permit);
+        }
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let label = match scope {
+            SaturationScope::PerKey => "per-key",
+            SaturationScope::Global => "global",
+        };
+        if remaining.is_zero() {
+            if let Some(suppressed) = self.record_saturation_warn(scope, key, now) {
+                warn!(
+                    scope = %key.scope,
+                    plugin = %key.executable,
+                    remote_host = %key.remote_host,
+                    remote_port = key.remote_port,
+                    limit_scope = label,
+                    limit,
+                    suppressed,
+                    "SIP003 bridged plugin concurrency limit saturated with no time remaining to wait"
+                );
+            }
+            bail!("SIP003 bridged plugin {label} concurrency limit ({limit}) reached");
+        }
+        if let Some(suppressed) = self.record_saturation_warn(scope, key, now) {
+            warn!(
+                scope = %key.scope,
+                plugin = %key.executable,
+                remote_host = %key.remote_host,
+                remote_port = key.remote_port,
+                limit_scope = label,
+                limit,
+                suppressed,
+                wait_ms = remaining.as_millis() as u64,
+                "SIP003 bridged plugin concurrency limit saturated; waiting for an active bridged stream to close"
+            );
+        }
+        match tokio::time::timeout(remaining, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => bail!("SIP003 bridged plugin {label} concurrency limiter closed"),
+            Err(_) => {
+                bail!(
+                    "SIP003 bridged plugin {label} concurrency limit ({limit}) reached before timeout"
+                )
+            }
+        }
+    }
+
+    async fn acquire_permit(
+        &self,
+        key: &PluginKey,
+        deadline: Instant,
+    ) -> Result<BridgedPluginPermit> {
+        // Acquire strictly in per-key -> global order so deadlock across the two
+        // semaphores is impossible. If global acquisition fails, times out, or is
+        // cancelled, `per_key` drops automatically and releases the per-key slot.
+        let per_key = self
+            .acquire_scoped_permit(
+                self.semaphore_for(key),
+                self.max_per_key,
+                SaturationScope::PerKey,
+                key,
+                deadline,
+            )
+            .await?;
+        let global = self
+            .acquire_scoped_permit(
+                Arc::clone(&self.global),
+                self.max_global,
+                SaturationScope::Global,
+                key,
+                deadline,
+            )
+            .await?;
+        Ok(BridgedPluginPermit {
+            _global: global,
+            _per_key: per_key,
+        })
+    }
+}
+
 async fn acquire_bridged_permit(
     key: &PluginKey,
     limiter: &BridgedPluginLimiter,
     deadline: Instant,
-) -> Result<OwnedSemaphorePermit> {
-    let limit = limiter.semaphore_for(key);
-    if let Ok(permit) = Arc::clone(&limit).try_acquire_owned() {
-        return Ok(permit);
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        warn!(
-            scope = %key.scope,
-            plugin = %key.executable,
-            remote_host = %key.remote_host,
-            remote_port = key.remote_port,
-            limit = limiter.max_per_key,
-            "SIP003 bridged plugin key saturated with no time remaining to wait"
-        );
-        bail!(
-            "SIP003 bridged plugin concurrency limit ({}) reached",
-            limiter.max_per_key
-        );
-    }
-    warn!(
-        scope = %key.scope,
-        plugin = %key.executable,
-        remote_host = %key.remote_host,
-        remote_port = key.remote_port,
-        limit = limiter.max_per_key,
-        wait_ms = remaining.as_millis() as u64,
-        "SIP003 bridged plugin key saturated; waiting for an active bridged stream to close"
-    );
-    match tokio::time::timeout(remaining, limit.acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) => bail!("SIP003 bridged plugin concurrency limiter closed"),
-        Err(_) => bail!(
-            "SIP003 bridged plugin concurrency limit ({}) reached before timeout",
-            limiter.max_per_key
-        ),
-    }
+) -> Result<BridgedPluginPermit> {
+    limiter.acquire_permit(key, deadline).await
 }
 
 async fn plugin_instance(key: &PluginKey, deadline: Instant) -> Result<Arc<PluginInstance>> {
@@ -333,8 +510,8 @@ async fn plugin_instance_with_limiter(
         // Isolate bridged (underlying-proxy) requests in a dedicated plugin
         // instance so concurrent or dropped requests can never cross-pair
         // preconnected underlying streams on a shared bridge port, while
-        // bounding concurrent bridged processes per PluginKey so bursts on
-        // one node cannot exhaust PIDs/FDs or starve other nodes.
+        // bounding concurrent bridged processes both per PluginKey and globally
+        // so bursts cannot exhaust PIDs/FDs or starve other nodes.
         let permit = acquire_bridged_permit(key, bridged_limiter, deadline).await?;
         return Ok(Arc::new(start_plugin(key, Some(permit)).await?));
     }
@@ -361,7 +538,7 @@ async fn evict(key: &PluginKey, instance: &Arc<PluginInstance>) {
 
 async fn start_plugin(
     key: &PluginKey,
-    bridged_permit: Option<OwnedSemaphorePermit>,
+    bridged_permit: Option<BridgedPluginPermit>,
 ) -> Result<PluginInstance> {
     let local_port = reserve_loopback_port()?;
     let local_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
@@ -654,7 +831,8 @@ mod tests {
     async fn bridged_plugin_concurrency_limit_is_per_key_releases_on_drop_and_prunes() {
         tokio::time::timeout(Duration::from_secs(5), async {
             assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY, 128);
-            let limiter = BridgedPluginLimiter::new(2);
+            assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL, 256);
+            let limiter = BridgedPluginLimiter::new(2, 4);
             let key_a = PluginKey {
                 scope: "mock-sip003-limit".into(),
                 executable: "/nonexistent-mock-sip003-plugin-binary".into(),
@@ -759,6 +937,376 @@ mod tests {
         })
         .await
         .expect("bridged plugin concurrency limit test timed out");
+    }
+
+    #[test]
+    fn bridged_plugin_limit_env_resolution_defaults_overrides_and_clamps() {
+        assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY, 128);
+        assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_GLOBAL, 256);
+        assert_eq!(resolve_bridged_limits(None, None), (128, 256));
+        assert_eq!(resolve_bridged_limits(Some("64"), Some("192")), (64, 192));
+        assert_eq!(resolve_bridged_limits(Some(" 32 "), None), (32, 256));
+        assert_eq!(resolve_bridged_limits(Some("512"), None), (512, 512));
+        assert_eq!(resolve_bridged_limits(None, Some("64")), (128, 64));
+        assert_eq!(resolve_bridged_limits(Some("32"), Some("16")), (32, 16));
+        assert_eq!(resolve_bridged_limits(Some("0"), Some("0")), (128, 256));
+        assert_eq!(
+            resolve_bridged_limits(Some("-5"), Some("invalid")),
+            (128, 256)
+        );
+        assert_eq!(resolve_bridged_limits(Some(""), Some("   ")), (128, 256));
+    }
+
+    #[tokio::test]
+    async fn bridged_plugin_global_cap_bounds_across_keys_and_releases_per_key_on_timeout() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let limiter = Arc::new(BridgedPluginLimiter::new(2, 3));
+            let key_a = PluginKey {
+                scope: "mock-sip003-global".into(),
+                executable: "/nonexistent-mock-sip003-plugin-binary".into(),
+                options: None,
+                remote_host: "node-a.example.test".into(),
+                remote_port: 8388,
+                bridged: true,
+            };
+            let key_b = PluginKey {
+                remote_host: "node-b.example.test".into(),
+                ..key_a.clone()
+            };
+            let key_c = PluginKey {
+                remote_host: "node-c.example.test".into(),
+                ..key_a.clone()
+            };
+
+            // Fill global cap (3) across two keys: 2 on key_a + 1 on key_b.
+            let pa1 =
+                acquire_bridged_permit(&key_a, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            let pa2 =
+                acquire_bridged_permit(&key_a, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            let pb1 =
+                acquire_bridged_permit(&key_b, &limiter, Instant::now() + Duration::from_secs(1))
+                    .await
+                    .unwrap();
+            assert_eq!(limiter.semaphore_for(&key_a).available_permits(), 0);
+            assert_eq!(limiter.semaphore_for(&key_b).available_permits(), 1);
+            assert_eq!(limiter.global.available_permits(), 0);
+
+            // key_b still has 1 per-key slot available, so acquiring per-key succeeds first
+            // and then global acquisition times out. That timeout must release key_b's
+            // per-key slot without leaking it.
+            let err = plugin_instance_with_limiter(
+                &key_b,
+                Instant::now() + Duration::from_millis(30),
+                &limiter,
+            )
+            .await
+            .err()
+            .expect("global cap must reject fourth concurrent bridged plugin");
+            assert!(
+                err.to_string().contains("global concurrency limit"),
+                "{err:#}"
+            );
+            assert_eq!(limiter.semaphore_for(&key_b).available_permits(), 1);
+            assert_eq!(limiter.global.available_permits(), 0);
+
+            // Immediate timeout on a third key must also reject on global cap and leave
+            // no leaked per-key permit so pruning removes key_c.
+            let err = acquire_bridged_permit(&key_c, &limiter, Instant::now())
+                .await
+                .err()
+                .expect("zero-remaining global saturation must fail immediately");
+            assert!(
+                err.to_string().contains("global concurrency limit"),
+                "{err:#}"
+            );
+            assert_eq!(limiter.semaphore_for(&key_c).available_permits(), 2);
+            limiter.prune();
+            assert_eq!(limiter.entry_count(), 2);
+
+            // A waiter on key_c holding its per-key slot must unblock once key_a drops
+            // one permit (no deadlock across per-key -> global ordering).
+            let waiter_limiter = Arc::clone(&limiter);
+            let waiter_key = key_c.clone();
+            let waiter = tokio::spawn(async move {
+                acquire_bridged_permit(
+                    &waiter_key,
+                    &waiter_limiter,
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await
+            });
+            while limiter.semaphore_for(&key_c).available_permits() == 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            drop(pa1);
+            let pc1 = waiter.await.unwrap().unwrap();
+            assert_eq!(limiter.semaphore_for(&key_a).available_permits(), 1);
+            assert_eq!(limiter.semaphore_for(&key_c).available_permits(), 1);
+            assert_eq!(limiter.global.available_permits(), 0);
+
+            // Cancelling a task blocked on global must also release its per-key slot.
+            let cancel_limiter = Arc::clone(&limiter);
+            let cancel_key = key_b.clone();
+            let cancelled = tokio::spawn(async move {
+                let _ = acquire_bridged_permit(
+                    &cancel_key,
+                    &cancel_limiter,
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .await;
+            });
+            while limiter.semaphore_for(&key_b).available_permits() == 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            cancelled.abort();
+            let _ = cancelled.await;
+            assert_eq!(limiter.semaphore_for(&key_b).available_permits(), 1);
+
+            drop(pa2);
+            drop(pb1);
+            drop(pc1);
+            assert_eq!(limiter.global.available_permits(), 3);
+            limiter.prune();
+            assert_eq!(limiter.entry_count(), 0);
+        })
+        .await
+        .expect("bridged plugin global cap test timed out");
+    }
+
+    #[test]
+    fn bridged_plugin_saturation_warning_rate_limiter_suppresses_and_reports_count() {
+        assert_eq!(SATURATION_WARN_INTERVAL, Duration::from_secs(60));
+        let limiter = BridgedPluginLimiter::new(1, 2);
+        let key_a = PluginKey {
+            scope: "mock-sip003-warn".into(),
+            executable: "/nonexistent-mock-sip003-plugin-binary".into(),
+            options: None,
+            remote_host: "node-a.example.test".into(),
+            remote_port: 8388,
+            bridged: true,
+        };
+        let key_b = PluginKey {
+            remote_host: "node-b.example.test".into(),
+            ..key_a.clone()
+        };
+
+        let t0 = Instant::now();
+        // First per-key saturation emits immediately with 0 suppressed.
+        assert_eq!(
+            limiter.record_saturation_warn(SaturationScope::PerKey, &key_a, t0),
+            Some(0)
+        );
+        // Rapid repeats within the 60s window are suppressed and counted.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_millis(1),
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(30),
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(59),
+            ),
+            None
+        );
+
+        // Other keys and global saturation have independent windows.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_b,
+                t0 + Duration::from_secs(10),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_b,
+                t0 + Duration::from_secs(20),
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::Global,
+                &key_a,
+                t0 + Duration::from_secs(5),
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::Global,
+                &key_b,
+                t0 + Duration::from_secs(15),
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::Global,
+                &key_a,
+                t0 + Duration::from_secs(50),
+            ),
+            None
+        );
+
+        // Once 60s elapse, the next saturation emits and reports accumulated suppressed count.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(60),
+            ),
+            Some(3)
+        );
+        // Subsequent repeat in the new window suppresses again, then reports on next window.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(61),
+            ),
+            None
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(120),
+            ),
+            Some(1)
+        );
+        // A quiet window reports 0 suppressed.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::PerKey,
+                &key_a,
+                t0 + Duration::from_secs(180),
+            ),
+            Some(0)
+        );
+
+        // Global window elapses 60s after its first emission at t0 + 5s.
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::Global,
+                &key_b,
+                t0 + Duration::from_secs(65),
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            limiter.record_saturation_warn(
+                SaturationScope::Global,
+                &key_a,
+                t0 + Duration::from_secs(125),
+            ),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn bridged_plugin_saturation_burst_emits_single_warning_per_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        struct WarnCounter(Arc<AtomicUsize>);
+
+        impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let warned = Arc::new(AtomicUsize::new(0));
+            let subscriber =
+                tracing_subscriber::Registry::default().with(WarnCounter(Arc::clone(&warned)));
+            let limiter = BridgedPluginLimiter::new(1, 1);
+            let key_a = PluginKey {
+                scope: "mock-sip003-burst".into(),
+                executable: "/nonexistent-mock-sip003-plugin-binary".into(),
+                options: None,
+                remote_host: "node-a.example.test".into(),
+                remote_port: 8388,
+                bridged: true,
+            };
+            let key_b = PluginKey {
+                remote_host: "node-b.example.test".into(),
+                ..key_a.clone()
+            };
+
+            async {
+                let _held = acquire_bridged_permit(
+                    &key_a,
+                    &limiter,
+                    Instant::now() + Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+
+                // 5 saturated attempts on key_a should emit only 1 per-key warning.
+                for _ in 0..5 {
+                    assert!(
+                        acquire_bridged_permit(&key_a, &limiter, Instant::now())
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(warned.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    limiter.record_saturation_warn(
+                        SaturationScope::PerKey,
+                        &key_a,
+                        Instant::now() + SATURATION_WARN_INTERVAL,
+                    ),
+                    Some(4)
+                );
+
+                // 4 saturated attempts on key_b hit global saturation and emit only 1 global warning.
+                for _ in 0..4 {
+                    assert!(
+                        acquire_bridged_permit(&key_b, &limiter, Instant::now())
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(warned.load(Ordering::Relaxed), 2);
+                assert_eq!(
+                    limiter.record_saturation_warn(
+                        SaturationScope::Global,
+                        &key_b,
+                        Instant::now() + SATURATION_WARN_INTERVAL,
+                    ),
+                    Some(3)
+                );
+            }
+            .with_subscriber(subscriber)
+            .await;
+        })
+        .await
+        .expect("bridged plugin saturation burst warning test timed out");
     }
 
     #[cfg(unix)]
