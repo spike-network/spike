@@ -1475,3 +1475,77 @@ async fn reuse_conn_poll_write_rejects_changed_buffer_and_flushes_underlying() {
     drop(conn);
     clear_scope(scope);
 }
+
+#[tokio::test]
+async fn reuse_conn_pending_flush_retry_same_buffer_sends_only_once() {
+    use tokio::io::AsyncReadExt as _;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mode = Mode::UnsafeRaw;
+        let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+        let scope = "reuse-pending-flush-retry-scope";
+        clear_scope(scope);
+
+        let (a, mut b) = tokio::io::duplex(16);
+        let read_connect = tokio::spawn(async move {
+            let mut header = [0u8; 7];
+            b.read_exact(&mut header).await.unwrap();
+            let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+            let mut req = vec![0u8; len];
+            b.read_exact(&mut req).await.unwrap();
+            b
+        });
+        let mut conn = dial_reused(
+            client.clone(),
+            scope,
+            "snell-v6.example.test",
+            4413,
+            V6Target {
+                host: "example.test",
+                port: 443,
+                deadline: Duration::from_secs(5),
+            },
+            |_| None,
+            || async { Ok(AnyStream::new(a)) },
+        )
+        .await
+        .unwrap();
+        let b = read_connect.await.unwrap();
+
+        let payload = vec![0x55u8; 64];
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            std::pin::Pin::new(&mut conn).poll_write(&mut cx, &payload),
+            std::task::Poll::Pending
+        ));
+
+        let reader = tokio::spawn(async move {
+            let (read, _write) = tokio::io::split(AnyStream::new(b));
+            let mut raw = RawReader::new(read);
+            let mut records = Vec::new();
+            while let Some(rec) = raw.read_record().await.unwrap() {
+                if rec.is_empty() {
+                    break;
+                }
+                records.push(rec);
+            }
+            records
+        });
+
+        conn.flush().await.unwrap();
+        // Retrying poll_write with the same buffer must acknowledge it without duplicating wire bytes.
+        assert!(matches!(
+            std::pin::Pin::new(&mut conn).poll_write(&mut cx, &payload),
+            std::task::Poll::Ready(Ok(64))
+        ));
+        conn.write_all(b"after").await.unwrap();
+        conn.shutdown().await.unwrap();
+
+        let records = reader.await.unwrap();
+        assert_eq!(records, vec![payload, b"after".to_vec()]);
+        drop(conn);
+        clear_scope(scope);
+    })
+    .await
+    .unwrap();
+}

@@ -304,6 +304,7 @@ pub struct SnellConn {
     read_future: Option<ReadFrameFuture>,
     write_future: Option<WriteFramesFuture>,
     write_plain: Option<Vec<u8>>,
+    flushed_write_plain: Option<Vec<u8>>,
     r_plain: Vec<u8>,
     r_plain_pos: usize,
     reply_done: bool,
@@ -329,6 +330,7 @@ impl SnellConn {
             read_future: None,
             write_future: None,
             write_plain: None,
+            flushed_write_plain: None,
             r_plain: Vec::new(),
             r_plain_pos: 0,
             reply_done: false,
@@ -382,6 +384,7 @@ impl SnellConn {
         self.shutdown_started = false;
         self.shutdown_failed = false;
         self.write_plain = None;
+        self.flushed_write_plain = None;
         self.write_connect_header(host, port, true).await?;
         self.flush().await?;
         Ok(())
@@ -558,6 +561,11 @@ impl AsyncWrite for SnellConn {
             return Poll::Ready(Ok(0));
         }
         if self.write_future.is_none() {
+            if let Some(flushed) = self.flushed_write_plain.take()
+                && buf.starts_with(&flushed)
+            {
+                return Poll::Ready(Ok(flushed.len()));
+            }
             let Some(mut writer) = self.writer.take() else {
                 return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
             };
@@ -579,6 +587,7 @@ impl AsyncWrite for SnellConn {
             }
             Poll::Ready(Err(error)) => {
                 self.write_plain = None;
+                self.flushed_write_plain = None;
                 Poll::Ready(Err(error))
             }
             Poll::Pending => Poll::Pending,
@@ -591,20 +600,26 @@ impl AsyncWrite for SnellConn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     if self.shutdown_started {
                         self.shutdown_failed = true;
                     }
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(_)) => {
-                    self.write_plain = None;
+                    if let Some(plain) = self.write_plain.take() {
+                        self.flushed_write_plain = Some(plain);
+                    }
                     if self.shutdown_started {
                         self.write_closed = true;
+                        self.flushed_write_plain = None;
                     }
                 }
             }
         }
-        self.write_plain = None;
+        if let Some(plain) = self.write_plain.take() {
+            self.flushed_write_plain = Some(plain);
+        }
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
         };
@@ -626,6 +641,7 @@ impl AsyncWrite for SnellConn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     if self.shutdown_started {
                         self.shutdown_failed = true;
                     }
@@ -633,10 +649,12 @@ impl AsyncWrite for SnellConn {
                 }
                 Poll::Ready(Ok(_)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                 }
             }
         }
         self.write_plain = None;
+        self.flushed_write_plain = None;
         if self.shutdown_started {
             self.write_closed = true;
             return Poll::Ready(Ok(()));
@@ -719,6 +737,7 @@ pub mod bench {
             read_future: None,
             write_future: None,
             write_plain: None,
+            flushed_write_plain: None,
             r_plain: Vec::new(),
             r_plain_pos: 0,
             reply_done: true,

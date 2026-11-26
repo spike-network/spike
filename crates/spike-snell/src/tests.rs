@@ -753,3 +753,57 @@ async fn v4_flush_and_write_error_clear_pending_plaintext() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn legacy_and_v4_pending_flush_retry_same_buffer_send_only_once() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for version in [3u8, 4u8] {
+            let gate = GatedIo::new(true);
+            let mut stream = dial_snell_over(
+                AnyStream::new(gate.clone()),
+                "mock-secret",
+                version,
+                false,
+                "example.test",
+                443,
+            )
+            .await
+            .unwrap();
+
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            gate.set_allow(false);
+            assert!(
+                std::pin::Pin::new(&mut stream)
+                    .poll_write(&mut cx, b"mock-once")
+                    .is_pending(),
+                "version={version}"
+            );
+            gate.set_allow(true);
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_flush(&mut cx),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            let wire_len_after_flush = gate.state.lock().unwrap().written.len();
+
+            // Retrying poll_write with the same buffer acknowledges it without duplicating wire bytes.
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"mock-once"),
+                std::task::Poll::Ready(Ok(9))
+            ));
+            assert_eq!(
+                gate.state.lock().unwrap().written.len(),
+                wire_len_after_flush,
+                "version={version} duplicated wire payload on retry after flush"
+            );
+
+            // A subsequent distinct write still transmits normally.
+            assert!(matches!(
+                std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"next"),
+                std::task::Poll::Ready(Ok(4))
+            ));
+            assert!(gate.state.lock().unwrap().written.len() > wire_len_after_flush);
+        }
+    })
+    .await
+    .unwrap();
+}

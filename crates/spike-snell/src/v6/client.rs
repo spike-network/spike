@@ -116,6 +116,7 @@ impl SnellV6Client {
             reader_future: None,
             write_future: None,
             write_plain: None,
+            flushed_write_plain: None,
             flush_future: None,
             shutdown_future: None,
             steady_future: None,
@@ -261,6 +262,7 @@ pub struct V6Conn {
     reader_future: Option<ReaderFuture>,
     write_future: Option<WriteFuture>,
     write_plain: Option<Vec<u8>>,
+    flushed_write_plain: Option<Vec<u8>>,
     flush_future: Option<UnitWriteFuture>,
     shutdown_future: Option<UnitWriteFuture>,
     steady_future: Option<ReaderFuture>,
@@ -509,6 +511,7 @@ impl AsyncWrite for V6Conn {
                 }
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     Poll::Ready(Err(error))
                 }
             };
@@ -519,12 +522,20 @@ impl AsyncWrite for V6Conn {
         if self.flush_future.is_some() {
             match self.poll_flush_operation(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => {
+                    self.flushed_write_plain = None;
+                    return Poll::Ready(Err(error));
+                }
                 Poll::Ready(Ok(())) => {}
             }
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(flushed) = self.flushed_write_plain.take()
+            && buf.starts_with(&flushed)
+        {
+            return Poll::Ready(Ok(flushed.len()));
         }
         self.start_write(buf)?;
         match self.poll_write_operation(cx) {
@@ -542,18 +553,25 @@ impl AsyncWrite for V6Conn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(_)) => {
-                    self.write_plain = None;
+                    if let Some(plain) = self.write_plain.take() {
+                        self.flushed_write_plain = Some(plain);
+                    }
                 }
             }
         }
-        self.write_plain = None;
+        if let Some(plain) = self.write_plain.take() {
+            self.flushed_write_plain = Some(plain);
+        }
         if self.shutdown_future.is_some() {
+            self.flushed_write_plain = None;
             return self.poll_shutdown_operation(cx);
         }
         if self.write_closed {
+            self.flushed_write_plain = None;
             return Poll::Ready(Ok(()));
         }
         if self.flush_future.is_none() {
@@ -571,14 +589,17 @@ impl AsyncWrite for V6Conn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(_)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                 }
             }
         }
         self.write_plain = None;
+        self.flushed_write_plain = None;
         if self.flush_future.is_some() {
             match self.poll_flush_operation(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -1387,5 +1408,61 @@ mod tests {
         let (read, _) = tokio::io::split(AnyStream::new(a));
         let mut unshaped = UnshapedReader::new(read, key);
         assert!(unshaped.read_record().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn v6_pending_flush_retry_same_buffer_sends_only_once() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), Mode::UnsafeRaw);
+            let (a, mut b) = tokio::io::duplex(16);
+            let read_connect = tokio::spawn(async move {
+                let mut header = [0u8; HEADER_PLAIN_LEN];
+                b.read_exact(&mut header).await.unwrap();
+                let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+                let mut req = vec![0u8; len];
+                b.read_exact(&mut req).await.unwrap();
+                b
+            });
+            let mut conn = client
+                .dial_tcp(AnyStream::new(a), "example.test", 443)
+                .await
+                .unwrap();
+            let b = read_connect.await.unwrap();
+
+            let payload = vec![0x61u8; 64];
+            let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+            assert!(
+                Pin::new(&mut conn)
+                    .poll_write(&mut cx, &payload)
+                    .is_pending()
+            );
+
+            let reader = tokio::spawn(async move {
+                let (read, _write) = tokio::io::split(AnyStream::new(b));
+                let mut raw = RawReader::new(read);
+                let mut records = Vec::new();
+                while let Some(rec) = raw.read_record().await.unwrap() {
+                    if rec.is_empty() {
+                        break;
+                    }
+                    records.push(rec);
+                }
+                records
+            });
+
+            conn.flush().await.unwrap();
+            // Retrying poll_write with the same buffer must acknowledge it without duplicating wire bytes.
+            assert!(matches!(
+                Pin::new(&mut conn).poll_write(&mut cx, &payload),
+                Poll::Ready(Ok(64))
+            ));
+            conn.write_all(b"tail").await.unwrap();
+            conn.shutdown().await.unwrap();
+
+            let records = reader.await.unwrap();
+            assert_eq!(records, vec![payload, b"tail".to_vec()]);
+        })
+        .await
+        .unwrap();
     }
 }

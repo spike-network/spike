@@ -368,6 +368,7 @@ async fn dial_vmess_legacy_over_cmd(
         read_pos: 0,
         pending_frame: None,
         pending_write_plain: None,
+        flushed_write_plain: None,
         write_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     }))
@@ -426,6 +427,7 @@ struct VmessStreamLegacy {
     read_pos: usize,
     pending_frame: Option<LegacyPendingFrame>,
     pending_write_plain: Option<Vec<u8>>,
+    flushed_write_plain: Option<Vec<u8>>,
     write_poison: Option<StoredIoError>,
     shutdown_state: LegacyShutdownState,
 }
@@ -493,6 +495,7 @@ impl VmessStreamLegacy {
     fn poison_write(&mut self, error: io::Error) -> io::Error {
         self.pending_frame = None;
         self.pending_write_plain = None;
+        self.flushed_write_plain = None;
         self.write_poison = Some(StoredIoError::from_error(&error));
         error
     }
@@ -685,6 +688,11 @@ impl AsyncWrite for VmessStreamLegacy {
             ));
         }
         if this.pending_frame.is_none() {
+            if let Some(flushed) = this.flushed_write_plain.take()
+                && buf.starts_with(&flushed)
+            {
+                return Poll::Ready(Ok(flushed.len()));
+            }
             let payload_len = buf.len().min(MAX_LEGACY_BODY_PLAINTEXT);
             this.pending_frame = Some(this.encode_frame(&buf[..payload_len], false));
             this.pending_write_plain = Some(buf[..payload_len].to_vec());
@@ -714,7 +722,9 @@ impl AsyncWrite for VmessStreamLegacy {
         }
         match self.poll_pending_frame(cx) {
             Poll::Ready(Ok(_)) => {
-                self.pending_write_plain = None;
+                if let Some(plain) = self.pending_write_plain.take() {
+                    self.flushed_write_plain = Some(plain);
+                }
                 Pin::new(&mut self.inner).poll_flush(cx)
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -729,6 +739,7 @@ impl AsyncWrite for VmessStreamLegacy {
         loop {
             match self.shutdown_state {
                 LegacyShutdownState::Open => {
+                    self.flushed_write_plain = None;
                     self.shutdown_state = if self.pending_frame.is_some() {
                         LegacyShutdownState::DrainData
                     } else {
@@ -738,6 +749,7 @@ impl AsyncWrite for VmessStreamLegacy {
                 LegacyShutdownState::DrainData => match self.poll_pending_frame(cx) {
                     Poll::Ready(Ok(_)) => {
                         self.pending_write_plain = None;
+                        self.flushed_write_plain = None;
                         self.shutdown_state = LegacyShutdownState::WriteEof;
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),

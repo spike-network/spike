@@ -1390,6 +1390,7 @@ fn legacy_stream_enforces_packet_mode_limit_clears_pending_write_plain_and_handl
         read_pos: 0,
         pending_frame: None,
         pending_write_plain: None,
+        flushed_write_plain: None,
         write_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     };
@@ -1428,6 +1429,70 @@ fn legacy_stream_enforces_packet_mode_limit_clears_pending_write_plain_and_handl
         Pin::new(&mut stream).poll_write(&mut cx, b"second"),
         Poll::Ready(Ok(6))
     ));
+}
+
+#[test]
+fn legacy_pending_flush_retry_same_buffer_sends_only_once() {
+    let state = Arc::new(Mutex::new(TestIoState {
+        wire: Vec::new(),
+        writes: VecDeque::from([WriteAction::Limit(3), WriteAction::PendingOnce]),
+        flush_error: None,
+        shutdown_error: None,
+        flush_gate: None,
+        read_gate: None,
+        flushes: 0,
+        shutdowns: 0,
+        reads: 0,
+    }));
+    let inner = TestIo {
+        state: Arc::clone(&state),
+        write_polled: Arc::new(Notify::new()),
+        dropped: Arc::new(AtomicBool::new(false)),
+    };
+    let mut stream = VmessStreamLegacy {
+        inner: AnyStream::new(inner),
+        enc: Cfb128::new(&[0x11; 16], &[0x22; 16]),
+        dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
+        resp_header: 0,
+        packet_mode: false,
+        state: LegacyReadState::RespHeader {
+            buf: [0; 4],
+            filled: 0,
+        },
+        read_buf: Vec::new(),
+        read_pos: 0,
+        pending_frame: None,
+        pending_write_plain: None,
+        flushed_write_plain: None,
+        write_poison: None,
+        shutdown_state: LegacyShutdownState::Open,
+    };
+    let mut cx = test_context();
+
+    assert!(
+        Pin::new(&mut stream)
+            .poll_write(&mut cx, b"mock-once")
+            .is_pending()
+    );
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    let wire_len_after_flush = state.lock().unwrap().wire.len();
+
+    // Retrying poll_write with the same buffer acknowledges it without re-sending.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"mock-once"),
+        Poll::Ready(Ok(9))
+    ));
+    assert_eq!(state.lock().unwrap().wire.len(), wire_len_after_flush);
+
+    // Subsequent distinct write still transmits normally.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"next"),
+        Poll::Ready(Ok(4))
+    ));
+    assert!(state.lock().unwrap().wire.len() > wire_len_after_flush);
 }
 
 #[test]

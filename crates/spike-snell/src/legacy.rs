@@ -36,6 +36,7 @@ pub struct SnellLegacyConn {
     pending_write_pos: usize,
     pending_write_accepted: usize,
     pending_write_plain: Option<Vec<u8>>,
+    flushed_write_plain: Option<Vec<u8>>,
 }
 
 /// ChaCha20-Poly1305 for v1, AES-128-GCM for v2 and v3.
@@ -106,6 +107,7 @@ impl SnellLegacyConn {
             pending_write_pos: 0,
             pending_write_accepted: 0,
             pending_write_plain: None,
+            flushed_write_plain: None,
         })
     }
 
@@ -334,24 +336,30 @@ impl AsyncWrite for SnellLegacyConn {
         let this = &mut *self;
         match this.poll_flush_pending(cx) {
             Poll::Ready(Ok(())) => {
-                if this.pending_write_accepted != 0 {
-                    this.pending_write_accepted = 0;
-                    return Poll::Ready(finish_pending_write(
-                        &mut this.pending_write_plain,
-                        buf,
-                        "snell legacy",
-                    ));
+                if this.pending_write_plain.is_some() {
+                    let result =
+                        finish_pending_write(&mut this.pending_write_plain, buf, "snell legacy");
+                    if result.is_ok() {
+                        this.pending_write_accepted = 0;
+                    }
+                    return Poll::Ready(result);
                 }
             }
             Poll::Ready(Err(error)) => {
                 this.pending_write_accepted = 0;
                 this.pending_write_plain = None;
+                this.flushed_write_plain = None;
                 return Poll::Ready(Err(error));
             }
             Poll::Pending => return Poll::Pending,
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(flushed) = this.flushed_write_plain.take()
+            && buf.starts_with(&flushed)
+        {
+            return Poll::Ready(Ok(flushed.len()));
         }
         let accepted = buf.len().min(MAX_PAYLOAD);
         this.pending_write = match this.frame_for_write(&buf[..accepted]) {
@@ -373,12 +381,15 @@ impl AsyncWrite for SnellLegacyConn {
         match self.poll_flush_pending(cx) {
             Poll::Ready(Ok(())) => {
                 self.pending_write_accepted = 0;
-                self.pending_write_plain = None;
+                if let Some(plain) = self.pending_write_plain.take() {
+                    self.flushed_write_plain = Some(plain);
+                }
                 Pin::new(&mut self.raw).poll_flush(cx)
             }
             Poll::Ready(Err(error)) => {
                 self.pending_write_accepted = 0;
                 self.pending_write_plain = None;
+                self.flushed_write_plain = None;
                 Poll::Ready(Err(error))
             }
             Poll::Pending => Poll::Pending,
@@ -387,7 +398,10 @@ impl AsyncWrite for SnellLegacyConn {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.as_mut().poll_flush(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.raw).poll_shutdown(cx),
+            Poll::Ready(Ok(())) => {
+                self.flushed_write_plain = None;
+                Pin::new(&mut self.raw).poll_shutdown(cx)
+            }
             other => other,
         }
     }

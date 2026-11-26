@@ -722,6 +722,7 @@ struct ShadowTlsStream {
     wire_write: Vec<u8>,
     wire_write_offset: usize,
     pending_plain_write: Option<Vec<u8>>,
+    flushed_plain_write: Option<Vec<u8>>,
     eof: bool,
     read_failure: Option<io::Error>,
     failure_alert_queued: bool,
@@ -743,6 +744,7 @@ impl ShadowTlsStream {
             wire_write: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
             wire_write_offset: 0,
             pending_plain_write: None,
+            flushed_plain_write: None,
             eof: false,
             read_failure: None,
             failure_alert_queued: false,
@@ -768,6 +770,7 @@ impl ShadowTlsStream {
             wire_write: Vec::with_capacity(MAX_TLS_APPLICATION_DATA + TLS_HEADER_LEN),
             wire_write_offset: 0,
             pending_plain_write: None,
+            flushed_plain_write: None,
             eof: false,
             read_failure: None,
             failure_alert_queued: false,
@@ -1045,6 +1048,11 @@ impl AsyncWrite for ShadowTlsStream {
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if let Some(flushed) = self.flushed_plain_write.take()
+            && buffer.starts_with(&flushed)
+        {
+            return Poll::Ready(Ok(flushed.len()));
+        }
         let consumed = self.encode_write(buffer);
         self.pending_plain_write = Some(buffer[..consumed].to_vec());
         match self.poll_drain_write(cx) {
@@ -1062,7 +1070,9 @@ impl AsyncWrite for ShadowTlsStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) => {
-                self.pending_plain_write = None;
+                if let Some(plain) = self.pending_plain_write.take() {
+                    self.flushed_plain_write = Some(plain);
+                }
                 Pin::new(&mut self.inner).poll_flush(cx)
             }
         }
@@ -1072,7 +1082,10 @@ impl AsyncWrite for ShadowTlsStream {
         match self.as_mut().poll_flush(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+            Poll::Ready(Ok(())) => {
+                self.flushed_plain_write = None;
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
         }
     }
 }
@@ -1338,6 +1351,61 @@ mod tests {
         })
         .await
         .expect("v3 flush pending test timed out");
+    }
+
+    #[tokio::test]
+    async fn v3_pending_flush_retry_same_buffer_sends_only_once() {
+        use std::task::Waker;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let password = b"mock-shadow-secret";
+            let server_random = [0x88; 32];
+            let (transport, peer) = tokio::io::duplex(8);
+            let mut stream = ShadowTlsStream::v3(
+                AnyStream::new(transport),
+                ShadowHmac::with_initial(password, &[&server_random, b"S"]),
+                ShadowHmac::with_initial(password, &[&server_random, b"C"]),
+                ShadowHmac::with_initial(password, &[&server_random]),
+            );
+
+            let payload = b"first-message-larger-than-duplex";
+            let waker = Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_write(&mut cx, payload)
+                    .is_pending()
+            );
+
+            let reader = tokio::spawn(async move {
+                let mut peer = AnyStream::new(peer);
+                let first = read_tls_record(&mut peer).await.unwrap();
+                let second = read_tls_record(&mut peer).await.unwrap();
+                let mut eof = [0u8; 1];
+                assert_eq!(peer.read(&mut eof).await.unwrap(), 0);
+                (first, second)
+            });
+
+            stream.flush().await.unwrap();
+            // Retrying poll_write with the same buffer acknowledges without re-sending.
+            assert!(matches!(
+                Pin::new(&mut stream).poll_write(&mut cx, payload),
+                Poll::Ready(Ok(n)) if n == payload.len()
+            ));
+            stream.write_all(b"tail").await.unwrap();
+            stream.shutdown().await.unwrap();
+
+            let (first, second) = reader.await.unwrap();
+            assert_eq!(
+                &tls_record_payload(&first).unwrap()[V3_SIGNATURE_LEN..],
+                payload
+            );
+            assert_eq!(
+                &tls_record_payload(&second).unwrap()[V3_SIGNATURE_LEN..],
+                b"tail"
+            );
+        })
+        .await
+        .expect("v3 pending flush retry test timed out");
     }
 
     #[tokio::test]

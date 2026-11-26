@@ -513,6 +513,7 @@ pub(crate) struct V6ReuseConn {
     read_future: Option<BoxFuture<io::Result<Option<Vec<u8>>>>>,
     write_future: Option<BoxFuture<io::Result<usize>>>,
     write_plain: Option<Vec<u8>>,
+    flushed_write_plain: Option<Vec<u8>>,
     flush_future: Option<BoxFuture<io::Result<()>>>,
     shutdown_future: Option<BoxFuture<io::Result<()>>>,
     pending: Vec<u8>,
@@ -540,6 +541,7 @@ impl V6ReuseConn {
             read_future: None,
             write_future: None,
             write_plain: None,
+            flushed_write_plain: None,
             flush_future: None,
             shutdown_future: None,
             pending,
@@ -1044,6 +1046,7 @@ impl AsyncWrite for V6ReuseConn {
                 }
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     Poll::Ready(Err(error))
                 }
             };
@@ -1054,12 +1057,20 @@ impl AsyncWrite for V6ReuseConn {
         if self.flush_future.is_some() {
             match self.poll_flush_operation(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Err(error)) => {
+                    self.flushed_write_plain = None;
+                    return Poll::Ready(Err(error));
+                }
                 Poll::Ready(Ok(())) => {}
             }
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        if let Some(flushed) = self.flushed_write_plain.take()
+            && buf.starts_with(&flushed)
+        {
+            return Poll::Ready(Ok(flushed.len()));
         }
         // The request was already written at dial time; data goes straight to
         // the session writer.
@@ -1075,6 +1086,7 @@ impl AsyncWrite for V6ReuseConn {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if self.write_closed {
+            self.flushed_write_plain = None;
             return Poll::Ready(Ok(()));
         }
         if self.write_future.is_some() {
@@ -1082,15 +1094,21 @@ impl AsyncWrite for V6ReuseConn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(_)) => {
-                    self.write_plain = None;
+                    if let Some(plain) = self.write_plain.take() {
+                        self.flushed_write_plain = Some(plain);
+                    }
                 }
             }
         }
-        self.write_plain = None;
+        if let Some(plain) = self.write_plain.take() {
+            self.flushed_write_plain = Some(plain);
+        }
         if self.shutdown_future.is_some() {
+            self.flushed_write_plain = None;
             let future = self.shutdown_future.as_mut().unwrap();
             return match Pin::new(future).poll(cx) {
                 Poll::Pending => Poll::Pending,
@@ -1120,14 +1138,17 @@ impl AsyncWrite for V6ReuseConn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(_)) => {
                     self.write_plain = None;
+                    self.flushed_write_plain = None;
                 }
             }
         }
         self.write_plain = None;
+        self.flushed_write_plain = None;
         if self.flush_future.is_some() {
             match self.poll_flush_operation(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -1208,6 +1229,7 @@ mod tests {
             read_future: None,
             write_future: None,
             write_plain: None,
+            flushed_write_plain: None,
             flush_future: None,
             shutdown_future: None,
             pending: Vec::new(),
