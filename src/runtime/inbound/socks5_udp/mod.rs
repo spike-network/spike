@@ -96,8 +96,8 @@ where
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
     let mut buf = vec![0u8; 65535];
-    let mut client_source =
-        (requested_udp_port != 0).then(|| SocketAddr::new(peer.ip(), requested_udp_port));
+    let mut client_source = (requested_udp_port != 0)
+        .then(|| SocketAddr::new(peer.ip().to_canonical(), requested_udp_port));
     let (packet_tx, mut packet_rx) =
         mpsc::channel::<(Vec<u8>, SocketAddr)>(SOCKS5_ASSOCIATE_INGRESS_QUEUE_SIZE);
     let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -263,11 +263,15 @@ pub(crate) fn bind_udp_source(
     bound_source: &mut Option<SocketAddr>,
     candidate: SocketAddr,
 ) -> bool {
-    if candidate.ip() != control_peer.ip() {
+    let control_ip = control_peer.ip().to_canonical();
+    let candidate_ip = candidate.ip().to_canonical();
+    if candidate_ip != control_ip {
         return false;
     }
     match bound_source {
-        Some(bound) => *bound == candidate,
+        Some(bound) => {
+            bound.port() == candidate.port() && bound.ip().to_canonical() == candidate_ip
+        }
         None => {
             *bound_source = Some(candidate);
             true
@@ -472,6 +476,7 @@ pub(crate) async fn handle_client_udp(
             socket: Arc::clone(sock),
             client: from,
             metrics: engine.runtime_metrics(),
+            activity: ctx.activity.clone(),
         },
         // The session may later carry other destinations of the same
         // transport; its record names the datagram that opened it, matching

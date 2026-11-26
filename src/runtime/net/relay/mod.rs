@@ -34,7 +34,15 @@ where
     let mut buf = vec![0u8; INITIAL_RELAY_BUFFER_SIZE];
     let mut unflushed = false;
     loop {
-        let n = read_or_flush(read, write, &mut buf, &mut unflushed).await?;
+        let n = match read_or_flush(read, write, &mut buf, &mut unflushed).await {
+            Ok(n) => n,
+            Err(error) => {
+                if unflushed {
+                    let _ = write.flush().await;
+                }
+                return Err(error);
+            }
+        };
         if n == 0 {
             break;
         }
@@ -46,6 +54,12 @@ where
         if n == buf.len() && buf.len() < MAX_RELAY_BUFFER_SIZE {
             buf.resize((buf.len() * 2).min(MAX_RELAY_BUFFER_SIZE), 0);
         }
+    }
+    if unflushed {
+        write
+            .flush()
+            .await
+            .map_err(|error| relay_io_error("flush", error))?;
     }
     write
         .shutdown()
@@ -80,6 +94,7 @@ where
                     match std::pin::Pin::new(&mut *write).poll_flush(context) {
                         std::task::Poll::Ready(Ok(())) => *unflushed = false,
                         std::task::Poll::Ready(Err(error)) => {
+                            *unflushed = false;
                             return std::task::Poll::Ready(Err(relay_io_error("flush", error)));
                         }
                         std::task::Poll::Pending => {}

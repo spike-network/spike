@@ -773,3 +773,221 @@ fn wrapped_peer_resets_are_expected_closes() {
         ErrorKind::InvalidData
     ))));
 }
+
+/// Yields a payload chunk immediately followed on the next poll (without
+/// returning `Pending`) by EOF or a read error.
+struct ChunkThenFinishReader {
+    chunk: Option<Vec<u8>>,
+    finish: Option<std::io::Result<()>>,
+}
+
+impl AsyncRead for ChunkThenFinishReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(chunk) = self.chunk.take() {
+            buffer.put_slice(&chunk);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        match self.finish.take() {
+            Some(Ok(())) | None => std::task::Poll::Ready(Ok(())),
+            Some(Err(error)) => std::task::Poll::Ready(Err(error)),
+        }
+    }
+}
+
+/// Only flushes staged bytes in `poll_flush`, never in `poll_shutdown`, so
+/// callers that skip `flush()` before `shutdown()` or error return lose data.
+struct StrictFlushOnlyWriter {
+    staged: Vec<u8>,
+    delivered: Arc<std::sync::Mutex<Vec<u8>>>,
+    flushed_before_shutdown: Arc<AtomicBool>,
+    shutdown_called: Arc<AtomicBool>,
+}
+
+impl AsyncWrite for StrictFlushOnlyWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.staged.extend_from_slice(buffer);
+        std::task::Poll::Ready(Ok(buffer.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let staged = std::mem::take(&mut self.staged);
+        self.delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(&staged);
+        if !self.shutdown_called.load(Ordering::SeqCst) {
+            self.flushed_before_shutdown.store(true, Ordering::SeqCst);
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.shutdown_called.store(true, Ordering::SeqCst);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+struct ReadWritePair<R, W> {
+    read: R,
+    write: W,
+}
+
+impl<R: AsyncRead + Unpin, W: Unpin> AsyncRead for ReadWritePair<R, W> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.read).poll_read(context, buffer)
+    }
+}
+
+impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for ReadWritePair<R, W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.write).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.write).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.write).poll_shutdown(context)
+    }
+}
+
+#[tokio::test]
+async fn copy_then_shutdown_flushes_buffered_writes_before_returning_read_error() {
+    let cases = [
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "peer closed connection without sending TLS close_notify",
+        ),
+        std::io::Error::other("synthetic mock read failure"),
+    ];
+    for error in cases {
+        let mut reader = ChunkThenFinishReader {
+            chunk: Some(b"mock-tail-bytes".to_vec()),
+            finish: Some(Err(error)),
+        };
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer = StrictFlushOnlyWriter {
+            staged: Vec::new(),
+            delivered: Arc::clone(&delivered),
+            flushed_before_shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_called: Arc::new(AtomicBool::new(false)),
+        };
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            copy_then_shutdown(&mut reader, &mut writer),
+        )
+        .await
+        .expect("copy_then_shutdown should not hang");
+        assert!(result.is_err());
+        assert_eq!(
+            delivered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice(),
+            b"mock-tail-bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_then_shutdown_flushes_buffered_writes_before_shutdown_on_eof() {
+    let mut reader = ChunkThenFinishReader {
+        chunk: Some(b"mock-eof-tail".to_vec()),
+        finish: Some(Ok(())),
+    };
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let flushed_before_shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_called = Arc::new(AtomicBool::new(false));
+    let mut writer = StrictFlushOnlyWriter {
+        staged: Vec::new(),
+        delivered: Arc::clone(&delivered),
+        flushed_before_shutdown: Arc::clone(&flushed_before_shutdown),
+        shutdown_called: Arc::clone(&shutdown_called),
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        copy_then_shutdown(&mut reader, &mut writer),
+    )
+    .await
+    .expect("copy_then_shutdown should not hang")
+    .unwrap();
+
+    assert!(flushed_before_shutdown.load(Ordering::SeqCst));
+    assert!(shutdown_called.load(Ordering::SeqCst));
+    assert_eq!(
+        delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_slice(),
+        b"mock-eof-tail"
+    );
+}
+
+#[tokio::test]
+async fn relay_flushes_tail_bytes_on_tls_abrupt_close_without_close_notify() {
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let client = ReadWritePair {
+        read: RelayTestStream::pending(Arc::new(AtomicBool::new(false))),
+        write: StrictFlushOnlyWriter {
+            staged: Vec::new(),
+            delivered: Arc::clone(&delivered),
+            flushed_before_shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_called: Arc::new(AtomicBool::new(false)),
+        },
+    };
+    let remote = ReadWritePair {
+        read: ChunkThenFinishReader {
+            chunk: Some(b"mock-final-tls-payload".to_vec()),
+            finish: Some(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify",
+            ))),
+        },
+        write: tokio::io::sink(),
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), relay(client, remote))
+        .await
+        .expect("relay should complete on abrupt TLS close")
+        .unwrap();
+
+    assert_eq!(
+        delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_slice(),
+        b"mock-final-tls-payload"
+    );
+}

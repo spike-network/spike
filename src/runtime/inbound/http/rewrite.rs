@@ -187,6 +187,9 @@ where
                         .await?
                     }
                     None => {
+                        if !remote.has_buffered() {
+                            client.flush().await?;
+                        }
                         forward_chunked_body_captured(remote, client, captured.as_mut()).await?
                     }
                 };
@@ -550,6 +553,7 @@ where
             .await;
     }
     client.write_all(&mapped.bytes(method)).await?;
+    client.flush().await?;
     Ok(true)
 }
 

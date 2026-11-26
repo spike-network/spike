@@ -5,7 +5,7 @@ use crate::runtime::group::PolicyEngine;
 use crate::runtime::process::ProcessMetadata;
 use crate::runtime::stats::ConnectionLog;
 use anyhow::{Result, bail};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -39,7 +39,9 @@ pub async fn handle_connection(
         tcp_idle_timeout,
         udp_session_idle_timeout,
     } = listener;
-    let in_port = client.local_addr()?.port();
+    let local_addr = client.local_addr()?;
+    let local_ip = local_addr.ip().to_canonical();
+    let in_port = local_addr.port();
     let (activity, activity_receiver) = ConnectionActivity::channel();
     let client = conn_log
         .runtime_metrics()
@@ -70,6 +72,7 @@ pub async fn handle_connection(
         handle_connection_inner(
             client,
             peer,
+            local_ip,
             ctx,
             Arc::clone(snap.engine()),
             Arc::clone(&conn_log),
@@ -98,6 +101,7 @@ pub async fn handle_connection(
 async fn handle_connection_inner(
     mut client: ActivityStream<spike_transport::MeteredStream<TcpStream>>,
     peer: SocketAddr,
+    local_ip: IpAddr,
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
@@ -112,7 +116,7 @@ async fn handle_connection_inner(
     match protocol_for_listener(listener_kind, first[0])? {
         InboundProtocol::Socks5 => {
             debug!(listener = listener_kind, "inbound: SOCKS5");
-            socks5::handle_socks5(client, peer, first[0], ctx, engine, conn_log).await
+            socks5::handle_socks5(client, peer, local_ip, first[0], ctx, engine, conn_log).await
         }
         InboundProtocol::Http => {
             debug!(listener = listener_kind, "inbound: HTTP");

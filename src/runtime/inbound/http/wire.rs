@@ -380,15 +380,29 @@ pub(crate) fn accepts_request_head(prefix: &[u8]) -> bool {
 }
 
 pub(super) fn parse_request_line(line: &str) -> Result<(String, String, String)> {
-    let mut parts = line.split_whitespace();
-    let method = parts.next().context("missing HTTP method")?;
-    let target = parts.next().context("missing HTTP request target")?;
-    let version = parts.next().context("missing HTTP version")?;
+    let mut parts = line.split(' ');
+    let method = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .context("missing HTTP method")?;
+    let target = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .context("missing HTTP request target")?;
+    let version = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .context("missing HTTP version")?;
     if parts.next().is_some() {
         bail!("too many fields in HTTP request line");
     }
     if !is_http_token(method) {
         bail!("invalid HTTP method");
+    }
+    if target.bytes().any(|byte| byte <= b' ' || byte == 0x7f)
+        || target.chars().any(char::is_whitespace)
+    {
+        bail!("invalid HTTP request target");
     }
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         bail!("unsupported HTTP version `{version}`");
@@ -848,10 +862,14 @@ where
             remote
                 .write_all(serialize_trailers(&trailers).as_bytes())
                 .await?;
+            remote.flush().await?;
             return Ok(trailers);
         }
         forward_chunk_data(client, remote, size, capture.as_deref_mut()).await?;
         remote.write_all(b"\r\n").await?;
+        if !client.has_buffered() {
+            remote.flush().await?;
+        }
     }
 }
 
@@ -1042,6 +1060,9 @@ where
         .await?;
     forward_chunk_data(client, remote, next_chunk, capture.as_deref_mut()).await?;
     remote.write_all(b"\r\n").await?;
+    if !client.has_buffered() {
+        remote.flush().await?;
+    }
     forward_chunked_body_captured(client, remote, capture).await
 }
 
@@ -1052,6 +1073,7 @@ where
     let response =
         format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     client.write_all(response.as_bytes()).await?;
+    client.flush().await?;
     Ok(())
 }
 
@@ -1068,11 +1090,15 @@ pub(super) async fn finish_connect_reject<S>(
         RejectDecision::Respond(_) => {
             // REJECT-TINYGIF applies only to ordinary HTTP traffic. A CONNECT
             // tunnel is rejected at the HTTP proxy protocol layer.
-            let _ = client
+            if client
                 .write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
-                .await;
+                .await
+                .is_ok()
+            {
+                let _ = client.flush().await;
+            }
         }
     }
 }
@@ -1151,6 +1177,7 @@ where
     );
     client.write_all(head.as_bytes()).await?;
     client.write_all(body).await?;
+    client.flush().await?;
     Ok(GeneratedHttpResponse {
         status: 200,
         headers: vec![
@@ -1231,6 +1258,7 @@ where
         client.write_all(resp.as_bytes()).await?;
         (None, Vec::new())
     };
+    client.flush().await?;
     let mut headers = vec![crate::runtime::ControlHttpCaptureHeader {
         name: "Content-Length".into(),
         value: body.len().to_string(),

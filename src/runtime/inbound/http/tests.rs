@@ -3,6 +3,7 @@ use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use crate::runtime::relay::tests::FlushGatedWriter;
 
 mod completeness;
+mod wire_edges;
 
 #[tokio::test]
 async fn mapped_h2_head_preserves_representation_length_without_body() {

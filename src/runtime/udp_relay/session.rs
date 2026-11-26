@@ -414,6 +414,7 @@ pub(crate) enum UdpReplySink {
         socket: Arc<UdpSocket>,
         client: SocketAddr,
         metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
+        activity: crate::runtime::stats::activity::ConnectionActivity,
     },
     Channel(mpsc::Sender<UdpSessionPacket>),
     Transparent(Arc<TproxyUdpReplySocket>),
@@ -426,9 +427,11 @@ impl UdpReplySink {
                 socket,
                 client,
                 metrics,
+                activity,
             } => send_socks5_reply(
                 socket,
                 metrics,
+                activity,
                 *client,
                 &encode_socks5_udp(host, port, payload),
                 &host,
@@ -458,9 +461,11 @@ impl UdpReplySink {
                 socket,
                 client,
                 metrics,
+                activity,
             } => send_socks5_reply(
                 socket,
                 metrics,
+                activity,
                 *client,
                 &encode_socks5_udp_from(source, payload),
                 &source.ip(),
@@ -480,13 +485,16 @@ impl UdpReplySink {
 fn send_socks5_reply(
     socket: &UdpSocket,
     metrics: &crate::runtime::stats::RuntimeMetrics,
+    activity: &crate::runtime::stats::activity::ConnectionActivity,
     client: SocketAddr,
     packet: &[u8],
     host: &dyn std::fmt::Display,
     port: u16,
 ) -> Result<()> {
     match metrics.try_send_udp_to(socket, packet, client) {
-        Ok(written) if written == packet.len() => {}
+        Ok(written) if written == packet.len() => {
+            activity.mark();
+        }
         Ok(written) => bail!(
             "short SOCKS5 UDP reply: wrote {written} of {} bytes",
             packet.len()
@@ -594,5 +602,40 @@ mod reply_sink_tests {
                 "{source}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn socks5_reply_sink_refreshes_connection_activity() {
+        let sender_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (activity, signal) = crate::runtime::stats::activity::ConnectionActivity::channel();
+        let initial = signal.last_activity();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let sink = UdpReplySink::Socks5 {
+            socket: sender_socket,
+            client: client_socket.local_addr().unwrap(),
+            metrics: crate::runtime::stats::RuntimeMetrics::new(),
+            activity,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.send("mock.example.test", 53, b"mock-reply"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after_send = signal.last_activity();
+        assert!(after_send > initial);
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.send_from("192.0.2.7:53".parse().unwrap(), b"mock-reply-2"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(signal.last_activity() > after_send);
     }
 }

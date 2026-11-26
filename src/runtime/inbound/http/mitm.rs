@@ -14,6 +14,7 @@ where
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
+    client.flush().await?;
     mitm_tls_session(ctx, engine, client, &[], peer, host, port).await
 }
 
@@ -1238,6 +1239,7 @@ where
                 )
                 .await;
                 client.write_all(&response.bytes()).await?;
+                client.flush().await?;
                 return Ok(());
             }
             return Err(error);
@@ -1267,6 +1269,7 @@ where
                 )
                 .await;
                 client.write_all(&mock_http_bytes(&mapped)).await?;
+                client.flush().await?;
                 return Ok(());
             }
             Ok(None) => {}
@@ -1282,6 +1285,7 @@ where
                     )
                     .await;
                     client.write_all(&response.bytes()).await?;
+                    client.flush().await?;
                     return Ok(());
                 }
                 return Err(error);

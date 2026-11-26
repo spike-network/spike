@@ -72,8 +72,10 @@ fn start_exchange() {
     let _ = EXCHANGE_MODIFIED.try_with(|modified| modified.set(false));
 }
 
+#[cfg(test)]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+#[cfg(test)]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -165,6 +167,10 @@ impl<S> BufferedStream<S> {
         self.buffered = bytes;
     }
 
+    fn has_buffered(&self) -> bool {
+        !self.buffered.is_empty()
+    }
+
     fn consume_buffered(&mut self, count: usize) -> Vec<u8> {
         let bytes: Vec<u8> = self.buffered.drain(..count).collect();
         if let Some(recorded) = self.recorded.as_mut() {
@@ -196,13 +202,19 @@ impl<S> BufferedStream<S> {
     where
         S: AsyncRead + Unpin,
     {
+        let mut scan_offset = 0usize;
         loop {
-            if let Some(header_end) = find_header_end(&self.buffered) {
+            let search_end = self.buffered.len().min(MAX_HTTP_HEADER_BYTES);
+            if scan_offset < search_end
+                && let Some(rel_end) = find_header_end(&self.buffered[scan_offset..search_end])
+            {
+                let header_end = scan_offset + rel_end;
                 return Ok(Some(self.buffered.drain(..header_end).collect()));
             }
             if self.buffered.len() >= MAX_HTTP_HEADER_BYTES {
                 bail!("HTTP headers too large");
             }
+            scan_offset = self.buffered.len().saturating_sub(3);
             let mut bytes = [0u8; 4096];
             let read = self.inner.read(&mut bytes).await?;
             if read == 0 {
@@ -212,9 +224,6 @@ impl<S> BufferedStream<S> {
                 bail!("peer closed before HTTP headers complete");
             }
             self.buffered.extend_from_slice(&bytes[..read]);
-            if self.buffered.len() > MAX_HTTP_HEADER_BYTES {
-                bail!("HTTP headers too large");
-            }
         }
     }
 
@@ -222,22 +231,24 @@ impl<S> BufferedStream<S> {
     where
         S: AsyncRead + Unpin,
     {
+        let max_bytes = max_len.saturating_add(2);
+        let mut scan_offset = 0usize;
         loop {
-            if let Some(line_end) = self
-                .buffered
-                .windows(2)
-                .position(|window| window == b"\r\n")
+            let search_end = self.buffered.len().min(max_bytes);
+            if scan_offset < search_end
+                && let Some(rel_end) = self.buffered[scan_offset..search_end]
+                    .windows(2)
+                    .position(|window| window == b"\r\n")
             {
-                if line_end > max_len {
-                    bail!("HTTP body line too large");
-                }
+                let line_end = scan_offset + rel_end;
                 let mut line = self.consume_buffered(line_end + 2);
                 line.truncate(line_end);
                 return Ok(line);
             }
-            if self.buffered.len() >= max_len.saturating_add(2) {
+            if self.buffered.len() >= max_bytes {
                 bail!("HTTP body line too large");
             }
+            scan_offset = self.buffered.len().saturating_sub(1);
             let mut bytes = [0u8; 4096];
             let read = self.inner.read(&mut bytes).await?;
             if read == 0 {
@@ -373,6 +384,7 @@ Proxy-Authenticate: Basic realm=\"spike\"\r\n\
 Content-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
+            client.flush().await?;
             return Ok(());
         }
         if !method.eq_ignore_ascii_case("CONNECT")
@@ -389,6 +401,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
                 client.write_all(&response.bytes()).await?;
+                client.flush().await?;
                 return Ok(());
             }
             warn!(%peer, error = %error, "HTTP rewrite failed");
@@ -416,6 +429,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
                     client.write_all(&mock_http_bytes(&mapped)).await?;
+                    client.flush().await?;
                     return Ok(());
                 }
                 Ok(None) => {}
@@ -431,6 +445,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                         )
                         .await;
                         client.write_all(&response.bytes()).await?;
+                        client.flush().await?;
                         return Ok(());
                     }
                     warn!(%peer, error = %error, "HTTP script failed");
@@ -447,7 +462,14 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 write_empty_response(&mut client, 400, "Bad Request").await?;
                 return Ok(());
             }
-            let (host, port) = split_host_port(&target, 443)?;
+            let (host, port) = match split_host_port(&target, 443) {
+                Ok(parts) => parts,
+                Err(e) => {
+                    warn!(%peer, error = %e, "invalid CONNECT authority");
+                    write_empty_response(&mut client, 400, "Bad Request").await?;
+                    return Ok(());
+                }
+            };
             let mut meta = base_meta(peer, ctx.in_port, &host, port, "HTTPS");
             meta.user_agent = headers.first_value("user-agent").map(str::to_string);
             meta.http_host = headers
@@ -536,6 +558,7 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                             client
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await?;
+                            client.flush().await?;
                             // Once the handshake is complete, non-recording read-ahead
                             // is an identity prefix, not an HTTP inspection adapter.
                             let observers = RelayObservers::record(&conn_log, cid, true);

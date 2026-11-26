@@ -1,4 +1,4 @@
-use super::{AbortOnDrop, InspectOriginKey, OriginRequestBody};
+use super::{InspectOriginKey, OriginRequestBody};
 use crate::runtime::group::PolicyEngine;
 use crate::runtime::inbound::{ActivityStream, InboundCtx};
 use crate::runtime::outbound::ResolvedAddresses;
@@ -39,7 +39,9 @@ enum PoolEntry {
 
 struct OriginConnection {
     sender: Mutex<OriginSender>,
-    driver: AbortOnDrop,
+    /// Detached Hyper connection driver; exits naturally once all `SendRequest`
+    /// and streaming `Incoming` response body handles have been dropped.
+    driver: tokio::task::JoinHandle<()>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -87,12 +89,17 @@ impl MitmOriginPool {
                 }
                 return Err(error);
             }
+            let h2_sender = sender.h2_handle();
             let response =
                 sender.start_request(request.take().expect("origin request is sent once"))?;
             drop(sender);
             let response = response.await;
             if response.is_err() {
-                self.invalidate(&key, &connection).await;
+                let connection_closed = connection.driver.is_finished()
+                    || h2_sender.is_none_or(|sender| sender.is_closed());
+                if connection_closed {
+                    self.invalidate(&key, &connection).await;
+                }
             }
             return response;
         }
@@ -119,7 +126,7 @@ impl MitmOriginPool {
                         used_at,
                         ..
                     } => {
-                        !connection.driver.0.is_finished()
+                        !connection.driver.is_finished()
                             && now.duration_since(*used_at) < MITM_ORIGIN_IDLE_TIMEOUT
                     }
                 });
@@ -262,7 +269,7 @@ impl MitmOriginPool {
         ctx: &InboundCtx,
         key: &InspectOriginKey,
         stream: AnyStream,
-    ) -> Result<(OriginSender, AbortOnDrop)> {
+    ) -> Result<(OriginSender, tokio::task::JoinHandle<()>)> {
         let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
             &key.host,
@@ -277,22 +284,22 @@ impl MitmOriginPool {
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                     .await
                     .context("MITM origin HTTP/2 handshake")?;
-            let driver = AbortOnDrop(tokio::spawn(async move {
+            let driver = tokio::spawn(async move {
                 if let Err(error) = connection.await {
                     tracing::debug!(%error, "MITM origin HTTP/2 connection ended");
                 }
-            }));
+            });
             (OriginSender::Http2(sender), driver)
         } else {
             let (sender, connection) = hyper::client::conn::http1::Builder::new()
                 .handshake(TokioIo::new(stream))
                 .await
                 .context("MITM origin HTTP/1.1 handshake")?;
-            let driver = AbortOnDrop(tokio::spawn(async move {
+            let driver = tokio::spawn(async move {
                 if let Err(error) = connection.await {
                     tracing::debug!(%error, "MITM origin HTTP/1.1 connection ended");
                 }
-            }));
+            });
             (OriginSender::Http1(sender), driver)
         };
         Ok((sender, driver))
@@ -310,6 +317,13 @@ impl MitmOriginPool {
 }
 
 impl OriginSender {
+    fn h2_handle(&self) -> Option<hyper::client::conn::http2::SendRequest<OriginRequestBody>> {
+        match self {
+            Self::Http1(_) => None,
+            Self::Http2(sender) => Some(sender.clone()),
+        }
+    }
+
     async fn ready(&mut self) -> Result<()> {
         match self {
             Self::Http1(sender) => sender
@@ -362,5 +376,421 @@ impl OriginSender {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::dns::{DnsConfig, DnsResolver};
+    use crate::runtime::general::GeneralSettings;
+    use crate::runtime::geoip::GeoDb;
+    use crate::runtime::http_capture::HttpCaptureStore;
+    use crate::runtime::http_inspect::HttpInspectConfig;
+    use crate::runtime::inbound::ConnectionActivity;
+    use crate::runtime::inbound::http::{InspectResolvedAddressesKey, full_origin_body};
+    use crate::runtime::policy::PolicyTable;
+    use crate::runtime::process::ProcessMetadata;
+    use crate::runtime::router::Router;
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    fn test_pool_deps() -> (InboundCtx, Arc<PolicyEngine>) {
+        let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
+        let general = Arc::new(GeneralSettings::from_profile(&profile));
+        let dns = DnsResolver::new(DnsConfig::from_general(&profile, &general));
+        let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+        let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+        let ctx = InboundCtx {
+            router,
+            general,
+            dns,
+            geoip: GeoDb::empty(),
+            proxy_auth: None,
+            in_port: 0,
+            activity: ConnectionActivity::channel().0,
+            udp_session_idle_timeout: Duration::from_secs(30),
+            http_inspect: Arc::new(HttpInspectConfig::default()),
+            http_capture: Arc::new(HttpCaptureStore::new(std::env::temp_dir().join(format!(
+                "spike-origin-pool-test-{:032x}",
+                rand::random::<u128>()
+            )))),
+            process: ProcessMetadata::default(),
+        };
+        (ctx, engine)
+    }
+
+    fn test_key(host: &str) -> InspectOriginKey {
+        InspectOriginKey {
+            host: host.into(),
+            port: 443,
+            policy: "DIRECT".into(),
+            resolved_addresses: InspectResolvedAddressesKey::Unresolved,
+            proxy_target: None,
+            tls: true,
+            skip_cert_verify: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn evicting_pool_entry_preserves_active_streaming_h2_and_h1_bodies() {
+        let (ctx, engine) = test_pool_deps();
+
+        // HTTP/2 streaming body survives pool eviction and pool drop.
+        {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let release = Arc::new(Notify::new());
+            let server_release = Arc::clone(&release);
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let mut held = None;
+                while let Some(Ok((_req, mut respond))) = conn.accept().await {
+                    let mut send = respond
+                        .send_response(http::Response::new(()), false)
+                        .unwrap();
+                    send.send_data(Bytes::from_static(b"mock-h2-part1-"), false)
+                        .unwrap();
+                    let release = Arc::clone(&server_release);
+                    held = Some(tokio::spawn(async move {
+                        release.notified().await;
+                        send.send_data(Bytes::from_static(b"part2"), true).unwrap();
+                    }));
+                }
+                if let Some(task) = held {
+                    let _ = task.await;
+                }
+            });
+
+            let (sender, connection) = hyper::client::conn::http2::handshake(
+                TokioExecutor::new(),
+                TokioIo::new(client_io),
+            )
+            .await
+            .unwrap();
+            let driver_done = Arc::new(Notify::new());
+            let driver_done_tx = Arc::clone(&driver_done);
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+                driver_done_tx.notify_one();
+            });
+
+            let pool = MitmOriginPool::new();
+            let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+            let key = test_key("stream-h2.example.test");
+            let origin_conn = Arc::new(OriginConnection {
+                sender: Mutex::new(OriginSender::Http2(sender)),
+                driver,
+                _permit: permit,
+            });
+            pool.state.lock().await.entries.insert(
+                key.clone(),
+                PoolEntry::Ready {
+                    connection: origin_conn,
+                    last_used: 1,
+                    used_at: Instant::now(),
+                },
+            );
+
+            let request = http::Request::builder()
+                .uri("https://stream-h2.example.test/events")
+                .body(full_origin_body(Vec::new()))
+                .unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                pool.send(
+                    &ctx,
+                    &engine,
+                    key.clone(),
+                    ResolvedAddresses::Unresolved,
+                    request,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            // Simulate idle eviction / LRU eviction / pool drop while body is still open.
+            pool.state.lock().await.entries.remove(&key);
+            drop(pool);
+            tokio::task::yield_now().await;
+
+            release.notify_one();
+            let body = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+                .await
+                .expect("evicted H2 streaming body should finish")
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body.as_ref(), b"mock-h2-part1-part2");
+
+            tokio::time::timeout(Duration::from_secs(2), driver_done.notified())
+                .await
+                .expect("H2 driver should exit naturally once body and sender drop");
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        }
+
+        // HTTP/1.1 streaming body also survives pool eviction.
+        {
+            let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+            let release = Arc::new(Notify::new());
+            let server_release = Arc::clone(&release);
+            let server = tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(server_io.read_u8().await.unwrap());
+                }
+                server_io
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\nmock-h1-part1-\r\n",
+                    )
+                    .await
+                    .unwrap();
+                server_release.notified().await;
+                server_io
+                    .write_all(b"5\r\npart2\r\n0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+
+            let (sender, connection) = hyper::client::conn::http1::Builder::new()
+                .handshake(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            let driver_done = Arc::new(Notify::new());
+            let driver_done_tx = Arc::clone(&driver_done);
+            let driver = tokio::spawn(async move {
+                let _ = connection.await;
+                driver_done_tx.notify_one();
+            });
+
+            let pool = MitmOriginPool::new();
+            let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+            let key = test_key("stream-h1.example.test");
+            let origin_conn = Arc::new(OriginConnection {
+                sender: Mutex::new(OriginSender::Http1(sender)),
+                driver,
+                _permit: permit,
+            });
+            pool.state.lock().await.entries.insert(
+                key.clone(),
+                PoolEntry::Ready {
+                    connection: origin_conn,
+                    last_used: 1,
+                    used_at: Instant::now(),
+                },
+            );
+
+            let request = http::Request::builder()
+                .uri("https://stream-h1.example.test/events")
+                .body(full_origin_body(Vec::new()))
+                .unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                pool.send(
+                    &ctx,
+                    &engine,
+                    key.clone(),
+                    ResolvedAddresses::Unresolved,
+                    request,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            pool.state.lock().await.entries.remove(&key);
+            drop(pool);
+            tokio::task::yield_now().await;
+
+            release.notify_one();
+            let body = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
+                .await
+                .expect("evicted H1 streaming body should finish")
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body.as_ref(), b"mock-h1-part1-part2");
+
+            tokio::time::timeout(Duration::from_secs(2), driver_done.notified())
+                .await
+                .expect("H1 driver should exit naturally once body and sender drop");
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_stream_reset_keeps_healthy_pooled_connection_while_closed_connection_invalidates() {
+        let (ctx, engine) = test_pool_deps();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let release_stream = Arc::new(Notify::new());
+        let server_release = Arc::clone(&release_stream);
+        let drop_conn = Arc::new(Notify::new());
+        let server_drop = Arc::clone(&drop_conn);
+
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let mut held_send = None;
+            loop {
+                tokio::select! {
+                    _ = server_drop.notified() => break,
+                    next = conn.accept() => {
+                        let Some(Ok((req, mut respond))) = next else { break; };
+                        match req.uri().path() {
+                            "/stream" => {
+                                let mut send = respond
+                                    .send_response(http::Response::new(()), false)
+                                    .unwrap();
+                                send.send_data(Bytes::from_static(b"mock-live-"), false).unwrap();
+                                let release = Arc::clone(&server_release);
+                                held_send = Some(tokio::spawn(async move {
+                                    release.notified().await;
+                                    send.send_data(Bytes::from_static(b"done"), true).unwrap();
+                                }));
+                            }
+                            "/reset" => {
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            }
+                            "/after" => {
+                                let mut send = respond
+                                    .send_response(http::Response::new(()), false)
+                                    .unwrap();
+                                send.send_data(Bytes::from_static(b"mock-reused"), true).unwrap();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+            if let Some(task) = held_send {
+                let _ = task.await;
+            }
+        });
+
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+
+        let pool = MitmOriginPool::new();
+        let permit = Arc::clone(&pool.capacity).acquire_owned().await.unwrap();
+        let key = test_key("h2-mux.example.test");
+        let original = Arc::new(OriginConnection {
+            sender: Mutex::new(OriginSender::Http2(sender)),
+            driver,
+            _permit: permit,
+        });
+        pool.state.lock().await.entries.insert(
+            key.clone(),
+            PoolEntry::Ready {
+                connection: Arc::clone(&original),
+                last_used: 1,
+                used_at: Instant::now(),
+            },
+        );
+
+        let build_req = |path: &str| {
+            http::Request::builder()
+                .uri(format!("https://h2-mux.example.test{path}"))
+                .body(full_origin_body(Vec::new()))
+                .unwrap()
+        };
+
+        let live_response = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.send(
+                &ctx,
+                &engine,
+                key.clone(),
+                ResolvedAddresses::Unresolved,
+                build_req("/stream"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let reset_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.send(
+                &ctx,
+                &engine,
+                key.clone(),
+                ResolvedAddresses::Unresolved,
+                build_req("/reset"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(format!("{reset_err:#}").contains("HTTP/2"), "{reset_err:#}");
+
+        // The healthy H2 connection must remain pooled after a stream-level reset.
+        {
+            let state = pool.state.lock().await;
+            match state.entries.get(&key) {
+                Some(PoolEntry::Ready { connection, .. }) => {
+                    assert!(Arc::ptr_eq(connection, &original));
+                }
+                _ => panic!("healthy HTTP/2 connection was evicted on stream-scoped error"),
+            }
+        }
+
+        let after_response = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.send(
+                &ctx,
+                &engine,
+                key.clone(),
+                ResolvedAddresses::Unresolved,
+                build_req("/after"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after_body =
+            tokio::time::timeout(Duration::from_secs(2), after_response.into_body().collect())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_bytes();
+        assert_eq!(after_body.as_ref(), b"mock-reused");
+
+        release_stream.notify_one();
+        let live_body =
+            tokio::time::timeout(Duration::from_secs(2), live_response.into_body().collect())
+                .await
+                .unwrap()
+                .unwrap()
+                .to_bytes();
+        assert_eq!(live_body.as_ref(), b"mock-live-done");
+
+        // Now close the server connection and confirm a closed H2 connection IS invalidated.
+        drop_conn.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        // Wait briefly for the client driver to observe EOF.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !original.driver.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Manually check that `invalidate` triggers when the connection is closed.
+        let closed = original
+            .sender
+            .lock()
+            .await
+            .h2_handle()
+            .unwrap()
+            .is_closed();
+        assert!(closed || original.driver.is_finished());
+        pool.invalidate(&key, &original).await;
+        assert!(!pool.state.lock().await.entries.contains_key(&key));
     }
 }

@@ -1101,22 +1101,38 @@ struct ObfuscatedStream<S> {
 #[derive(Default)]
 struct RemoteEndpointHealth {
     received_data: AtomicBool,
+    wrote_payload: AtomicBool,
+    client_shutdown: AtomicBool,
     failed_before_data: AtomicBool,
 }
 
 impl RemoteEndpointHealth {
     fn observe_data(&self) {
-        self.received_data.store(true, Ordering::Relaxed);
+        self.received_data.store(true, Ordering::Release);
+    }
+
+    fn observe_client_write(&self) {
+        self.wrote_payload.store(true, Ordering::Release);
+    }
+
+    fn observe_client_shutdown(&self) {
+        self.client_shutdown.store(true, Ordering::Release);
     }
 
     fn observe_failure(&self) {
-        if !self.received_data.load(Ordering::Relaxed) {
-            self.failed_before_data.store(true, Ordering::Relaxed);
+        if !self.received_data.load(Ordering::Acquire)
+            && !(self.client_shutdown.load(Ordering::Acquire)
+                && !self.wrote_payload.load(Ordering::Acquire))
+        {
+            self.failed_before_data.store(true, Ordering::Release);
         }
     }
 
     fn failed_before_data(&self) -> bool {
-        self.failed_before_data.load(Ordering::Relaxed)
+        self.failed_before_data.load(Ordering::Acquire)
+            && !self.received_data.load(Ordering::Acquire)
+            && (self.wrote_payload.load(Ordering::Acquire)
+                || !self.client_shutdown.load(Ordering::Acquire))
     }
 }
 
@@ -1163,6 +1179,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RemoteEndpointStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if !buf.is_empty() {
+            self.health.observe_client_write();
+        }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
@@ -1171,6 +1190,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RemoteEndpointStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.health.observe_client_shutdown();
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -1517,7 +1537,8 @@ pub async fn handle_connection(
         .err()
         .and_then(crate::runtime::reject::policy_from_error)
         .is_some();
-    // A DC that closes or fails before returning its first byte is unhealthy.
+    // A DC that closes or fails before returning its first byte is unhealthy,
+    // unless the client disconnected cleanly before sending any payload.
     // Client-side resets, cancellation, and errors after useful data do not
     // identify an endpoint failure and must not perturb the next selection.
     if remote_health.failed_before_data() && !rejected && !killed {
@@ -1604,6 +1625,44 @@ mod tests {
         let mut byte = [0_u8; 1];
         assert_eq!(observed.read(&mut byte).await.unwrap(), 0);
         assert!(!health.failed_before_data());
+    }
+
+    #[tokio::test]
+    async fn clean_client_shutdown_before_payload_keeps_remote_endpoint_healthy() {
+        let (stream, peer) = tokio::io::duplex(64);
+        let health = Arc::new(RemoteEndpointHealth::default());
+        let mut observed = RemoteEndpointStream::new(stream, Arc::clone(&health));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            observed.shutdown().await.unwrap();
+            drop(peer);
+            let mut byte = [0_u8; 1];
+            assert_eq!(observed.read(&mut byte).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        assert!(!health.failed_before_data());
+    }
+
+    #[tokio::test]
+    async fn remote_eof_after_client_payload_and_shutdown_is_unhealthy() {
+        let (stream, mut peer) = tokio::io::duplex(64);
+        let health = Arc::new(RemoteEndpointHealth::default());
+        let mut observed = RemoteEndpointStream::new(stream, Arc::clone(&health));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            observed.write_all(b"mock-mtproto-request").await.unwrap();
+            observed.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, b"mock-mtproto-request");
+            drop(peer);
+            let mut byte = [0_u8; 1];
+            assert_eq!(observed.read(&mut byte).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        assert!(health.failed_before_data());
     }
 
     #[test]
