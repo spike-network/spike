@@ -1189,3 +1189,254 @@ async fn pure_entrypoints_encode_distinct_commands() {
     .unwrap();
     assert_eq!(read_aead_request_command(&mut udp_server).await, CMD_UDP);
 }
+
+#[test]
+fn parse_uuid_rejects_multibyte_utf8_without_panicking() {
+    // 16 two-byte UTF-8 characters = 32 bytes, previously sliced mid-character and panicked.
+    assert!(parse_uuid(&"é".repeat(16)).is_err());
+    // 10 three-byte characters + 2 ASCII bytes = 32 bytes.
+    assert!(parse_uuid(&format!("{}aa", "中".repeat(10))).is_err());
+    assert!(parse_uuid("0233d11c-15a4-47d3-ade3-48ffca0ce11z").is_err());
+}
+
+#[test]
+fn aead_rejects_unauthenticated_zero_and_short_chunk_lengths() {
+    let mut cx = test_context();
+    for bad_len in [0u16, 1, (TAG_LEN - 1) as u16, 0x4001] {
+        let (mut stream, _, _, _) = test_stream([], None, None);
+        stream.read_state = ReadState::ChunkLen {
+            buf: bad_len.to_be_bytes(),
+            filled: 2,
+        };
+        let mut out = [0u8; 8];
+        let mut rb = ReadBuf::new(&mut out);
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_read(&mut cx, &mut rb) else {
+            panic!("expected InvalidData for AEAD chunk length {bad_len}");
+        };
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "bad length {bad_len}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn dial_flushes_request_header_for_aead_and_legacy() {
+    for legacy in [false, true] {
+        let state = Arc::new(Mutex::new(TestIoState {
+            wire: Vec::new(),
+            writes: VecDeque::new(),
+            flush_error: None,
+            shutdown_error: None,
+            flush_gate: None,
+            read_gate: None,
+            flushes: 0,
+            shutdowns: 0,
+            reads: 0,
+        }));
+        let inner = TestIo {
+            state: Arc::clone(&state),
+            write_polled: Arc::new(Notify::new()),
+            dropped: Arc::new(AtomicBool::new(false)),
+        };
+        let _stream = dial_vmess_over(
+            AnyStream::new(inner),
+            "0233d11c-15a4-47d3-ade3-48ffca0ce119",
+            VmessSecurity::Aes128Gcm,
+            "origin.example.test",
+            443,
+            legacy,
+        )
+        .await
+        .unwrap();
+        let recorded = state.lock().unwrap();
+        assert!(!recorded.wire.is_empty(), "legacy={legacy}");
+        assert_eq!(recorded.flushes, 1, "legacy={legacy} must flush on dial");
+    }
+}
+
+#[tokio::test]
+async fn read_drains_buffered_bytes_and_ignores_write_poison() {
+    let mut cx = test_context();
+
+    // 1. Buffered bytes are served before a sticky read_poison fires.
+    let (mut buffered, _, _, _) = test_stream([], None, None);
+    buffered.read_buf = b"buffered".to_vec();
+    buffered.read_pos = 0;
+    buffered.read_state = ReadState::ChunkLen {
+        buf: [0; 2],
+        filled: 0,
+    };
+    buffered.read_poison = Some(StoredIoError {
+        kind: io::ErrorKind::InvalidData,
+        message: "later read error".to_string(),
+    });
+    let mut first = [0u8; 4];
+    let mut rb1 = ReadBuf::new(&mut first);
+    assert!(matches!(
+        Pin::new(&mut buffered).poll_read(&mut cx, &mut rb1),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb1.filled(), b"buff");
+    let mut second = [0u8; 8];
+    let mut rb2 = ReadBuf::new(&mut second);
+    assert!(matches!(
+        Pin::new(&mut buffered).poll_read(&mut cx, &mut rb2),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb2.filled(), b"ered");
+    let mut third = [0u8; 8];
+    let mut rb3 = ReadBuf::new(&mut third);
+    let Poll::Ready(Err(error)) = Pin::new(&mut buffered).poll_read(&mut cx, &mut rb3) else {
+        panic!("expected read_poison after buffered bytes drained");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+    // 2. Write-side errors do not poison reads of incoming AEAD frames.
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (mut stream, ..) = test_stream([], None, None);
+    stream.inner = AnyStream::new(client);
+    stream.read_state = ReadState::ChunkLen {
+        buf: [0; 2],
+        filled: 0,
+    };
+    stream.write_poison = Some(StoredIoError {
+        kind: io::ErrorKind::BrokenPipe,
+        message: "write side closed".to_string(),
+    });
+    let aead = Aes128Gcm::new_from_slice(&stream.resp_key).unwrap();
+    let nonce = VmessStream::aead_nonce(0, &stream.resp_iv);
+    let ct = aead
+        .encrypt((&nonce).into(), &b"still-readable"[..])
+        .unwrap();
+    let mut wire = (ct.len() as u16).to_be_bytes().to_vec();
+    wire.extend_from_slice(&ct);
+    let eof_nonce = VmessStream::aead_nonce(1, &stream.resp_iv);
+    let eof_ct = aead.encrypt((&eof_nonce).into(), &[][..]).unwrap();
+    wire.extend_from_slice(&(eof_ct.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&eof_ct);
+    server.write_all(&wire).await.unwrap();
+
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, b"still-readable");
+}
+
+#[test]
+fn clearing_ready_wakers_invalidates_combined_waker_cache() {
+    struct CountingWake(AtomicUsize);
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let write_hits = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let write_waker = Waker::from(Arc::clone(&write_hits));
+    let mut write_cx = TaskContext::from_waker(&write_waker);
+
+    let (mut stream, _, _, _) = test_stream([], None, None);
+    // Ready write registers write_waker, builds/uses cache on flush, then must clear cache.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut write_cx, b"mock-data"),
+        Poll::Ready(Ok(9))
+    ));
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut write_cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(stream.write_waker.is_none());
+    assert!(stream.combined_waker_cache.is_none());
+
+    // Building a new combined waker must not wake the already-completed write waker.
+    stream.combined_waker().wake_by_ref();
+    assert_eq!(write_hits.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn legacy_stream_enforces_packet_mode_limit_clears_pending_write_plain_and_handles_zero_read() {
+    let state = Arc::new(Mutex::new(TestIoState {
+        wire: Vec::new(),
+        writes: VecDeque::from([WriteAction::Limit(3), WriteAction::PendingOnce]),
+        flush_error: None,
+        shutdown_error: None,
+        flush_gate: None,
+        read_gate: None,
+        flushes: 0,
+        shutdowns: 0,
+        reads: 0,
+    }));
+    let inner = TestIo {
+        state: Arc::clone(&state),
+        write_polled: Arc::new(Notify::new()),
+        dropped: Arc::new(AtomicBool::new(false)),
+    };
+    let mut stream = VmessStreamLegacy {
+        inner: AnyStream::new(inner),
+        enc: Cfb128::new(&[0x11; 16], &[0x22; 16]),
+        dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
+        resp_header: 0,
+        packet_mode: true,
+        state: LegacyReadState::RespHeader {
+            buf: [0; 4],
+            filled: 0,
+        },
+        read_buf: Vec::new(),
+        read_pos: 0,
+        pending_frame: None,
+        pending_write_plain: None,
+        write_poison: None,
+        shutdown_state: LegacyShutdownState::Open,
+    };
+    let mut cx = test_context();
+
+    // Zero-length read returns Ready(Ok(())) without polling the inner transport.
+    let mut empty = [];
+    let mut empty_rb = ReadBuf::new(&mut empty);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_read(&mut cx, &mut empty_rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(state.lock().unwrap().reads, 0);
+
+    // Oversized UDP datagram is rejected with InvalidInput.
+    let oversized = vec![0x5a; MAX_LEGACY_BODY_PLAINTEXT + 1];
+    let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_write(&mut cx, &oversized) else {
+        panic!("expected InvalidInput for oversized legacy UDP datagram");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(stream.pending_frame.is_none());
+
+    // Pending write drained by poll_flush clears pending_write_plain so a new write succeeds.
+    assert!(
+        Pin::new(&mut stream)
+            .poll_write(&mut cx, b"first")
+            .is_pending()
+    );
+    assert!(stream.pending_write_plain.is_some());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(stream.pending_write_plain.is_none());
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut cx, b"second"),
+        Poll::Ready(Ok(6))
+    ));
+}
+
+#[test]
+fn append_addr_strips_ipv6_brackets_and_rejects_empty_host() {
+    let mut out = Vec::new();
+    append_addr(&mut out, "[2001:db8::1]").unwrap();
+    assert_eq!(out[0], ADDR_IPV6);
+    assert_eq!(out.len(), 1 + 16);
+
+    assert!(append_addr(&mut Vec::new(), "").is_err());
+    assert!(append_addr(&mut Vec::new(), "[]").is_err());
+}

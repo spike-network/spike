@@ -178,6 +178,7 @@ async fn dial_vmess_over_cmd(
     req.extend_from_slice(&header_nonce);
     req.extend_from_slice(&hdr_ct);
     stream.write_all(&req).await?;
+    stream.flush().await?;
 
     // Response-side keys (AEAD response header uses sha256 of the request
     // key/iv). The response header itself is read lazily on first read — the
@@ -339,6 +340,7 @@ async fn dial_vmess_legacy_over_cmd(
     req.extend_from_slice(&auth_id);
     req.extend_from_slice(&enc_header);
     stream.write_all(&req).await?;
+    stream.flush().await?;
 
     // Response keys are the MD5 of the request key/iv.
     let resp_key: [u8; 16] = {
@@ -490,6 +492,7 @@ impl VmessStreamLegacy {
 
     fn poison_write(&mut self, error: io::Error) -> io::Error {
         self.pending_frame = None;
+        self.pending_write_plain = None;
         self.write_poison = Some(StoredIoError::from_error(&error));
         error
     }
@@ -524,6 +527,9 @@ impl AsyncRead for VmessStreamLegacy {
         cx: &mut TaskContext<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = &mut *self;
         loop {
             if this.read_pos < this.read_buf.len() {
@@ -662,6 +668,15 @@ impl AsyncWrite for VmessStreamLegacy {
         if let Some(error) = &this.write_poison {
             return Poll::Ready(Err(error.to_error()));
         }
+        if this.packet_mode && buf.len() > MAX_LEGACY_BODY_PLAINTEXT {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "VMess legacy UDP datagram is too large: {} > {MAX_LEGACY_BODY_PLAINTEXT}",
+                    buf.len()
+                ),
+            )));
+        }
         if this.pending_frame.is_none() && this.pending_write_plain.is_some() {
             return Poll::Ready(finish_pending_write(
                 &mut this.pending_write_plain,
@@ -698,7 +713,10 @@ impl AsyncWrite for VmessStreamLegacy {
             return Poll::Ready(Err(error.to_error()));
         }
         match self.poll_pending_frame(cx) {
-            Poll::Ready(Ok(_)) => Pin::new(&mut self.inner).poll_flush(cx),
+            Poll::Ready(Ok(_)) => {
+                self.pending_write_plain = None;
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => Poll::Pending,
         }
@@ -719,6 +737,7 @@ impl AsyncWrite for VmessStreamLegacy {
                 }
                 LegacyShutdownState::DrainData => match self.poll_pending_frame(cx) {
                     Poll::Ready(Ok(_)) => {
+                        self.pending_write_plain = None;
                         self.shutdown_state = LegacyShutdownState::WriteEof;
                     }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -1044,6 +1063,18 @@ impl VmessStream {
         }
     }
 
+    fn clear_read_waker(&mut self) {
+        if self.read_waker.take().is_some() {
+            self.combined_waker_cache = None;
+        }
+    }
+
+    fn clear_write_waker(&mut self) {
+        if self.write_waker.take().is_some() {
+            self.combined_waker_cache = None;
+        }
+    }
+
     fn poison_write(&mut self, error: io::Error) -> io::Error {
         self.pending_frame = None;
         self.write_poison = Some(StoredIoError::from_error(&error));
@@ -1192,14 +1223,11 @@ impl VmessStream {
                         Poll::Ready(Ok(())) if *filled < 2 => {}
                         Poll::Ready(Ok(())) => {
                             let len = u16::from_be_bytes(*buf) as usize;
-                            if len == 0 {
-                                self.read_state = ReadState::Eof;
-                                return Ok(Some(Vec::new()));
-                            }
-                            if len > 0x4000 {
-                                return Err(io::Error::other(format!(
-                                    "vmess chunk too large: {len}"
-                                )));
+                            if !(TAG_LEN..=0x4000).contains(&len) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("invalid vmess AEAD chunk length: {len}"),
+                                ));
                             }
                             self.read_state = ReadState::ChunkBody {
                                 buf: vec![0u8; len],
@@ -1361,48 +1389,48 @@ impl VmessStream {
     }
 
     fn poll_read_impl(&mut self, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.pending_frame.is_some() {
+            match self.poll_pending_frame() {
+                Poll::Ready(Ok(())) => self.wake_write(),
+                // Write-side failures poison only the write path and wake any
+                // waiting writer; incoming or buffered response bytes remain readable.
+                Poll::Ready(Err(_)) | Poll::Pending => {}
+            }
+        }
+        if self.read_pos < self.read_buf.len() {
+            return copy_buffered_read(
+                &mut self.read_buf,
+                &mut self.read_pos,
+                self.packet_mode,
+                buf,
+            );
+        }
         if matches!(self.read_state, ReadState::Eof) {
             return Poll::Ready(Ok(()));
         }
         if let Some(error) = self.read_poison.as_ref().map(StoredIoError::to_error) {
             return Poll::Ready(Err(error));
         }
-        if let Some(error) = self.poisoned_error() {
-            return Poll::Ready(Err(error));
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        if self.pending_frame.is_some() {
-            match self.poll_pending_frame() {
-                Poll::Ready(Ok(())) => self.wake_write(),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {}
-            }
-        }
-        loop {
-            if self.read_pos < self.read_buf.len() {
-                return copy_buffered_read(
+        match self.advance_read() {
+            Ok(Some(chunk)) if chunk.is_empty() => Poll::Ready(Ok(())),
+            Ok(Some(chunk)) => {
+                self.read_buf = chunk;
+                self.read_pos = 0;
+                copy_buffered_read(
                     &mut self.read_buf,
                     &mut self.read_pos,
                     self.packet_mode,
                     buf,
-                );
+                )
             }
-            if buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            match self.advance_read() {
-                Ok(Some(chunk)) if chunk.is_empty() => {
-                    return Poll::Ready(Ok(()));
-                }
-                Ok(Some(chunk)) => {
-                    self.read_buf = chunk;
-                    self.read_pos = 0;
-                }
-                Ok(None) => return Poll::Pending,
-                Err(error) => {
-                    self.read_poison = Some(StoredIoError::from_error(&error));
-                    self.wake_write();
-                    return Poll::Ready(Err(error));
-                }
+            Ok(None) => Poll::Pending,
+            Err(error) => {
+                self.read_poison = Some(StoredIoError::from_error(&error));
+                self.wake_write();
+                Poll::Ready(Err(error))
             }
         }
     }
@@ -1417,7 +1445,7 @@ impl AsyncWrite for VmessStream {
         self.register_write_waker(cx.waker());
         let result = self.poll_write_impl(buf);
         if result.is_ready() {
-            self.write_waker = None;
+            self.clear_write_waker();
         }
         result
     }
@@ -1426,7 +1454,7 @@ impl AsyncWrite for VmessStream {
         self.register_write_waker(cx.waker());
         let result = self.poll_flush_impl();
         if result.is_ready() {
-            self.write_waker = None;
+            self.clear_write_waker();
         }
         result
     }
@@ -1435,7 +1463,7 @@ impl AsyncWrite for VmessStream {
         self.register_write_waker(cx.waker());
         let result = self.poll_shutdown_impl();
         if result.is_ready() {
-            self.write_waker = None;
+            self.clear_write_waker();
         }
         result
     }
@@ -1450,23 +1478,32 @@ impl AsyncRead for VmessStream {
         self.register_read_waker(cx.waker());
         let result = self.poll_read_impl(buf);
         if result.is_ready() {
-            self.read_waker = None;
+            self.clear_read_waker();
         }
         result
     }
 }
 
 fn parse_uuid(s: &str) -> Result<[u8; 16]> {
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
-    if hex.len() != 32 {
+    let hex: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
+    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
         bail!("invalid uuid `{s}`");
     }
     let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| anyhow::anyhow!("invalid uuid hex"))?;
+    let (pairs, _) = hex.as_chunks::<2>();
+    for (dst, pair) in out.iter_mut().zip(pairs) {
+        *dst = (hex_nibble(pair[0]) << 4) | hex_nibble(pair[1]);
     }
     Ok(out)
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => unreachable!("validated ascii hex digit"),
+    }
 }
 
 fn cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
@@ -1568,14 +1605,21 @@ fn fnv1a32(data: &[u8]) -> u32 {
 }
 
 fn append_addr(out: &mut Vec<u8>, host: &str) -> Result<()> {
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::Ipv4Addr>() {
         out.push(ADDR_IPV4);
         out.extend_from_slice(&ip.octets());
-    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+    } else if let Ok(ip) = bare.parse::<std::net::Ipv6Addr>() {
         out.push(ADDR_IPV6);
         out.extend_from_slice(&ip.octets());
     } else {
-        let b = host.as_bytes();
+        let b = bare.as_bytes();
+        if b.is_empty() {
+            bail!("empty hostname");
+        }
         if b.len() > 255 {
             bail!("hostname too long");
         }
