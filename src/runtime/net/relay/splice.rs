@@ -1,25 +1,42 @@
 //! Linux socket -> pipe -> socket relay. Pipes are empty before each socket read,
 //! and drained before another read, so only socket readiness needs registration.
+#[cfg(any(target_os = "linux", test))]
+mod pool;
+#[cfg(target_os = "linux")]
 mod raw;
+#[cfg(target_os = "linux")]
 mod socket;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+#[cfg(target_os = "linux")]
 use super::{FirstChunk, RelayObservers};
+#[cfg(target_os = "linux")]
+use pool::{PooledPair, PooledPipe, SplicePipePool};
+#[cfg(target_os = "linux")]
 use raw::{Endpoint, Prefix, RawIo};
+#[cfg(target_os = "linux")]
 use socket::SocketIo;
+#[cfg(target_os = "linux")]
 use std::{
     any::Any,
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
+#[cfg(target_os = "linux")]
 use tokio::io::{AsyncWriteExt, Interest};
 
+#[cfg(target_os = "linux")]
 const CHUNK: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
 struct Pipe {
     read: OwnedFd,
     write: OwnedFd,
 }
+
+#[cfg(target_os = "linux")]
 impl Pipe {
     fn new() -> io::Result<Self> {
         let mut fds = [-1; 2];
@@ -28,46 +45,84 @@ impl Pipe {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: each freshly created descriptor is uniquely owned here.
-        Ok(unsafe {
+        let pipe = unsafe {
             Self {
                 read: OwnedFd::from_raw_fd(fds[0]),
                 write: OwnedFd::from_raw_fd(fds[1]),
             }
-        })
+        };
+        // Best-effort 64 KiB sizing once on fresh creation; pooled pipes skip both syscalls.
+        // Ignore errors such as EPERM under restricted pipe-max-size so the pipe stays usable.
+        // SAFETY: pipe.write is a live pipe descriptor uniquely owned by `pipe`.
+        let _ = unsafe {
+            libc::fcntl(
+                pipe.write.as_raw_fd(),
+                libc::F_SETPIPE_SZ,
+                CHUNK as libc::c_int,
+            )
+        };
+        Ok(pipe)
     }
 }
+
+#[cfg(target_os = "linux")]
+fn global_pool() -> &'static Arc<SplicePipePool<Pipe>> {
+    static POOL: OnceLock<Arc<SplicePipePool<Pipe>>> = OnceLock::new();
+    POOL.get_or_init(SplicePipePool::with_defaults)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct Pipes {
-    upload: Pipe,
-    download: Pipe,
+    pair: PooledPair<Pipe>,
 }
+
+#[cfg(target_os = "linux")]
 pub(super) fn prepare<A: Any, B: Any>(a: &A, b: &B) -> Option<Pipes> {
-    prepare_with(a, b, Pipe::new)
+    prepare_with_pool(a, b, global_pool(), Pipe::new)
 }
-fn prepare_with<A: Any, B: Any>(
+
+#[cfg(target_os = "linux")]
+fn prepare_with_pool<A: Any, B: Any>(
     a: &A,
     b: &B,
-    mut make: impl FnMut() -> io::Result<Pipe>,
+    pool: &Arc<SplicePipePool<Pipe>>,
+    make: impl FnMut() -> io::Result<Pipe>,
 ) -> Option<Pipes> {
     if !raw::supported(a) || !raw::supported(b) {
         return None;
     }
-    // Pipe allocation/capability failure must not reject an otherwise usable flow.
-    Some(Pipes {
-        upload: make().ok()?,
-        download: make().ok()?,
-    })
+    // Pipe allocation/capability failure or an exhausted splice budget must not reject
+    // an otherwise usable flow; returning None falls back cleanly to buffered relay_copy.
+    pool.try_checkout_pair(make).map(|pair| Pipes { pair })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn prepare_with<A: Any, B: Any>(
+    a: &A,
+    b: &B,
+    make: impl FnMut() -> io::Result<Pipe>,
+) -> Option<Pipes> {
+    let pool = SplicePipePool::with_defaults();
+    prepare_with_pool(a, b, &pool, make)
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Read,
     Write,
 }
+
+#[cfg(target_os = "linux")]
 trait Calls: Clone + Send + Sync + 'static {
     fn splice(&self, step: Step, from: RawFd, to: RawFd, bytes: usize) -> io::Result<usize>;
 }
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct Kernel;
+
+#[cfg(target_os = "linux")]
 impl Calls for Kernel {
     fn splice(&self, _: Step, from: RawFd, to: RawFd, bytes: usize) -> io::Result<usize> {
         // SAFETY: all live, nonblocking descriptors belong to this task's pipe or endpoints;
@@ -90,6 +145,7 @@ impl Calls for Kernel {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn tasks<A: Any + Send, B: Any + Send>(
     a: A,
     b: B,
@@ -98,6 +154,8 @@ pub(super) fn tasks<A: Any + Send, B: Any + Send>(
 ) -> super::RelayTasks {
     tasks_with(a, b, pipes, Kernel, observers)
 }
+
+#[cfg(target_os = "linux")]
 fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
     a: A,
     b: B,
@@ -107,11 +165,12 @@ fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
 ) -> super::RelayTasks {
     let a = Endpoint::new(a);
     let b = Endpoint::new(b);
+    let (upload_pipe, download_pipe) = pipes.pair.into_parts();
     let upload = direction(
         a.io.clone(),
         b.io.clone(),
         a.prefix,
-        pipes.upload,
+        upload_pipe,
         calls.clone(),
         observers.upload,
     );
@@ -119,7 +178,7 @@ fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
         b.io,
         a.io,
         b.prefix,
-        pipes.download,
+        download_pipe,
         calls,
         observers.download,
     );
@@ -129,6 +188,7 @@ fn tasks_with<A: Any + Send, B: Any + Send, C: Calls>(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -136,11 +196,12 @@ fn unsupported(error: &io::Error) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 async fn direction<C: Calls>(
     source: Arc<dyn RawIo>,
     target: Arc<dyn RawIo>,
     prefixes: Vec<Prefix>,
-    pipe: Pipe,
+    mut pipe: PooledPipe<Pipe>,
     calls: C,
     mut first_chunk: Option<FirstChunk>,
 ) -> io::Result<()> {
@@ -169,19 +230,32 @@ async fn direction<C: Calls>(
         }
     }
     loop {
+        debug_assert_eq!(pipe.buffered_bytes(), 0);
         let filled = source
             .socket()
             .async_io(Interest::READABLE, || {
-                calls.splice(
+                let result = calls.splice(
                     Step::Read,
                     source.socket().as_raw_fd(),
-                    pipe.write.as_raw_fd(),
+                    pipe.get().write.as_raw_fd(),
                     CHUNK,
-                )
+                );
+                match &result {
+                    Ok(count) => pipe.record_buffered(*count),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => pipe.mark_io_error(),
+                }
+                result
             })
             .await;
         let count = match filled {
             Ok(0) => {
+                // Pipe is clean (0 buffered bytes, no error): return it before shutdown.
+                drop(pipe);
                 return write
                     .shutdown()
                     .await
@@ -190,27 +264,42 @@ async fn direction<C: Calls>(
             Ok(count) => count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if unsupported(&e) => {
+                pipe.mark_io_error();
                 drop(pipe);
                 return super::copy_then_shutdown(&mut read, &mut write).await;
             }
-            Err(e) => return Err(super::relay_io_error("read", e)),
+            Err(e) => {
+                pipe.mark_io_error();
+                return Err(super::relay_io_error("read", e));
+            }
         };
         source.received(count);
-        let mut pending = count;
-        while pending > 0 {
+        while pipe.buffered_bytes() > 0 {
             let drained = target
                 .socket()
                 .async_io(Interest::WRITABLE, || {
-                    calls.splice(
+                    let result = calls.splice(
                         Step::Write,
-                        pipe.read.as_raw_fd(),
+                        pipe.get().read.as_raw_fd(),
                         target.socket().as_raw_fd(),
-                        pending,
-                    )
+                        pipe.buffered_bytes(),
+                    );
+                    match &result {
+                        Ok(0) => pipe.mark_io_error(),
+                        Ok(written) => pipe.record_drained(*written),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => pipe.mark_io_error(),
+                    }
+                    result
                 })
                 .await;
             match drained {
                 Ok(0) => {
+                    pipe.mark_io_error();
                     return Err(super::relay_io_error(
                         "write",
                         io::ErrorKind::WriteZero.into(),
@@ -218,31 +307,42 @@ async fn direction<C: Calls>(
                 }
                 Ok(count) => {
                     target.sent(count);
-                    pending -= count;
+                    if pipe.has_io_error() {
+                        return Err(super::relay_io_error(
+                            "write",
+                            io::ErrorKind::InvalidData.into(),
+                        ));
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if unsupported(&e) => {
-                    drain(&pipe, pending, &mut write).await?;
+                    pipe.mark_io_error();
+                    drain(&mut pipe, &mut write).await?;
                     drop(pipe);
                     return super::copy_then_shutdown(&mut read, &mut write).await;
                 }
-                Err(e) => return Err(super::relay_io_error("write", e)),
+                Err(e) => {
+                    pipe.mark_io_error();
+                    return Err(super::relay_io_error("write", e));
+                }
             }
         }
         tokio::task::consume_budget().await;
     }
 }
 
-async fn drain(pipe: &Pipe, mut pending: usize, write: &mut SocketIo) -> io::Result<()> {
+#[cfg(target_os = "linux")]
+async fn drain(pipe: &mut PooledPipe<Pipe>, write: &mut SocketIo) -> io::Result<()> {
     let mut buffer = vec![0_u8; super::INITIAL_RELAY_BUFFER_SIZE];
-    while pending > 0 {
-        // Only this task owns the pipe, with exactly `pending` bytes already in it.
+    while pipe.buffered_bytes() > 0 {
+        let to_read = pipe.buffered_bytes().min(buffer.len());
+        // Only this task owns the pipe, with exactly `buffered_bytes` already in it.
         // SAFETY: the live descriptor and initialized output buffer are valid.
         let count = unsafe {
             libc::read(
-                pipe.read.as_raw_fd(),
+                pipe.get().read.as_raw_fd(),
                 buffer.as_mut_ptr().cast(),
-                pending.min(buffer.len()),
+                to_read,
             )
         };
         if count < 0 {
@@ -250,19 +350,22 @@ async fn drain(pipe: &Pipe, mut pending: usize, write: &mut SocketIo) -> io::Res
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            pipe.mark_io_error();
             return Err(super::relay_io_error("read", error));
         }
         if count == 0 {
+            pipe.mark_io_error();
             return Err(super::relay_io_error(
                 "read",
                 io::ErrorKind::UnexpectedEof.into(),
             ));
         }
+        let count = count as usize;
+        pipe.record_drained(count);
         write
-            .write_all(&buffer[..count as usize])
+            .write_all(&buffer[..count])
             .await
             .map_err(|e| super::relay_io_error("write", e))?;
-        pending -= count as usize;
     }
     Ok(())
 }

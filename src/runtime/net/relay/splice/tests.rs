@@ -467,3 +467,265 @@ async fn first_chunks_are_the_replayed_prefix_or_peeked_socket_bytes_once() {
         assert!(b"SSH-2.0-mock\r\n".starts_with(&downloads[0]));
     }
 }
+
+#[tokio::test]
+async fn pooled_real_pipes_are_reused_across_clean_splice_relays_with_no_data_leak() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let pool = SplicePipePool::<Pipe>::new(2, 4, Duration::from_secs(60));
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            allocations.fetch_add(1, Ordering::AcqRel);
+            Pipe::new()
+        };
+
+        for (round, payload) in [
+            (1_usize, b"FIRST-CONNECTION-SECRET-PAYLOAD".as_slice()),
+            (2_usize, b"second-connection-clean-data".as_slice()),
+        ] {
+            let (mut peer, client) = pair().await;
+            let (remote, mut origin) = pair().await;
+            let pipes = prepare_with_pool(&client, &remote, &pool, make)
+                .expect("pool has budget for real splice pipes");
+            let relay = tokio::spawn(finish_relay_tasks(tasks_with(
+                client,
+                remote,
+                pipes,
+                Kernel,
+                Default::default(),
+            )));
+            peer.write_all(payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            origin.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload, "round {round} upload mismatch");
+            origin.write_all(payload).await.unwrap();
+            origin.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            peer.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, payload, "round {round} download mismatch");
+            relay.await.unwrap().unwrap();
+            assert_eq!(pool.active_pairs(), 0);
+            assert_eq!(pool.idle_len(), 2);
+        }
+
+        assert_eq!(
+            allocations.load(Ordering::Acquire),
+            2,
+            "second clean splice connection must reuse the two pooled pipes without pipe2()"
+        );
+    })
+    .await
+    .expect("pooled real splice reuse test timed out");
+}
+
+#[tokio::test]
+async fn budget_exhaustion_falls_back_gracefully_to_buffered_copy() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let pool = SplicePipePool::<Pipe>::new(1, 2, Duration::from_secs(60));
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            allocations.fetch_add(1, Ordering::AcqRel);
+            Pipe::new()
+        };
+
+        let (mut peer1, client1) = pair().await;
+        let (remote1, mut origin1) = pair().await;
+        let pipes1 =
+            prepare_with_pool(&client1, &remote1, &pool, make).expect("first connection splices");
+        assert_eq!(pool.active_pairs(), 1);
+        assert_eq!(pool.available_pairs(), 0);
+
+        // Second connection hits exhausted splice budget and falls back cleanly to relay_copy.
+        let (mut peer2, client2) = pair().await;
+        let (remote2, mut origin2) = pair().await;
+        assert!(prepare_with_pool(&client2, &remote2, &pool, make).is_none());
+        let fallback_relay = tokio::spawn(relay_copy(client2, remote2, Default::default()));
+        peer2.write_all(b"fallback-upload").await.unwrap();
+        peer2.shutdown().await.unwrap();
+        let mut fallback_up = Vec::new();
+        origin2.read_to_end(&mut fallback_up).await.unwrap();
+        assert_eq!(fallback_up, b"fallback-upload");
+        origin2.write_all(b"fallback-download").await.unwrap();
+        origin2.shutdown().await.unwrap();
+        let mut fallback_down = Vec::new();
+        peer2.read_to_end(&mut fallback_down).await.unwrap();
+        assert_eq!(fallback_down, b"fallback-download");
+        fallback_relay.await.unwrap().unwrap();
+
+        // Finish connection 1 and confirm the freed permit + clean pipes are reused.
+        let relay1 = tokio::spawn(finish_relay_tasks(tasks_with(
+            client1,
+            remote1,
+            pipes1,
+            Kernel,
+            Default::default(),
+        )));
+        peer1.write_all(b"first-upload").await.unwrap();
+        peer1.shutdown().await.unwrap();
+        let mut up1 = Vec::new();
+        origin1.read_to_end(&mut up1).await.unwrap();
+        assert_eq!(up1, b"first-upload");
+        origin1.shutdown().await.unwrap();
+        relay1.await.unwrap().unwrap();
+        assert_eq!(pool.active_pairs(), 0);
+        assert_eq!(pool.idle_len(), 2);
+
+        let (_peer3, client3) = pair().await;
+        let (remote3, _origin3) = pair().await;
+        let pipes3 =
+            prepare_with_pool(&client3, &remote3, &pool, make).expect("reacquired splice budget");
+        drop(pipes3);
+        assert_eq!(allocations.load(Ordering::Acquire), 2);
+    })
+    .await
+    .expect("budget exhaustion fallback test timed out");
+}
+
+#[derive(Clone)]
+struct StallOnWrite {
+    stalled: Arc<tokio::sync::Notify>,
+    notified: Arc<AtomicBool>,
+}
+
+impl Calls for StallOnWrite {
+    fn splice(&self, step: Step, from: RawFd, to: RawFd, bytes: usize) -> io::Result<usize> {
+        match step {
+            Step::Read => Kernel.splice(step, from, to, bytes),
+            Step::Write => {
+                if !self.notified.swap(true, Ordering::SeqCst) {
+                    self.stalled.notify_one();
+                }
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn aborted_splice_with_unread_pipe_bytes_drops_dirty_pipe_instead_of_pooling() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let pool = SplicePipePool::<Pipe>::new(2, 4, Duration::from_secs(60));
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            allocations.fetch_add(1, Ordering::AcqRel);
+            Pipe::new()
+        };
+
+        let (mut peer1, client1) = pair().await;
+        let (remote1, _origin1) = pair().await;
+        let pipes1 = prepare_with_pool(&client1, &remote1, &pool, make).expect("pair 1");
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let calls = StallOnWrite {
+            stalled: Arc::clone(&stalled),
+            notified: Arc::new(AtomicBool::new(false)),
+        };
+        let relay1 = tokio::spawn(finish_relay_tasks(tasks_with(
+            client1,
+            remote1,
+            pipes1,
+            calls,
+            Default::default(),
+        )));
+
+        // Write secret bytes that enter the upload kernel pipe and stall before Step::Write.
+        peer1
+            .write_all(b"UNREAD-PIPE-SECRET-DO-NOT-LEAK")
+            .await
+            .unwrap();
+        stalled.notified().await;
+        relay1.abort();
+        let _ = relay1.await;
+
+        // Wait briefly for aborted child direction tasks to finish dropping their pipes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while pool.active_pairs() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // At most the untouched download pipe may be pooled; the dirty upload pipe MUST be dropped.
+        assert!(
+            pool.idle_len() <= 1,
+            "dirty upload pipe must be closed, got idle_len={}",
+            pool.idle_len()
+        );
+
+        // Next connection must allocate a fresh pipe for the dropped slot and observe zero leaked bytes.
+        let (mut peer2, client2) = pair().await;
+        let (remote2, mut origin2) = pair().await;
+        let pipes2 = prepare_with_pool(&client2, &remote2, &pool, make).expect("pair 2");
+        assert!(
+            allocations.load(Ordering::Acquire) >= 3,
+            "dirty pipe must not be reused"
+        );
+        let relay2 = tokio::spawn(finish_relay_tasks(tasks_with(
+            client2,
+            remote2,
+            pipes2,
+            Kernel,
+            Default::default(),
+        )));
+        peer2.write_all(b"clean-after-abort").await.unwrap();
+        peer2.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        origin2.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"clean-after-abort");
+        origin2.shutdown().await.unwrap();
+        relay2.await.unwrap().unwrap();
+    })
+    .await
+    .expect("aborted dirty pipe test timed out");
+}
+
+#[tokio::test]
+async fn splice_io_error_drops_pipe_instead_of_pooling() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let pool = SplicePipePool::<Pipe>::new(2, 4, Duration::from_secs(60));
+        let allocations = Arc::new(AtomicUsize::new(0));
+        let make = || {
+            allocations.fetch_add(1, Ordering::AcqRel);
+            Pipe::new()
+        };
+
+        let (mut peer, client) = pair().await;
+        let (remote, mut origin) = pair().await;
+        let pipes = prepare_with_pool(&client, &remote, &pool, make).expect("pair");
+        let calls = Observed {
+            fail: Some(Step::Write),
+            ..Default::default()
+        };
+        let relay = tokio::spawn(finish_relay_tasks(tasks_with(
+            client,
+            remote,
+            pipes,
+            calls.clone(),
+            Default::default(),
+        )));
+        peer.write_all(b"trigger-write-fallback").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        origin.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"trigger-write-fallback");
+        origin.shutdown().await.unwrap();
+        relay.await.unwrap().unwrap();
+
+        assert!(calls.failed.load(Ordering::SeqCst));
+        assert_eq!(pool.active_pairs(), 0);
+        // The upload pipe hit EINVAL on Step::Write and was drained to 0, yet MUST still be dropped.
+        assert!(
+            pool.idle_len() <= 1,
+            "errored pipe must be closed instead of pooled, got idle_len={}",
+            pool.idle_len()
+        );
+        assert_eq!(allocations.load(Ordering::Acquire), 2);
+        let (_peer2, client2) = pair().await;
+        let (remote2, _origin2) = pair().await;
+        let pipes2 = prepare_with_pool(&client2, &remote2, &pool, make).expect("pair 2");
+        assert!(
+            allocations.load(Ordering::Acquire) >= 3,
+            "errored pipe must not be reused"
+        );
+        drop(pipes2);
+    })
+    .await
+    .expect("errored pipe drop test timed out");
+}
