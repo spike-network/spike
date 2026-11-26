@@ -8,8 +8,8 @@
 //! replies come back here to be encrypted for the peer.
 
 use super::{
-    NETSTACK_INGRESS_BYTES, NETSTACK_MTU, NETSTACK_TCP_BUFFER_SIZE, NETWORK_PACKET_QUEUE,
-    WireGuardConfig,
+    BudgetedWireGuardTcpStream, NETSTACK_INGRESS_BYTES, NETSTACK_MTU, NETWORK_PACKET_QUEUE,
+    WireGuardConfig, WireGuardTcpBufferBudget,
 };
 use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpDatagram, parse_udp_packet};
 use anyhow::{Context, Result};
@@ -22,11 +22,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
 use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
-use ts_netstack_smoltcp::netsock::{TcpListener, TcpStream};
+use ts_netstack_smoltcp::netsock::TcpListener;
 use ts_netstack_smoltcp::{
     CreateSocket, Netstack, WakingPipe, WakingPipeDev, WakingPipeReceiver, WakingPipeSender,
 };
 
+pub(super) const NETSTACK_INBOUND_TCP_BUFFER_SIZE: usize = 128 * 1024;
 const TCP_PROTOCOL: u8 = 6;
 const UDP_PROTOCOL: u8 = 17;
 const TCP_SYN: u8 = 0x02;
@@ -38,7 +39,7 @@ const TRACKED_FLOW_IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// A TCP connection a peer opened through this node.
 pub(crate) struct PeerTcpConnection {
-    pub(crate) stream: TcpStream,
+    pub(crate) stream: BudgetedWireGuardTcpStream,
     pub(crate) source: SocketAddr,
     /// The address the peer dialed, which may be this node's tunnel address.
     pub(crate) destination: SocketAddr,
@@ -134,10 +135,11 @@ struct ForwardPacket {
 pub(super) async fn start(
     config: &WireGuardConfig,
     slot: PeerInboundSlot,
+    tcp_buffer_budget: WireGuardTcpBufferBudget,
 ) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
     let netstack_config = ts_netstack_smoltcp::netcore::Config {
         mtu: NETSTACK_MTU,
-        tcp_buffer_size: NETSTACK_TCP_BUFFER_SIZE,
+        tcp_buffer_size: NETSTACK_INBOUND_TCP_BUFFER_SIZE,
         command_channel_capacity: Some(256),
         ..Default::default()
     };
@@ -178,7 +180,13 @@ pub(super) async fn start(
     let reply_sink = TunPacketSink::new(reply_tx, config.mtu);
     #[cfg(target_os = "macos")]
     let host = (slot.clone(), reply_sink.clone());
-    let forwarder = tokio::spawn(run_forwarder(command, network_pipe.tx, forward_rx, tcp_tx));
+    let forwarder = tokio::spawn(run_forwarder(
+        command,
+        network_pipe.tx,
+        forward_rx,
+        tcp_tx,
+        tcp_buffer_budget,
+    ));
     let attach = tokio::spawn(attach_when_ready(
         slot,
         PeerInboundIo {
@@ -435,12 +443,15 @@ async fn run_forwarder(
     stack: WakingPipeSender,
     mut packets: mpsc::Receiver<ForwardPacket>,
     connections: mpsc::Sender<PeerTcpConnection>,
+    tcp_buffer_budget: WireGuardTcpBufferBudget,
 ) {
     let mut listeners = ForwardListeners::default();
     let mut dropped: u64 = 0;
     while let Some(ForwardPacket { packet, listen }) = packets.recv().await {
         if let Some(port) = listen {
-            listeners.ensure(&command, port, &connections).await;
+            listeners
+                .ensure(&command, port, &connections, &tcp_buffer_budget)
+                .await;
         }
         if !stack.try_send(&packet) {
             dropped += 1;
@@ -468,6 +479,7 @@ impl ForwardListeners {
         command: &Channel,
         port: u16,
         connections: &mpsc::Sender<PeerTcpConnection>,
+        tcp_buffer_budget: &WireGuardTcpBufferBudget,
     ) {
         let now = Instant::now();
         if let Some((task, used)) = self.ports.get_mut(&port)
@@ -498,14 +510,20 @@ impl ForwardListeners {
                 return;
             }
         };
-        let task = self
-            .tasks
-            .spawn(accept_connections(listener, connections.clone()));
+        let task = self.tasks.spawn(accept_connections(
+            listener,
+            connections.clone(),
+            tcp_buffer_budget.clone(),
+        ));
         self.ports.insert(port, (task, now));
     }
 }
 
-async fn accept_connections(listener: TcpListener, connections: mpsc::Sender<PeerTcpConnection>) {
+async fn accept_connections(
+    listener: TcpListener,
+    connections: mpsc::Sender<PeerTcpConnection>,
+    tcp_buffer_budget: WireGuardTcpBufferBudget,
+) {
     loop {
         let stream = match listener.accept().await {
             Ok(stream) => stream,
@@ -514,10 +532,25 @@ async fn accept_connections(listener: TcpListener, connections: mpsc::Sender<Pee
                 return;
             }
         };
+        let source = stream.remote_addr();
+        let destination = stream.local_addr();
+        let budget_permit = match tcp_buffer_budget.try_acquire(NETSTACK_INBOUND_TCP_BUFFER_SIZE) {
+            Ok(permit) => permit,
+            Err(error) => {
+                tracing::debug!(
+                    %source,
+                    %destination,
+                    %error,
+                    "dropping WireGuard peer TCP connection"
+                );
+                drop(stream);
+                continue;
+            }
+        };
         let connection = PeerTcpConnection {
-            source: stream.remote_addr(),
-            destination: stream.local_addr(),
-            stream,
+            source,
+            destination,
+            stream: BudgetedWireGuardTcpStream::new(stream, budget_permit),
         };
         if connections.send(connection).await.is_err() {
             return;

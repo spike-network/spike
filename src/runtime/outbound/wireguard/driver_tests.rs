@@ -738,6 +738,36 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
         let local_ep: std::net::SocketAddrV4 = "192.0.2.2:50123".parse().unwrap();
         let peer_ep: std::net::SocketAddrV4 = "192.0.2.1:443".parse().unwrap();
 
+        // Inbound SYN-ACK with 1460 MSS must be clamped to 1240 before reaching smoltcp.
+        // Send inbound first (FIFO after the handshake keepalive on `peer_event_tx`) so the
+        // driver is guaranteed to have activated the responder session before outbound traffic.
+        let inbound_syn_ack = tcp_syn_ipv4_with_mss(peer_ep, local_ep, Some(1_001), 1460, false);
+        let mut sealed = vec![0_u8; 2048];
+        let TunnResult::WriteToNetwork(encrypted_in) =
+            peer.encapsulate(&inbound_syn_ack, &mut sealed)
+        else {
+            panic!("expected encrypted inbound SYN-ACK");
+        };
+        assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+            peer: 0,
+            packet: encrypted_in.to_vec(),
+            source: None,
+        }));
+        let delivered = harness.stack_pipe.rx.recv_async().await.unwrap();
+        let in_tcp = TcpPacket::new_checked(&delivered[20..]).unwrap();
+        let in_repr = TcpRepr::parse(
+            &in_tcp,
+            &IpAddress::Ipv4(*peer_ep.ip()),
+            &IpAddress::Ipv4(*local_ep.ip()),
+            &checksums,
+        )
+        .unwrap();
+        assert_eq!(in_repr.max_seg_size, Some(1240));
+        assert!(in_tcp.verify_checksum(
+            &IpAddress::Ipv4(*peer_ep.ip()),
+            &IpAddress::Ipv4(*local_ep.ip()),
+        ));
+
         // Outbound SYN with netstack-sized MSS (65495) must be clamped to 1240 before encryption.
         let outbound_syn = tcp_syn_ipv4_with_mss(local_ep, peer_ep, None, 65_495, false);
         harness.stack_pipe.tx.send_async(&outbound_syn).await;
@@ -766,34 +796,6 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
             &IpAddress::Ipv4(*peer_ep.ip()),
         ));
 
-        // Inbound SYN-ACK with 1460 MSS must be clamped to 1240 before reaching smoltcp.
-        let inbound_syn_ack = tcp_syn_ipv4_with_mss(peer_ep, local_ep, Some(1_001), 1460, false);
-        let mut sealed = vec![0_u8; 2048];
-        let TunnResult::WriteToNetwork(encrypted_in) =
-            peer.encapsulate(&inbound_syn_ack, &mut sealed)
-        else {
-            panic!("expected encrypted inbound SYN-ACK");
-        };
-        assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
-            peer: 0,
-            packet: encrypted_in.to_vec(),
-            source: None,
-        }));
-        let delivered = harness.stack_pipe.rx.recv_async().await.unwrap();
-        let in_tcp = TcpPacket::new_checked(&delivered[20..]).unwrap();
-        let in_repr = TcpRepr::parse(
-            &in_tcp,
-            &IpAddress::Ipv4(*peer_ep.ip()),
-            &IpAddress::Ipv4(*local_ep.ip()),
-            &checksums,
-        )
-        .unwrap();
-        assert_eq!(in_repr.max_seg_size, Some(1240));
-        assert!(in_tcp.verify_checksum(
-            &IpAddress::Ipv4(*peer_ep.ip()),
-            &IpAddress::Ipv4(*local_ep.ip()),
-        ));
-
         harness.driver.abort();
         let _ = harness.driver.await;
     })
@@ -803,7 +805,17 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
 
 #[test]
 fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
-    assert_eq!(NETSTACK_TCP_BUFFER_SIZE, 512 * 1024);
+    assert_eq!(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE, 256 * 1024);
+    assert_eq!(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE, 128 * 1024);
+    assert_eq!(GLOBAL_WIREGUARD_TCP_BUFFER_BUDGET_BYTES, 32 * 1024 * 1024);
+    assert_eq!(
+        tcp_socket_budget_permits(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE).unwrap(),
+        512
+    );
+    assert_eq!(
+        tcp_socket_budget_permits(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE).unwrap(),
+        256
+    );
 
     let policy = RebindPolicy::default();
     assert_eq!(policy.failure_budget, Duration::from_secs(30));
@@ -1203,6 +1215,479 @@ async fn driver_reuses_scratch_buffers_for_handshake_flush_and_data_packets() {
 
         harness.driver.abort();
         let _ = harness.driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct RecordingVectoredState {
+    writes: Vec<Vec<u8>>,
+    vectored_calls: usize,
+    flushed: bool,
+    shutdown: bool,
+}
+
+struct RecordingVectoredWriter {
+    state: Arc<Mutex<RecordingVectoredState>>,
+}
+
+impl RecordingVectoredWriter {
+    fn new(state: Arc<Mutex<RecordingVectoredState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl AsyncWrite for RecordingVectoredWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.state.lock().unwrap().writes.push(buffer.to_vec());
+        Poll::Ready(Ok(buffer.len()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        _context: &mut TaskContext<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut combined = Vec::new();
+        for slice in buffers {
+            combined.extend_from_slice(slice);
+        }
+        let len = combined.len();
+        let mut state = self.state.lock().unwrap();
+        state.vectored_calls += 1;
+        state.writes.push(combined);
+        Poll::Ready(Ok(len))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.state.lock().unwrap().flushed = true;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.state.lock().unwrap().shutdown = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn budgeted_wireguard_tcp_stream_enforces_budget_forwards_io_and_releases_on_drop() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1 MiB budget = 1024 KiB permits = 1 outbound (512 KiB) + 2 inbound (256 KiB each).
+        let budget = WireGuardTcpBufferBudget::new(1024 * 1024);
+        assert_eq!(budget.available_permits(), 1024);
+
+        let outbound_permit = budget
+            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
+            .unwrap();
+        assert_eq!(budget.available_permits(), 512);
+
+        let inbound_permit_1 = budget
+            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
+            .unwrap();
+        let inbound_permit_2 = budget
+            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+
+        let outbound_err = budget
+            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
+            .unwrap_err();
+        assert!(
+            format!("{outbound_err:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            "{outbound_err:#}"
+        );
+        let inbound_err = budget
+            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
+            .unwrap_err();
+        assert!(
+            format!("{inbound_err:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            "{inbound_err:#}"
+        );
+
+        // Verify AsyncRead / AsyncWrite / vectored write / flush / shutdown forwarding
+        // and immediate permit release when wrapped streams drop.
+        let (client_half, mut peer_half) = tokio::io::duplex(256);
+        let mut duplex_stream = BudgetedWireGuardTcpStream::new(client_half, outbound_permit);
+        duplex_stream.write_all(b"ping-budget").await.unwrap();
+        duplex_stream.flush().await.unwrap();
+        let mut received = [0_u8; 11];
+        peer_half.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"ping-budget");
+        peer_half.write_all(b"pong-budget").await.unwrap();
+        let mut reply = [0_u8; 11];
+        duplex_stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong-budget");
+        duplex_stream.shutdown().await.unwrap();
+
+        let vectored_state = Arc::new(Mutex::new(RecordingVectoredState::default()));
+        let mut vectored = BudgetedWireGuardTcpStream::new(
+            RecordingVectoredWriter::new(Arc::clone(&vectored_state)),
+            inbound_permit_1,
+        );
+        assert!(vectored.is_write_vectored());
+        let slices = [io::IoSlice::new(b"hello "), io::IoSlice::new(b"wireguard")];
+        let written =
+            std::future::poll_fn(|cx| Pin::new(&mut vectored).poll_write_vectored(cx, &slices))
+                .await
+                .unwrap();
+        assert_eq!(written, 15);
+        vectored.flush().await.unwrap();
+        vectored.shutdown().await.unwrap();
+        {
+            let recorded = vectored_state.lock().unwrap();
+            assert_eq!(recorded.vectored_calls, 1);
+            assert_eq!(recorded.writes, vec![b"hello wireguard".to_vec()]);
+            assert!(recorded.flushed);
+            assert!(recorded.shutdown);
+        }
+
+        // Dropping one inbound stream releases 256 KiB permits immediately.
+        drop(vectored);
+        assert_eq!(budget.available_permits(), 256);
+        assert!(
+            budget
+                .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
+                .is_err(),
+            "256 KiB free must still reject 512 KiB outbound socket"
+        );
+        let inbound_permit_3 = budget
+            .try_acquire(inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE)
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+
+        // Dropping the outbound stream releases 512 KiB permits immediately.
+        drop(duplex_stream);
+        assert_eq!(budget.available_permits(), 512);
+        let outbound_permit_2 = budget
+            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+
+        drop(outbound_permit_2);
+        drop(inbound_permit_2);
+        drop(inbound_permit_3);
+        assert_eq!(budget.available_permits(), 1024);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wireguard_outbound_tcp_connect_enforces_buffer_budget_and_releases_on_drop() {
+    use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([27_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([28_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+
+        let syn_count = Arc::new(AtomicUsize::new(0));
+        let peer_syns = Arc::clone(&syn_count);
+        let peer = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 92, None);
+            let mut received = vec![0_u8; 2048];
+            let mut output = vec![0_u8; 2048];
+            let mut sealed = vec![0_u8; 2048];
+            loop {
+                let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+                let mut input = &received[..length];
+                loop {
+                    let result = tunnel.decapsulate(Some(client.ip()), input, &mut output);
+                    input = &[];
+                    match result {
+                        TunnResult::Done => break,
+                        TunnResult::WriteToNetwork(data) => {
+                            server_socket.send_to(data, client).await.unwrap();
+                        }
+                        TunnResult::WriteToTunnelV4(packet, _) => {
+                            let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                            if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                                && tcp.syn()
+                                && !tcp.ack()
+                            {
+                                peer_syns.fetch_add(1, Ordering::AcqRel);
+                                let from =
+                                    std::net::SocketAddrV4::new(ip.dst_addr(), tcp.dst_port());
+                                let to = std::net::SocketAddrV4::new(ip.src_addr(), tcp.src_port());
+                                let syn_ack = tcp_segment(
+                                    from,
+                                    to,
+                                    TcpControl::Syn,
+                                    5_000,
+                                    Some((tcp.seq_number().0 as u32).wrapping_add(1)),
+                                );
+                                if let TunnResult::WriteToNetwork(data) =
+                                    tunnel.encapsulate(&syn_ack, &mut sealed)
+                                {
+                                    server_socket.send_to(data, client).await.unwrap();
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        // 1 MiB budget = room for exactly 2 outbound TCP sockets (2 * 256 KiB = 512 KiB each).
+        let budget = WireGuardTcpBufferBudget::new(2 * 2 * NETSTACK_OUTBOUND_TCP_BUFFER_SIZE);
+        let transports =
+            prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+                .await
+                .unwrap();
+        let session = WireGuardSession::start_with_tcp_budget(
+            config,
+            transports,
+            EcnMode::Off,
+            None,
+            budget.clone(),
+        )
+        .await
+        .unwrap();
+        session.native_probe(Duration::from_secs(2)).await.unwrap();
+
+        let stream_1 = session
+            .connect("192.0.2.1", 8080, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let stream_2 = session
+            .connect("192.0.2.1", 8081, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(session.active_tcp.load(Ordering::Acquire), 2);
+        let syns_before = syn_count.load(Ordering::Acquire);
+
+        // 3rd outbound connection must fail fast before creating a smoltcp socket or sending a SYN.
+        let started = Instant::now();
+        let error = session
+            .connect("192.0.2.1", 8082, Duration::from_secs(2))
+            .await
+            .err()
+            .expect("exceeding outbound TCP buffer budget must fail fast");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "budget exhaustion must fail fast, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            format!("{error:#}").contains("WireGuard TCP socket memory budget exhausted"),
+            "{error:#}"
+        );
+        assert_eq!(
+            syn_count.load(Ordering::Acquire),
+            syns_before,
+            "exhausted budget must not emit a TCP SYN"
+        );
+
+        // Dropping one stream immediately releases its 512 KiB permits for a subsequent connect.
+        drop(stream_1);
+        assert_eq!(budget.available_permits(), 512);
+        let stream_3 = session
+            .connect("192.0.2.1", 8082, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+
+        drop(stream_2);
+        drop(stream_3);
+        assert_eq!(budget.available_permits(), 1024);
+        assert_eq!(session.active_tcp.load(Ordering::Acquire), 0);
+        peer.abort();
+        drop(session);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wireguard_inbound_tcp_accept_enforces_buffer_budget_and_releases_on_drop() {
+    use smoltcp::wire::{Ipv4Packet, TcpControl, TcpPacket};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server_socket.local_addr().unwrap();
+        let client_private = x25519::StaticSecret::from([29_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([30_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             allow-peer-access = true\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint})",
+            base64::engine::general_purpose::STANDARD.encode(client_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(server_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        let target: std::net::SocketAddrV4 = "192.0.2.2:8080".parse().unwrap();
+
+        let (open_tx, mut open_rx) = mpsc::channel::<(u16, oneshot::Sender<bool>)>(8);
+        let peer = tokio::spawn(async move {
+            let mut tunnel = Tunn::new(server_private, client_public, None, None, 93, None);
+            let mut received = vec![0_u8; 2048];
+            let mut output = vec![0_u8; 2048];
+            let mut sealed = vec![0_u8; 2048];
+            let (length, client) = server_socket.recv_from(&mut received).await.unwrap();
+            let TunnResult::WriteToNetwork(response) =
+                tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output)
+            else {
+                panic!("expected handshake response");
+            };
+            server_socket.send_to(response, client).await.unwrap();
+            let (length, _) = server_socket.recv_from(&mut received).await.unwrap();
+            let _ = tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output);
+
+            while let Some((src_port, expect_close_tx)) = open_rx.recv().await {
+                let peer_src = std::net::SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), src_port);
+                let syn = tcp_segment(peer_src, target, TcpControl::Syn, 1_000, None);
+                let TunnResult::WriteToNetwork(data) = tunnel.encapsulate(&syn, &mut sealed) else {
+                    panic!("expected encrypted SYN");
+                };
+                server_socket.send_to(data, client).await.unwrap();
+
+                let syn_ack_seq = loop {
+                    let (length, _) = server_socket.recv_from(&mut received).await.unwrap();
+                    if let TunnResult::WriteToTunnelV4(packet, _) =
+                        tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output)
+                    {
+                        let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                        if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                            && tcp.dst_port() == src_port
+                            && tcp.syn()
+                            && tcp.ack()
+                        {
+                            break tcp.seq_number().0 as u32;
+                        }
+                    }
+                };
+                let ack = tcp_segment(
+                    peer_src,
+                    target,
+                    TcpControl::None,
+                    1_001,
+                    Some(syn_ack_seq.wrapping_add(1)),
+                );
+                let TunnResult::WriteToNetwork(data) = tunnel.encapsulate(&ack, &mut sealed) else {
+                    panic!("expected encrypted ACK");
+                };
+                server_socket.send_to(data, client).await.unwrap();
+
+                // Check whether the session immediately closes the accepted socket (budget exhausted).
+                let closed = tokio::time::timeout(Duration::from_millis(200), async {
+                    loop {
+                        let (length, _) = server_socket.recv_from(&mut received).await.unwrap();
+                        if let TunnResult::WriteToTunnelV4(packet, _) =
+                            tunnel.decapsulate(Some(client.ip()), &received[..length], &mut output)
+                        {
+                            let ip = Ipv4Packet::new_checked(&*packet).unwrap();
+                            if let Ok(tcp) = TcpPacket::new_checked(ip.payload())
+                                && tcp.dst_port() == src_port
+                                && (tcp.fin() || tcp.rst())
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                let _ = expect_close_tx.send(closed);
+            }
+        });
+
+        let (attached, inbound_io) = oneshot::channel();
+        let handler: Arc<dyn PeerInboundHandler> =
+            Arc::new(CaptureInbound(Mutex::new(Some(attached))));
+        let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
+
+        // 512 KiB budget = room for exactly 2 inbound TCP sockets (2 * 128 KiB = 256 KiB each).
+        let budget =
+            WireGuardTcpBufferBudget::new(2 * 2 * inbound::NETSTACK_INBOUND_TCP_BUFFER_SIZE);
+        let transports =
+            prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+                .await
+                .unwrap();
+        let session = WireGuardSession::start_with_tcp_budget(
+            config,
+            transports,
+            EcnMode::Off,
+            Some(slot),
+            budget.clone(),
+        )
+        .await
+        .unwrap();
+        session.native_probe(Duration::from_secs(2)).await.unwrap();
+        let mut io = inbound_io.await.unwrap();
+
+        let dial_inbound = |src_port: u16| {
+            let open_tx = open_tx.clone();
+            async move {
+                let (tx, rx) = oneshot::channel();
+                open_tx.send((src_port, tx)).await.unwrap();
+                rx.await.unwrap()
+            }
+        };
+
+        assert!(!dial_inbound(40_001).await);
+        let conn_1 = io.tcp.recv().await.unwrap();
+        assert_eq!(conn_1.source, "192.0.2.1:40001".parse().unwrap());
+        assert_eq!(budget.available_permits(), 256);
+
+        assert!(!dial_inbound(40_002).await);
+        let conn_2 = io.tcp.recv().await.unwrap();
+        assert_eq!(conn_2.source, "192.0.2.1:40002".parse().unwrap());
+        assert_eq!(budget.available_permits(), 0);
+
+        // 3rd inbound connection exceeds the budget and must be dropped immediately without
+        // forwarding to the peer handler.
+        assert!(
+            dial_inbound(40_003).await,
+            "expected budget-exhausted inbound connection to be closed immediately"
+        );
+        assert!(
+            io.tcp.try_recv().is_err(),
+            "exhausted budget must not forward a 3rd inbound connection"
+        );
+        assert_eq!(budget.available_permits(), 0);
+
+        // Dropping one accepted connection releases its 256 KiB permits immediately so the
+        // listener accepts the next connection cleanly.
+        drop(conn_1);
+        assert_eq!(budget.available_permits(), 256);
+        assert!(!dial_inbound(40_004).await);
+        let conn_4 = io.tcp.recv().await.unwrap();
+        assert_eq!(conn_4.source, "192.0.2.1:40004".parse().unwrap());
+        assert_eq!(budget.available_permits(), 0);
+
+        drop(conn_2);
+        drop(conn_4);
+        assert_eq!(budget.available_permits(), 512);
+        drop(open_tx);
+        peer.abort();
+        drop(session);
     })
     .await
     .unwrap();

@@ -42,7 +42,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::UdpSocket;
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
 use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
@@ -52,7 +52,9 @@ const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
 const NETSTACK_MTU: usize = 65_535;
-const NETSTACK_TCP_BUFFER_SIZE: usize = 512 * 1024;
+const NETSTACK_OUTBOUND_TCP_BUFFER_SIZE: usize = 256 * 1024;
+const GLOBAL_WIREGUARD_TCP_BUFFER_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const TCP_BUFFER_BUDGET_UNIT_BYTES: usize = 1024;
 const NETWORK_PACKET_QUEUE: usize = 256;
 const NETSTACK_INGRESS_BYTES: usize = NETWORK_PACKET_QUEUE * 4096;
 const PEER_CONTROL_QUEUE: usize = 32;
@@ -324,6 +326,7 @@ pub(crate) struct WireGuardSession {
     driver_commands: mpsc::Sender<DriverCommand>,
     healthy: Arc<AtomicBool>,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
+    tcp_buffer_budget: WireGuardTcpBufferBudget,
     active_tcp: Arc<AtomicUsize>,
     active_udp: Arc<AtomicUsize>,
     next_port: AtomicU16,
@@ -371,6 +374,23 @@ impl WireGuardSession {
         ecn: EcnMode,
         inbound_slot: Option<PeerInboundSlot>,
     ) -> Result<Arc<Self>> {
+        Self::start_with_tcp_budget(
+            config,
+            transports,
+            ecn,
+            inbound_slot,
+            WireGuardTcpBufferBudget::global().clone(),
+        )
+        .await
+    }
+
+    async fn start_with_tcp_budget(
+        config: Arc<WireGuardConfig>,
+        transports: Vec<PeerTransport>,
+        ecn: EcnMode,
+        inbound_slot: Option<PeerInboundSlot>,
+        tcp_buffer_budget: WireGuardTcpBufferBudget,
+    ) -> Result<Arc<Self>> {
         if transports.len() != config.peers.len() {
             bail!(
                 "WireGuard transport count {} does not match peer count {}",
@@ -416,7 +436,7 @@ impl WireGuardSession {
             mtu: NETSTACK_MTU,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
-            tcp_buffer_size: NETSTACK_TCP_BUFFER_SIZE,
+            tcp_buffer_size: NETSTACK_OUTBOUND_TCP_BUFFER_SIZE,
             command_channel_capacity: Some(256),
             ..Default::default()
         };
@@ -440,7 +460,7 @@ impl WireGuardSession {
             return Err(anyhow::anyhow!(error)).context("configure WireGuard userspace netstack");
         }
         let (inbound, inbound_tasks) = match inbound_slot.filter(|_| config.peer_access()) {
-            Some(slot) => match inbound::start(&config, slot).await {
+            Some(slot) => match inbound::start(&config, slot, tcp_buffer_budget.clone()).await {
                 Ok((inbound, egress, tasks)) => (Some((inbound, egress)), Some(tasks)),
                 Err(error) => {
                     stack_task.abort();
@@ -575,6 +595,7 @@ impl WireGuardSession {
             driver_commands,
             healthy,
             runtime,
+            tcp_buffer_budget,
             active_tcp: Arc::new(AtomicUsize::new(0)),
             active_udp: Arc::new(AtomicUsize::new(0)),
             next_port: AtomicU16::new(rand::random()),
@@ -655,6 +676,9 @@ impl WireGuardSession {
         timeout: Duration,
     ) -> Result<OwnedWireGuardStream> {
         self.route_for(remote.ip())?;
+        let budget_permit = self
+            .tcp_buffer_budget
+            .try_acquire(NETSTACK_OUTBOUND_TCP_BUFFER_SIZE)?;
         let local_ip = self
             .config
             .local_ip_for(remote.ip())
@@ -666,7 +690,7 @@ impl WireGuardSession {
                 Ok(Ok(stream)) => {
                     self.active_tcp.fetch_add(1, Ordering::AcqRel);
                     return Ok(OwnedWireGuardStream {
-                        inner: stream,
+                        inner: BudgetedWireGuardTcpStream::new(stream, budget_permit),
                         session: Arc::clone(self),
                     });
                 }
@@ -775,8 +799,119 @@ impl WireGuardSession {
     }
 }
 
+fn tcp_socket_budget_permits(tcp_buffer_size: usize) -> Result<u32> {
+    let total_bytes = tcp_buffer_size
+        .checked_mul(2)
+        .context("WireGuard TCP socket buffer size overflow")?;
+    let permits = total_bytes.div_ceil(TCP_BUFFER_BUDGET_UNIT_BYTES).max(1);
+    u32::try_from(permits).context("WireGuard TCP socket memory budget permit count overflow")
+}
+
+/// Process-wide byte budget for smoltcp TCP sockets across all WireGuard
+/// outbound and inbound netstacks. Each permit represents 1 KiB of eagerly
+/// allocated `rx + tx` TCP socket buffer memory.
+#[derive(Clone, Debug)]
+pub(super) struct WireGuardTcpBufferBudget {
+    permits: Arc<Semaphore>,
+}
+
+static WIREGUARD_TCP_BUFFER_BUDGET: OnceLock<WireGuardTcpBufferBudget> = OnceLock::new();
+
+impl WireGuardTcpBufferBudget {
+    pub(super) fn global() -> &'static Self {
+        WIREGUARD_TCP_BUFFER_BUDGET
+            .get_or_init(|| Self::new(GLOBAL_WIREGUARD_TCP_BUFFER_BUDGET_BYTES))
+    }
+
+    pub(super) fn new(budget_bytes: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(budget_bytes / TCP_BUFFER_BUDGET_UNIT_BYTES)),
+        }
+    }
+
+    pub(super) fn try_acquire(&self, tcp_buffer_size: usize) -> Result<OwnedSemaphorePermit> {
+        let permits = tcp_socket_budget_permits(tcp_buffer_size)?;
+        Arc::clone(&self.permits)
+            .try_acquire_many_owned(permits)
+            .map_err(|_| anyhow::anyhow!("WireGuard TCP socket memory budget exhausted"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn available_permits(&self) -> usize {
+        self.permits.available_permits()
+    }
+}
+
+/// A WireGuard netstack TCP stream holding its global TCP buffer memory
+/// budget permits until dropped.
+pub(crate) struct BudgetedWireGuardTcpStream<S = ts_netstack_smoltcp::netsock::TcpStream> {
+    inner: S,
+    _budget_permit: OwnedSemaphorePermit,
+}
+
+impl<S> BudgetedWireGuardTcpStream<S> {
+    pub(super) fn new(inner: S, budget_permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            inner,
+            _budget_permit: budget_permit,
+        }
+    }
+}
+
+impl<S: fmt::Debug> fmt::Debug for BudgetedWireGuardTcpStream<S> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BudgetedWireGuardTcpStream")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for BudgetedWireGuardTcpStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for BudgetedWireGuardTcpStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
 struct OwnedWireGuardStream {
-    inner: ts_netstack_smoltcp::netsock::TcpStream,
+    inner: BudgetedWireGuardTcpStream,
     session: Arc<WireGuardSession>,
 }
 
@@ -803,6 +938,18 @@ impl AsyncWrite for OwnedWireGuardStream {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1560,11 +1707,11 @@ impl WireGuardSession {
 
         let mut stream = self.connect_ip(server, DNS_QUERY_TIMEOUT).await?;
         let length = u16::try_from(query.len()).context("WireGuard DNS query is too large")?;
-        stream.inner.write_all(&length.to_be_bytes()).await?;
-        stream.inner.write_all(&query).await?;
-        let response_length = stream.inner.read_u16().await?;
+        stream.write_all(&length.to_be_bytes()).await?;
+        stream.write_all(&query).await?;
+        let response_length = stream.read_u16().await?;
         let mut response = vec![0; usize::from(response_length)];
-        stream.inner.read_exact(&mut response).await?;
+        stream.read_exact(&mut response).await?;
         parse_address_response(&query, &response, false)?
             .context("truncated DNS response after TCP fallback")
     }
