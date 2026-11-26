@@ -217,6 +217,9 @@ impl RefreshedRouteMetadata {
     }
 
     pub(super) fn apply_to(self, destination: &UdpDestination, entry: &mut TypedCachedRoute) {
+        if entry.route().policy_key != self.policy_key {
+            return;
+        }
         entry.apply_refreshed_metadata(
             destination,
             self.policy,
@@ -230,23 +233,6 @@ impl RefreshedRouteMetadata {
             self.pre_matching,
             self.resolved_at,
         );
-    }
-
-    #[cfg(test)]
-    pub(super) fn apply_to_cached(self, cached: &mut CachedUdpRoute) {
-        cached.policy = self.policy;
-        cached.policy_key = self.policy_key;
-        cached.rule = self.rule;
-        cached.rule_value = self.rule_value;
-        cached.matched_sub_rules = self.matched_sub_rules;
-        cached.group = self.group;
-        cached.proxy_target =
-            (!matches!(cached.leaf.outbound, Outbound::Direct | Outbound::Reject(_)))
-                .then_some(self.proxy_target)
-                .flatten();
-        cached.dns = self.dns;
-        cached.pre_matching = self.pre_matching;
-        cached.resolved_at = self.resolved_at;
     }
 }
 
@@ -384,6 +370,7 @@ pub(super) async fn revalidate_policy_routes_async(
 
 pub(super) struct RevalidatedLeafResult {
     expected_policy_key: String,
+    expected_root_generation: u64,
     root_generation: u64,
     leaf_name: String,
     leaf: LeafPolicy,
@@ -397,6 +384,7 @@ impl RevalidatedLeafResult {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         expected_policy_key: String,
+        expected_root_generation: u64,
         root_generation: u64,
         leaf_name: String,
         leaf: LeafPolicy,
@@ -407,6 +395,7 @@ impl RevalidatedLeafResult {
     ) -> Self {
         Self {
             expected_policy_key,
+            expected_root_generation,
             root_generation,
             leaf_name,
             leaf,
@@ -422,7 +411,9 @@ impl RevalidatedLeafResult {
         destination: &UdpDestination,
         entry: &mut TypedCachedRoute,
     ) -> Option<String> {
-        if entry.route().policy_key != self.expected_policy_key {
+        if entry.route().policy_key != self.expected_policy_key
+            || entry.route().root_generation != self.expected_root_generation
+        {
             return None;
         }
         entry.apply_revalidated_leaf(
@@ -705,136 +696,84 @@ impl PendingPolicyReconciles {
     }
 }
 
-/// Legacy test-facing opening tracker retained for `udp_relay::tests`.
-#[cfg(test)]
+/// Bounded, deduplicated, packetless background route refreshes and leaf
+/// revalidations for already-cached destinations so established flows keep
+/// forwarding immediately while refreshes run asynchronously.
+/// Dropping this container aborts every in-flight refresh task immediately.
 #[derive(Default)]
-pub(crate) struct OpeningUdpSessions {
-    queued: HashMap<SessionKey, OpeningUdpSession>,
-    tasks: JoinSet<OpenedUdpSession>,
+pub(super) struct PendingRouteRefreshes {
+    in_flight: HashMap<UdpDestination, tokio::task::Id>,
+    tasks: JoinSet<CompletedRouteResolution>,
 }
 
-#[cfg(test)]
-struct OpeningUdpSession {
-    task: tokio::task::Id,
-    packets: Vec<UdpSessionPacket>,
-}
-
-#[cfg(test)]
-impl OpeningUdpSessions {
-    pub(crate) fn len(&self) -> usize {
-        self.queued.len()
+impl PendingRouteRefreshes {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.in_flight.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
 
-    pub(crate) fn contains(&self, key: &SessionKey) -> bool {
-        self.queued.contains_key(key)
+    pub(super) fn contains(&self, destination: &UdpDestination) -> bool {
+        self.in_flight.contains_key(destination)
     }
 
-    pub(crate) fn queue(&mut self, key: &SessionKey, packet: UdpSessionPacket) -> Result<()> {
-        let opening = self
-            .queued
-            .get_mut(key)
-            .context("UDP session is not opening")?;
-        if opening.packets.len() >= OPENING_QUEUE_MAX {
-            bail!("UDP session is still opening and its queue is full");
-        }
-        opening.packets.push(packet);
-        Ok(())
-    }
-
-    pub(crate) fn spawn<F>(&mut self, key: SessionKey, first: UdpSessionPacket, open: F)
+    pub(super) fn spawn<F>(&mut self, destination: UdpDestination, refresh: F) -> Result<()>
     where
-        F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
+        F: Future<Output = Result<RouteResolutionOutcome>> + Send + 'static,
     {
-        let task_key = key.clone();
+        if self.in_flight.contains_key(&destination) {
+            return Ok(());
+        }
+        if self.in_flight.len() >= MAX_PENDING_RESOLUTIONS {
+            bail!("too many pending UDP route refreshes for this association");
+        }
+        let task_destination = destination.clone();
         let task = self
             .tasks
             .spawn(async move {
-                let opened = tokio::time::timeout(OPENING_MAX_AGE, open)
+                let outcome = tokio::time::timeout(OPENING_MAX_AGE, refresh)
                     .await
                     .unwrap_or_else(|_| {
                         Err(anyhow::anyhow!(
-                            "UDP session open timed out after {OPENING_MAX_AGE:?}"
+                            "UDP route refresh timed out after {OPENING_MAX_AGE:?}"
                         ))
                     });
-                (task_key, opened)
+                CompletedRouteResolution {
+                    destination: task_destination,
+                    outcome,
+                }
             })
             .id();
-        self.queued.insert(
-            key,
-            OpeningUdpSession {
-                task,
-                packets: vec![first],
-            },
-        );
+        self.in_flight.insert(destination, task);
+        Ok(())
     }
 
-    /// The next finished open. Pending forever while nothing is opening.
-    pub(crate) async fn join_next(&mut self) -> Result<OpenedUdpSession, tokio::task::JoinError> {
+    pub(super) async fn join_next(
+        &mut self,
+    ) -> Result<CompletedRouteResolution, tokio::task::JoinError> {
         match self.tasks.join_next().await {
             Some(joined) => joined,
             None => std::future::pending().await,
         }
     }
 
-    /// Installs a finished open and sends its queued packets. A transport no
-    /// cached route refers to any more, because the route changed while it
-    /// was opening, is dropped as the retirement sweeps would have done.
-    pub(crate) fn complete(
+    pub(super) fn take_completed(
         &mut self,
-        joined: Result<OpenedUdpSession, tokio::task::JoinError>,
-        route_cache: &HashMap<(String, u16), CachedUdpRoute>,
-        sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    ) {
-        let (key, opened) = match joined {
-            Ok(opened) => opened,
+        joined: Result<CompletedRouteResolution, tokio::task::JoinError>,
+    ) -> Option<(UdpDestination, Result<RouteResolutionOutcome>)> {
+        let completed = match joined {
+            Ok(completed) => completed,
             Err(error) => {
-                // Only the task knew its key.
-                self.queued.retain(|_, opening| opening.task != error.id());
-                debug!(error = %error, "socks5 udp session open task failed");
-                return;
+                self.in_flight.retain(|_, id| *id != error.id());
+                debug!(error = %error, "socks5 udp route refresh task failed");
+                return None;
             }
         };
-        let Some(opening) = self.queued.remove(&key) else {
-            return;
-        };
-        let handle = match opened {
-            Ok(handle) => handle,
-            Err(error) => {
-                debug!(
-                    error = %error,
-                    dropped = opening.packets.len(),
-                    "socks5 udp packet drop"
-                );
-                return;
-            }
-        };
-        if !route_cache
-            .values()
-            .any(|route| udp_session_key(key.client, route) == key)
-        {
-            debug!(
-                dropped = opening.packets.len(),
-                "socks5 udp session route changed while opening"
-            );
-            return;
-        }
-        for (host, port, payload) in opening.packets {
-            match handle.try_send(host, port, payload) {
-                Ok(true) => {}
-                Ok(false) => {
-                    debug!("dropping queued SOCKS5 UDP packet because the session queue is full");
-                }
-                Err(error) => {
-                    debug!(error = %error, "socks5 udp packet drop");
-                    break;
-                }
-            }
-        }
-        sessions.insert(key, handle);
+        self.in_flight.remove(&completed.destination)?;
+        Some((completed.destination, completed.outcome))
     }
 }
 
@@ -843,6 +782,179 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use tokio::sync::oneshot;
+
+    fn dummy_typed_route(
+        destination: &UdpDestination,
+        policy: &str,
+        root_generation: u64,
+        leaf_name: &str,
+        leaf_generation: u64,
+    ) -> TypedCachedRoute {
+        let policy_key = policy_identity_key(policy);
+        let transport_identity = Arc::new(UdpTransportIdentity {
+            policy_key: policy_key.clone(),
+            leaf_name: leaf_name.to_string(),
+            leaf_generation,
+            smart_group: None,
+            smart_target_host: None,
+        });
+        TypedCachedRoute::new(
+            &destination.0,
+            CachedUdpRoute {
+                policy: policy.to_string(),
+                policy_key,
+                rule: "FINAL#0".to_string(),
+                rule_value: None,
+                matched_sub_rules: Vec::new(),
+                group: policy.to_string(),
+                leaf_name: leaf_name.to_string(),
+                leaf: LeafPolicy::from(Outbound::Direct),
+                smart_group: None,
+                smart_target_host: None,
+                proxy_target: None,
+                group_choices: Vec::new(),
+                dns: crate::runtime::ControlConnectionDnsDecision {
+                    mode: "not_required".into(),
+                    addresses: Vec::new(),
+                },
+                pre_matching: false,
+                root_generation,
+                leaf_generation,
+                protocol: "UDP",
+                resolved_at: Instant::now(),
+                transport_identity,
+            },
+        )
+    }
+
+    #[test]
+    fn revalidated_leaf_rejects_stale_root_generation_and_policy_mismatch() {
+        let destination = (
+            UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            53,
+        );
+        let mut entry = dummy_typed_route(&destination, "GroupA", 2, "LeafG2", 20);
+
+        // Slower revalidation from older generation G0 -> G1 must NOT overwrite G2.
+        let stale = RevalidatedLeafResult::new(
+            policy_identity_key("GroupA"),
+            0,
+            1,
+            "LeafG1".to_string(),
+            LeafPolicy::from(Outbound::Direct),
+            10,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!(stale.apply_to(&destination, &mut entry).is_none());
+        assert_eq!(entry.route().root_generation, 2);
+        assert_eq!(entry.route().leaf_name, "LeafG2");
+        assert_eq!(entry.route().leaf_generation, 20);
+
+        // Mismatched policy_key must NOT overwrite even when expected_root_generation matches.
+        let wrong_policy = RevalidatedLeafResult::new(
+            policy_identity_key("GroupB"),
+            2,
+            3,
+            "LeafOther".to_string(),
+            LeafPolicy::from(Outbound::Direct),
+            30,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert!(wrong_policy.apply_to(&destination, &mut entry).is_none());
+        assert_eq!(entry.route().root_generation, 2);
+        assert_eq!(entry.route().leaf_name, "LeafG2");
+
+        // Matching policy_key and expected_root_generation (G2 -> G3) applies cleanly.
+        let current = RevalidatedLeafResult::new(
+            policy_identity_key("GroupA"),
+            2,
+            3,
+            "LeafG3".to_string(),
+            LeafPolicy::from(Outbound::Direct),
+            30,
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            current.apply_to(&destination, &mut entry),
+            Some(policy_identity_key("GroupA"))
+        );
+        assert_eq!(entry.route().root_generation, 3);
+        assert_eq!(entry.route().leaf_name, "LeafG3");
+        assert_eq!(entry.route().leaf_generation, 30);
+    }
+
+    #[tokio::test]
+    async fn pending_route_refreshes_deduplicate_enforce_bounds_and_abort_on_drop() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut refreshes = PendingRouteRefreshes::default();
+            let mut drop_receivers = Vec::new();
+
+            struct Notify(Option<oneshot::Sender<()>>);
+            impl Drop for Notify {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.0.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+
+            for index in 0..MAX_PENDING_RESOLUTIONS {
+                let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+                drop_receivers.push(dropped_rx);
+                let notify = Notify(Some(dropped_tx));
+                let dest = (
+                    UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, (index + 1) as u8))),
+                    53,
+                );
+                refreshes
+                    .spawn(dest, async move {
+                        let _notify = notify;
+                        std::future::pending::<Result<RouteResolutionOutcome>>().await
+                    })
+                    .unwrap();
+            }
+            assert_eq!(refreshes.len(), MAX_PENDING_RESOLUTIONS);
+
+            // Re-spawning an already in-flight destination is a no-op deduplication.
+            let first_dest = (
+                UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                53,
+            );
+            refreshes
+                .spawn(first_dest, async {
+                    std::future::pending::<Result<RouteResolutionOutcome>>().await
+                })
+                .unwrap();
+            assert_eq!(refreshes.len(), MAX_PENDING_RESOLUTIONS);
+
+            // A new distinct destination beyond MAX_PENDING_RESOLUTIONS is rejected.
+            let overflow = (
+                UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+                53,
+            );
+            assert!(
+                refreshes
+                    .spawn(overflow, async {
+                        std::future::pending::<Result<RouteResolutionOutcome>>().await
+                    })
+                    .is_err()
+            );
+
+            // Dropping the tracker aborts every in-flight refresh task immediately.
+            drop(refreshes);
+            for rx in drop_receivers {
+                rx.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn pending_route_resolutions_enforce_bounds_and_abort_on_drop() {

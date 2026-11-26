@@ -15,13 +15,13 @@ const MAX_HOLD: Duration = Duration::from_secs(1);
 /// Admitted datagrams from `QuicHelloGate::admit`.
 ///
 /// The common single-packet fast path (non-QUIC, non-Initial QUIC, or a
-/// complete 1-packet ClientHello) returns `Single` or `Empty` with zero heap
-/// allocation for any outer `Vec`.
+/// complete 1-packet ClientHello with nothing expired) returns `Single` or
+/// `Empty` with zero heap allocation for any outer `Vec`.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum QuicHelloGateOutput {
     Empty,
-    Single(ParsedSocks5Datagram),
-    Batch(Vec<ParsedSocks5Datagram>),
+    Single((SocketAddr, ParsedSocks5Datagram)),
+    Batch(Vec<(SocketAddr, ParsedSocks5Datagram)>),
 }
 
 impl QuicHelloGateOutput {
@@ -33,12 +33,12 @@ impl QuicHelloGateOutput {
 
 pub(super) enum QuicHelloGateIter {
     Empty,
-    Single(Option<ParsedSocks5Datagram>),
-    Batch(std::vec::IntoIter<ParsedSocks5Datagram>),
+    Single(Option<(SocketAddr, ParsedSocks5Datagram)>),
+    Batch(std::vec::IntoIter<(SocketAddr, ParsedSocks5Datagram)>),
 }
 
 impl Iterator for QuicHelloGateIter {
-    type Item = ParsedSocks5Datagram;
+    type Item = (SocketAddr, ParsedSocks5Datagram);
 
     fn next(&mut self) -> Option<Self::Item> {
         match self {
@@ -50,22 +50,41 @@ impl Iterator for QuicHelloGateIter {
 }
 
 impl IntoIterator for QuicHelloGateOutput {
-    type Item = ParsedSocks5Datagram;
+    type Item = (SocketAddr, ParsedSocks5Datagram);
     type IntoIter = QuicHelloGateIter;
 
     fn into_iter(self) -> Self::IntoIter {
         match self {
             Self::Empty => QuicHelloGateIter::Empty,
-            Self::Single(datagram) => QuicHelloGateIter::Single(Some(datagram)),
+            Self::Single(item) => QuicHelloGateIter::Single(Some(item)),
             Self::Batch(packets) => QuicHelloGateIter::Batch(packets.into_iter()),
         }
     }
 }
 
+fn combine_flushed(
+    mut flushed: Vec<(SocketAddr, ParsedSocks5Datagram)>,
+    current: QuicHelloGateOutput,
+) -> QuicHelloGateOutput {
+    if flushed.is_empty() {
+        return current;
+    }
+    match current {
+        QuicHelloGateOutput::Empty => QuicHelloGateOutput::Batch(flushed),
+        QuicHelloGateOutput::Single(item) => {
+            flushed.push(item);
+            QuicHelloGateOutput::Batch(flushed)
+        }
+        QuicHelloGateOutput::Batch(mut packets) => {
+            flushed.append(&mut packets);
+            QuicHelloGateOutput::Batch(flushed)
+        }
+    }
+}
+
 struct Held {
-    from: SocketAddr,
     hello: QuicHelloAssembler,
-    packets: Vec<ParsedSocks5Datagram>,
+    packets: Vec<(SocketAddr, ParsedSocks5Datagram)>,
     started: Instant,
 }
 
@@ -92,8 +111,7 @@ impl QuicHelloGate {
         let mut flushed = Vec::new();
         self.held.retain(|_, held| {
             if now.saturating_duration_since(held.started) >= MAX_HOLD {
-                let from = held.from;
-                flushed.extend(held.packets.drain(..).map(|packet| (from, packet)));
+                flushed.append(&mut held.packets);
                 false
             } else {
                 true
@@ -102,9 +120,10 @@ impl QuicHelloGate {
         flushed
     }
 
-    /// Returns the SOCKS5 datagrams to handle now, in arrival order. A packet
-    /// is held while its ClientHello is incomplete; a dropped QUIC flow returns
-    /// `QuicHelloGateOutput::Empty`.
+    /// Returns the SOCKS5 datagrams to handle now, in arrival order, together
+    /// with each datagram's original client source address. A packet is held
+    /// while its ClientHello is incomplete; expired partial hellos are flushed
+    /// rather than discarded even when `admit` runs before `flush_expired`.
     pub(super) fn admit(
         &mut self,
         inspect: &HttpInspectConfig,
@@ -112,17 +131,28 @@ impl QuicHelloGate {
         datagram: ParsedSocks5Datagram,
     ) -> QuicHelloGateOutput {
         if !inspect.blocks_quic() {
-            return QuicHelloGateOutput::Single(datagram);
+            if self.held.is_empty() {
+                return QuicHelloGateOutput::Single((from, datagram));
+            }
+            return combine_flushed(
+                self.flush_expired(),
+                QuicHelloGateOutput::Single((from, datagram)),
+            );
         }
-        if !self.held.is_empty() {
-            // A client sends the rest of a hello at once; a stale one was lost
-            // and is retransmitted from the start.
-            self.held
-                .retain(|_, held| held.started.elapsed() < MAX_HOLD);
-        }
+        let flushed = self.flush_expired();
+        let current = self.admit_current(inspect, from, datagram);
+        combine_flushed(flushed, current)
+    }
+
+    fn admit_current(
+        &mut self,
+        inspect: &HttpInspectConfig,
+        from: SocketAddr,
+        datagram: ParsedSocks5Datagram,
+    ) -> QuicHelloGateOutput {
         if !classify_udp_protocol(datagram.payload(), datagram.port()).eq_ignore_ascii_case("QUIC")
         {
-            return QuicHelloGateOutput::Single(datagram);
+            return QuicHelloGateOutput::Single((from, datagram));
         }
         let client = from.ip();
         if datagram
@@ -139,7 +169,7 @@ impl QuicHelloGate {
         let key = (datagram.host().clone(), datagram.port());
         if let Some(held) = self.held.get_mut(&key) {
             let hello = held.hello.push(datagram.payload());
-            held.packets.push(datagram);
+            held.packets.push((from, datagram));
             if hello == QuicHello::Incomplete {
                 return QuicHelloGateOutput::Empty;
             }
@@ -162,7 +192,7 @@ impl QuicHelloGate {
             };
         }
         if !is_quic_initial(datagram.payload()) {
-            return QuicHelloGateOutput::Single(datagram);
+            return QuicHelloGateOutput::Single((from, datagram));
         }
         let mut assembler = QuicHelloAssembler::default();
         let hello = assembler.push(datagram.payload());
@@ -171,9 +201,8 @@ impl QuicHelloGate {
                 self.held.insert(
                     key,
                     Held {
-                        from,
                         hello: assembler,
-                        packets: vec![datagram],
+                        packets: vec![(from, datagram)],
                         started: Instant::now(),
                     },
                 );
@@ -192,7 +221,7 @@ impl QuicHelloGate {
                 );
                 QuicHelloGateOutput::Empty
             }
-            _ => QuicHelloGateOutput::Single(datagram),
+            _ => QuicHelloGateOutput::Single((from, datagram)),
         }
     }
 }
@@ -247,23 +276,23 @@ mod tests {
         let mut gate = QuicHelloGate::default();
         assert_eq!(
             gate.admit(&disabled, from, non_quic.clone()),
-            QuicHelloGateOutput::Single(non_quic.clone())
+            QuicHelloGateOutput::Single((from, non_quic.clone()))
         );
         assert_eq!(
             gate.admit(&allowed, from, non_quic.clone()),
-            QuicHelloGateOutput::Single(non_quic)
+            QuicHelloGateOutput::Single((from, non_quic))
         );
         assert_eq!(
             gate.admit(&allowed, from, quic_short_header.clone()),
-            QuicHelloGateOutput::Single(quic_short_header)
+            QuicHelloGateOutput::Single((from, quic_short_header))
         );
         assert_eq!(
             gate.admit(&allowed, from, single_initial_v4.clone()),
-            QuicHelloGateOutput::Single(single_initial_v4.clone())
+            QuicHelloGateOutput::Single((from, single_initial_v4.clone()))
         );
         assert_eq!(
             gate.admit(&allowed, from, single_initial_v6.clone()),
-            QuicHelloGateOutput::Single(single_initial_v6.clone())
+            QuicHelloGateOutput::Single((from, single_initial_v6.clone()))
         );
         assert_eq!(
             gate.admit(&blocked, from, single_initial_v4),
@@ -295,7 +324,7 @@ mod tests {
         assert!(gate.admit(&other, from, first.clone()).is_empty());
         assert_eq!(
             gate.admit(&other, from, second.clone()),
-            QuicHelloGateOutput::Batch(vec![first.clone(), second.clone()])
+            QuicHelloGateOutput::Batch(vec![(from, first.clone()), (from, second.clone())])
         );
         assert!(gate.held.is_empty());
 
@@ -304,12 +333,12 @@ mod tests {
         let mut gate = QuicHelloGate::default();
         assert_eq!(
             gate.admit(&disabled, from, first.clone()),
-            QuicHelloGateOutput::Single(first)
+            QuicHelloGateOutput::Single((from, first))
         );
     }
 
     #[test]
-    fn stale_partial_hello_restarts_from_the_retransmission() {
+    fn stale_partial_hello_is_flushed_and_restarts_from_the_retransmission() {
         let from = client_addr();
         let (first, second) = split_packets();
         let other = HttpInspectConfig::with_mitm(sample_mitm_runtime("other.example.test", true));
@@ -318,16 +347,20 @@ mod tests {
         gate.held.values_mut().for_each(|held| {
             held.started -= MAX_HOLD;
         });
-        // The stale half is gone, so the hello completes only once the client
-        // retransmits it.
-        assert!(gate.admit(&other, from, second.clone()).is_empty());
+        // The expired partial hello is flushed rather than discarded, while the
+        // new partial hello starts fresh and completes once the client
+        // retransmits the other half.
+        assert_eq!(
+            gate.admit(&other, from, second.clone()),
+            QuicHelloGateOutput::Batch(vec![(from, first.clone())])
+        );
         assert_eq!(
             gate.held.values().next().unwrap().packets,
-            vec![second.clone()]
+            vec![(from, second.clone())]
         );
         assert_eq!(
             gate.admit(&other, from, first.clone()),
-            QuicHelloGateOutput::Batch(vec![second, first])
+            QuicHelloGateOutput::Batch(vec![(from, second), (from, first)])
         );
         assert!(gate.held.is_empty());
     }
@@ -346,6 +379,49 @@ mod tests {
             held.started -= MAX_HOLD;
         });
         assert_eq!(gate.flush_expired(), vec![(from, first)]);
+        assert!(gate.held.is_empty());
+        assert!(gate.next_expiry().is_none());
+    }
+
+    #[test]
+    fn expired_partial_hello_is_flushed_with_original_source_when_admit_runs_first() {
+        let from_expired = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_001);
+        let from_next = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_002);
+        let (first, _) = split_packets();
+        let unrelated = datagram(
+            UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))),
+            53,
+            b"dns-query".to_vec(),
+        );
+        let blocked_quic = single_initial_packet(UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(
+            198, 51, 100, 21,
+        ))));
+        let inspect = HttpInspectConfig::with_mitm(sample_mitm_runtime("split.example.test", true));
+
+        // 1. Expired partial hello followed by a normal packet from a distinct source:
+        //    both are emitted in order with each packet's original source preserved.
+        let mut gate = QuicHelloGate::default();
+        assert!(gate.admit(&inspect, from_expired, first.clone()).is_empty());
+        gate.held.values_mut().for_each(|held| {
+            held.started -= MAX_HOLD;
+        });
+        assert_eq!(
+            gate.admit(&inspect, from_next, unrelated.clone()),
+            QuicHelloGateOutput::Batch(vec![(from_expired, first.clone()), (from_next, unrelated)])
+        );
+        assert!(gate.held.is_empty());
+        assert!(gate.next_expiry().is_none());
+
+        // 2. Expired partial hello followed by a blocked QUIC packet: the expired
+        //    hello is still flushed even though the newly arriving packet is dropped.
+        assert!(gate.admit(&inspect, from_expired, first.clone()).is_empty());
+        gate.held.values_mut().for_each(|held| {
+            held.started -= MAX_HOLD;
+        });
+        assert_eq!(
+            gate.admit(&inspect, from_next, blocked_quic),
+            QuicHelloGateOutput::Batch(vec![(from_expired, first)])
+        );
         assert!(gate.held.is_empty());
         assert!(gate.next_expiry().is_none());
     }

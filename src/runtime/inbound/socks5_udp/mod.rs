@@ -1,15 +1,13 @@
 //! SOCKS5 UDP ASSOCIATE inbound handler and route/session cache.
 
-#[cfg(test)]
-pub(crate) mod opening;
-#[cfg(not(test))]
 mod opening;
 mod quic_hello;
 
+#[cfg(test)]
+pub(crate) use opening::OPENING_QUEUE_MAX;
+
 use crate::runtime::dns::LocalProxyTarget;
 use crate::runtime::group::{PolicyEngine, UdpGroupChoice, policy_identity_key};
-#[cfg(test)]
-use crate::runtime::inbound::proxy_target_host;
 use crate::runtime::inbound::{
     InboundCtx, ResolvedPolicy, base_meta, connection_dns_decision, group_for_policy,
 };
@@ -21,15 +19,11 @@ use crate::runtime::udp_relay::{
     UDP_ROUTE_CACHE_TTL, UdpReplySink, UdpSessionHandle, UdpSessionLog, UdpSessionRoute,
     open_udp_session,
 };
-#[cfg(test)]
-use crate::runtime::udp_relay::{UdpSessionPacket, parse_socks5_udp};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-#[cfg(test)]
-use opening::OpeningUdpSessions;
 use opening::{
-    PendingPolicyReconciles, PendingRouteResolutions, QueuedDatagram, RevalidatedLeafResult,
-    RouteResolutionOutcome, TypedOpeningSessions, resolve_route_async,
+    PendingPolicyReconciles, PendingRouteRefreshes, PendingRouteResolutions, QueuedDatagram,
+    RevalidatedLeafResult, RouteResolutionOutcome, TypedOpeningSessions, resolve_route_async,
     revalidate_policy_routes_async,
 };
 use std::collections::{HashMap, HashSet};
@@ -302,8 +296,8 @@ impl TypedCachedRoute {
     }
 
     #[cfg(test)]
-    fn into_route(self) -> CachedUdpRoute {
-        self.route
+    fn set_resolved_at_for_test(&mut self, resolved_at: Instant) {
+        self.route.resolved_at = resolved_at;
     }
 
     fn wire_host(&self) -> &str {
@@ -469,6 +463,20 @@ pub(super) fn push_reaper(reapers: &mut Vec<JoinHandle<()>>, reaper: JoinHandle<
     reapers.push(reaper);
 }
 
+fn reap_closed_session_nonblocking(
+    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
+    reapers: &mut Vec<JoinHandle<()>>,
+    key: &SessionKey,
+) -> bool {
+    if sessions.get(key).is_some_and(UdpSessionHandle::is_closed)
+        && let Some(handle) = sessions.remove(key)
+    {
+        push_reaper(reapers, handle.begin_reap().spawn_reaper());
+        return true;
+    }
+    false
+}
+
 fn reap_closed_sessions_at_capacity_nonblocking(
     sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
     opening: usize,
@@ -491,12 +499,13 @@ fn reap_closed_sessions_at_capacity_nonblocking(
 }
 
 #[derive(Default)]
-struct AssociationRuntimeState {
+pub(crate) struct AssociationRuntimeState {
     sessions: HashMap<SessionKey, UdpSessionHandle>,
     route_cache: HashMap<UdpDestination, TypedCachedRoute>,
     pending_policy_sweeps: HashSet<String>,
     opening: TypedOpeningSessions,
     resolving: PendingRouteResolutions,
+    refreshing: PendingRouteRefreshes,
     reconciling: PendingPolicyReconciles,
     reapers: Vec<JoinHandle<()>>,
 }
@@ -523,113 +532,207 @@ impl AssociationRuntimeState {
 
         if let Some(cached) = self.route_cache.get(&destination) {
             let route = cached.route();
-            let fresh = route.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL;
-            if fresh {
-                match engine.policy_generation_by_key(&route.policy_key) {
-                    Some(root_generation) if route.root_generation == root_generation => {
-                        if !self.pending_policy_sweeps.is_empty() {
-                            self.schedule_pending_policy_reconciles(engine);
-                        }
-                        self.dispatch_with_cached_route(
-                            &destination,
-                            from,
-                            payload,
-                            sock,
-                            ctx,
-                            engine,
-                            conn_log,
-                        );
-                        return;
-                    }
-                    Some(root_generation) => {
-                        let policy = route.policy.clone();
-                        let policy_key = route.policy_key.clone();
-                        let group_choices = route.group_choices.clone();
+            if let Some(root_generation) = engine.policy_generation_by_key(&route.policy_key) {
+                let fresh = route.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL;
+                if !fresh {
+                    if !self.refreshing.contains(&destination) {
+                        let existing = Some((
+                            route.policy.clone(),
+                            route.root_generation,
+                            route.group_choices.clone(),
+                            route.protocol,
+                        ));
+                        let protocol = route.protocol;
+                        let task_ctx = ctx.clone();
                         let task_engine = Arc::clone(engine);
                         let task_host = destination.0.clone();
-                        if let Err(error) =
-                            self.resolving
-                                .spawn(destination, from, payload, async move {
-                                    let host_str = task_host.to_string();
-                                    let resolved = task_engine
-                                        .revalidate_datagram_leaf(
-                                            &policy,
-                                            &host_str,
-                                            &group_choices,
-                                        )
-                                        .await?;
-                                    let leaf_generation = task_engine
-                                        .policy_generation(&resolved.leaf_name)
-                                        .with_context(|| {
-                                            format!("unknown UDP leaf `{}`", resolved.leaf_name)
-                                        })?;
-                                    let smart_target_host = resolved
-                                        .smart_group
-                                        .as_ref()
-                                        .map(|_| task_host.smart_target_host());
-                                    Ok(RouteResolutionOutcome::RevalidatedLeaf(Box::new(
-                                        RevalidatedLeafResult::new(
-                                            policy_key,
-                                            root_generation,
-                                            resolved.leaf_name,
-                                            resolved.leaf,
-                                            leaf_generation,
-                                            resolved.smart_group,
-                                            smart_target_host,
-                                            resolved.group_choices,
-                                        ),
-                                    )))
-                                })
-                        {
-                            debug!(error = %error, "socks5 udp packet drop");
+                        if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
+                            resolve_route_async(
+                                task_ctx,
+                                task_engine,
+                                from,
+                                task_host,
+                                port,
+                                protocol,
+                                existing,
+                            )
+                            .await
+                        }) {
+                            debug!(error = %error, "defer socks5 udp background route refresh");
                         }
-                        return;
                     }
-                    None => {
-                        debug!(
-                            policy = %route.policy,
-                            "socks5 udp packet drop: unknown UDP policy"
-                        );
-                        return;
-                    }
+                } else if route.root_generation != root_generation {
+                    self.maybe_spawn_leaf_revalidation(&destination, engine);
                 }
+                if !self.pending_policy_sweeps.is_empty() {
+                    self.schedule_pending_policy_reconciles(engine);
+                }
+                self.dispatch_with_cached_route(
+                    &destination,
+                    from,
+                    payload,
+                    sock,
+                    ctx,
+                    engine,
+                    conn_log,
+                );
+                return;
             }
         }
 
-        // Route cache miss or TTL expiry: offload async policy/DNS resolution
-        // and leaf resolution so other flows on this association never stall.
-        let existing = self.route_cache.get(&destination).map(|entry| {
-            let route = entry.route();
-            (
-                route.policy.clone(),
-                route.root_generation,
-                route.group_choices.clone(),
-                route.protocol,
-            )
-        });
-        let protocol = existing
-            .as_ref()
-            .map_or_else(|| classify_udp_protocol(&payload, port), |e| e.3);
+        // Cold cache miss (or cached policy no longer exists in engine): offload
+        // async policy/DNS resolution and leaf resolution so other flows on this
+        // association never stall.
+        let protocol = self.route_cache.get(&destination).map_or_else(
+            || classify_udp_protocol(&payload, port),
+            |e| e.route().protocol,
+        );
         let task_ctx = ctx.clone();
         let task_engine = Arc::clone(engine);
         let task_host = destination.0.clone();
         if let Err(error) = self
             .resolving
             .spawn(destination, from, payload, async move {
-                resolve_route_async(
-                    task_ctx,
-                    task_engine,
-                    from,
-                    task_host,
-                    port,
-                    protocol,
-                    existing,
-                )
-                .await
+                resolve_route_async(task_ctx, task_engine, from, task_host, port, protocol, None)
+                    .await
             })
         {
             debug!(error = %error, "socks5 udp packet drop");
         }
+    }
+
+    fn maybe_spawn_leaf_revalidation(
+        &mut self,
+        destination: &UdpDestination,
+        engine: &Arc<PolicyEngine>,
+    ) -> bool {
+        let Some(cached) = self.route_cache.get(destination) else {
+            return false;
+        };
+        let route = cached.route();
+        let Some(root_generation) = engine.policy_generation_by_key(&route.policy_key) else {
+            return false;
+        };
+        if route.root_generation == root_generation {
+            return false;
+        }
+        if self.refreshing.contains(destination) {
+            return true;
+        }
+        let policy = route.policy.clone();
+        let policy_key = route.policy_key.clone();
+        let expected_root_generation = route.root_generation;
+        let group_choices = route.group_choices.clone();
+        let task_engine = Arc::clone(engine);
+        let task_host = destination.0.clone();
+        if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
+            let host_str = task_host.to_string();
+            let resolved = task_engine
+                .revalidate_datagram_leaf(&policy, &host_str, &group_choices)
+                .await?;
+            let leaf_generation = task_engine
+                .policy_generation(&resolved.leaf_name)
+                .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+            let smart_target_host = resolved
+                .smart_group
+                .as_ref()
+                .map(|_| task_host.smart_target_host());
+            Ok(RouteResolutionOutcome::RevalidatedLeaf(Box::new(
+                RevalidatedLeafResult::new(
+                    policy_key,
+                    expected_root_generation,
+                    root_generation,
+                    resolved.leaf_name,
+                    resolved.leaf,
+                    leaf_generation,
+                    resolved.smart_group,
+                    smart_target_host,
+                    resolved.group_choices,
+                ),
+            )))
+        }) {
+            debug!(error = %error, "defer socks5 udp background leaf revalidation");
+            return false;
+        }
+        true
+    }
+
+    fn apply_route_resolution_outcome(
+        &mut self,
+        destination: &UdpDestination,
+        outcome: RouteResolutionOutcome,
+        engine: &Arc<PolicyEngine>,
+    ) -> bool {
+        let mut sweep_association_sessions = false;
+        match outcome {
+            RouteResolutionOutcome::RefreshMetadata(metadata) => {
+                if let Some(entry) = self.route_cache.get_mut(destination) {
+                    metadata.apply_to(destination, entry);
+                } else {
+                    debug!("socks5 udp cached route evicted while refreshing");
+                    return false;
+                }
+            }
+            RouteResolutionOutcome::Install(entry) => {
+                let new_policy_key = entry.route().policy_key.clone();
+                if let Some(previous) = self.route_cache.get_mut(destination)
+                    && previous.route().policy_key == new_policy_key
+                    && previous.route().root_generation > entry.route().root_generation
+                {
+                    let route = entry.route;
+                    previous.apply_refreshed_metadata(
+                        destination,
+                        route.policy,
+                        route.policy_key,
+                        route.rule,
+                        route.rule_value,
+                        route.matched_sub_rules,
+                        route.group,
+                        route.proxy_target,
+                        route.dns,
+                        route.pre_matching,
+                        route.resolved_at,
+                    );
+                } else {
+                    if let Some(previous) = self.route_cache.get(destination)
+                        && previous.route().policy_key != new_policy_key
+                    {
+                        self.pending_policy_sweeps
+                            .insert(previous.route().policy_key.clone());
+                        sweep_association_sessions = true;
+                    }
+                    if !self.route_cache.contains_key(destination)
+                        && self.route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES
+                    {
+                        if let Some(evicted) = evict_oldest_typed_route(&mut self.route_cache) {
+                            self.pending_policy_sweeps
+                                .insert(evicted.route().policy_key.clone());
+                        }
+                        sweep_association_sessions = true;
+                    }
+                    self.route_cache.insert(destination.clone(), *entry);
+                    self.pending_policy_sweeps.insert(new_policy_key);
+                }
+            }
+            RouteResolutionOutcome::RevalidatedLeaf(revalidated) => {
+                if let Some(entry) = self.route_cache.get_mut(destination) {
+                    if let Some(policy_key) = revalidated.apply_to(destination, entry) {
+                        self.pending_policy_sweeps.insert(policy_key);
+                    }
+                } else {
+                    debug!("socks5 udp cached route evicted while revalidating");
+                    return false;
+                }
+            }
+        }
+
+        if !self.pending_policy_sweeps.is_empty() {
+            self.schedule_pending_policy_reconciles(engine);
+        }
+        if sweep_association_sessions {
+            self.retire_unreferenced_sessions_nonblocking(None);
+        }
+        true
     }
 
     fn complete_resolution(
@@ -655,60 +758,8 @@ impl AssociationRuntimeState {
             }
         };
 
-        let mut sweep_association_sessions = false;
-        match outcome {
-            RouteResolutionOutcome::RefreshMetadata(metadata) => {
-                if let Some(entry) = self.route_cache.get_mut(&destination) {
-                    metadata.apply_to(&destination, entry);
-                } else {
-                    debug!(
-                        dropped = packets.len(),
-                        "socks5 udp cached route evicted while refreshing"
-                    );
-                    return;
-                }
-            }
-            RouteResolutionOutcome::Install(entry) => {
-                let new_policy_key = entry.route().policy_key.clone();
-                if let Some(previous) = self.route_cache.get(&destination)
-                    && previous.route().policy_key != new_policy_key
-                {
-                    self.pending_policy_sweeps
-                        .insert(previous.route().policy_key.clone());
-                    sweep_association_sessions = true;
-                }
-                if !self.route_cache.contains_key(&destination)
-                    && self.route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES
-                {
-                    if let Some(evicted) = evict_oldest_typed_route(&mut self.route_cache) {
-                        self.pending_policy_sweeps
-                            .insert(evicted.route().policy_key.clone());
-                    }
-                    sweep_association_sessions = true;
-                }
-                self.route_cache.insert(destination.clone(), *entry);
-                self.pending_policy_sweeps.insert(new_policy_key);
-            }
-            RouteResolutionOutcome::RevalidatedLeaf(revalidated) => {
-                if let Some(entry) = self.route_cache.get_mut(&destination) {
-                    if let Some(policy_key) = revalidated.apply_to(&destination, entry) {
-                        self.pending_policy_sweeps.insert(policy_key);
-                    }
-                } else {
-                    debug!(
-                        dropped = packets.len(),
-                        "socks5 udp cached route evicted while revalidating"
-                    );
-                    return;
-                }
-            }
-        }
-
-        if !self.pending_policy_sweeps.is_empty() {
-            self.schedule_pending_policy_reconciles(engine);
-        }
-        if sweep_association_sessions {
-            self.retire_unreferenced_sessions_nonblocking(None);
+        if !self.apply_route_resolution_outcome(&destination, outcome, engine) {
+            return;
         }
 
         for (from, payload) in packets {
@@ -722,6 +773,24 @@ impl AssociationRuntimeState {
                 conn_log,
             );
         }
+    }
+
+    fn complete_refresh(
+        &mut self,
+        joined: Result<opening::CompletedRouteResolution, tokio::task::JoinError>,
+        engine: &Arc<PolicyEngine>,
+    ) {
+        let Some((destination, outcome)) = self.refreshing.take_completed(joined) else {
+            return;
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                debug!(error = %error, "socks5 udp background route refresh failed");
+                return;
+            }
+        };
+        let _ = self.apply_route_resolution_outcome(&destination, outcome, engine);
     }
 
     fn complete_opening(
@@ -764,6 +833,11 @@ impl AssociationRuntimeState {
         {
             self.retire_unreferenced_sessions_nonblocking(Some(&policy_key));
             self.pending_policy_sweeps.remove(&policy_key);
+        } else if engine
+            .policy_generation_by_key(&policy_key)
+            .is_some_and(|current| current != target_generation)
+        {
+            self.schedule_pending_policy_reconciles(engine);
         }
     }
 
@@ -899,14 +973,7 @@ impl AssociationRuntimeState {
         // Only the current key is checked on the hot path; closed sessions are
         // retired non-blockingly via `self.reapers` so a slow reaper never
         // stalls other flows on this association.
-        if self
-            .sessions
-            .get(&key)
-            .is_some_and(UdpSessionHandle::is_closed)
-            && let Some(handle) = self.sessions.remove(&key)
-        {
-            push_reaper(&mut self.reapers, handle.begin_reap().spawn_reaper());
-        }
+        reap_closed_session_nonblocking(&mut self.sessions, &mut self.reapers, &key);
         if !reap_closed_sessions_at_capacity_nonblocking(
             &mut self.sessions,
             self.opening.len(),
@@ -936,7 +1003,10 @@ impl AssociationRuntimeState {
     }
 
     fn has_background_work(&self) -> bool {
-        !self.opening.is_empty() || !self.resolving.is_empty() || !self.reconciling.is_empty()
+        !self.opening.is_empty()
+            || !self.resolving.is_empty()
+            || !self.refreshing.is_empty()
+            || !self.reconciling.is_empty()
     }
 
     async fn step_background(
@@ -953,25 +1023,30 @@ impl AssociationRuntimeState {
             resolved = self.resolving.join_next(), if !self.resolving.is_empty() => {
                 self.complete_resolution(resolved, sock, ctx, engine, conn_log);
             }
+            refreshed = self.refreshing.join_next(), if !self.refreshing.is_empty() => {
+                self.complete_refresh(refreshed, engine);
+            }
             reconciled = self.reconciling.join_next(), if !self.reconciling.is_empty() => {
                 self.complete_reconcile(reconciled, engine);
             }
         }
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         let Self {
             mut sessions,
             opening,
             resolving,
+            refreshing,
             reconciling,
             mut reapers,
             ..
         } = self;
-        // Dropping the JoinSets aborts unfinished resolutions, reconciliations,
-        // and session opens immediately; any finished but unclaimed handle
-        // reaps its own session on drop.
+        // Dropping the JoinSets aborts unfinished resolutions, background
+        // refreshes, reconciliations, and session opens immediately; any
+        // finished but unclaimed handle reaps its own session on drop.
         drop(resolving);
+        drop(refreshing);
         drop(reconciling);
         drop(opening);
         // Start every bounded reaper before awaiting any of them so a full
@@ -984,6 +1059,209 @@ impl AssociationRuntimeState {
         for reaper in reapers {
             let _ = reaper.await;
         }
+    }
+}
+
+#[cfg(test)]
+impl AssociationRuntimeState {
+    pub(crate) fn dispatch_encoded_datagram_for_test(
+        &mut self,
+        sock: &Arc<UdpSocket>,
+        packet: &[u8],
+        from: SocketAddr,
+        ctx: &InboundCtx,
+        engine: &Arc<PolicyEngine>,
+        conn_log: &Arc<ConnectionLog>,
+    ) -> Result<()> {
+        let datagram = ParsedSocks5Datagram::parse_slice(packet)?;
+        self.dispatch_datagram(sock, from, datagram, ctx, engine, conn_log);
+        Ok(())
+    }
+
+    pub(crate) async fn drain_background_for_test(
+        &mut self,
+        sock: &Arc<UdpSocket>,
+        ctx: &InboundCtx,
+        engine: &Arc<PolicyEngine>,
+        conn_log: &Arc<ConnectionLog>,
+    ) {
+        while self.has_background_work() {
+            self.step_background(sock, ctx, engine, conn_log).await;
+        }
+    }
+
+    async fn drain_refresh_and_reconcile_for_test(&mut self, engine: &Arc<PolicyEngine>) {
+        while !self.refreshing.is_empty() || !self.reconciling.is_empty() {
+            tokio::select! {
+                refreshed = self.refreshing.join_next(), if !self.refreshing.is_empty() => {
+                    self.complete_refresh(refreshed, engine);
+                }
+                reconciled = self.reconciling.join_next(), if !self.reconciling.is_empty() => {
+                    self.complete_reconcile(reconciled, engine);
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn revalidate_cached_route_for_test(
+        &mut self,
+        host: &str,
+        port: u16,
+        engine: &Arc<PolicyEngine>,
+    ) -> bool {
+        let destination = (UdpTargetHost::from_host_str(host), port);
+        let spawned = self.maybe_spawn_leaf_revalidation(&destination, engine);
+        self.drain_refresh_and_reconcile_for_test(engine).await;
+        spawned
+    }
+
+    pub(crate) async fn reconcile_policies_for_test(
+        &mut self,
+        engine: &Arc<PolicyEngine>,
+        policy_keys: impl IntoIterator<Item = String>,
+    ) {
+        self.pending_policy_sweeps.extend(policy_keys);
+        self.schedule_pending_policy_reconciles(engine);
+        self.drain_refresh_and_reconcile_for_test(engine).await;
+    }
+
+    pub(crate) async fn install_route_for_test(
+        &mut self,
+        engine: &Arc<PolicyEngine>,
+        host: &str,
+        port: u16,
+        route: CachedUdpRoute,
+    ) {
+        let destination = (UdpTargetHost::from_host_str(host), port);
+        let entry = TypedCachedRoute::new(&destination.0, route);
+        let _ = self.apply_route_resolution_outcome(
+            &destination,
+            RouteResolutionOutcome::Install(Box::new(entry)),
+            engine,
+        );
+        self.drain_refresh_and_reconcile_for_test(engine).await;
+    }
+
+    pub(crate) fn retire_unreferenced_sessions_for_test(&mut self, policy_key: Option<&str>) {
+        self.retire_unreferenced_sessions_nonblocking(policy_key);
+    }
+
+    pub(crate) fn reap_closed_session_for_test(&mut self, key: &SessionKey) -> bool {
+        reap_closed_session_nonblocking(&mut self.sessions, &mut self.reapers, key)
+    }
+
+    pub(crate) fn reap_closed_at_capacity_for_test(&mut self) -> bool {
+        reap_closed_sessions_at_capacity_nonblocking(
+            &mut self.sessions,
+            self.opening.len(),
+            &mut self.reapers,
+        )
+    }
+
+    pub(crate) fn insert_cached_route_for_test(
+        &mut self,
+        host: &str,
+        port: u16,
+        route: CachedUdpRoute,
+    ) {
+        let destination = (UdpTargetHost::from_host_str(host), port);
+        let entry = TypedCachedRoute::new(&destination.0, route);
+        self.route_cache.insert(destination, entry);
+    }
+
+    pub(crate) fn cached_route_for_test(&self, host: &str, port: u16) -> Option<&CachedUdpRoute> {
+        let destination = (UdpTargetHost::from_host_str(host), port);
+        self.route_cache
+            .get(&destination)
+            .map(TypedCachedRoute::route)
+    }
+
+    pub(crate) fn expire_cached_route_for_test(&mut self, host: &str, port: u16, age: Duration) {
+        let destination = (UdpTargetHost::from_host_str(host), port);
+        if let Some(entry) = self.route_cache.get_mut(&destination) {
+            entry.set_resolved_at_for_test(Instant::now() - age);
+        }
+    }
+
+    pub(crate) fn route_cache_len_for_test(&self) -> usize {
+        self.route_cache.len()
+    }
+
+    pub(crate) fn route_cache_has_policy_for_test(&self, policy: &str) -> bool {
+        self.route_cache
+            .values()
+            .any(|entry| entry.route().policy == policy)
+    }
+
+    pub(crate) fn insert_session_for_test(&mut self, key: SessionKey, handle: UdpSessionHandle) {
+        self.sessions.insert(key, handle);
+    }
+
+    pub(crate) fn contains_session_for_test(&self, key: &SessionKey) -> bool {
+        self.sessions.contains_key(key)
+    }
+
+    pub(crate) fn active_session_for_test(&self, key: &SessionKey) -> Option<&UdpSessionHandle> {
+        active_udp_session(&self.sessions, key)
+    }
+
+    pub(crate) fn session_is_closed_for_test(&self, key: &SessionKey) -> bool {
+        self.sessions
+            .get(key)
+            .is_some_and(UdpSessionHandle::is_closed)
+    }
+
+    pub(crate) fn session_count_for_test(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub(crate) fn pending_policy_sweeps_for_test(&self) -> &HashSet<String> {
+        &self.pending_policy_sweeps
+    }
+
+    pub(crate) fn spawn_opening_for_test<F>(
+        &mut self,
+        key: SessionKey,
+        host: String,
+        port: u16,
+        payload: Vec<u8>,
+        open: F,
+    ) where
+        F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
+    {
+        self.opening.spawn(
+            key,
+            QueuedDatagram::new(host, port, Bytes::from(payload)),
+            open,
+        );
+    }
+
+    pub(crate) fn queue_opening_for_test(
+        &mut self,
+        key: &SessionKey,
+        host: String,
+        port: u16,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        self.opening
+            .queue(key, QueuedDatagram::new(host, port, Bytes::from(payload)))
+    }
+
+    pub(crate) fn is_opening_for_test(&self, key: &SessionKey) -> bool {
+        self.opening.contains(key)
+    }
+
+    pub(crate) fn opening_len_for_test(&self) -> usize {
+        self.opening.len()
+    }
+
+    pub(crate) async fn step_opening_for_test(&mut self) {
+        let opened = self.opening.join_next().await;
+        self.complete_opening(opened);
+    }
+
+    pub(crate) fn has_background_work_for_test(&self) -> bool {
+        self.has_background_work()
     }
 }
 
@@ -1095,8 +1373,9 @@ where
                         continue;
                     }
                 };
-                for datagram in quic_hellos.admit(&ctx.http_inspect, from, datagram) {
-                    state.dispatch_datagram(&sock, from, datagram, &ctx, &engine, &conn_log);
+                for (datagram_from, datagram) in quic_hellos.admit(&ctx.http_inspect, from, datagram)
+                {
+                    state.dispatch_datagram(&sock, datagram_from, datagram, &ctx, &engine, &conn_log);
                 }
             }
         }
@@ -1106,7 +1385,7 @@ where
     Ok(())
 }
 
-pub(crate) fn active_udp_session<'a>(
+fn active_udp_session<'a>(
     sessions: &'a HashMap<SessionKey, UdpSessionHandle>,
     key: &SessionKey,
 ) -> Option<&'a UdpSessionHandle> {
@@ -1134,15 +1413,6 @@ pub(crate) fn bind_udp_source(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn cached_leaf_is_current(
-    route: Option<&CachedUdpRoute>,
-    policy: &str,
-    root_generation: u64,
-) -> bool {
-    route.is_some_and(|route| route.policy == policy && route.root_generation == root_generation)
-}
-
 pub(crate) fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> SessionKey {
     SessionKey {
         client: from,
@@ -1151,452 +1421,109 @@ pub(crate) fn udp_session_key(from: SocketAddr, route: &CachedUdpRoute) -> Sessi
     }
 }
 
-// --- Test-facing legacy helpers used directly by `udp_relay::tests` ---
-
-#[cfg(test)]
-pub(crate) async fn abort_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionHandle>) {
-    abort_udp_session_handles(sessions.drain().map(|(_, session)| session)).await;
-}
-
-#[cfg(test)]
-async fn abort_udp_session_handles(handles: impl IntoIterator<Item = UdpSessionHandle>) {
-    let reapers = handles
-        .into_iter()
-        .map(|handle| handle.begin_abort().spawn_reaper())
-        .collect::<Vec<_>>();
-    for reaper in reapers {
-        let _ = reaper.await;
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn reap_closed_udp_sessions(sessions: &mut HashMap<SessionKey, UdpSessionHandle>) {
-    let closed = sessions
-        .iter()
-        .filter(|(_, handle)| handle.is_closed())
-        .map(|(key, _)| key.clone())
-        .collect::<Vec<_>>();
-    let reapers = closed
-        .into_iter()
-        .filter_map(|key| sessions.remove(&key))
-        .map(|handle| handle.begin_reap().spawn_reaper())
-        .collect::<Vec<_>>();
-    for reaper in reapers {
-        let _ = reaper.await;
-    }
-}
-
-/// Sessions still opening count against the capacity too.
-#[cfg(test)]
-pub(crate) async fn reclaim_closed_udp_sessions_at_capacity(
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    opening: usize,
-) -> bool {
-    if sessions.len() + opening < MAX_SESSIONS_PER_ASSOCIATE {
-        return true;
-    }
-    reap_closed_udp_sessions(sessions).await;
-    sessions.len() + opening < MAX_SESSIONS_PER_ASSOCIATE
-}
-
-#[cfg(test)]
-pub(crate) async fn reap_inactive_udp_session(
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    key: &SessionKey,
-) -> bool {
-    let Some(handle) = sessions.remove(key) else {
-        return false;
-    };
-    debug_assert!(handle.is_closed());
-    let _ = handle.begin_reap().spawn_reaper().await;
-    true
-}
-
-/// Worker-owned session and route state for unit tests exercising synchronous
-/// step-by-step packet handling.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct AssociationState {
-    pub(crate) sessions: HashMap<SessionKey, UdpSessionHandle>,
-    pub(crate) route_cache: HashMap<(String, u16), CachedUdpRoute>,
-    pub(crate) pending_policy_sweeps: HashSet<String>,
-    pub(crate) opening: OpeningUdpSessions,
-}
-
-#[cfg(test)]
-pub(crate) async fn handle_client_udp(
-    sock: &Arc<UdpSocket>,
-    packet: &[u8],
-    from: SocketAddr,
-    ctx: &InboundCtx,
-    engine: &Arc<PolicyEngine>,
-    conn_log: &Arc<ConnectionLog>,
-    state: &mut AssociationState,
-) -> Result<()> {
-    let AssociationState {
-        sessions,
-        route_cache,
-        pending_policy_sweeps,
-        opening,
-    } = state;
-    let (host, port, payload) = parse_socks5_udp(packet)?;
-    let cache_key = (host.clone(), port);
-    let mut sweep_sessions = false;
-    let mut sweep_association_sessions = false;
-    let mut reconcile_policy_keys = Vec::new();
-    let fresh = route_cache
-        .get(&cache_key)
-        .is_some_and(|cached| cached.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
-    if !fresh {
-        let existing = route_cache.get(&cache_key).map(|route| {
-            (
-                route.policy.clone(),
-                route.root_generation,
-                route.group_choices.clone(),
-                route.protocol,
-            )
-        });
-        let protocol = existing
-            .as_ref()
-            .map_or_else(|| classify_udp_protocol(payload, port), |e| e.3);
-        let outcome = resolve_route_async(
-            ctx.clone(),
-            Arc::clone(engine),
-            from,
-            UdpTargetHost::from_host_str(&host),
-            port,
-            protocol,
-            existing,
-        )
-        .await?;
-        match outcome {
-            RouteResolutionOutcome::RefreshMetadata(metadata) => {
-                let cached = route_cache
-                    .get_mut(&cache_key)
-                    .context("matched UDP route cache entry disappeared")?;
-                metadata.apply_to_cached(cached);
-            }
-            RouteResolutionOutcome::Install(entry) => {
-                let route = entry.into_route();
-                if let Some(previous) = route_cache.get(&cache_key)
-                    && previous.policy_key != route.policy_key
-                {
-                    let previous_policy_key = previous.policy_key.clone();
-                    pending_policy_sweeps.insert(previous_policy_key.clone());
-                    reconcile_policy_keys.push(previous_policy_key);
-                    sweep_association_sessions = true;
-                }
-                if !route_cache.contains_key(&cache_key)
-                    && route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES
-                {
-                    if let Some(evicted) = reclaim_udp_route_cache_capacity(route_cache) {
-                        pending_policy_sweeps.insert(evicted.policy_key.clone());
-                        reconcile_policy_keys.push(evicted.policy_key);
-                    }
-                    sweep_association_sessions = true;
-                }
-                route_cache.insert(cache_key.clone(), route);
-                sweep_sessions = true;
-            }
-            RouteResolutionOutcome::RevalidatedLeaf(_) => unreachable!(),
-        }
-    } else {
-        let cached = route_cache
-            .get_mut(&cache_key)
-            .context("fresh UDP route cache entry disappeared")?;
-        sweep_sessions = refresh_cached_udp_leaf(engine, cached, &host).await?;
-    }
-    if sweep_sessions {
-        let policy_key = route_cache[&cache_key].policy_key.clone();
-        pending_policy_sweeps.insert(policy_key.clone());
-        reconcile_policy_keys.push(policy_key);
-    }
-    reconcile_policy_keys.extend(pending_policy_sweeps.iter().cloned());
-    if !reconcile_policy_keys.is_empty() {
-        reconcile_policy_keys.sort_unstable();
-        reconcile_policy_keys.dedup();
-        reconcile_pending_policy_sessions(
-            engine,
-            from,
-            route_cache,
-            sessions,
-            pending_policy_sweeps,
-            reconcile_policy_keys,
-        )
-        .await;
-    }
-    if sweep_association_sessions {
-        retire_unreferenced_association_sessions(from, route_cache, sessions).await;
-    }
-
-    let route = &route_cache[&cache_key];
-    let key = udp_session_key(from, route);
-    let wire_host = proxy_target_host(&host, route.proxy_target.as_ref(), &route.leaf.outbound);
-
-    if let Some(handle) = active_udp_session(sessions, &key) {
-        if !handle.try_send(wire_host, port, payload.to_vec())? {
-            debug!(%from, %host, port, "dropping SOCKS5 UDP packet because the session queue is full");
-        }
-        return Ok(());
-    }
-    if opening.contains(&key) {
-        return opening.queue(&key, (wire_host, port, payload.to_vec()));
-    }
-
-    reap_inactive_udp_session(sessions, &key).await;
-    if !reclaim_closed_udp_sessions_at_capacity(sessions, opening.len()).await {
-        bail!("too many UDP sessions for this association");
-    }
-
-    let open = open_socks5_udp_session(sock, from, host, port, route, ctx, engine, conn_log);
-    opening.spawn(key, (wire_host, port, payload.to_vec()), open);
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn reconcile_pending_policy_sessions(
-    engine: &Arc<PolicyEngine>,
-    from: SocketAddr,
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    pending_policy_sweeps: &mut HashSet<String>,
-    policy_keys: Vec<String>,
-) {
-    pending_policy_sweeps.extend(policy_keys.iter().cloned());
-    for policy_key in policy_keys {
-        if let Err(error) = reconcile_policy_sessions(
-            engine,
-            from,
-            &policy_key,
-            route_cache,
-            sessions,
-            pending_policy_sweeps,
-        )
-        .await
-        {
-            debug!(%policy_key, %error, "defer UDP policy session reconciliation");
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn evict_oldest_udp_route(
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-) -> Option<CachedUdpRoute> {
-    let oldest = route_cache
-        .iter()
-        .min_by_key(|(_, route)| route.resolved_at)
-        .map(|(destination, _)| destination.clone())?;
-    route_cache.remove(&oldest)
-}
-
-#[cfg(test)]
-pub(crate) fn reclaim_udp_route_cache_capacity(
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-) -> Option<CachedUdpRoute> {
-    (route_cache.len() >= MAX_ROUTE_CACHE_ENTRIES)
-        .then(|| evict_oldest_udp_route(route_cache))
-        .flatten()
-}
-
-#[cfg(test)]
-pub(crate) async fn refresh_cached_udp_leaf(
-    engine: &Arc<PolicyEngine>,
-    route: &mut CachedUdpRoute,
-    host: &str,
-) -> Result<bool> {
-    let root_generation = engine
-        .policy_generation_by_key(&route.policy_key)
-        .with_context(|| format!("unknown UDP policy `{}`", route.policy))?;
-    if route.root_generation == root_generation {
-        return Ok(false);
-    }
-    let resolved = engine
-        .revalidate_datagram_leaf(&route.policy, host, &route.group_choices)
-        .await?;
-    let leaf_generation = engine
-        .policy_generation(&resolved.leaf_name)
-        .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
-    let smart_target_host = resolved
-        .smart_group
-        .as_ref()
-        .map(|_| host.to_ascii_lowercase());
-    apply_leaf_update_to_route(
-        route,
-        root_generation,
-        resolved.leaf_name,
-        resolved.leaf,
-        leaf_generation,
-        resolved.smart_group,
-        smart_target_host,
-        resolved.group_choices,
-    );
-    Ok(true)
-}
-
-#[cfg(test)]
-pub(crate) async fn refresh_cached_policy_routes(
-    engine: &Arc<PolicyEngine>,
-    policy: &str,
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-) -> Result<bool> {
-    refresh_cached_policy_routes_by_key(engine, &policy_identity_key(policy), route_cache).await
-}
-
-#[cfg(test)]
-async fn refresh_cached_policy_routes_by_key(
-    engine: &Arc<PolicyEngine>,
-    policy_key: &str,
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-) -> Result<bool> {
-    let generation = engine
-        .policy_generation_by_key(policy_key)
-        .with_context(|| format!("unknown UDP policy key `{policy_key}`"))?;
-    let stale = route_cache
-        .iter()
-        .filter(|(_, route)| route.policy_key == policy_key && route.root_generation != generation)
-        .map(|(destination, _)| destination.clone())
-        .collect::<Vec<_>>();
-
-    for destination in stale {
-        let host = destination.0.clone();
-        let route = route_cache
-            .get_mut(&destination)
-            .context("cached UDP route disappeared during policy refresh")?;
-        refresh_cached_udp_leaf(engine, route, &host).await?;
-    }
-
-    Ok(engine.policy_generation_by_key(policy_key) == Some(generation))
-}
-
-#[cfg(test)]
-pub(crate) async fn reconcile_policy_sessions(
-    engine: &Arc<PolicyEngine>,
-    from: SocketAddr,
-    policy_key: &str,
-    route_cache: &mut HashMap<(String, u16), CachedUdpRoute>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-    pending_policy_sweeps: &mut HashSet<String>,
-) -> Result<()> {
-    let has_routes = route_cache
-        .values()
-        .any(|route| route.policy_key == policy_key);
-    if !has_routes || refresh_cached_policy_routes_by_key(engine, policy_key, route_cache).await? {
-        retire_unreferenced_policy_sessions_by_key(from, policy_key, route_cache, sessions).await;
-        pending_policy_sweeps.remove(policy_key);
-    } else {
-        pending_policy_sweeps.insert(policy_key.to_string());
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn retire_unreferenced_policy_sessions(
-    from: SocketAddr,
-    policy: &str,
-    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-) {
-    let policy_key = policy_identity_key(policy);
-    retire_unreferenced_policy_sessions_by_key(from, &policy_key, route_cache, sessions).await;
-}
-
-#[cfg(test)]
-async fn retire_unreferenced_policy_sessions_by_key(
-    from: SocketAddr,
-    policy_key: &str,
-    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-) {
-    let referenced = route_cache
-        .values()
-        .filter(|route| route.policy_key == policy_key)
-        .map(|route| udp_session_key(from, route))
-        .collect::<HashSet<_>>();
-    let stale = sessions
-        .keys()
-        .filter(|key| {
-            key.client == from
-                && key.transport.policy_key == policy_key
-                && !referenced.contains(*key)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let handles = stale
-        .into_iter()
-        .filter_map(|key| sessions.remove(&key))
-        .collect::<Vec<_>>();
-    abort_udp_session_handles(handles).await;
-}
-
-#[cfg(test)]
-pub(crate) async fn retire_unreferenced_association_sessions(
-    from: SocketAddr,
-    route_cache: &HashMap<(String, u16), CachedUdpRoute>,
-    sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
-) {
-    let referenced = route_cache
-        .values()
-        .map(|route| udp_session_key(from, route))
-        .collect::<HashSet<_>>();
-    let stale = sessions
-        .keys()
-        .filter(|key| key.client == from && !referenced.contains(*key))
-        .cloned()
-        .collect::<Vec<_>>();
-    let handles = stale
-        .into_iter()
-        .filter_map(|key| sessions.remove(&key))
-        .collect::<Vec<_>>();
-    abort_udp_session_handles(handles).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::udp_relay::encode_socks5_udp;
-    use tokio::sync::oneshot;
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use crate::runtime::udp_relay::{encode_socks5_udp, parse_socks5_udp};
+    use std::path::PathBuf;
+    use tokio::sync::{mpsc, oneshot};
 
-    fn build_dns_reply(query: &[u8], answer_ipv4: Option<[u8; 4]>) -> Option<Vec<u8>> {
-        if query.len() < 12 {
-            return None;
-        }
-        let mut cursor = 12;
-        while cursor < query.len() {
-            let label_len = usize::from(query[cursor]);
-            cursor += 1;
-            if label_len == 0 {
-                break;
-            }
-            cursor += label_len;
-        }
-        if cursor + 4 > query.len() {
-            return None;
-        }
-        let qtype = u16::from_be_bytes([query[cursor], query[cursor + 1]]);
-        let question_end = cursor + 4;
-
-        let mut reply = Vec::with_capacity(question_end + 16);
-        reply.extend_from_slice(&query[..question_end]);
-        reply[2] = 0x81;
-        reply[3] = 0x80;
-        reply[4..6].copy_from_slice(&1u16.to_be_bytes());
-        reply[6..8].copy_from_slice(&0u16.to_be_bytes());
-        reply[8..12].copy_from_slice(&[0; 4]);
-
-        if qtype == 1
-            && let Some(octets) = answer_ipv4
-        {
-            reply[6..8].copy_from_slice(&1u16.to_be_bytes());
-            reply.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
-            reply.extend_from_slice(&60u32.to_be_bytes());
-            reply.extend_from_slice(&4u16.to_be_bytes());
-            reply.extend_from_slice(&octets);
-        }
-        Some(reply)
+    struct TestInboundEnv {
+        root: PathBuf,
+        stores: RuntimeStores,
+        engine: Arc<PolicyEngine>,
+        ctx: InboundCtx,
+        conn_log: Arc<ConnectionLog>,
+        sock: Arc<UdpSocket>,
+        from: SocketAddr,
     }
 
-    fn parse_dns_qname(query: &[u8]) -> Option<String> {
+    impl TestInboundEnv {
+        async fn load(prefix: &str, profile_body: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("{prefix}-{:x}", rand::random::<u64>()));
+            let directories = crate::runtime::RuntimeDirectories {
+                cache_dir: root.join("cache"),
+                state_dir: root.join("state"),
+                runtime_dir: root.join("run"),
+            };
+            directories.prepare().unwrap();
+            let profile = root.join("profile.conf");
+            std::fs::write(&profile, profile_body).unwrap();
+            let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+            let snapshot = load_snapshot(
+                &profile,
+                Vec::new(),
+                &stores,
+                &directories,
+                crate::runtime::snapshot::StartupSnapshotOptions::new(
+                    &Default::default(),
+                    &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+                    &crate::runtime::stats::RuntimeMetrics::new(),
+                ),
+            )
+            .await
+            .unwrap();
+            let conn_log = ConnectionLog::new(16);
+            let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
+            let ctx = InboundCtx {
+                router: Arc::clone(&snapshot.router),
+                general: Arc::clone(&snapshot.general),
+                dns: Arc::clone(&snapshot.dns),
+                geoip: Arc::clone(&snapshot.geoip),
+                proxy_auth: None,
+                in_port: 0,
+                activity,
+                udp_session_idle_timeout: Duration::from_secs(30),
+                http_inspect: Arc::clone(&snapshot.http_inspect),
+                http_capture: conn_log.http_capture(),
+                process: crate::runtime::process::ProcessMetadata::default(),
+            };
+            let sock = Arc::new(UdpSocket::bind(("127.0.0.1", 0)).await.unwrap());
+            Self {
+                root,
+                stores,
+                engine: Arc::clone(&snapshot.engine),
+                ctx,
+                conn_log,
+                sock,
+                from: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000),
+            }
+        }
+
+        fn dispatch(
+            &self,
+            state: &mut AssociationRuntimeState,
+            host: &str,
+            port: u16,
+            payload: &[u8],
+        ) {
+            let packet = encode_socks5_udp(host, port, payload).unwrap();
+            state
+                .dispatch_encoded_datagram_for_test(
+                    &self.sock,
+                    &packet,
+                    self.from,
+                    &self.ctx,
+                    &self.engine,
+                    &self.conn_log,
+                )
+                .unwrap();
+        }
+
+        async fn drain(&self, state: &mut AssociationRuntimeState) {
+            state
+                .drain_background_for_test(&self.sock, &self.ctx, &self.engine, &self.conn_log)
+                .await;
+        }
+
+        async fn cleanup(self) {
+            self.stores.fake_ip.prepare_retirement().await.commit();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn parse_dns_question(query: &[u8]) -> Option<(String, u16, usize)> {
         if query.len() < 12 {
             return None;
         }
@@ -1614,7 +1541,50 @@ mod tests {
             labels.push(std::str::from_utf8(&query[cursor..cursor + label_len]).ok()?);
             cursor += label_len;
         }
-        Some(labels.join("."))
+        if cursor + 4 > query.len() {
+            return None;
+        }
+        let qtype = u16::from_be_bytes([query[cursor], query[cursor + 1]]);
+        Some((labels.join("."), qtype, cursor + 4))
+    }
+
+    fn build_dns_reply(query: &[u8], answer_ipv4: Option<[u8; 4]>) -> Option<Vec<u8>> {
+        let (_, qtype, question_end) = parse_dns_question(query)?;
+        let mut reply = Vec::with_capacity(question_end + 16);
+        reply.extend_from_slice(&query[..question_end]);
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[4..6].copy_from_slice(&1u16.to_be_bytes());
+        reply[6..8].copy_from_slice(&0u16.to_be_bytes());
+        reply[8..12].copy_from_slice(&[0; 4]);
+        if qtype == 1
+            && let Some(octets) = answer_ipv4
+        {
+            reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+            reply.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+            reply.extend_from_slice(&60u32.to_be_bytes());
+            reply.extend_from_slice(&4u16.to_be_bytes());
+            reply.extend_from_slice(&octets);
+        }
+        Some(reply)
+    }
+
+    async fn spawn_ss_none_sink() -> (u16, mpsc::UnboundedReceiver<Vec<u8>>, JoinHandle<()>) {
+        let sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _)) = sock.recv_from(&mut buf).await {
+                let mut framed = Vec::with_capacity(3 + n);
+                framed.extend_from_slice(&[0, 0, 0]);
+                framed.extend_from_slice(&buf[..n]);
+                if let Ok((_, _, payload)) = parse_socks5_udp(&framed) {
+                    let _ = tx.send(payload.to_vec());
+                }
+            }
+        });
+        (port, rx, task)
     }
 
     #[test]
@@ -1657,8 +1627,6 @@ mod tests {
     #[tokio::test]
     async fn slow_dns_policy_resolution_does_not_block_established_destination_and_cancels_cleanly()
     {
-        use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
         tokio::time::timeout(Duration::from_secs(5), async {
             let dns_sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
             let dns_port = dns_sock.local_addr().unwrap().port();
@@ -1685,7 +1653,7 @@ mod tests {
                         recv = dns_sock.recv_from(&mut buf) => {
                             let Ok((n, peer)) = recv else { break; };
                             let query = buf[..n].to_vec();
-                            let name = parse_dns_qname(&query).unwrap_or_default();
+                            let name = parse_dns_question(&query).map(|q| q.0).unwrap_or_default();
                             if name.eq_ignore_ascii_case("slow.example.test") {
                                 if let Some(tx) = slow_seen_tx.take() {
                                     let _ = tx.send(());
@@ -1701,7 +1669,6 @@ mod tests {
                                 if let Some(tx) = cancel_seen_tx.take() {
                                     let _ = tx.send(());
                                 }
-                                // Intentionally hold until association closes.
                             } else if let Some(reply) = build_dns_reply(&query, Some([192, 0, 2, 1])) {
                                 let _ = dns_sock.send_to(&reply, peer).await;
                             }
@@ -1721,7 +1688,7 @@ mod tests {
 
             let echo_a = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
             let echo_a_port = echo_a.local_addr().unwrap().port();
-            let (a_tx, mut a_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+            let (a_tx, mut a_rx) = mpsc::channel::<Vec<u8>>(8);
             let echo_a_task = tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 while let Ok((n, peer)) = echo_a.recv_from(&mut buf).await {
@@ -1730,54 +1697,14 @@ mod tests {
                 }
             });
 
-            let root = std::env::temp_dir().join(format!(
-                "spike-socks5-udp-async-dns-{:x}",
-                rand::random::<u64>()
-            ));
-            let directories = crate::runtime::RuntimeDirectories {
-                cache_dir: root.join("cache"),
-                state_dir: root.join("state"),
-                runtime_dir: root.join("run"),
-            };
-            directories.prepare().unwrap();
-            let profile = root.join("profile.conf");
-            std::fs::write(
-                &profile,
-                format!(
+            let env = TestInboundEnv::load(
+                "spike-socks5-udp-async-dns",
+                &format!(
                     "[General]\ndns-server = 127.0.0.1:{dns_port}\n\
                      [Rule]\nIP-CIDR,192.0.2.0/24,DIRECT\nFINAL,DIRECT\n"
                 ),
             )
-            .unwrap();
-            let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-            let snapshot = load_snapshot(
-                &profile,
-                Vec::new(),
-                &stores,
-                &directories,
-                crate::runtime::snapshot::StartupSnapshotOptions::new(
-                    &Default::default(),
-                    &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-                    &crate::runtime::stats::RuntimeMetrics::new(),
-                ),
-            )
-            .await
-            .unwrap();
-            let conn_log = ConnectionLog::new(16);
-            let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
-            let ctx = InboundCtx {
-                router: Arc::clone(&snapshot.router),
-                general: Arc::clone(&snapshot.general),
-                dns: Arc::clone(&snapshot.dns),
-                geoip: Arc::clone(&snapshot.geoip),
-                proxy_auth: None,
-                in_port: 0,
-                activity,
-                udp_session_idle_timeout: Duration::from_secs(30),
-                http_inspect: Arc::clone(&snapshot.http_inspect),
-                http_capture: conn_log.http_capture(),
-                process: crate::runtime::process::ProcessMetadata::default(),
-            };
+            .await;
             let association = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
             let association_addr = association.local_addr().unwrap();
             let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -1787,9 +1714,9 @@ mod tests {
                 client.local_addr().unwrap(),
                 0,
                 association,
-                ctx,
-                Arc::clone(&snapshot.engine),
-                Arc::clone(&conn_log),
+                env.ctx.clone(),
+                Arc::clone(&env.engine),
+                Arc::clone(&env.conn_log),
             ));
 
             let send_and_expect_echo_b = |payload: &'static [u8]| {
@@ -1816,10 +1743,7 @@ mod tests {
                 }
             };
 
-            // 1. Establish destination B first.
             send_and_expect_echo_b(b"b-before").await;
-
-            // 2. Send two datagrams to destination A whose policy/DNS lookup stalls.
             client
                 .send_to(
                     &encode_socks5_udp("slow.example.test", echo_a_port, b"a-first").unwrap(),
@@ -1835,25 +1759,17 @@ mod tests {
                 )
                 .await
                 .unwrap();
-
-            // 3. While destination A's DNS resolution is stalled, destination B continues
-            // forwarding without head-of-line blocking.
             send_and_expect_echo_b(b"b-during-1").await;
             send_and_expect_echo_b(b"b-during-2").await;
 
-            // 4. Release DNS for destination A and verify queued datagrams arrive in order.
             release_slow_tx.send(()).unwrap();
             assert_eq!(a_rx.recv().await.unwrap(), b"a-first");
             assert_eq!(a_rx.recv().await.unwrap(), b"a-second");
-
-            // Drain echoed replies for A from client socket so control close is exercised cleanly.
             let mut reply = [0u8; 2048];
             for _ in 0..2 {
                 let _ = client.recv(&mut reply).await.unwrap();
             }
 
-            // 5. Start a permanently stalled DNS resolution, then close TCP control:
-            // association must abort the pending resolution and exit promptly.
             client
                 .send_to(
                     &encode_socks5_udp("cancel.example.test", 53, b"cancel-me").unwrap(),
@@ -1873,8 +1789,194 @@ mod tests {
             dns_task.abort();
             echo_a_task.abort();
             echo_b_task.abort();
-            stores.fake_ip.prepare_retirement().await.commit();
-            let _ = std::fs::remove_dir_all(&root);
+            env.cleanup().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_route_forwards_burst_without_stall_while_refreshing_in_background() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dns_sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+            let dns_port = dns_sock.local_addr().unwrap().port();
+            let (refresh_seen_tx, refresh_seen_rx) = oneshot::channel::<()>();
+            let (release_refresh_tx, mut release_refresh_rx) = oneshot::channel::<()>();
+            let (switch_seen_tx, switch_seen_rx) = oneshot::channel::<()>();
+            let (release_switch_tx, mut release_switch_rx) = oneshot::channel::<()>();
+            let dns_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let mut seen = [Some(refresh_seen_tx), Some(switch_seen_tx)];
+                let mut held: [Vec<(Vec<u8>, SocketAddr)>; 2] = [Vec::new(), Vec::new()];
+                let mut released = [false, false];
+                let mut stage: usize = 0;
+                let answers = [[192, 0, 2, 42], [198, 51, 100, 42]];
+                let reply = |q: &[u8], ip: Option<[u8; 4]>| build_dns_reply(q, ip);
+
+                loop {
+                    tokio::select! {
+                        _ = &mut release_refresh_rx, if !released[0] => {
+                            released[0] = true;
+                            for (q, peer) in held[0].drain(..) {
+                                if let Some(r) = reply(&q, Some(answers[0])) { let _ = dns_sock.send_to(&r, peer).await; }
+                            }
+                        }
+                        _ = &mut release_switch_rx, if !released[1] => {
+                            released[1] = true;
+                            for (q, peer) in held[1].drain(..) {
+                                if let Some(r) = reply(&q, Some(answers[1])) { let _ = dns_sock.send_to(&r, peer).await; }
+                            }
+                        }
+                        recv = dns_sock.recv_from(&mut buf) => {
+                            let Ok((n, peer)) = recv else { break; };
+                            let query = buf[..n].to_vec();
+                            let Some((name, qtype, _)) = parse_dns_question(&query) else { continue; };
+                            if !name.eq_ignore_ascii_case("refresh.example.test") || qtype != 1 {
+                                if let Some(r) = reply(&query, (qtype == 1).then_some([203, 0, 113, 1])) {
+                                    let _ = dns_sock.send_to(&r, peer).await;
+                                }
+                                continue;
+                            }
+                            if stage == 0 {
+                                stage = 1;
+                                if let Some(r) = reply(&query, Some([203, 0, 113, 1])) {
+                                    let _ = dns_sock.send_to(&r, peer).await;
+                                }
+                                continue;
+                            }
+                            let slot = (stage - 1).min(1);
+                            stage = 2;
+                            if let Some(tx) = seen[slot].take() { let _ = tx.send(()); }
+                            if released[slot] {
+                                if let Some(r) = reply(&query, Some(answers[slot])) {
+                                    let _ = dns_sock.send_to(&r, peer).await;
+                                }
+                            } else {
+                                held[slot].push((query, peer));
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (relay_a_port, mut relay_a_rx, relay_a_task) = spawn_ss_none_sink().await;
+            let (relay_b_port, mut relay_b_rx, relay_b_task) = spawn_ss_none_sink().await;
+            let env = TestInboundEnv::load(
+                "spike-socks5-udp-swr",
+                &format!(
+                    "[General]\ndns-server = 127.0.0.1:{dns_port}\n\
+                     [Proxy]\n\
+                     RelayA = ss, 127.0.0.1, {relay_a_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     RelayB = ss, 127.0.0.1, {relay_b_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     [Rule]\nIP-CIDR,192.0.2.0/24,RelayA\nIP-CIDR,198.51.100.0/24,RelayB\nFINAL,RelayA\n"
+                ),
+            )
+            .await;
+            let mut state = AssociationRuntimeState::default();
+
+            // 1. Establish the flow on RelayA via FINAL.
+            env.dispatch(&mut state, "refresh.example.test", 443, &0u32.to_be_bytes());
+            env.drain(&mut state).await;
+            assert_eq!(relay_a_rx.recv().await.unwrap(), 0u32.to_be_bytes());
+            assert_eq!(state.cached_route_for_test("refresh.example.test", 443).unwrap().rule, "FINAL#2");
+
+            // 2. Expire TTL and flush DNS so background refresh stalls on DNS.
+            //    Send 40 packets (> 32 > OPENING_QUEUE_MAX = 16) during the delay and
+            //    verify every packet forwards immediately in order with zero drops.
+            env.ctx.dns.flush().await.unwrap();
+            state.expire_cached_route_for_test("refresh.example.test", 443, UDP_ROUTE_CACHE_TTL + Duration::from_secs(1));
+            let expired_at = state.cached_route_for_test("refresh.example.test", 443).unwrap().resolved_at;
+            let mut refresh_seen_rx = Some(refresh_seen_rx);
+            for seq in 1..=40u32 {
+                env.dispatch(&mut state, "refresh.example.test", 443, &seq.to_be_bytes());
+                if let Some(rx) = refresh_seen_rx.take() {
+                    rx.await.unwrap();
+                }
+                let received = tokio::time::timeout(Duration::from_millis(500), relay_a_rx.recv())
+                    .await
+                    .expect("established flow stalled behind TTL refresh")
+                    .unwrap();
+                assert_eq!(received, seq.to_be_bytes());
+            }
+            assert!(state.resolving.is_empty());
+            assert_eq!(state.refreshing.len(), 1);
+
+            // 3. Release DNS refresh -> RefreshMetadata updates `resolved_at` and rule.
+            release_refresh_tx.send(()).unwrap();
+            env.drain(&mut state).await;
+            let refreshed = state.cached_route_for_test("refresh.example.test", 443).unwrap();
+            assert!(refreshed.resolved_at > expired_at && refreshed.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL);
+            assert_eq!(refreshed.rule, "IP-CIDR#0");
+            assert_eq!(state.session_count_for_test(), 1);
+
+            // 4. Expire again and change DNS to match RelayB -> Install switches cleanly.
+            env.ctx.dns.flush().await.unwrap();
+            state.expire_cached_route_for_test("refresh.example.test", 443, UDP_ROUTE_CACHE_TTL + Duration::from_secs(1));
+            env.dispatch(&mut state, "refresh.example.test", 443, &41u32.to_be_bytes());
+            switch_seen_rx.await.unwrap();
+            assert_eq!(relay_a_rx.recv().await.unwrap(), 41u32.to_be_bytes());
+
+            release_switch_tx.send(()).unwrap();
+            env.drain(&mut state).await;
+            assert_eq!(state.cached_route_for_test("refresh.example.test", 443).unwrap().leaf_name, "RelayB");
+            assert_eq!(state.session_count_for_test(), 0);
+
+            env.dispatch(&mut state, "refresh.example.test", 443, &42u32.to_be_bytes());
+            env.drain(&mut state).await;
+            assert_eq!(relay_b_rx.recv().await.unwrap(), 42u32.to_be_bytes());
+
+            state.shutdown().await;
+            dns_task.abort();
+            relay_a_task.abort();
+            relay_b_task.abort();
+            env.cleanup().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_stale_route_forwards_without_stall_while_revalidating_leaf() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (relay_a_port, mut relay_a_rx, relay_a_task) = spawn_ss_none_sink().await;
+            let (relay_b_port, mut relay_b_rx, relay_b_task) = spawn_ss_none_sink().await;
+            let env = TestInboundEnv::load(
+                "spike-socks5-udp-gen-swr",
+                &format!(
+                    "[Proxy]\n\
+                     RelayA = ss, 127.0.0.1, {relay_a_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     RelayB = ss, 127.0.0.1, {relay_b_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     [Proxy Group]\nSelect = select, RelayA, RelayB\n[Rule]\nFINAL,Select\n"
+                ),
+            )
+            .await;
+            env.engine.select_member("Select", "RelayA").await.unwrap();
+            let mut state = AssociationRuntimeState::default();
+
+            env.dispatch(&mut state, "gen.example.test", 443, b"init");
+            env.drain(&mut state).await;
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"init");
+
+            env.engine.select_member("Select", "RelayB").await.unwrap();
+            for seq in 1..=20u32 {
+                env.dispatch(&mut state, "gen.example.test", 443, &seq.to_be_bytes());
+                assert_eq!(relay_a_rx.recv().await.unwrap(), seq.to_be_bytes());
+            }
+            assert!(state.resolving.is_empty());
+            assert_eq!(state.refreshing.len(), 1);
+
+            env.drain(&mut state).await;
+            assert_eq!(state.cached_route_for_test("gen.example.test", 443).unwrap().leaf_name, "RelayB");
+            assert_eq!(state.session_count_for_test(), 0);
+
+            env.dispatch(&mut state, "gen.example.test", 443, b"after-switch");
+            env.drain(&mut state).await;
+            assert_eq!(relay_b_rx.recv().await.unwrap(), b"after-switch");
+
+            state.shutdown().await;
+            relay_a_task.abort();
+            relay_b_task.abort();
+            env.cleanup().await;
         })
         .await
         .unwrap();

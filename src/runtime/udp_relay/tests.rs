@@ -2,15 +2,10 @@ use super::*;
 use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::group::policy_identity_key;
 use crate::runtime::inbound::InboundCtx;
-use crate::runtime::inbound::socks5_udp::opening::{self, OpeningUdpSessions};
 use crate::runtime::inbound::socks5_udp::{
-    AssociationState, CachedUdpRoute, MAX_ROUTE_CACHE_ENTRIES, MAX_SESSIONS_PER_ASSOCIATE,
-    SessionKey, UdpTransportIdentity, abort_udp_sessions, active_udp_session, bind_udp_source,
-    cached_leaf_is_current, handle_client_udp, reap_closed_udp_sessions, reap_inactive_udp_session,
-    reclaim_closed_udp_sessions_at_capacity, reclaim_udp_route_cache_capacity,
-    reconcile_pending_policy_sessions, reconcile_policy_sessions, refresh_cached_policy_routes,
-    refresh_cached_udp_leaf, retire_unreferenced_association_sessions,
-    retire_unreferenced_policy_sessions, run_socks5_udp_associate, udp_session_key,
+    AssociationRuntimeState, CachedUdpRoute, MAX_ROUTE_CACHE_ENTRIES, MAX_SESSIONS_PER_ASSOCIATE,
+    OPENING_QUEUE_MAX, SessionKey, UdpTransportIdentity, bind_udp_source, run_socks5_udp_associate,
+    udp_session_key,
 };
 use crate::runtime::policy::PolicyTable;
 use std::net::{IpAddr, Ipv4Addr};
@@ -114,7 +109,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let mut state = AssociationState::default();
+    let mut state = AssociationRuntimeState::default();
     let mut stun = vec![0; 20];
     stun[1] = 1;
     stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
@@ -132,26 +127,22 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
         let port = target.local_addr().unwrap().port();
         ports.push(port);
         for payload in [first, b"later ordinary packet".to_vec()] {
-            handle_client_udp(
-                &socket,
-                &encode_socks5_udp("127.0.0.1", port, &payload).unwrap(),
-                source,
-                &ctx,
-                &snapshot.engine,
-                &conn_log,
-                &mut state,
+            state
+                .dispatch_encoded_datagram_for_test(
+                    &socket,
+                    &encode_socks5_udp("127.0.0.1", port, &payload).unwrap(),
+                    source,
+                    &ctx,
+                    &snapshot.engine,
+                    &conn_log,
+                )
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                state.drain_background_for_test(&socket, &ctx, &snapshot.engine, &conn_log),
             )
             .await
             .unwrap();
-            if !state.opening.is_empty() {
-                let joined =
-                    tokio::time::timeout(Duration::from_secs(5), state.opening.join_next())
-                        .await
-                        .unwrap();
-                state
-                    .opening
-                    .complete(joined, &state.route_cache, &mut state.sessions);
-            }
             let (size, peer) =
                 tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
                     .await
@@ -164,10 +155,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
                 .unwrap()
                 .unwrap();
             assert_eq!(parse_socks5_udp(&buffer[..size]).unwrap().2, payload);
-            let route = state
-                .route_cache
-                .get_mut(&("127.0.0.1".into(), port))
-                .unwrap();
+            let route = state.cached_route_for_test("127.0.0.1", port).unwrap();
             assert_eq!(route.protocol, protocols[index]);
             assert_eq!(
                 route.rule,
@@ -181,9 +169,9 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
                     None
                 }
             );
-            route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+            state.expire_cached_route_for_test("127.0.0.1", port, UDP_ROUTE_CACHE_TTL);
         }
-        assert_eq!(state.sessions.len(), [1, 1, 2, 3][index]);
+        assert_eq!(state.session_count_for_test(), [1, 1, 2, 3][index]);
     }
     let (_, live) = conn_log.snapshot_live().await;
     let mut labels = live
@@ -201,9 +189,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     let mut expected = [ports[0], ports[2], ports[3]].map(|port| ("127.0.0.1", port));
     expected.sort();
     assert_eq!(destinations, expected);
-    for (_, handle) in state.sessions {
-        handle.shutdown().await;
-    }
+    state.shutdown().await;
     assert_eq!(conn_log.metrics().await.live, 0);
     let (_, recent) = conn_log.snapshot_recent().await;
     let mut labels = recent
@@ -298,28 +284,25 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
     };
     let socket = Arc::new(bind_reserved_udp_socket().await);
     let source = SocketAddr::from(([127, 0, 0, 1], 19_999));
-    let mut state = AssociationState::default();
+    let mut state = AssociationRuntimeState::default();
     let mut seen = Vec::new();
     for host in hosts {
-        handle_client_udp(
-            &socket,
-            &encode_socks5_udp(host, 19_053, b"probe").unwrap(),
-            source,
-            &ctx,
-            &snapshot.engine,
-            &conn_log,
-            &mut state,
+        state
+            .dispatch_encoded_datagram_for_test(
+                &socket,
+                &encode_socks5_udp(host, 19_053, b"probe").unwrap(),
+                source,
+                &ctx,
+                &snapshot.engine,
+                &conn_log,
+            )
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            state.drain_background_for_test(&socket, &ctx, &snapshot.engine, &conn_log),
         )
         .await
         .unwrap();
-        if !state.opening.is_empty() {
-            let joined = tokio::time::timeout(Duration::from_secs(5), state.opening.join_next())
-                .await
-                .unwrap();
-            state
-                .opening
-                .complete(joined, &state.route_cache, &mut state.sessions);
-        }
         let wire = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
             .await
             .unwrap()
@@ -334,9 +317,7 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
         live.iter().all(|row| hosts.contains(&row.host.as_str())),
         "connection records keep the original host"
     );
-    for (_, handle) in state.sessions {
-        handle.shutdown().await;
-    }
+    state.shutdown().await;
     server_task.abort();
     stores.fake_ip.prepare_retirement().await.commit();
     std::fs::remove_dir_all(root).unwrap();
@@ -856,53 +837,73 @@ fn udp_source_is_bound_to_control_peer_and_first_port() {
 
 #[tokio::test]
 async fn stable_cached_leaf_does_not_advance_load_balance_cursor() {
-    let engine =
-        engine_from_profile("[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n");
-    let mut route = cached_route_for_test(&engine, "G", "example.com").await;
-    assert_eq!(route.leaf_name, "DIRECT");
-    route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
-    assert!(cached_leaf_is_current(
-        Some(&route),
-        "G",
-        engine.policy_generation("G").unwrap()
+    let silent_probe = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let probe_port = silent_probe.local_addr().unwrap().port();
+    let engine = engine_from_profile(&format!(
+        "[Proxy]\nA = direct\nB = direct\n[Proxy Group]\nG = load-balance, A, B, persistent=true, url=http://127.0.0.1:{probe_port}/probe, timeout=60\n"
     ));
+    let mut route = cached_route_for_test(&engine, "G", "example.com").await;
+    assert_eq!(route.leaf_name, "A");
+    route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
+    assert_eq!(
+        state
+            .cached_route_for_test("example.com", 53)
+            .unwrap()
+            .root_generation,
+        engine.policy_generation("G").unwrap()
+    );
 
     assert!(
-        !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        !state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
     assert!(
-        !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        !state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
 
     // A direct resolution remains deterministic for a persistent group.
     // The cached path above must not disturb that sticky choice.
     let next = engine.resolve_udp_leaf("G", "example.com").await.unwrap();
-    assert_eq!(next.leaf_name, "DIRECT");
+    assert_eq!(next.leaf_name, "A");
+    state.shutdown().await;
+    drop(silent_probe);
 }
 
 #[tokio::test]
 async fn cached_route_honors_manual_leaf_changes_immediately() {
     let engine = engine_from_profile("[Proxy Group]\nG = select, DIRECT, REJECT\n");
     engine.select_member("G", "DIRECT").await.unwrap();
-    let mut route = cached_route_for_test(&engine, "G", "example.com").await;
+    let route = cached_route_for_test(&engine, "G", "example.com").await;
     assert_eq!(route.leaf_name, "DIRECT");
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
     engine.select_member("G", "REJECT").await.unwrap();
     assert!(
-        refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(route.leaf_name, "REJECT");
+    assert_eq!(
+        state
+            .cached_route_for_test("example.com", 53)
+            .unwrap()
+            .leaf_name,
+        "REJECT"
+    );
     assert!(
-        !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        !state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -911,17 +912,26 @@ async fn unrelated_group_change_keeps_cached_route_and_session_key() {
         "[Proxy Group]\nA = select, DIRECT, REJECT\nB = select, DIRECT, REJECT\n",
     );
     engine.select_member("A", "DIRECT").await.unwrap();
-    let mut route = cached_route_for_test(&engine, "A", "example.com").await;
+    let route = cached_route_for_test(&engine, "A", "example.com").await;
     let source = addr(1, 40_000);
     let key = udp_session_key(source, &route);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
     engine.select_member("B", "REJECT").await.unwrap();
     assert!(
-        !refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        !state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(udp_session_key(source, &route), key);
+    assert_eq!(
+        udp_session_key(
+            source,
+            state.cached_route_for_test("example.com", 53).unwrap()
+        ),
+        key
+    );
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -948,19 +958,23 @@ Top = select, Outer
 "#,
     );
     engine.select_member("Under", "DIRECT").await.unwrap();
-    let mut route = cached_route_for_test(&engine, "Top", "example.com").await;
+    let route = cached_route_for_test(&engine, "Top", "example.com").await;
     let source = addr(1, 40_000);
     let first_key = udp_session_key(source, &route);
     assert_eq!(route.leaf_name, "Outer");
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
     engine.select_member("Under", "REJECT").await.unwrap();
     assert!(
-        refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(route.leaf_name, "Outer");
-    assert_ne!(udp_session_key(source, &route), first_key);
+    let updated = state.cached_route_for_test("example.com", 53).unwrap();
+    assert_eq!(updated.leaf_name, "Outer");
+    assert_ne!(udp_session_key(source, updated), first_key);
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -975,13 +989,15 @@ Root = select, Relay
 Unrelated = select, DIRECT, REJECT
 "#,
     );
-    let mut route = cached_route_for_test(&engine, "Root", "example.com").await;
+    let route = cached_route_for_test(&engine, "Root", "example.com").await;
     let source = addr(1, 40_000);
     let first_key = udp_session_key(source, &route);
     let root_generation = engine.policy_generation("Root").unwrap();
     let relay_generation = engine.policy_generation("Relay").unwrap();
     let unrelated_generation = engine.policy_generation("Unrelated").unwrap();
     assert_eq!(route.leaf_name, "Relay");
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
     engine.mark_member_dead_for_test("Under", "DIRECT").await;
 
@@ -992,12 +1008,14 @@ Unrelated = select, DIRECT, REJECT
         unrelated_generation
     );
     assert!(
-        refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(route.leaf_name, "Relay");
-    assert_ne!(udp_session_key(source, &route), first_key);
+    let updated = state.cached_route_for_test("example.com", 53).unwrap();
+    assert_eq!(updated.leaf_name, "Relay");
+    assert_ne!(udp_session_key(source, updated), first_key);
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1013,84 +1031,112 @@ Top = select, SmartA, SmartB
 "#,
     );
     engine.select_member("Top", "SmartA").await.unwrap();
-    let mut route = cached_route_for_test(&engine, "Top", "example.com").await;
+    let route = cached_route_for_test(&engine, "Top", "example.com").await;
     let source = addr(1, 40_000);
     let first_key = udp_session_key(source, &route);
     assert_eq!(route.smart_group.as_deref(), Some("SmartA"));
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
     engine.select_member("Top", "SmartB").await.unwrap();
     assert!(
-        refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(route.leaf_name, "Shared");
-    assert_eq!(route.smart_group.as_deref(), Some("SmartB"));
-    assert_ne!(udp_session_key(source, &route), first_key);
+    let updated = state.cached_route_for_test("example.com", 53).unwrap();
+    assert_eq!(updated.leaf_name, "Shared");
+    assert_eq!(updated.smart_group.as_deref(), Some("SmartB"));
+    assert_ne!(udp_session_key(source, updated), first_key);
+    state.shutdown().await;
 }
 
 #[tokio::test]
 async fn unchanged_transport_reuses_the_precomputed_session_identity() {
-    let engine =
-        engine_from_profile("[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n");
-    let mut route = cached_route_for_test(&engine, "G", "example.com").await;
-    assert_eq!(route.leaf_name, "DIRECT");
+    let silent_probe = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let probe_port = silent_probe.local_addr().unwrap().port();
+    let engine = engine_from_profile(&format!(
+        "[Proxy]\nA = direct\nB = direct\n[Proxy Group]\nG = load-balance, A, B, persistent=true, url=http://127.0.0.1:{probe_port}/probe, timeout=60\n"
+    ));
+    let route = cached_route_for_test(&engine, "G", "example.com").await;
+    assert_eq!(route.leaf_name, "A");
     let identity = Arc::clone(&route.transport_identity);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("example.com", 53, route);
 
-    engine.mark_member_dead_for_test("G", "REJECT").await;
+    engine.mark_member_dead_for_test("G", "B").await;
     assert!(
-        refresh_cached_udp_leaf(&engine, &mut route, "example.com")
+        state
+            .revalidate_cached_route_for_test("example.com", 53, &engine)
             .await
-            .unwrap()
     );
-    assert_eq!(route.leaf_name, "DIRECT");
-    assert!(Arc::ptr_eq(&identity, &route.transport_identity));
+    let updated = state.cached_route_for_test("example.com", 53).unwrap();
+    assert_eq!(updated.leaf_name, "A");
+    assert!(Arc::ptr_eq(&identity, &updated.transport_identity));
+    state.shutdown().await;
+    drop(silent_probe);
 }
 
 #[tokio::test]
 async fn policy_batch_preserves_a_sticky_destination_and_retires_only_changed_identity() {
-    let engine =
-        engine_from_profile("[Proxy Group]\nG = load-balance, DIRECT, REJECT, persistent=true\n");
+    let silent_probe = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let probe_port = silent_probe.local_addr().unwrap().port();
+    let engine = engine_from_profile(&format!(
+        "[Proxy]\nA = direct\nB = direct\n[Proxy Group]\nG = load-balance, A, B, persistent=true, url=http://127.0.0.1:{probe_port}/probe, timeout=60\n"
+    ));
     let source = addr(1, 40_000);
     let first = cached_route_for_test(&engine, "G", "host1.test").await;
     let second = cached_route_for_test(&engine, "G", "host0.test").await;
-    assert_eq!(first.leaf_name, "DIRECT");
-    assert_eq!(second.leaf_name, "REJECT");
+    assert_eq!(first.leaf_name, "A");
+    assert_eq!(second.leaf_name, "B");
     let changed_key = udp_session_key(source, &first);
     let sticky_key = udp_session_key(source, &second);
     let (changed, changed_dropped) = stuck_session_handle();
     let (sticky, mut sticky_dropped) = stuck_session_handle();
-    let mut route_cache = HashMap::from([
-        (("host1.test".into(), 53), first),
-        (("host0.test".into(), 53), second),
-    ]);
-    let mut sessions =
-        HashMap::from([(changed_key.clone(), changed), (sticky_key.clone(), sticky)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("host1.test", 53, first);
+    state.insert_cached_route_for_test("host0.test", 53, second);
+    state.insert_session_for_test(changed_key.clone(), changed);
+    state.insert_session_for_test(sticky_key.clone(), sticky);
 
-    engine.mark_member_dead_for_test("G", "DIRECT").await;
-    assert!(
-        refresh_cached_policy_routes(&engine, "G", &mut route_cache)
-            .await
+    engine.mark_member_dead_for_test("G", "A").await;
+    state
+        .reconcile_policies_for_test(&engine, [policy_identity_key("G")])
+        .await;
+    assert_eq!(
+        state
+            .cached_route_for_test("host1.test", 53)
             .unwrap()
+            .leaf_name,
+        "B"
     );
-    assert_eq!(route_cache[&("host1.test".into(), 53)].leaf_name, "REJECT");
-    assert_eq!(route_cache[&("host0.test".into(), 53)].leaf_name, "REJECT");
-    retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+    assert_eq!(
+        state
+            .cached_route_for_test("host0.test", 53)
+            .unwrap()
+            .leaf_name,
+        "B"
+    );
 
-    assert!(!sessions.contains_key(&changed_key));
+    assert!(!state.contains_session_for_test(&changed_key));
     tokio::time::timeout(Duration::from_secs(1), changed_dropped)
         .await
         .expect("changed transport was not retired")
         .unwrap();
-    assert!(sessions.contains_key(&sticky_key));
+    assert!(state.contains_session_for_test(&sticky_key));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut sticky_dropped)
             .await
             .is_err(),
         "unchanged destination was interrupted"
     );
-    abort_udp_sessions(&mut sessions).await;
+    state.shutdown().await;
     sticky_dropped.await.unwrap();
+    drop(silent_probe);
 }
 
 #[tokio::test]
@@ -1100,32 +1146,26 @@ async fn generation_change_after_batch_does_not_make_cached_identities_unreferen
     let source = addr(1, 40_000);
     let route = cached_route_for_test(&engine, "G", "one.test").await;
     let key = udp_session_key(source, &route);
-    let mut route_cache = HashMap::from([(("one.test".into(), 53), route)]);
     let (handle, dropped) = stuck_session_handle();
-    let mut sessions = HashMap::from([(key.clone(), handle)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("one.test", 53, route);
+    state.insert_session_for_test(key.clone(), handle);
 
     // Model a generation bump after the stable batch check but before the
     // retirement set is built. Cached identity remains referenced and may
     // only be retired after the next read-only revalidation.
     engine.select_member("G", "REJECT").await.unwrap();
-    retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
-    assert!(sessions.contains_key(&key));
-
-    let mut pending = HashSet::from([policy_identity_key("G")]);
     let policy_key = policy_identity_key("G");
-    reconcile_policy_sessions(
-        &engine,
-        source,
-        &policy_key,
-        &mut route_cache,
-        &mut sessions,
-        &mut pending,
-    )
-    .await
-    .unwrap();
-    assert!(pending.is_empty());
-    assert!(!sessions.contains_key(&key));
+    state.retire_unreferenced_sessions_for_test(Some(&policy_key));
+    assert!(state.contains_session_for_test(&key));
+
+    state
+        .reconcile_policies_for_test(&engine, [policy_key])
+        .await;
+    assert!(state.pending_policy_sweeps_for_test().is_empty());
+    assert!(!state.contains_session_for_test(&key));
     dropped.await.unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1136,28 +1176,21 @@ async fn pending_policy_sweep_survives_an_expired_route_and_retries_cleanup() {
     let old = cached_route_for_test(&engine, "G", "old.test").await;
     let old_key = udp_session_key(source, &old);
     let (handle, dropped) = stuck_session_handle();
-    let mut sessions = HashMap::from([(old_key.clone(), handle)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_session_for_test(old_key.clone(), handle);
 
     engine.select_member("G", "REJECT").await.unwrap();
     let mut current = cached_route_for_test(&engine, "G", "current.test").await;
     current.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
-    let mut route_cache = HashMap::from([(("current.test".into(), 53), current)]);
-    let mut pending = HashSet::from([policy_identity_key("G")]);
-    let policy_key = policy_identity_key("G");
+    state.insert_cached_route_for_test("current.test", 53, current);
 
-    reconcile_policy_sessions(
-        &engine,
-        source,
-        &policy_key,
-        &mut route_cache,
-        &mut sessions,
-        &mut pending,
-    )
-    .await
-    .unwrap();
-    assert!(pending.is_empty());
-    assert!(!sessions.contains_key(&old_key));
+    state
+        .reconcile_policies_for_test(&engine, [policy_identity_key("G")])
+        .await;
+    assert!(state.pending_policy_sweeps_for_test().is_empty());
+    assert!(!state.contains_session_for_test(&old_key));
     dropped.await.unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1166,43 +1199,22 @@ async fn route_policy_transition_retires_the_orphaned_old_policy_session() {
         "[Proxy Group]\nOldGroup = select, DIRECT\nNewGroup = select, REJECT\n",
     );
     let source = addr(1, 40_000);
-    let destination = ("one.test".to_string(), 53);
     let old_route = cached_route_for_test(&engine, "OldGroup", "one.test").await;
     let old_key = udp_session_key(source, &old_route);
-    let old_policy_key = old_route.policy_key.clone();
     let (old_session, dropped) = stuck_session_handle();
-    let mut sessions = HashMap::from([(old_key.clone(), old_session)]);
-    let mut route_cache = HashMap::from([(destination.clone(), old_route)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("one.test", 53, old_route);
+    state.insert_session_for_test(old_key.clone(), old_session);
     let new_route = cached_route_for_test(&engine, "NewGroup", "one.test").await;
 
-    let replaced_policy_key = route_cache
-        .get(&destination)
-        .filter(|route| route.policy_key != new_route.policy_key)
-        .map(|route| route.policy_key.clone())
-        .unwrap();
-    route_cache.insert(destination, new_route);
-    assert_eq!(replaced_policy_key, old_policy_key);
+    state
+        .install_route_for_test(&engine, "one.test", 53, new_route)
+        .await;
 
-    // Pending policies are processed on every association packet, even
-    // when the current packet now matches a different policy.
-    let mut pending = HashSet::from([replaced_policy_key.clone()]);
-    for policy_key in pending.clone() {
-        reconcile_policy_sessions(
-            &engine,
-            source,
-            &policy_key,
-            &mut route_cache,
-            &mut sessions,
-            &mut pending,
-        )
-        .await
-        .unwrap();
-    }
-    retire_unreferenced_association_sessions(source, &route_cache, &mut sessions).await;
-
-    assert!(pending.is_empty());
-    assert!(!sessions.contains_key(&old_key));
+    assert!(state.pending_policy_sweeps_for_test().is_empty());
+    assert!(!state.contains_session_for_test(&old_key));
     dropped.await.unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1216,35 +1228,34 @@ async fn bad_pending_policy_does_not_block_valid_session_cleanup() {
     first.policy_key = "missing-a".into();
     let mut second = base;
     second.policy_key = "missing-b".into();
-    let mut route_cache = HashMap::from([
-        (("a.test".into(), 53), first),
-        (("b.test".into(), 53), second),
-    ]);
-    let mut sessions = HashMap::from([(valid_key.clone(), valid_session)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("a.test", 53, first);
+    state.insert_cached_route_for_test("b.test", 53, second);
+    state.insert_session_for_test(valid_key.clone(), valid_session);
     let valid_policy_key = policy_identity_key("G");
-    let policy_keys = vec![
-        "missing-a".to_string(),
-        "missing-b".to_string(),
-        valid_policy_key.clone(),
-    ];
-    let mut pending = HashSet::new();
 
-    reconcile_pending_policy_sessions(
-        &engine,
-        source,
-        &mut route_cache,
-        &mut sessions,
-        &mut pending,
-        policy_keys,
-    )
-    .await;
+    state
+        .reconcile_policies_for_test(
+            &engine,
+            [
+                "missing-a".to_string(),
+                "missing-b".to_string(),
+                valid_policy_key.clone(),
+            ],
+        )
+        .await;
     assert_eq!(
-        pending,
-        HashSet::from(["missing-a".to_string(), "missing-b".to_string()])
+        state.pending_policy_sweeps_for_test(),
+        &HashSet::from(["missing-a".to_string(), "missing-b".to_string()])
     );
-    assert!(!pending.contains(&valid_policy_key));
-    assert!(!sessions.contains_key(&valid_key));
+    assert!(
+        !state
+            .pending_policy_sweeps_for_test()
+            .contains(&valid_policy_key)
+    );
+    assert!(!state.contains_session_for_test(&valid_key));
     valid_dropped.await.unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1261,8 +1272,10 @@ async fn full_route_cache_evicts_only_the_oldest_entry_and_cleans_mixed_policy_s
     let h_route = cached_route_for_test(&engine, "H", "h.test").await;
     let (old_session, old_dropped) = stuck_session_handle();
     let (g_session, mut g_dropped) = stuck_session_handle();
-    let mut sessions = HashMap::from([(old_key.clone(), old_session), (g_key.clone(), g_session)]);
-    let mut route_cache = HashMap::from([(("old.test".into(), 53), oldest)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_session_for_test(old_key.clone(), old_session);
+    state.insert_session_for_test(g_key.clone(), g_session);
+    state.insert_cached_route_for_test("old.test", 53, oldest);
     for index in 1..MAX_ROUTE_CACHE_ENTRIES {
         let mut route = if index % 2 == 0 {
             g_route.clone()
@@ -1270,26 +1283,27 @@ async fn full_route_cache_evicts_only_the_oldest_entry_and_cleans_mixed_policy_s
             h_route.clone()
         };
         route.resolved_at = Instant::now() - Duration::from_secs(6);
-        route_cache.insert((format!("host-{index}.test"), 53), route);
+        state.insert_cached_route_for_test(&format!("host-{index}.test"), 53, route);
     }
-    assert_eq!(route_cache.len(), MAX_ROUTE_CACHE_ENTRIES);
+    assert_eq!(state.route_cache_len_for_test(), MAX_ROUTE_CACHE_ENTRIES);
 
-    let evicted = reclaim_udp_route_cache_capacity(&mut route_cache).unwrap();
-    assert_eq!(evicted.policy, "OldOnly");
-    assert_eq!(route_cache.len(), MAX_ROUTE_CACHE_ENTRIES - 1);
-    assert!(route_cache.values().any(|route| route.policy == "G"));
-    assert!(route_cache.values().any(|route| route.policy == "H"));
-    retire_unreferenced_association_sessions(source, &route_cache, &mut sessions).await;
+    state
+        .install_route_for_test(&engine, "replacement.test", 53, h_route)
+        .await;
+    assert_eq!(state.route_cache_len_for_test(), MAX_ROUTE_CACHE_ENTRIES);
+    assert!(state.cached_route_for_test("old.test", 53).is_none());
+    assert!(state.route_cache_has_policy_for_test("G"));
+    assert!(state.route_cache_has_policy_for_test("H"));
 
-    assert!(!sessions.contains_key(&old_key));
+    assert!(!state.contains_session_for_test(&old_key));
     old_dropped.await.unwrap();
-    assert!(sessions.contains_key(&g_key));
+    assert!(state.contains_session_for_test(&g_key));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut g_dropped)
             .await
             .is_err()
     );
-    abort_udp_sessions(&mut sessions).await;
+    state.shutdown().await;
     g_dropped.await.unwrap();
 }
 
@@ -1305,15 +1319,12 @@ async fn stale_routes_do_not_keep_superseded_socks_sessions_alive() {
     let old_key = udp_session_key(source, &first);
     let unrelated_key = udp_session_key(source, &unrelated);
     let (old_handle, old_dropped) = stuck_session_handle();
-    let mut route_cache = HashMap::from([
-        (("one.test".into(), 53), first),
-        (("two.test".into(), 53), second),
-        (("other.test".into(), 53), unrelated),
-    ]);
-    let mut sessions = HashMap::from([
-        (old_key.clone(), old_handle),
-        (unrelated_key.clone(), dummy_session_handle()),
-    ]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("one.test", 53, first);
+    state.insert_cached_route_for_test("two.test", 53, second);
+    state.insert_cached_route_for_test("other.test", 53, unrelated);
+    state.insert_session_for_test(old_key.clone(), old_handle);
+    state.insert_session_for_test(unrelated_key.clone(), dummy_session_handle());
 
     engine.select_member("G", "REJECT").await.unwrap();
     // A first packet for a new destination has no previous route key. Its
@@ -1321,62 +1332,51 @@ async fn stale_routes_do_not_keep_superseded_socks_sessions_alive() {
     // entries for the same root policy.
     let current = cached_route_for_test(&engine, "G", "new.test").await;
     let current_key = udp_session_key(source, &current);
-    route_cache.insert(("new.test".into(), 53), current);
-    assert!(
-        refresh_cached_policy_routes(&engine, "G", &mut route_cache)
-            .await
-            .unwrap()
-    );
-    retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
+    state
+        .install_route_for_test(&engine, "new.test", 53, current)
+        .await;
 
-    assert!(!sessions.contains_key(&old_key));
+    assert!(!state.contains_session_for_test(&old_key));
     tokio::time::timeout(Duration::from_secs(1), old_dropped)
         .await
         .expect("stuck superseded session was not aborted")
         .unwrap();
-    assert!(sessions.contains_key(&unrelated_key));
+    assert!(state.contains_session_for_test(&unrelated_key));
     let (current_handle, current_dropped) = stuck_session_handle();
-    sessions.insert(current_key.clone(), current_handle);
+    state.insert_session_for_test(current_key.clone(), current_handle);
 
     engine.select_member("G", "DIRECT").await.unwrap();
     let next = cached_route_for_test(&engine, "G", "newer.test").await;
     let next_key = udp_session_key(source, &next);
-    route_cache.insert(("newer.test".into(), 53), next);
-    assert!(
-        refresh_cached_policy_routes(&engine, "G", &mut route_cache)
-            .await
-            .unwrap()
-    );
-    retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
-    assert!(!sessions.contains_key(&current_key));
+    state
+        .install_route_for_test(&engine, "newer.test", 53, next)
+        .await;
+    assert!(!state.contains_session_for_test(&current_key));
     tokio::time::timeout(Duration::from_secs(1), current_dropped)
         .await
         .expect("repeated stuck session retirement accumulated a reaper")
         .unwrap();
-    sessions.insert(next_key.clone(), dummy_session_handle());
-    assert!(sessions.contains_key(&next_key));
-    assert!(sessions.contains_key(&unrelated_key));
-    assert_eq!(sessions.len(), 2);
+    state.insert_session_for_test(next_key.clone(), dummy_session_handle());
+    assert!(state.contains_session_for_test(&next_key));
+    assert!(state.contains_session_for_test(&unrelated_key));
+    assert_eq!(state.session_count_for_test(), 2);
 
-    for (_, handle) in sessions {
-        handle.shutdown().await;
-    }
+    state.shutdown().await;
 }
 
 #[tokio::test]
 async fn active_session_lookup_keeps_unrelated_closed_session_until_maintenance() {
     let current_key = test_session_key(1);
     let unrelated_key = test_session_key(2);
-    let mut sessions = HashMap::from([
-        (current_key.clone(), dummy_session_handle()),
-        (unrelated_key.clone(), closed_session_handle()),
-    ]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_session_for_test(current_key.clone(), dummy_session_handle());
+    state.insert_session_for_test(unrelated_key.clone(), closed_session_handle());
 
-    assert!(active_udp_session(&sessions, &current_key).is_some());
-    assert!(sessions[&unrelated_key].is_closed());
-    assert_eq!(sessions.len(), 2);
+    assert!(state.active_session_for_test(&current_key).is_some());
+    assert!(state.session_is_closed_for_test(&unrelated_key));
+    assert_eq!(state.session_count_for_test(), 2);
 
-    abort_udp_sessions(&mut sessions).await;
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1384,15 +1384,14 @@ async fn inactive_current_session_is_reaped_without_touching_unrelated_session()
     let current_key = test_session_key(1);
     let unrelated_key = test_session_key(2);
     let (unrelated, mut unrelated_dropped) = stuck_session_handle();
-    let mut sessions = HashMap::from([
-        (current_key.clone(), closed_session_handle()),
-        (unrelated_key.clone(), unrelated),
-    ]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_session_for_test(current_key.clone(), closed_session_handle());
+    state.insert_session_for_test(unrelated_key.clone(), unrelated);
 
-    assert!(active_udp_session(&sessions, &current_key).is_none());
-    assert!(reap_inactive_udp_session(&mut sessions, &current_key).await);
-    assert!(!sessions.contains_key(&current_key));
-    assert!(sessions.contains_key(&unrelated_key));
+    assert!(state.active_session_for_test(&current_key).is_none());
+    assert!(state.reap_closed_session_for_test(&current_key));
+    assert!(!state.contains_session_for_test(&current_key));
+    assert!(state.contains_session_for_test(&unrelated_key));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), &mut unrelated_dropped)
             .await
@@ -1400,19 +1399,21 @@ async fn inactive_current_session_is_reaped_without_touching_unrelated_session()
         "reaping the current key interrupted an unrelated session"
     );
 
-    abort_udp_sessions(&mut sessions).await;
+    state.shutdown().await;
     unrelated_dropped.await.unwrap();
 }
 
 #[tokio::test]
 async fn full_session_table_reclaims_closed_entries_before_capacity_decision() {
-    let mut sessions = (0..MAX_SESSIONS_PER_ASSOCIATE as u64)
-        .map(|index| (test_session_key(index), closed_session_handle()))
-        .collect::<HashMap<_, _>>();
-    assert_eq!(sessions.len(), MAX_SESSIONS_PER_ASSOCIATE);
+    let mut state = AssociationRuntimeState::default();
+    for index in 0..MAX_SESSIONS_PER_ASSOCIATE as u64 {
+        state.insert_session_for_test(test_session_key(index), closed_session_handle());
+    }
+    assert_eq!(state.session_count_for_test(), MAX_SESSIONS_PER_ASSOCIATE);
 
-    assert!(reclaim_closed_udp_sessions_at_capacity(&mut sessions, 0).await);
-    assert!(sessions.is_empty());
+    assert!(state.reap_closed_at_capacity_for_test());
+    assert_eq!(state.session_count_for_test(), 0);
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -1433,21 +1434,20 @@ async fn graceful_shutdown_aborts_a_stuck_udp_session_after_the_deadline() {
 async fn association_drain_reaps_many_stuck_sessions_under_one_deadline() {
     const SESSION_COUNT: u64 = 32;
     let conn_log = ConnectionLog::new(64);
-    let mut sessions = HashMap::new();
+    let mut state = AssociationRuntimeState::default();
     let mut dropped = Vec::new();
     for index in 0..SESSION_COUNT {
         let (handle, drop_notified, _) = tracked_stuck_session_handle(&conn_log).await;
-        sessions.insert(test_session_key(index), handle);
+        state.insert_session_for_test(test_session_key(index), handle);
         dropped.push(drop_notified);
     }
 
     tokio::time::timeout(
         UDP_SESSION_SHUTDOWN_GRACE + Duration::from_secs(1),
-        abort_udp_sessions(&mut sessions),
+        state.shutdown(),
     )
     .await
     .expect("association drain multiplied the per-session deadline");
-    assert!(sessions.is_empty());
     for drop_notified in dropped {
         drop_notified.await.unwrap();
     }
@@ -1559,11 +1559,14 @@ async fn closed_session_reap_preserves_failure_while_tracking_is_blocked() {
         }),
     };
     let key = test_session_key(1);
-    let mut sessions = HashMap::from([(key, handle)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_session_for_test(key.clone(), handle);
     closed_rx.await.unwrap();
 
+    assert!(state.reap_closed_session_for_test(&key));
+    assert_eq!(state.session_count_for_test(), 0);
     tokio::time::timeout(Duration::from_secs(1), async {
-        tokio::join!(reap_closed_udp_sessions(&mut sessions), async move {
+        tokio::join!(state.shutdown(), async move {
             tokio::task::yield_now().await;
             release_lock_tx.send(()).unwrap();
         });
@@ -1572,7 +1575,6 @@ async fn closed_session_reap_preserves_failure_while_tracking_is_blocked() {
     .expect("closed session cleanup remained blocked");
     lock_task.await.unwrap();
 
-    assert!(sessions.is_empty());
     let (_, live, recent) = conn_log.snapshot().await;
     assert!(live.is_empty());
     let record = recent
@@ -1594,15 +1596,15 @@ async fn current_second_destination_keeps_shared_socks_session_alive() {
     let shared_route = cached_route_for_test(&engine, "G", "two.test").await;
     let replacement = cached_route_for_test(&engine, "H", "one.test").await;
     let old_key = udp_session_key(source, &old_route);
-    let route_cache = HashMap::from([
-        (("one.test".into(), 53), replacement),
-        (("two.test".into(), 53), shared_route),
-    ]);
-    let mut sessions = HashMap::from([(old_key.clone(), dummy_session_handle())]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("one.test", 53, replacement);
+    state.insert_cached_route_for_test("two.test", 53, shared_route);
+    state.insert_session_for_test(old_key.clone(), dummy_session_handle());
 
-    retire_unreferenced_policy_sessions(source, "G", &route_cache, &mut sessions).await;
-    assert!(sessions.contains_key(&old_key));
-    sessions.remove(&old_key).unwrap().shutdown().await;
+    let policy_key = policy_identity_key("G");
+    state.retire_unreferenced_sessions_for_test(Some(&policy_key));
+    assert!(state.contains_session_for_test(&old_key));
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -3650,42 +3652,39 @@ async fn direct_session_idle_timeout_restarts_with_each_datagram() {
 #[tokio::test]
 async fn opening_session_queue_is_bounded_and_a_rerouted_open_is_dropped() {
     let key = test_session_key(1);
-    let mut opening = OpeningUdpSessions::default();
+    let mut state = AssociationRuntimeState::default();
     let (finish, finished) = oneshot::channel::<UdpSessionHandle>();
-    opening.spawn(
-        key.clone(),
-        ("origin.test".into(), 53, vec![0]),
-        async move { Ok(finished.await.unwrap()) },
-    );
-    assert!(opening.contains(&key));
-    assert_eq!(opening.len(), 1);
-    for index in 1..opening::OPENING_QUEUE_MAX {
-        opening
-            .queue(&key, ("origin.test".into(), 53, vec![index as u8]))
+    state.spawn_opening_for_test(key.clone(), "origin.test".into(), 53, vec![0], async move {
+        Ok(finished.await.unwrap())
+    });
+    assert!(state.is_opening_for_test(&key));
+    assert_eq!(state.opening_len_for_test(), 1);
+    for index in 1..OPENING_QUEUE_MAX {
+        state
+            .queue_opening_for_test(&key, "origin.test".into(), 53, vec![index as u8])
             .unwrap();
     }
     assert!(
-        opening
-            .queue(&key, ("origin.test".into(), 53, vec![0xff]))
+        state
+            .queue_opening_for_test(&key, "origin.test".into(), 53, vec![0xff])
             .is_err()
     );
 
     // No cached route refers to the key any more, as after a route change.
     let (handle, dropped) = stuck_session_handle();
     assert!(finish.send(handle).is_ok());
-    let mut sessions = HashMap::new();
-    let opened = tokio::time::timeout(Duration::from_secs(2), opening.join_next())
+    tokio::time::timeout(Duration::from_secs(2), state.step_opening_for_test())
         .await
         .unwrap();
-    opening.complete(opened, &HashMap::new(), &mut sessions);
 
-    assert!(sessions.is_empty());
-    assert!(!opening.contains(&key));
-    assert!(opening.is_empty());
+    assert_eq!(state.session_count_for_test(), 0);
+    assert!(!state.is_opening_for_test(&key));
+    assert!(!state.has_background_work_for_test());
     tokio::time::timeout(Duration::from_secs(2), dropped)
         .await
         .expect("the rerouted session was not reaped")
         .unwrap();
+    state.shutdown().await;
 }
 
 #[tokio::test]
@@ -3693,27 +3692,23 @@ async fn a_finished_open_sends_its_queued_packets_in_order() {
     let engine = engine_from_profile("");
     let route = cached_route_for_test(&engine, "DIRECT", "origin.test").await;
     let key = udp_session_key(addr(1, 40_000), &route);
-    let route_cache = HashMap::from([(("origin.test".to_string(), 53), route)]);
+    let mut state = AssociationRuntimeState::default();
+    state.insert_cached_route_for_test("origin.test", 53, route);
     let (tx, mut packets) = mpsc::channel(4);
-    let mut opening = OpeningUdpSessions::default();
-    opening.spawn(
-        key.clone(),
-        ("origin.test".into(), 53, vec![1]),
-        async move { Ok(UdpSessionHandle::detached(tx)) },
-    );
+    state.spawn_opening_for_test(key.clone(), "origin.test".into(), 53, vec![1], async move {
+        Ok(UdpSessionHandle::detached(tx))
+    });
     for index in 2..=3 {
-        opening
-            .queue(&key, ("origin.test".into(), 53, vec![index]))
+        state
+            .queue_opening_for_test(&key, "origin.test".into(), 53, vec![index])
             .unwrap();
     }
-    let mut sessions = HashMap::new();
-    let opened = tokio::time::timeout(Duration::from_secs(2), opening.join_next())
+    tokio::time::timeout(Duration::from_secs(2), state.step_opening_for_test())
         .await
         .unwrap();
-    opening.complete(opened, &route_cache, &mut sessions);
 
-    assert!(sessions.contains_key(&key));
-    assert!(!opening.contains(&key));
+    assert!(state.contains_session_for_test(&key));
+    assert!(!state.is_opening_for_test(&key));
     for index in 1..=3 {
         assert_eq!(
             packets.try_recv().unwrap(),
