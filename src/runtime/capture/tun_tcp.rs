@@ -14,8 +14,9 @@ pub(crate) use crate::runtime::network::tun_packet::parse_ipv4_udp_packet;
 use crate::runtime::network::tun_packet::parse_ipv6_udp_packet;
 use crate::runtime::network::tun_packet::parse_udp_packet;
 use crate::runtime::network::tun_packet::{
-    Ipv4FragmentKey, TunPacketSink, TunPackets, fragment_ipv4_packet, internet_checksum,
-    ipv4_fragment_metadata, ipv6_pseudo_header, parse_ipv6_transport, valid_unicast_ip_endpoint,
+    Ipv4FragmentKey, TunPacketSink, TunPackets, fragment_ipv4_packet, fragment_ipv6_packet_to_mtu,
+    internet_checksum, ipv4_fragment_metadata, ipv6_pseudo_header, parse_ipv6_transport,
+    valid_unicast_ip_endpoint,
 };
 #[cfg(all(test, unix))]
 use crate::runtime::network::tun_packet::{
@@ -181,6 +182,12 @@ impl TunIcmpPacket {
         }
     }
 
+    fn message_code(&self) -> u8 {
+        match self {
+            Self::Ipv4 { payload, .. } | Self::Ipv6 { payload, .. } => payload[1],
+        }
+    }
+
     fn into_parts(self) -> (IpAddr, IpAddr, Vec<u8>) {
         match self {
             Self::Ipv4 {
@@ -212,6 +219,7 @@ struct TunIngressPolicy {
 
 struct TunDriverConfig {
     mtu: usize,
+    ipv6_enabled: bool,
     metrics: Arc<RuntimeMetrics>,
 }
 
@@ -251,13 +259,14 @@ impl TunTcpRuntime {
             let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (icmp_tx, icmp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (commands, command_rx) = mpsc::unbounded_channel();
-            let icmp_runtime = Some(TunIcmpRuntime::start(
+            let ipv6_enabled = config.ipv6_address.is_some();
+            let icmp_runtime = TunIcmpRuntime::start(
                 icmp_rx,
                 packet_tx.clone(),
                 Arc::clone(&state),
                 config.mtu as usize,
-                config.ipv6_address.is_some(),
-            )?);
+                ipv6_enabled,
+            )?;
             #[cfg(target_os = "macos")]
             let host_tun =
                 crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics)
@@ -289,6 +298,7 @@ impl TunTcpRuntime {
                     },
                     TunDriverConfig {
                         mtu: config.mtu as usize,
+                        ipv6_enabled,
                         metrics,
                     },
                 )
@@ -358,6 +368,7 @@ struct TunPacketIngress<'a> {
     ip_rewrite: &'a IpRewriteRules,
     metrics: &'a RuntimeMetrics,
     mtu: usize,
+    ipv6_enabled: bool,
     shared: &'a Arc<SharedStack>,
     semaphore: &'a Arc<Semaphore>,
     udp_tx: &'a mpsc::Sender<TunUdpDatagram>,
@@ -375,7 +386,14 @@ impl TunPacketIngress<'_> {
         frame: &[u8],
         mut buffer: Vec<u8>,
     ) -> Result<()> {
-        let packet = framing.decode(frame).context("decode TUN packet frame")?;
+        let packet = match framing.decode(frame) {
+            Ok(packet) => packet,
+            Err(error) => {
+                tracing::debug!(%error, "dropping malformed TUN packet frame");
+                self.shared.lock()?.recycle_packet(buffer);
+                return Ok(());
+            }
+        };
         buffer.clear();
         buffer.extend_from_slice(packet);
         self.enqueue(buffer)
@@ -393,6 +411,7 @@ impl TunPacketIngress<'_> {
             ip_rewrite,
             metrics,
             mtu,
+            ipv6_enabled,
         } = self;
         match super::ip_rewrite::apply(&mut packet, ip_rewrite, mtu) {
             Ok(Some(action)) => {
@@ -435,8 +454,13 @@ impl TunPacketIngress<'_> {
             shared.lock()?.recycle_packet(packet);
             return Ok(());
         }
-        let parsed_icmp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
-            parse_ipv6_icmp_packet(&packet)
+        let is_ipv6 = packet.first().is_some_and(|byte| byte >> 4 == 6);
+        let parsed_icmp = if is_ipv6 {
+            if ipv6_enabled {
+                parse_ipv6_icmp_packet(&packet)
+            } else {
+                Ok(None)
+            }
         } else {
             parse_ipv4_icmp_packet(&packet)
         };
@@ -488,7 +512,10 @@ impl TunPacketIngress<'_> {
                 return Ok(());
             }
         }
-        let parsed_tcp = if packet.first().is_some_and(|byte| byte >> 4 == 6) {
+        let parsed_tcp = if is_ipv6 {
+            if !ipv6_enabled {
+                return Ok(());
+            }
             parse_ipv6_tcp_packet(&packet)
         } else {
             parse_ipv4_tcp_packet(&packet)
@@ -503,7 +530,7 @@ impl TunPacketIngress<'_> {
         };
         let mut state = shared.lock()?;
         if parsed.initial_syn && !state.has_flow(&parsed.flow) {
-            if !accepting {
+            if !accepting || !state.has_ingress_room() {
                 return Ok(());
             }
             let permit = match Arc::clone(semaphore).try_acquire_owned() {
@@ -655,7 +682,11 @@ async fn run_tun_driver(
     channels: DriverChannels,
     config: TunDriverConfig,
 ) -> Result<()> {
-    let TunDriverConfig { mtu, metrics } = config;
+    let TunDriverConfig {
+        mtu,
+        ipv6_enabled,
+        metrics,
+    } = config;
 
     let interface_name = device.name().to_string();
     let platform = device.platform_name();
@@ -855,6 +886,7 @@ async fn run_tun_driver(
                                 ip_rewrite: &policy.ip_rewrite,
                                 metrics: &metrics,
                                 mtu,
+                                ipv6_enabled,
                                 shared: &shared,
                                 semaphore: &semaphore,
                                 udp_tx: &udp_tx,

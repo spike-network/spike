@@ -128,9 +128,15 @@ impl OpeningUdpSessions {
             return;
         }
         for (host, port, payload) in opening.packets {
-            if let Err(error) = handle.try_send(host, port, payload) {
-                debug!(error = %error, "socks5 udp packet drop");
-                break;
+            match handle.try_send(host, port, payload) {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!("dropping queued SOCKS5 UDP packet because the session queue is full");
+                }
+                Err(error) => {
+                    debug!(error = %error, "socks5 udp packet drop");
+                    break;
+                }
             }
         }
         sessions.insert(key, handle);

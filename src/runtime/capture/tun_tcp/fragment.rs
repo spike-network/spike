@@ -69,19 +69,6 @@ impl Ipv4FragmentReassembler {
         let Some(metadata) = metadata else {
             return Ok(Some(packet));
         };
-        if !self.datagrams.contains_key(&metadata.key)
-            && self.datagrams.len() >= MAX_IPV4_FRAGMENT_DATAGRAMS
-        {
-            self.evict_oldest();
-        }
-        let datagram = self
-            .datagrams
-            .entry(metadata.key)
-            .or_insert_with(|| Ipv4FragmentDatagram::new(now));
-        if datagram.fragments.len() >= MAX_IPV4_FRAGMENTS_PER_DATAGRAM {
-            self.remove(&metadata.key);
-            return Err("IPv4 fragmented datagram has too many fragments");
-        }
         let payload = packet[metadata.header_len..metadata.total_len].to_vec();
         if payload.is_empty() {
             self.remove(&metadata.key);
@@ -91,50 +78,73 @@ impl Ipv4FragmentReassembler {
             .offset
             .checked_add(payload.len())
             .ok_or("IPv4 fragment offset overflow")?;
-        let reassembled_header_len = datagram
-            .header
-            .as_ref()
-            .map_or(metadata.header_len, Vec::len);
-        if payload_end > usize::from(u16::MAX) - reassembled_header_len {
-            self.remove(&metadata.key);
-            return Err("IPv4 fragmented datagram exceeds the maximum packet length");
-        }
-        if datagram
-            .total_payload_len
-            .is_some_and(|total| payload_end > total)
-        {
-            self.remove(&metadata.key);
-            return Err("IPv4 fragment exceeds the final datagram length");
-        }
-        if fragment_overlaps_neighbors(&datagram.fragments, metadata.offset, payload_end) {
-            self.remove(&metadata.key);
-            return Err("overlapping IPv4 fragments are not accepted");
-        }
-        if metadata.offset == 0 {
-            if datagram
+        if let Some(existing) = self.datagrams.get(&metadata.key) {
+            if existing.fragments.len() >= MAX_IPV4_FRAGMENTS_PER_DATAGRAM {
+                self.remove(&metadata.key);
+                return Err("IPv4 fragmented datagram has too many fragments");
+            }
+            let reassembled_header_len = existing
                 .header
                 .as_ref()
-                .is_some_and(|header| header != &packet[..metadata.header_len])
+                .map_or(metadata.header_len, Vec::len);
+            if payload_end > usize::from(u16::MAX) - reassembled_header_len {
+                self.remove(&metadata.key);
+                return Err("IPv4 fragmented datagram exceeds the maximum packet length");
+            }
+            if existing
+                .total_payload_len
+                .is_some_and(|total| payload_end > total)
+            {
+                self.remove(&metadata.key);
+                return Err("IPv4 fragment exceeds the final datagram length");
+            }
+            if fragment_overlaps_neighbors(&existing.fragments, metadata.offset, payload_end) {
+                self.remove(&metadata.key);
+                return Err("overlapping IPv4 fragments are not accepted");
+            }
+            if metadata.offset == 0
+                && existing
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header != &packet[..metadata.header_len])
             {
                 self.remove(&metadata.key);
                 return Err("conflicting first IPv4 fragment headers");
             }
-            datagram.header = Some(packet[..metadata.header_len].to_vec());
-        }
-        if !metadata.more_fragments {
-            if datagram
-                .total_payload_len
-                .is_some_and(|total| total != payload_end)
-                || datagram
-                    .fragments
-                    .last_key_value()
-                    .is_some_and(|(&offset, fragment)| {
-                        offset.saturating_add(fragment.len()) > payload_end
-                    })
+            if !metadata.more_fragments
+                && (existing
+                    .total_payload_len
+                    .is_some_and(|total| total != payload_end)
+                    || existing
+                        .fragments
+                        .last_key_value()
+                        .is_some_and(|(&offset, fragment)| {
+                            offset.saturating_add(fragment.len()) > payload_end
+                        }))
             {
                 self.remove(&metadata.key);
                 return Err("conflicting final IPv4 fragment lengths");
             }
+        } else if payload_end > usize::from(u16::MAX) - metadata.header_len {
+            return Err("IPv4 fragmented datagram exceeds the maximum packet length");
+        }
+        let is_new = !self.datagrams.contains_key(&metadata.key);
+        let keep = (!is_new).then_some(&metadata.key);
+        while (is_new && self.datagrams.len() >= MAX_IPV4_FRAGMENT_DATAGRAMS)
+            || self.buffered_bytes + payload.len() > MAX_IPV4_FRAGMENT_BYTES
+        {
+            if !self.evict_oldest_except(keep) {
+                break;
+            }
+        }
+        let datagram = self
+            .datagrams
+            .entry(metadata.key)
+            .or_insert_with(|| Ipv4FragmentDatagram::new(now));
+        if metadata.offset == 0 {
+            datagram.header = Some(packet[..metadata.header_len].to_vec());
+        }
+        if !metadata.more_fragments {
             datagram.total_payload_len = Some(payload_end);
         }
         datagram.buffered_bytes += payload.len();
@@ -203,14 +213,18 @@ impl Ipv4FragmentReassembler {
         }
     }
 
-    pub(super) fn evict_oldest(&mut self) {
+    pub(super) fn evict_oldest_except(&mut self, keep: Option<&Ipv4FragmentKey>) -> bool {
         if let Some(key) = self
             .datagrams
             .iter()
+            .filter(|(key, _)| keep.is_none_or(|protected| *key != protected))
             .min_by_key(|(_, datagram)| datagram.created_at)
             .map(|(key, _)| *key)
         {
             self.remove(&key);
+            true
+        } else {
+            false
         }
     }
 
@@ -281,19 +295,6 @@ impl Ipv6FragmentReassembler {
         if metadata.offset == 0 && !metadata.more_fragments {
             return normalize_atomic_ipv6_fragment(packet, &metadata).map(Some);
         }
-        if !self.datagrams.contains_key(&metadata.key)
-            && self.datagrams.len() >= MAX_IPV6_FRAGMENT_DATAGRAMS
-        {
-            self.evict_oldest();
-        }
-        let datagram = self
-            .datagrams
-            .entry(metadata.key)
-            .or_insert_with(|| Ipv6FragmentDatagram::new(now));
-        if datagram.fragments.len() >= MAX_IPV6_FRAGMENTS_PER_DATAGRAM {
-            self.remove(&metadata.key);
-            return Err("IPv6 fragmented datagram has too many fragments");
-        }
         let payload = packet[metadata.fragment_payload_offset..metadata.total_len].to_vec();
         if payload.is_empty() {
             self.remove(&metadata.key);
@@ -303,60 +304,97 @@ impl Ipv6FragmentReassembler {
             .offset
             .checked_add(payload.len())
             .ok_or("IPv6 fragment offset overflow")?;
-        let unfragmentable_len = datagram
-            .unfragmentable
-            .as_ref()
-            .map_or(metadata.fragment_header_offset, Vec::len);
-        if payload_end > usize::from(u16::MAX).saturating_sub(unfragmentable_len - 40) {
-            self.remove(&metadata.key);
-            return Err("reassembled IPv6 packet exceeds its payload length field");
-        }
-        if datagram
-            .total_payload_len
-            .is_some_and(|total| payload_end > total)
-        {
-            self.remove(&metadata.key);
-            return Err("IPv6 fragment exceeds the final datagram length");
-        }
-        if fragment_overlaps_neighbors(&datagram.fragments, metadata.offset, payload_end) {
-            self.remove(&metadata.key);
-            return Err("overlapping IPv6 fragments are not accepted");
-        }
-        let mut unfragmentable = packet[..metadata.fragment_header_offset].to_vec();
-        // Payload Length varies with each fragment and is reconstructed once the
-        // complete packet is available. All other unfragmentable bytes must match.
-        unfragmentable[4..6].fill(0);
-        if datagram
-            .unfragmentable
-            .as_ref()
-            .is_some_and(|existing| existing != &unfragmentable)
-            || datagram
-                .previous_next_header_offset
-                .is_some_and(|offset| offset != metadata.previous_next_header_offset)
-            || datagram
-                .next_header
-                .is_some_and(|next_header| next_header != metadata.next_header)
-        {
-            self.remove(&metadata.key);
-            return Err("conflicting IPv6 fragment headers");
-        }
-        datagram.unfragmentable = Some(unfragmentable);
-        datagram.previous_next_header_offset = Some(metadata.previous_next_header_offset);
-        datagram.next_header = Some(metadata.next_header);
-        if !metadata.more_fragments {
-            if datagram
+        let first_unfragmentable = (metadata.offset == 0).then(|| {
+            let mut unfragmentable = packet[..metadata.fragment_header_offset].to_vec();
+            unfragmentable[4..6].fill(0);
+            unfragmentable
+        });
+        if let Some(existing) = self.datagrams.get(&metadata.key) {
+            if existing.fragments.len() >= MAX_IPV6_FRAGMENTS_PER_DATAGRAM {
+                self.remove(&metadata.key);
+                return Err("IPv6 fragmented datagram has too many fragments");
+            }
+            let unfragmentable_len = existing
+                .unfragmentable
+                .as_ref()
+                .map_or(metadata.fragment_header_offset, Vec::len);
+            if payload_end > usize::from(u16::MAX).saturating_sub(unfragmentable_len - 40) {
+                self.remove(&metadata.key);
+                return Err("reassembled IPv6 packet exceeds its payload length field");
+            }
+            if existing
                 .total_payload_len
-                .is_some_and(|total| total != payload_end)
-                || datagram
-                    .fragments
-                    .last_key_value()
-                    .is_some_and(|(&offset, fragment)| {
-                        offset.saturating_add(fragment.len()) > payload_end
-                    })
+                .is_some_and(|total| payload_end > total)
+            {
+                self.remove(&metadata.key);
+                return Err("IPv6 fragment exceeds the final datagram length");
+            }
+            if fragment_overlaps_neighbors(&existing.fragments, metadata.offset, payload_end) {
+                self.remove(&metadata.key);
+                return Err("overlapping IPv6 fragments are not accepted");
+            }
+            if let Some(unfragmentable) = &first_unfragmentable {
+                if existing
+                    .unfragmentable
+                    .as_ref()
+                    .is_some_and(|current| current != unfragmentable)
+                    || existing
+                        .previous_next_header_offset
+                        .is_some_and(|offset| offset != metadata.previous_next_header_offset)
+                    || existing
+                        .next_header
+                        .is_some_and(|next_header| next_header != metadata.next_header)
+                {
+                    self.remove(&metadata.key);
+                    return Err("conflicting first IPv6 fragment headers");
+                }
+                if existing.total_payload_len.is_some_and(|total| {
+                    total > usize::from(u16::MAX).saturating_sub(unfragmentable.len() - 40)
+                }) {
+                    self.remove(&metadata.key);
+                    return Err("reassembled IPv6 packet exceeds its payload length field");
+                }
+            }
+            if !metadata.more_fragments
+                && (existing
+                    .total_payload_len
+                    .is_some_and(|total| total != payload_end)
+                    || existing
+                        .fragments
+                        .last_key_value()
+                        .is_some_and(|(&offset, fragment)| {
+                            offset.saturating_add(fragment.len()) > payload_end
+                        }))
             {
                 self.remove(&metadata.key);
                 return Err("conflicting final IPv6 fragment lengths");
             }
+        } else if payload_end
+            > usize::from(u16::MAX).saturating_sub(metadata.fragment_header_offset - 40)
+        {
+            return Err("reassembled IPv6 packet exceeds its payload length field");
+        }
+        let is_new = !self.datagrams.contains_key(&metadata.key);
+        let keep = (!is_new).then_some(&metadata.key);
+        while (is_new && self.datagrams.len() >= MAX_IPV6_FRAGMENT_DATAGRAMS)
+            || self.buffered_bytes + payload.len() > MAX_IPV6_FRAGMENT_BYTES
+        {
+            if !self.evict_oldest_except(keep) {
+                break;
+            }
+        }
+        let datagram = self
+            .datagrams
+            .entry(metadata.key)
+            .or_insert_with(|| Ipv6FragmentDatagram::new(now));
+        // RFC 8200 §4.5: the unfragmentable part and upper-layer Next Header
+        // come from the first (offset == 0) fragment only.
+        if let Some(unfragmentable) = first_unfragmentable {
+            datagram.unfragmentable = Some(unfragmentable);
+            datagram.previous_next_header_offset = Some(metadata.previous_next_header_offset);
+            datagram.next_header = Some(metadata.next_header);
+        }
+        if !metadata.more_fragments {
             datagram.total_payload_len = Some(payload_end);
         }
         datagram.buffered_bytes += payload.len();
@@ -423,14 +461,18 @@ impl Ipv6FragmentReassembler {
         }
     }
 
-    pub(super) fn evict_oldest(&mut self) {
+    pub(super) fn evict_oldest_except(&mut self, keep: Option<&Ipv6FragmentKey>) -> bool {
         if let Some(key) = self
             .datagrams
             .iter()
+            .filter(|(key, _)| keep.is_none_or(|protected| *key != protected))
             .min_by_key(|(_, datagram)| datagram.created_at)
             .map(|(key, _)| *key)
         {
             self.remove(&key);
+            true
+        } else {
+            false
         }
     }
 
@@ -479,13 +521,8 @@ pub(super) fn ipv6_fragment_metadata(
                 if offset + 8 > total_len {
                     return Err("truncated IPv6 fragment header");
                 }
-                if packet[offset + 1] != 0 {
-                    return Err("IPv6 fragment reserved byte is nonzero");
-                }
+                // RFC 8200 §4.5: reserved byte and Res bits are ignored on receipt.
                 let flags_and_offset = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
-                if flags_and_offset & 0x0006 != 0 {
-                    return Err("IPv6 fragment reserved bits are nonzero");
-                }
                 let more_fragments = flags_and_offset & 1 != 0;
                 let fragment_offset = usize::from(flags_and_offset >> 3) * 8;
                 let payload_len = total_len - (offset + 8);

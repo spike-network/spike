@@ -26,6 +26,7 @@ const UDP_SESSION_QUEUE_SIZE: usize = 256;
 const PENDING_QUEUE_MAX: usize = 16;
 const MAX_PENDING_FLOWS: usize = 256;
 const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
+const QUIC_HELLO_ASSEMBLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TransparentUdpRouteIdentity {
@@ -212,6 +213,15 @@ impl PendingFlow {
         self.queued.push(payload);
         Ok(())
     }
+
+    fn is_expired(&self) -> bool {
+        let limit = if self.hello.is_some() {
+            QUIC_HELLO_ASSEMBLY_TIMEOUT
+        } else {
+            PENDING_FLOW_MAX_AGE
+        };
+        self.started.elapsed() >= limit
+    }
 }
 
 enum EstablishOutcome {
@@ -256,8 +266,7 @@ impl TransparentUdpSessionTable {
         prune_closed_sessions(&mut self.sessions, ManagedSession::is_closed, |session| {
             retire_session(reapers, session);
         });
-        self.pending
-            .retain(|_, flow| flow.started.elapsed() < PENDING_FLOW_MAX_AGE);
+        self.pending.retain(|_, flow| !flow.is_expired());
     }
 
     pub(crate) fn spawn_auxiliary(&mut self, task: impl Future<Output = ()> + Send + 'static) {
@@ -303,11 +312,16 @@ impl TransparentUdpSessionTable {
         }
         if let Some(pending) = self.pending.get_mut(&flow) {
             let hello = pending.hello.as_mut().map(|hello| hello.push(&payload));
+            let hello_timed_out =
+                pending.hello.is_some() && pending.started.elapsed() >= QUIC_HELLO_ASSEMBLY_TIMEOUT;
             pending.queue(payload)?;
-            let Some(hello) = hello.filter(|hello| *hello != QuicHello::Incomplete) else {
-                return Ok(());
+            let completed = match hello {
+                Some(QuicHello::Incomplete) if !hello_timed_out => return Ok(()),
+                Some(hello) => hello,
+                None => return Ok(()),
             };
-            // The ClientHello is whole or unreadable, so routing can start.
+            // The ClientHello is whole, unreadable, or timed out waiting for
+            // remaining Initial packets, so routing can start.
             let gathered = self
                 .pending
                 .remove(&flow)
@@ -317,7 +331,7 @@ impl TransparentUdpSessionTable {
                 protocol: classify_udp_protocol(&first_payload, port),
                 previous: None,
                 first_payload,
-                quic_sni: hello_sni(hello),
+                quic_sni: hello_sni(completed),
             };
             self.spawn_establish(flow, context, request)?;
             self.pending
@@ -398,15 +412,33 @@ impl TransparentUdpSessionTable {
             .context("transparent UDP session disappeared")?
             .outbound
             .try_send(host, port, payload);
-        if result.is_err()
-            && let Some(session) = self.sessions.remove(&flow)
-        {
-            retire_session(&mut self.reapers, session);
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                tracing::debug!(
+                    capture = self.capture.label(),
+                    source = %flow.source,
+                    destination = %flow.destination,
+                    "dropping transparent UDP datagram because the session queue is full"
+                );
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(session) = self.sessions.remove(&flow) {
+                    retire_session(&mut self.reapers, session);
+                }
+                Err(error)
+            }
         }
-        result
     }
 
     pub(crate) async fn run_next_background(&mut self) {
+        let hello_timeout = self
+            .pending
+            .values()
+            .filter(|flow| flow.hello.is_some())
+            .map(|flow| QUIC_HELLO_ASSEMBLY_TIMEOUT.saturating_sub(flow.started.elapsed()))
+            .min();
         tokio::select! {
             completed = self.establishing.join_next(), if !self.establishing.is_empty() => {
                 match completed {
@@ -427,6 +459,14 @@ impl TransparentUdpSessionTable {
                         "transparent UDP session reaper failed"
                     );
                 }
+            }
+            _ = async {
+                tokio::time::sleep(
+                    hello_timeout.expect("enabled select branch has a QUIC hello timeout"),
+                )
+                .await;
+            }, if hello_timeout.is_some() => {
+                self.pending.retain(|_, flow| !flow.is_expired());
             }
             else => std::future::pending::<()>().await,
         }
@@ -452,7 +492,12 @@ impl TransparentUdpSessionTable {
             }
         };
         match outcome {
-            EstablishOutcome::Blocked => return,
+            EstablishOutcome::Blocked => {
+                if let Some(session) = self.sessions.remove(&flow) {
+                    retire_session(&mut self.reapers, session);
+                }
+                return;
+            }
             EstablishOutcome::Refresh { policy_key, host } => {
                 let Some(session) = self.sessions.get_mut(&flow) else {
                     return;
@@ -1416,6 +1461,176 @@ mod tests {
             }
             table.shutdown().await;
             runtime.close().await;
+        }
+
+        #[tokio::test]
+        async fn blocked_refresh_removes_and_retires_existing_udp_session() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let runtime = ScriptedRuntime::new("[Rule]\nFINAL,REJECT\n", immediate_scan).await;
+                let conn_log = ConnectionLog::new(16);
+                let semaphore = Arc::new(Semaphore::new(2));
+                let flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40010".parse().unwrap(),
+                    destination: "198.51.100.1:443".parse().unwrap(),
+                };
+                let mut route = route_state();
+                route.resolved_at = Instant::now() - UDP_ROUTE_CACHE_TTL;
+                let (tx, mut packets) = mpsc::channel(4);
+                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+                table.sessions.insert(
+                    flow,
+                    ManagedSession {
+                        route,
+                        outbound: UdpSessionHandle::detached(tx),
+                        replies: None,
+                    },
+                );
+
+                table
+                    .handle_datagram(
+                        flow,
+                        b"trigger-refresh".to_vec(),
+                        UdpDatagramContext {
+                            snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
+                    )
+                    .unwrap();
+                let (completed, outcome) = table.establishing.join_next().await.unwrap().unwrap();
+                assert!(matches!(outcome, Ok(EstablishOutcome::Blocked)));
+                table.apply_establish_outcome(completed, outcome);
+                assert!(
+                    !table.sessions.contains_key(&flow),
+                    "Blocked refresh must remove the previously active session"
+                );
+                table.shutdown().await;
+                assert!(packets.recv().await.is_some());
+                assert!(packets.recv().await.is_none());
+                runtime.close().await;
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn full_udp_queue_preserves_session_while_closed_retires_it() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+                let snapshot = &runtime.snapshot;
+                let conn_log = ConnectionLog::new(16);
+                let semaphore = Arc::new(Semaphore::new(1));
+                let flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40011".parse().unwrap(),
+                    destination: "198.51.100.2:443".parse().unwrap(),
+                };
+                let mut route = route_state();
+                route.identity.revision = snapshot.revision;
+                route.identity.policy = policy_identity_key("DIRECT");
+                route.root_generation = snapshot.engine.policy_generation("DIRECT").unwrap();
+                route.host = "mock.example.test".into();
+                let (tx, mut packets) = mpsc::channel(1);
+                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy);
+                table.sessions.insert(
+                    flow,
+                    ManagedSession {
+                        route,
+                        outbound: UdpSessionHandle::detached(tx),
+                        replies: None,
+                    },
+                );
+                let ctx = || UdpDatagramContext {
+                    snapshot: Arc::clone(snapshot) as Arc<dyn CaptureSnapshot>,
+                    conn_log: &conn_log,
+                    semaphore: &semaphore,
+                    idle_timeout: Duration::from_secs(30),
+                    client_scope: GatewayClientScope::Local,
+                };
+
+                table
+                    .handle_datagram(flow, b"first".to_vec(), ctx())
+                    .unwrap();
+                // Queue is full (capacity 1): excess datagram drops without retiring the session.
+                table
+                    .handle_datagram(flow, b"dropped-on-full".to_vec(), ctx())
+                    .unwrap();
+                assert!(table.sessions.contains_key(&flow));
+                assert_eq!(packets.try_recv().unwrap().2, b"first");
+                assert!(packets.try_recv().is_err());
+
+                // Drained queue works again on the same preserved session.
+                table
+                    .handle_datagram(flow, b"after-drain".to_vec(), ctx())
+                    .unwrap();
+                assert_eq!(packets.try_recv().unwrap().2, b"after-drain");
+
+                // Closed receiver retires the session on send_packet error.
+                drop(packets);
+                assert!(
+                    table
+                        .send_packet(flow, "mock.example.test".into(), 443, b"gone".to_vec())
+                        .is_err()
+                );
+                assert!(!table.sessions.contains_key(&flow));
+                table.shutdown().await;
+                runtime.close().await;
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test]
+        async fn incomplete_quic_client_hello_uses_short_assembly_timeout() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let runtime = ScriptedRuntime::new("[Rule]\nFINAL,DIRECT\n", immediate_scan).await;
+                let conn_log = ConnectionLog::new(16);
+                let semaphore = Arc::new(Semaphore::new(4));
+                let (sink, _written) = TunPacketSink::for_test(1500);
+                let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tun(sink));
+                let quic_flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40012".parse().unwrap(),
+                    destination: "198.51.100.3:443".parse().unwrap(),
+                };
+                let normal_flow = TransparentUdpFlow {
+                    source: "192.0.2.10:40013".parse().unwrap(),
+                    destination: "198.51.100.4:53".parse().unwrap(),
+                };
+                let (first, _second) =
+                    crate::runtime::http_inspect::quic_test_packets::split_initials(1);
+                table
+                    .handle_datagram(
+                        quic_flow,
+                        first,
+                        UdpDatagramContext {
+                            snapshot: Arc::clone(&runtime.snapshot) as Arc<dyn CaptureSnapshot>,
+                            conn_log: &conn_log,
+                            semaphore: &semaphore,
+                            idle_timeout: Duration::from_secs(30),
+                            client_scope: GatewayClientScope::Local,
+                        },
+                    )
+                    .unwrap();
+                table.pending.insert(normal_flow, PendingFlow::new());
+                let aged = Instant::now() - QUIC_HELLO_ASSEMBLY_TIMEOUT - Duration::from_millis(50);
+                table.pending.get_mut(&quic_flow).unwrap().started = aged;
+                table.pending.get_mut(&normal_flow).unwrap().started = aged;
+
+                table.maintain();
+                assert!(
+                    !table.pending.contains_key(&quic_flow),
+                    "incomplete QUIC ClientHello must expire after QUIC_HELLO_ASSEMBLY_TIMEOUT"
+                );
+                assert!(
+                    table.pending.contains_key(&normal_flow),
+                    "non-hello pending flow must keep PENDING_FLOW_MAX_AGE"
+                );
+                table.shutdown().await;
+                runtime.close().await;
+            })
+            .await
+            .unwrap();
         }
     }
 }

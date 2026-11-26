@@ -455,7 +455,10 @@ pub(crate) async fn handle_client_udp(
     let wire_host = proxy_target_host(&host, route.proxy_target.as_ref(), &route.leaf.outbound);
 
     if let Some(handle) = active_udp_session(sessions, &key) {
-        return handle.try_send(wire_host, port, payload.to_vec());
+        if !handle.try_send(wire_host, port, payload.to_vec())? {
+            debug!(%from, %host, port, "dropping SOCKS5 UDP packet because the session queue is full");
+        }
+        return Ok(());
     }
     if opening.contains(&key) {
         return opening.queue(&key, (wire_host, port, payload.to_vec()));

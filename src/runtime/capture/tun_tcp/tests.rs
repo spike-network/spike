@@ -60,6 +60,7 @@ fn peer_host_replies_are_reassembled_and_intercepted_before_udp_flow_creation() 
             ip_rewrite: &rules,
             metrics: &metrics,
             mtu: 1500,
+            ipv6_enabled: false,
             shared: &shared,
             semaphore: &semaphore,
             udp_tx: &udp_tx,
@@ -142,10 +143,19 @@ pub(super) fn tcp_packet(flags: u8) -> Vec<u8> {
     packet[9] = 6;
     packet[12..16].copy_from_slice(&[192, 0, 2, 10]);
     packet[16..20].copy_from_slice(&[198, 18, 0, 2]);
+    let ip_checksum = internet_checksum(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
     packet[20..22].copy_from_slice(&41_000u16.to_be_bytes());
     packet[22..24].copy_from_slice(&443u16.to_be_bytes());
     packet[32] = 5 << 4;
     packet[33] = flags;
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&[192, 0, 2, 10]);
+    pseudo[4..8].copy_from_slice(&[198, 18, 0, 2]);
+    pseudo[9] = 6;
+    pseudo[10..12].copy_from_slice(&20u16.to_be_bytes());
+    let tcp_checksum = internet_checksum(&[&pseudo, &packet[20..]]);
+    packet[36..38].copy_from_slice(&tcp_checksum.to_be_bytes());
     packet
 }
 
@@ -442,6 +452,7 @@ fn ip_rewrite_utun_framing_returns_raw_ip_actions_without_flow_admission() {
             ip_rewrite: &captured.ip_rewrite,
             metrics: &captured.metrics,
             mtu: 1500,
+            ipv6_enabled: true,
         }
         .enqueue_frame(TunPacketFraming::Utun, &frame, Vec::new())
         .unwrap();
@@ -524,6 +535,7 @@ async fn ip_rewrite_driver_writes_replies_and_loads_changed_rules_without_forwar
         },
         TunDriverConfig {
             mtu,
+            ipv6_enabled: false,
             metrics: Arc::clone(&metrics),
         },
     ));
@@ -581,10 +593,27 @@ pub(super) fn udp_packet(payload: &[u8]) -> Vec<u8> {
     packet[9] = 17;
     packet[12..16].copy_from_slice(&[192, 0, 2, 10]);
     packet[16..20].copy_from_slice(&[198, 18, 0, 2]);
+    let ip_checksum = internet_checksum(&[&packet[..20]]);
+    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
     packet[20..22].copy_from_slice(&41_000u16.to_be_bytes());
     packet[22..24].copy_from_slice(&53u16.to_be_bytes());
-    packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    let udp_len = (8 + payload.len()) as u16;
+    packet[24..26].copy_from_slice(&udp_len.to_be_bytes());
     packet[28..].copy_from_slice(payload);
+    let mut pseudo = [0u8; 12];
+    pseudo[..4].copy_from_slice(&[192, 0, 2, 10]);
+    pseudo[4..8].copy_from_slice(&[198, 18, 0, 2]);
+    pseudo[9] = 17;
+    pseudo[10..12].copy_from_slice(&udp_len.to_be_bytes());
+    let udp_checksum = internet_checksum(&[&pseudo, &packet[20..]]);
+    packet[26..28].copy_from_slice(
+        &if udp_checksum == 0 {
+            u16::MAX
+        } else {
+            udp_checksum
+        }
+        .to_be_bytes(),
+    );
     packet
 }
 
@@ -605,7 +634,7 @@ pub(super) fn ipv6_udp_packet(payload: &[u8]) -> Vec<u8> {
     packet[48..].copy_from_slice(payload);
     let pseudo = ipv6_pseudo_header(source, destination, udp_len, 17).unwrap();
     let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
-    packet[46..48].copy_from_slice(&checksum.to_be_bytes());
+    packet[46..48].copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
     packet
 }
 
@@ -623,6 +652,9 @@ pub(super) fn ipv6_tcp_packet(flags: u8) -> Vec<u8> {
     packet[42..44].copy_from_slice(&443u16.to_be_bytes());
     packet[52] = 5 << 4;
     packet[53] = flags;
+    let pseudo = ipv6_pseudo_header(source, destination, 20, 6).unwrap();
+    let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+    packet[56..58].copy_from_slice(&checksum.to_be_bytes());
     packet
 }
 
@@ -1007,21 +1039,31 @@ pub(super) struct CapturedTcp {
     pub(super) semaphore: Arc<Semaphore>,
     udp_tx: mpsc::Sender<TunUdpDatagram>,
     icmp_tx: mpsc::Sender<TunIcmpPacket>,
+    pub(super) icmp_rx: mpsc::Receiver<TunIcmpPacket>,
     ipv4_fragments: Ipv4FragmentReassembler,
     ipv6_fragments: Ipv6FragmentReassembler,
+    ipv6_enabled: bool,
 }
 
 impl CapturedTcp {
     pub(super) fn new(connections: usize) -> Self {
+        Self::with_config(connections, TunDeviceConfig::default())
+    }
+
+    pub(super) fn with_config(connections: usize, config: TunDeviceConfig) -> Self {
+        let ipv6_enabled = config.ipv6_address.is_some();
+        let (icmp_tx, icmp_rx) = mpsc::channel(4);
         Self {
             ip_rewrite: IpRewriteRules::default(),
             metrics: RuntimeMetrics::new(),
-            shared: Arc::new(SharedStack::new(&TunDeviceConfig::default()).unwrap()),
+            shared: Arc::new(SharedStack::new(&config).unwrap()),
             semaphore: Arc::new(Semaphore::new(connections)),
             udp_tx: mpsc::channel(1).0,
-            icmp_tx: mpsc::channel(1).0,
+            icmp_tx,
+            icmp_rx,
             ipv4_fragments: Ipv4FragmentReassembler::default(),
             ipv6_fragments: Ipv6FragmentReassembler::default(),
+            ipv6_enabled,
         }
     }
 
@@ -1037,6 +1079,7 @@ impl CapturedTcp {
             ip_rewrite: &self.ip_rewrite,
             metrics: &self.metrics,
             mtu: TunDeviceConfig::default().mtu as usize,
+            ipv6_enabled: self.ipv6_enabled,
         }
         .enqueue(packet)
         .unwrap();

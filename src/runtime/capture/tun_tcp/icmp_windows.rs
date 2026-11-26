@@ -11,7 +11,7 @@ use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::outbound::InterfaceBinding;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -53,10 +53,33 @@ pub(super) async fn run<S: CaptureSnapshot>(
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping TUN ICMP packet because forwarding is disabled");
                     continue;
                 }
-                let supported = matches!(packet, TunIcmpPacket::Ipv4 { .. }) && packet.message_type() == 8
-                    || ipv6_enabled && matches!(packet, TunIcmpPacket::Ipv6 { .. }) && packet.message_type() == 128;
+                let supported = (matches!(packet, TunIcmpPacket::Ipv4 { .. })
+                    && packet.message_type() == 8
+                    && packet.message_code() == 0)
+                    || (ipv6_enabled
+                        && matches!(packet, TunIcmpPacket::Ipv6 { .. })
+                        && packet.message_type() == 128
+                        && packet.message_code() == 0);
                 if !supported {
                     tracing::debug!(source = %packet.source(), destination = %packet.destination(), "dropping unsupported TUN ICMP message");
+                    continue;
+                }
+                let Some(gateway) = snapshot.gateway() else {
+                    tracing::error!(
+                        source = %packet.source(),
+                        destination = %packet.destination(),
+                        "TUN ICMP packet has no gateway policy"
+                    );
+                    continue;
+                };
+                if gateway
+                    .authorize(
+                        SocketAddr::new(packet.source(), 0),
+                        SocketAddr::new(packet.destination(), 0),
+                        "TUN",
+                    )
+                    .is_err()
+                {
                     continue;
                 }
                 // Without an outlet the request would follow the default
@@ -85,7 +108,16 @@ pub(super) async fn run<S: CaptureSnapshot>(
                         // An echo reply repeats the request's identifier,
                         // sequence and data.
                         request[0] = if destination.is_ipv4() { 0 } else { 129 };
-                        send_icmp_echo_reply(destination, client, request, &outbound, mtu).await?;
+                        if let Err(error) =
+                            send_icmp_echo_reply(destination, client, request, &outbound, mtu).await
+                        {
+                            tracing::debug!(
+                                %destination,
+                                %client,
+                                error = %error,
+                                "dropping TUN ICMP echo reply"
+                            );
+                        }
                     }
                     Ok(false) => {
                         tracing::debug!(%destination, "TUN ICMP echo request was not answered");

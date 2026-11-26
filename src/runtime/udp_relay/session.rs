@@ -62,12 +62,17 @@ impl UdpSessionHandle {
         self.tx.as_ref().is_none_or(mpsc::Sender::is_closed)
     }
 
-    pub(crate) fn try_send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
-        self.tx
-            .as_ref()
-            .context("udp session is closed")?
-            .try_send((host, port, payload))
-            .map_err(|_| anyhow::anyhow!("udp session channel full or closed"))
+    /// Enqueues a datagram without blocking.
+    ///
+    /// Returns `Ok(true)` if queued, `Ok(false)` if dropped because the bounded
+    /// session queue is full, or `Err` if the session is closed.
+    pub(crate) fn try_send(&self, host: String, port: u16, payload: Vec<u8>) -> Result<bool> {
+        let tx = self.tx.as_ref().context("udp session is closed")?;
+        match tx.try_send((host, port, payload)) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+            Err(mpsc::error::TrySendError::Closed(_)) => bail!("udp session is closed"),
+        }
     }
 
     /// A handle whose packets queue on `tx` with no session task behind it.
@@ -632,5 +637,30 @@ mod reply_sink_tests {
         .unwrap()
         .unwrap();
         assert!(signal.last_activity() > after_send);
+    }
+
+    #[test]
+    fn udp_session_handle_try_send_distinguishes_full_from_closed() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let handle = UdpSessionHandle::detached(tx);
+        assert!(
+            handle
+                .try_send("mock.example.test".into(), 443, b"one".to_vec())
+                .unwrap()
+        );
+        assert!(
+            !handle
+                .try_send("mock.example.test".into(), 443, b"two".to_vec())
+                .unwrap(),
+            "full channel must return Ok(false) without reporting closed"
+        );
+        assert_eq!(rx.try_recv().unwrap().2, b"one");
+        drop(rx);
+        assert!(
+            handle
+                .try_send("mock.example.test".into(), 443, b"three".to_vec())
+                .is_err(),
+            "closed channel must return Err"
+        );
     }
 }

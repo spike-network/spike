@@ -159,6 +159,7 @@ pub fn run(scenario: Scenario, idle_flows: usize, duration: Duration) -> Report 
         },
         TunDriverConfig {
             mtu,
+            ipv6_enabled: false,
             metrics: RuntimeMetrics::new(),
         },
     ));

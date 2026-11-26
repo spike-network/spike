@@ -21,6 +21,7 @@ pub const DEFAULT_TUN_MTU: u32 = 1500;
 pub const DEFAULT_TUN_ADDRESS: &str = "198.18.0.1/15";
 pub const DEFAULT_TUN_IPV6_ADDRESS: &str = "fd00:6152::1/64";
 const MIN_TUN_MTU: u32 = 576;
+const MIN_IPV6_TUN_MTU: u32 = 1280;
 const MAX_TUN_MTU: u32 = 65_535;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,9 +213,14 @@ impl Default for TunDeviceConfig {
 impl TunDeviceConfig {
     pub fn validate(&self) -> std::result::Result<(), String> {
         validate_interface_name(&self.name)?;
-        if !(MIN_TUN_MTU..=MAX_TUN_MTU).contains(&self.mtu) {
+        let min_mtu = if self.ipv6_address.is_some() {
+            MIN_IPV6_TUN_MTU
+        } else {
+            MIN_TUN_MTU
+        };
+        if !(min_mtu..=MAX_TUN_MTU).contains(&self.mtu) {
             return Err(format!(
-                "TUN MTU must be between {MIN_TUN_MTU} and {MAX_TUN_MTU}"
+                "TUN MTU must be between {min_mtu} and {MAX_TUN_MTU}"
             ));
         }
         Ok(())
@@ -1732,6 +1738,13 @@ mod tests {
         config = TunDeviceConfig::default();
         config.mtu = 575;
         assert!(config.validate().unwrap_err().contains("MTU"));
+        config.mtu = 576;
+        assert!(config.validate().is_ok());
+        config.ipv6_address = Some(DEFAULT_TUN_IPV6_ADDRESS.parse().unwrap());
+        config.mtu = 1279;
+        assert!(config.validate().unwrap_err().contains("1280"));
+        config.mtu = 1280;
+        assert!(config.validate().is_ok());
         assert!("198.18.0.0/15".parse::<TunIpv4Address>().is_err());
         assert!("198.18.0.1".parse::<TunIpv4Address>().is_err());
         assert!("::/64".parse::<TunIpv6Address>().is_err());

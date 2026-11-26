@@ -424,6 +424,7 @@ impl TunTcpLoopback {
                 ip_rewrite: &self.ip_rewrite,
                 metrics: &self.metrics,
                 mtu: self.read_buffer.len(),
+                ipv6_enabled: false,
             }
             .enqueue_frame(self.framing, &self.read_buffer[..len], buffer)
             .expect("TUN ingress");

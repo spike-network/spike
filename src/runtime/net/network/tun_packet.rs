@@ -245,7 +245,7 @@ fn encode_ipv6_udp_reply_packet(
     fragment_ipv6_packet_to_mtu(packet, mtu, fragment_id)
 }
 
-fn fragment_ipv6_packet_to_mtu(
+pub(crate) fn fragment_ipv6_packet_to_mtu(
     packet: Vec<u8>,
     mtu: usize,
     identification: u32,
@@ -427,12 +427,13 @@ fn encode_ipv4_udp_admin_prohibited_packet(
     else {
         bail!("IPv4 ICMP error requires an IPv4 flow");
     };
-    // RFC 792 ICMP errors quote the original IPv4 header plus at least the
-    // first 64 payload bits. Bound the quote by the TUN MTU.
-    let quote_payload_len = payload.len().min(mtu.saturating_sub(56));
+    // RFC 1812 §4.3.2.3 bounds IPv4 ICMP error messages to 576 bytes; also
+    // stay within the TUN MTU.
+    let max_packet_len = mtu.min(576);
+    let quote_payload_len = payload.len().min(max_packet_len.saturating_sub(56));
     let original_length = 28 + quote_payload_len;
     let total_length = 20 + 8 + original_length;
-    if total_length > mtu {
+    if total_length > max_packet_len {
         bail!("TUN MTU {mtu} is too small for an ICMP unreachable response");
     }
     let mut packet = vec![0u8; total_length];
@@ -488,11 +489,14 @@ fn encode_ipv6_udp_admin_prohibited_packet(
     else {
         bail!("IPv6 ICMP error requires an IPv6 flow");
     };
-    let quote_payload_len = payload.len().min(mtu.saturating_sub(96));
+    // RFC 4443 §2.4(c) bounds ICMPv6 error messages to the minimum IPv6 MTU
+    // (1280 bytes); also stay within the TUN MTU.
+    let max_packet_len = mtu.min(1280);
+    let quote_payload_len = payload.len().min(max_packet_len.saturating_sub(96));
     let quoted_len = 48 + quote_payload_len;
     let icmp_len = 8 + quoted_len;
     let packet_len = 40 + icmp_len;
-    if packet_len > mtu {
+    if packet_len > max_packet_len {
         bail!("TUN MTU {mtu} is too small for an ICMPv6 unreachable response");
     }
     let mut packet = vec![0u8; packet_len];
@@ -599,6 +603,9 @@ fn parse_ipv4_udp_packet_inner(
     if fragment & 0x3fff != 0 || packet[9] != 17 {
         return Ok(None);
     }
+    if internet_checksum(&[&packet[..ip_header_length]]) != 0 {
+        return Err("IPv4 header checksum is invalid");
+    }
     if total_length < ip_header_length + 8 {
         return Err("IPv4 total length does not contain a UDP header");
     }
@@ -615,6 +622,16 @@ fn parse_ipv4_udp_packet_inner(
         || !valid_unicast_endpoint(destination_ip, destination_port)
     {
         return Err("UDP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    if u16::from_be_bytes([udp[6], udp[7]]) != 0 {
+        let mut pseudo_header = [0u8; 12];
+        pseudo_header[..4].copy_from_slice(&source_ip.octets());
+        pseudo_header[4..8].copy_from_slice(&destination_ip.octets());
+        pseudo_header[9] = 17;
+        pseudo_header[10..12].copy_from_slice(&udp[4..6]);
+        if internet_checksum(&[&pseudo_header, udp]) != 0 {
+            return Err("IPv4 UDP checksum is invalid");
+        }
     }
     Ok(Some(TunUdpDatagram {
         flow: TunUdpFlow {
@@ -724,6 +741,9 @@ fn parse_ipv6_udp_packet_inner(
         || !valid_unicast_ip_endpoint(IpAddr::V6(transport.destination), destination_port)
     {
         return Err("IPv6 UDP flow endpoints must be unicast addresses and nonzero ports");
+    }
+    if u16::from_be_bytes([udp[6], udp[7]]) == 0 {
+        return Err("IPv6 UDP checksum must not be zero");
     }
     let pseudo_header = ipv6_pseudo_header(transport.source, transport.destination, udp_len, 17)
         .map_err(|_| "IPv6 UDP pseudo-header length exceeds the supported packet size")?;

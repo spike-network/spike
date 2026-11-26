@@ -164,6 +164,8 @@ impl StackState {
         let tx_buffer = tcp::SocketBuffer::new(vec![0; TCP_BUFFER_SIZE]);
         let mut socket = tcp::Socket::new(rx_buffer, tx_buffer);
         socket.set_nagle_enabled(false);
+        socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+        socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
         let endpoint = IpEndpoint::new(
             IpAddress::from(flow.destination.ip()),
             flow.destination.port(),
@@ -218,6 +220,9 @@ impl StackState {
             ingress,
             unmatched,
             ready,
+            timers,
+            lingering,
+            wide_receive_bytes,
             ..
         } = self;
         for _ in 0..MAX_STACK_POLLS_PER_TURN {
@@ -232,7 +237,11 @@ impl StackState {
             match flows.get_mut(&flow) {
                 Some(record) => {
                     interface.poll_ingress_single(now, device, &mut record.sockets);
-                    record.schedule(flow, ready);
+                    if !record.accepted && record.socket().state() == tcp::State::Listen {
+                        remove_flow(flows, timers, lingering, wide_receive_bytes, &flow);
+                    } else {
+                        record.schedule(flow, ready);
+                    }
                 }
                 None => {
                     interface.poll_ingress_single(now, device, unmatched);
@@ -336,16 +345,7 @@ impl StackState {
             } else if (!record.accepted && closed)
                 || (record.owner_dropped && (record.abort_after_egress || closed))
             {
-                if let Some(deadline) = record.timer {
-                    timers.remove(&(deadline, flow));
-                }
-                if record.linger_deadline.is_some() {
-                    *lingering -= 1;
-                }
-                if record.wide_receive {
-                    *wide_receive_bytes -= TCP_WIDE_RECEIVE_BUFFER_SIZE;
-                }
-                flows.remove(&flow);
+                remove_flow(flows, timers, lingering, wide_receive_bytes, &flow);
                 continue;
             }
             let mut next = interface.poll_at(now, &record.sockets);
@@ -415,8 +415,12 @@ impl StackState {
         self.flows.contains_key(flow)
     }
 
+    pub(super) fn has_ingress_room(&self) -> bool {
+        self.ingress.len() < MAX_DEVICE_PACKET_QUEUE
+    }
+
     pub(super) fn enqueue_ingress(&mut self, flow: FlowKey, packet: Vec<u8>) {
-        if self.ingress.len() < MAX_DEVICE_PACKET_QUEUE {
+        if self.has_ingress_room() {
             self.ingress.push_back((flow, packet));
         }
     }
@@ -608,24 +612,38 @@ impl AsyncWrite for TunTcpStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        if self.write_shutdown {
-            return Poll::Ready(Ok(()));
-        }
-        let mut state = match self.shared.lock() {
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut state = match this.shared.lock() {
             Ok(state) => state,
             Err(error) => return Poll::Ready(Err(error)),
         };
         let StackState { flows, ready, .. } = &mut *state;
-        if let Some(record) = flows.get_mut(&self.flow)
-            && record.socket().may_send()
-        {
-            record.socket_mut().close();
-            record.schedule(self.flow, ready);
+        let Some(record) = flows.get_mut(&this.flow) else {
+            this.write_shutdown = true;
+            return Poll::Ready(Ok(()));
+        };
+        let mut should_notify = false;
+        if !this.write_shutdown {
+            if record.socket().may_send() {
+                record.socket_mut().close();
+                record.schedule(this.flow, ready);
+                should_notify = true;
+            }
+            this.write_shutdown = true;
+        }
+        let socket = record.socket_mut();
+        if socket.send_queue() > 0 && socket.is_open() {
+            socket.register_send_waker(cx.waker());
+            record.schedule(this.flow, ready);
+            drop(state);
+            this.shared.notify_one();
+            return Poll::Pending;
         }
         drop(state);
-        self.write_shutdown = true;
-        self.shared.notify_one();
+        if should_notify {
+            this.shared.notify_one();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -814,6 +832,31 @@ impl phy::TxToken for QueueTxToken<'_> {
     }
 }
 
+fn remove_flow(
+    flows: &mut HashMap<FlowKey, FlowRecord>,
+    timers: &mut BTreeSet<(SmolInstant, FlowKey)>,
+    lingering: &mut usize,
+    wide_receive_bytes: &mut usize,
+    flow: &FlowKey,
+) {
+    let Some(record) = flows.remove(flow) else {
+        return;
+    };
+    if let Some(deadline) = record.timer {
+        timers.remove(&(deadline, *flow));
+    }
+    if record.linger_deadline.is_some() {
+        *lingering -= 1;
+    }
+    if record.wide_receive {
+        *wide_receive_bytes -= TCP_WIDE_RECEIVE_BUFFER_SIZE;
+    }
+}
+
+fn is_initial_syn(flags: u8) -> bool {
+    flags & (0x02 | 0x10 | 0x04 | 0x01) == 0x02
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ParsedTcpPacket {
     pub(super) flow: FlowKey,
@@ -844,6 +887,9 @@ pub(super) fn parse_ipv4_tcp_packet(
     if fragment & 0x3fff != 0 || packet[9] != 6 {
         return Ok(None);
     }
+    if internet_checksum(&[&packet[..ip_header_length]]) != 0 {
+        return Err("IPv4 header checksum is invalid");
+    }
     if total_length < ip_header_length + 20 {
         return Err("IPv4 total length does not contain a TCP header");
     }
@@ -861,13 +907,23 @@ pub(super) fn parse_ipv4_tcp_packet(
     {
         return Err("TCP flow endpoints must be unicast addresses and nonzero ports");
     }
+    let tcp_len =
+        u16::try_from(tcp.len()).map_err(|_| "IPv4 TCP segment exceeds maximum IPv4 length")?;
+    let mut pseudo_header = [0u8; 12];
+    pseudo_header[..4].copy_from_slice(&source_ip.octets());
+    pseudo_header[4..8].copy_from_slice(&destination_ip.octets());
+    pseudo_header[9] = 6;
+    pseudo_header[10..12].copy_from_slice(&tcp_len.to_be_bytes());
+    if internet_checksum(&[&pseudo_header, tcp]) != 0 {
+        return Err("IPv4 TCP checksum is invalid");
+    }
     let flags = tcp[13];
     Ok(Some(ParsedTcpPacket {
         flow: FlowKey {
             source: SocketAddr::V4(SocketAddrV4::new(source_ip, source_port)),
             destination: SocketAddr::V4(SocketAddrV4::new(destination_ip, destination_port)),
         },
-        initial_syn: flags & 0x02 != 0 && flags & 0x10 == 0,
+        initial_syn: is_initial_syn(flags),
     }))
 }
 
@@ -895,6 +951,12 @@ pub(super) fn parse_ipv6_tcp_packet(
     {
         return Err("IPv6 TCP flow endpoints must be unicast addresses and nonzero ports");
     }
+    let pseudo_header =
+        ipv6_pseudo_header(transport.source, transport.destination, tcp.len(), 6)
+            .map_err(|_| "IPv6 TCP pseudo-header length exceeds the supported packet size")?;
+    if internet_checksum(&[&pseudo_header, tcp]) != 0 {
+        return Err("IPv6 TCP checksum is invalid");
+    }
     Ok(Some(ParsedTcpPacket {
         flow: FlowKey {
             source: SocketAddr::V6(SocketAddrV6::new(transport.source, source_port, 0, 0)),
@@ -905,7 +967,7 @@ pub(super) fn parse_ipv6_tcp_packet(
                 0,
             )),
         },
-        initial_syn: tcp[13] & 0x02 != 0 && tcp[13] & 0x10 == 0,
+        initial_syn: is_initial_syn(tcp[13]),
     }))
 }
 

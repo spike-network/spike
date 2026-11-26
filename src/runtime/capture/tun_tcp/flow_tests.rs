@@ -289,7 +289,9 @@ fn parses_and_encodes_ipv6_icmp_echo() {
     assert_eq!(payload[0], 128);
 
     payload[0] = 129;
-    let packet = encode_ipv6_icmp_packet(destination, source, &payload, 1500).unwrap();
+    let packets = encode_ipv6_icmp_packet(destination, source, &payload, 1500, 7).unwrap();
+    assert_eq!(packets.len(), 1);
+    let packet = &packets[0];
     assert_eq!(packet[40], 129);
     assert_eq!(&packet[8..24], &destination.octets());
     assert_eq!(&packet[24..40], &source.octets());
@@ -595,9 +597,11 @@ fn drops_overlapping_expired_and_conflicting_ipv6_fragment_sets() {
     );
     assert_eq!(reassembler.datagrams.len(), 1);
 
-    let mut conflicting = fragments[0].clone();
-    conflicting[7] = 63;
-    assert!(reassembler.push(conflicting, now).is_err());
+    let mut conflicting_final = fragments[1].clone();
+    conflicting_final.truncate(conflicting_final.len() - 8);
+    let short_payload_len = u16::try_from(conflicting_final.len() - 40).unwrap();
+    conflicting_final[4..6].copy_from_slice(&short_payload_len.to_be_bytes());
+    assert!(reassembler.push(conflicting_final, now).is_err());
     assert!(reassembler.datagrams.is_empty());
 }
 
@@ -754,6 +758,7 @@ async fn driver_yields_to_tasks_it_wakes_during_a_packet_burst() {
         },
         TunDriverConfig {
             mtu,
+            ipv6_enabled: false,
             metrics: RuntimeMetrics::new(),
         },
     ));
@@ -859,4 +864,527 @@ async fn privileged_macos_ping_sockets_exchange_ipv4_and_ipv6_echo() {
     assert_eq!(packet[40], 129);
     assert_eq!(&packet[44..46], &[0xee, 0xff]);
     assert_eq!(&packet[46..48], &[0x11, 0x22]);
+}
+
+#[test]
+fn ipv4_only_tun_drops_ipv6_icmp_and_tcp_syn_without_dispatching() {
+    let mut ipv4_only = CapturedTcp::new(2);
+    ipv4_only.enqueue(icmpv6_echo_packet(b"mock-v6"));
+    ipv4_only.enqueue(ipv6_tcp_packet(0x02));
+    assert!(ipv4_only.icmp_rx.try_recv().is_err());
+    assert!(ipv4_only.shared.lock().unwrap().flows.is_empty());
+    assert_eq!(ipv4_only.semaphore.available_permits(), 2);
+
+    let dual_config = TunDeviceConfig {
+        ipv6_address: Some("fd00:6152::1/64".parse().unwrap()),
+        ..TunDeviceConfig::default()
+    };
+    let mut dual_stack = CapturedTcp::with_config(2, dual_config);
+    dual_stack.enqueue(icmpv6_echo_packet(b"mock-v6"));
+    dual_stack.enqueue(ipv6_tcp_packet(0x02));
+    assert!(matches!(
+        dual_stack.icmp_rx.try_recv().unwrap(),
+        TunIcmpPacket::Ipv6 { .. }
+    ));
+    assert_eq!(dual_stack.shared.lock().unwrap().flows.len(), 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn icmp_forwarder_drops_ipv6_echo_without_socket_and_checks_gateway() {
+    use crate::profile::{ParseOptions, parse_str};
+    use crate::runtime::capture::gateway::{
+        GatewayConfig, GatewayRuntimeConfig, GatewayRuntimePolicy,
+    };
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let root =
+            std::env::temp_dir().join(format!("spike-icmp-test-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile.conf");
+        std::fs::write(
+            &profile_path,
+            "[General]\nicmp-forwarding = true\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        let directories = crate::runtime::RuntimeDirectories {
+            cache_dir: root.join("cache"),
+            state_dir: root.join("state"),
+            runtime_dir: root.join("run"),
+        };
+        directories.prepare().unwrap();
+        let stores = RuntimeStores::open(&profile_path, &directories.state_dir).await;
+        let mut snapshot = load_snapshot(
+            &profile_path,
+            Vec::new(),
+            &stores,
+            &directories,
+            crate::runtime::snapshot::StartupSnapshotOptions::new(
+                &Default::default(),
+                &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+                &RuntimeMetrics::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        let parsed_profile = parse_str(
+            "[General]\nicmp-forwarding = true\n[Rule]\nFINAL,DIRECT\n",
+            &ParseOptions::default(),
+        )
+        .unwrap();
+        let gateway = GatewayRuntimePolicy::activate(
+            &parsed_profile,
+            &GatewayRuntimeConfig::new(GatewayConfig::default(), []),
+        )
+        .unwrap();
+        Arc::get_mut(&mut snapshot).unwrap().gateway = Some(Arc::new(gateway));
+        let state = Arc::new(ArcSwap::from(snapshot));
+
+        let (icmp_tx, icmp_rx) = mpsc::channel(4);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(4);
+        let task = tokio::spawn(run_icmp_forwarder(
+            icmp_rx,
+            outbound_tx,
+            state,
+            1500,
+            None,
+            None,
+        ));
+        let TunIcmpPacket::Ipv6 {
+            destination,
+            mut payload,
+            ..
+        } = parse_ipv6_icmp_packet(&icmpv6_echo_packet(b"mock"))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected ICMPv6 echo");
+        };
+        let local_v6 = Ipv6Addr::LOCALHOST;
+        // Non-zero code echo request and missing IPv6 socket both drop cleanly without panicking.
+        payload[1] = 1;
+        icmp_tx
+            .send(TunIcmpPacket::Ipv6 {
+                source: local_v6,
+                destination,
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+        payload[1] = 0;
+        icmp_tx
+            .send(TunIcmpPacket::Ipv6 {
+                source: local_v6,
+                destination,
+                payload,
+            })
+            .await
+            .unwrap();
+        // Unauthorized forwarded IPv4 source is dropped by gateway.authorize.
+        icmp_tx
+            .send(
+                parse_ipv4_icmp_packet(&icmp_echo_packet(b"mock"))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(icmp_tx);
+        task.await.unwrap().unwrap();
+        assert!(outbound_rx.try_recv().is_err());
+
+        assert!(is_icmp_permission_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(is_icmp_permission_error(&io::Error::from_raw_os_error(
+            libc::EPERM
+        )));
+        assert!(!is_icmp_permission_error(&io::Error::from_raw_os_error(
+            libc::EAFNOSUPPORT
+        )));
+
+        stores.fake_ip.prepare_retirement().await.commit();
+        std::fs::remove_dir_all(root).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn fragments_oversized_ipv6_icmp_reply_and_ignores_short_non_icmp_ipv4() {
+    let source: Ipv6Addr = "2001:db8:2::20".parse().unwrap();
+    let destination: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+    let mut reply = vec![0u8; 8 + 2_000];
+    reply[0] = 129;
+    reply[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    reply[6..8].copy_from_slice(&0x0009u16.to_be_bytes());
+    reply[8..].fill(0x5c);
+
+    let fragments =
+        encode_ipv6_icmp_packet(source, destination, &reply, 1280, 0x7788_99aa).unwrap();
+    assert!(fragments.len() > 1);
+    assert!(fragments.iter().all(|fragment| fragment.len() <= 1280));
+    let mut reassembler = Ipv6FragmentReassembler::default();
+    let now = Instant::now();
+    let mut complete = None;
+    for fragment in fragments.into_iter().rev() {
+        if let Some(packet) = reassembler.push(fragment, now).unwrap() {
+            complete = Some(packet);
+        }
+    }
+    let parsed = parse_ipv6_icmp_packet(&complete.expect("ICMPv6 fragments should reassemble"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.message_type(), 129);
+    assert_eq!(parsed.message_code(), 0);
+
+    // Non-ICMP IPv4 packet shorter than 28 bytes must return Ok(None), not Err.
+    let mut short_non_icmp = vec![0u8; 24];
+    short_non_icmp[0] = 0x45;
+    short_non_icmp[2..4].copy_from_slice(&24u16.to_be_bytes());
+    short_non_icmp[9] = 47;
+    assert!(parse_ipv4_icmp_packet(&short_non_icmp).unwrap().is_none());
+}
+
+#[test]
+fn tcp_syn_validation_rejects_invalid_flags_bad_checksums_and_reaps_idle_listeners() {
+    assert!(
+        parse_ipv4_tcp_packet(&tcp_packet(0x02))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+    assert!(
+        parse_ipv4_tcp_packet(&tcp_packet(0x02 | 0x40 | 0x80))
+            .unwrap()
+            .unwrap()
+            .initial_syn,
+        "SYN with ECN ECE/CWR bits must remain an initial SYN"
+    );
+    assert!(
+        !parse_ipv4_tcp_packet(&tcp_packet(0x02 | 0x04))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+    assert!(
+        !parse_ipv4_tcp_packet(&tcp_packet(0x02 | 0x01))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+    assert!(
+        !parse_ipv4_tcp_packet(&tcp_packet(0x02 | 0x10))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+
+    assert!(
+        parse_ipv6_tcp_packet(&ipv6_tcp_packet(0x02 | 0x40 | 0x80))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+    assert!(
+        !parse_ipv6_tcp_packet(&ipv6_tcp_packet(0x02 | 0x04))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+    assert!(
+        !parse_ipv6_tcp_packet(&ipv6_tcp_packet(0x02 | 0x01))
+            .unwrap()
+            .unwrap()
+            .initial_syn
+    );
+
+    let mut bad_ip = tcp_packet(0x02);
+    bad_ip[10] ^= 0xff;
+    assert!(parse_ipv4_tcp_packet(&bad_ip).is_err());
+
+    let mut bad_tcp_v4 = tcp_packet(0x02);
+    bad_tcp_v4[36] ^= 0xff;
+    assert!(parse_ipv4_tcp_packet(&bad_tcp_v4).is_err());
+
+    let mut bad_tcp_v6 = ipv6_tcp_packet(0x02);
+    bad_tcp_v6[56] ^= 0xff;
+    assert!(parse_ipv6_tcp_packet(&bad_tcp_v6).is_err());
+
+    // Delivering SYN|RST must not allocate a listener.
+    let mut stack = CapturedTcp::new(1);
+    stack.enqueue(tcp_packet(0x02 | 0x04));
+    assert!(stack.shared.lock().unwrap().flows.is_empty());
+    assert_eq!(stack.semaphore.available_permits(), 1);
+
+    // A listener whose triggering segment leaves it in State::Listen is reaped immediately.
+    let flow = FlowKey {
+        source: "192.0.2.10:41000".parse().unwrap(),
+        destination: "198.51.100.2:443".parse().unwrap(),
+    };
+    let permit = Arc::clone(&stack.semaphore).try_acquire_owned().unwrap();
+    {
+        let mut state = stack.shared.lock().unwrap();
+        state.add_listener(flow, permit).unwrap();
+        let socket = state.flows[&flow].socket();
+        assert_eq!(
+            socket.timeout(),
+            Some(smoltcp::time::Duration::from_secs(60))
+        );
+        assert_eq!(
+            socket.keep_alive(),
+            Some(smoltcp::time::Duration::from_secs(30))
+        );
+        // Enqueue an ACK (not SYN) so smoltcp leaves the listener in State::Listen.
+        state.enqueue_ingress(flow, tcp_packet(0x10));
+    }
+    stack.turn();
+    let state = stack.shared.lock().unwrap();
+    assert!(!state.flows.contains_key(&flow));
+    assert!(state.timers.is_empty());
+    assert_eq!(state.wide_receive_bytes, 0);
+    drop(state);
+    assert_eq!(stack.semaphore.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn poll_shutdown_waits_for_queued_tx_until_peer_acks() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stack = CapturedTcp::new(1);
+        let destination: SocketAddrV4 = "198.51.100.2:443".parse().unwrap();
+        let client: SocketAddrV4 = "192.0.2.20:40000".parse().unwrap();
+        let (mut connection, server_seq) = stack.connect(client, destination);
+        let payload = b"mock-graceful-shutdown";
+        tokio::io::AsyncWriteExt::write_all(&mut connection.stream, payload)
+            .await
+            .unwrap();
+
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        assert!(matches!(
+            Pin::new(&mut connection.stream).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+
+        let (_, sent) = stack.turn();
+        assert_eq!(payloads(&sent), [payload.len()]);
+        assert!(matches!(
+            Pin::new(&mut connection.stream).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+
+        // Peer ACKs the queued payload bytes.
+        stack.deliver(tcp_segment(
+            client,
+            destination,
+            TcpControl::None,
+            1_001,
+            Some(server_seq.wrapping_add(payload.len() as u32)),
+        ));
+        assert!(matches!(
+            Pin::new(&mut connection.stream).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn enqueue_frame_drops_malformed_framing_without_failing_driver() {
+    let captured = CapturedTcp::new(1);
+    TunPacketIngress {
+        shared: &captured.shared,
+        semaphore: &captured.semaphore,
+        udp_tx: &mpsc::channel(1).0,
+        icmp_tx: &mpsc::channel(1).0,
+        ipv4_fragments: &mut Ipv4FragmentReassembler::default(),
+        ipv6_fragments: &mut Ipv6FragmentReassembler::default(),
+        accepting: true,
+        ip_rewrite: &IpRewriteRules::default(),
+        metrics: &RuntimeMetrics::new(),
+        mtu: 1500,
+        ipv6_enabled: false,
+    }
+    .enqueue_frame(TunPacketFraming::Utun, &[0, 0, 0], Vec::with_capacity(64))
+    .unwrap();
+    assert!(captured.shared.lock().unwrap().flows.is_empty());
+}
+
+#[test]
+fn fragment_reassemblers_evict_oldest_under_memory_cap_pressure() {
+    let base = Instant::now();
+    // IPv4: fill to MAX_IPV4_FRAGMENT_BYTES using 64 KiB-sized incomplete datagrams.
+    let mut v4 = Ipv4FragmentReassembler::default();
+    let v4_chunk_len = 32_768usize;
+    let make_v4_frag = |id: u16, offset_units: u16, more: bool, len: usize| {
+        let total = 20 + len;
+        let mut pkt = vec![0u8; total];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+        pkt[4..6].copy_from_slice(&id.to_be_bytes());
+        let flags = if more { 0x2000 } else { 0 } | offset_units;
+        pkt[6..8].copy_from_slice(&flags.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 10]);
+        pkt[16..20].copy_from_slice(&[198, 51, 100, 20]);
+        let csum = internet_checksum(&[&pkt[..20]]);
+        pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        pkt
+    };
+    let v4_fill_count = MAX_IPV4_FRAGMENT_BYTES / v4_chunk_len;
+    for idx in 0..v4_fill_count {
+        let now = base + Duration::from_millis(idx as u64);
+        assert!(
+            v4.push(make_v4_frag(idx as u16, 0, true, v4_chunk_len), now)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(v4.buffered_bytes, MAX_IPV4_FRAGMENT_BYTES);
+    let fresh_now = base + Duration::from_millis(v4_fill_count as u64 + 1);
+    assert!(
+        v4.push(make_v4_frag(0xeeee, 0, true, 16), fresh_now)
+            .unwrap()
+            .is_none()
+    );
+    let completed = v4
+        .push(make_v4_frag(0xeeee, 2, false, 8), fresh_now)
+        .unwrap()
+        .expect("new IPv4 datagram must reassemble after evicting oldest");
+    assert_eq!(completed.len(), 20 + 24);
+    assert!(v4.buffered_bytes <= MAX_IPV4_FRAGMENT_BYTES);
+
+    // IPv6: fill to MAX_IPV6_FRAGMENT_BYTES and verify oldest eviction admits a new datagram.
+    let mut v6 = Ipv6FragmentReassembler::default();
+    let v6_chunk_len = 32_768usize;
+    let make_v6_frag = |id: u32, offset_units: u16, more: bool, len: usize| {
+        let mut pkt = vec![0u8; 48 + len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&((8 + len) as u16).to_be_bytes());
+        pkt[6] = 44;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&"2001:db8:1::10".parse::<Ipv6Addr>().unwrap().octets());
+        pkt[24..40].copy_from_slice(&"2001:db8:2::20".parse::<Ipv6Addr>().unwrap().octets());
+        pkt[40] = 17;
+        pkt[42..44].copy_from_slice(&((offset_units << 3) | u16::from(more)).to_be_bytes());
+        pkt[44..48].copy_from_slice(&id.to_be_bytes());
+        pkt
+    };
+    let v6_fill_count = MAX_IPV6_FRAGMENT_BYTES / v6_chunk_len;
+    for idx in 0..v6_fill_count {
+        let now = base + Duration::from_millis(idx as u64);
+        assert!(
+            v6.push(make_v6_frag(idx as u32, 0, true, v6_chunk_len), now)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(v6.buffered_bytes, MAX_IPV6_FRAGMENT_BYTES);
+    let fresh_now = base + Duration::from_millis(v6_fill_count as u64 + 1);
+    assert!(
+        v6.push(make_v6_frag(0xdead_beef, 0, true, 16), fresh_now)
+            .unwrap()
+            .is_none()
+    );
+    let completed = v6
+        .push(make_v6_frag(0xdead_beef, 2, false, 8), fresh_now)
+        .unwrap()
+        .expect("new IPv6 datagram must reassemble after evicting oldest");
+    assert_eq!(completed.len(), 40 + 24);
+    assert!(v6.buffered_bytes <= MAX_IPV6_FRAGMENT_BYTES);
+}
+
+#[test]
+fn ipv6_fragment_reassembly_follows_rfc8200_headers_and_reserved_bits() {
+    let original = ipv6_udp_packet(&[0x42; 128]);
+    let mut fragments = fragment_ipv6_packet(&original, 64, 0x0102_0304, false);
+    // Vary Traffic Class & Hop Limit on fragment 0 vs fragment 1, and set
+    // reserved byte & Res bits in both Fragment Headers (RFC 8200 §4.5).
+    fragments[0][0] = 0x62;
+    fragments[0][1] = 0x80;
+    fragments[0][7] = 61;
+    fragments[0][41] = 0xab;
+    fragments[0][43] |= 0x06;
+    fragments[1][0] = 0x60;
+    fragments[1][1] = 0x00;
+    fragments[1][7] = 59;
+    fragments[1][41] = 0xcd;
+    fragments[1][43] |= 0x06;
+
+    let mut reassembler = Ipv6FragmentReassembler::default();
+    let now = Instant::now();
+    assert!(
+        reassembler
+            .push(fragments[1].clone(), now)
+            .unwrap()
+            .is_none()
+    );
+    let reassembled = reassembler
+        .push(fragments[0].clone(), now)
+        .unwrap()
+        .expect("fragments differing in TC/HopLimit and reserved bits must reassemble");
+    assert_eq!(reassembled[0], 0x62);
+    assert_eq!(reassembled[1], 0x80);
+    assert_eq!(reassembled[7], 61);
+    let udp = parse_ipv6_udp_packet(&reassembled).unwrap().unwrap();
+    assert_eq!(udp.payload, [0x42; 128]);
+}
+
+#[test]
+fn udp_packet_validation_enforces_checksums_and_icmp_error_size_caps() {
+    // IPv4: bad IP header checksum and bad non-zero UDP checksum are rejected;
+    // zero UDP checksum is permitted by RFC 768.
+    let mut bad_ip = udp_packet(b"mock");
+    bad_ip[10] ^= 0xff;
+    assert!(parse_ipv4_udp_packet(&bad_ip).is_err());
+
+    let mut bad_udp = udp_packet(b"mock");
+    bad_udp[26] ^= 0xff;
+    assert!(parse_ipv4_udp_packet(&bad_udp).is_err());
+
+    let mut zero_udp = udp_packet(b"mock");
+    zero_udp[26..28].fill(0);
+    assert_eq!(
+        parse_ipv4_udp_packet(&zero_udp).unwrap().unwrap().payload,
+        b"mock"
+    );
+
+    // IPv6: zero UDP checksum is rejected even if the one's-complement sum with
+    // 0x0000 evaluates to 0 (RFC 8200 §8.1).
+    let mut v6_zero = ipv6_udp_packet(&[0, 0]);
+    v6_zero[46..48].fill(0);
+    let source: Ipv6Addr = "2001:db8:1::10".parse().unwrap();
+    let destination: Ipv6Addr = "fd00:6152::2".parse().unwrap();
+    let pseudo = ipv6_pseudo_header(source, destination, v6_zero.len() - 40, 17).unwrap();
+    let complement = internet_checksum(&[&pseudo, &v6_zero[40..]]);
+    v6_zero[48..50].copy_from_slice(&complement.to_be_bytes());
+    assert_eq!(internet_checksum(&[&pseudo, &v6_zero[40..]]), 0);
+    assert!(parse_ipv6_udp_packet(&v6_zero).is_err());
+
+    // ICMP error size caps: IPv4 <= mtu.min(576), IPv6 <= mtu.min(1280).
+    let v4_err = encode_ipv4_udp_admin_prohibited(
+        TunUdpFlow {
+            source: "192.0.2.10:41000".parse().unwrap(),
+            destination: "198.51.100.2:443".parse().unwrap(),
+        },
+        &[0xaa; 2_000],
+        1500,
+        1,
+    )
+    .unwrap();
+    assert_eq!(v4_err.len(), 576);
+
+    let v6_err = encode_ipv6_udp_admin_prohibited(
+        TunUdpFlow {
+            source: "[2001:db8:1::10]:41000".parse().unwrap(),
+            destination: "[2001:db8:2::20]:443".parse().unwrap(),
+        },
+        &[0xaa; 2_000],
+        1500,
+    )
+    .unwrap();
+    assert_eq!(v6_err.len(), 1280);
 }
