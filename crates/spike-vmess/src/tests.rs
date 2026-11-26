@@ -209,6 +209,8 @@ fn test_stream(
             read_state: ReadState::Eof,
             write_count: 0,
             read_count: 0,
+            rx_wire: RxWireBuf::new(),
+            tx_wire: Vec::new(),
             read_buf: Vec::new(),
             read_pos: 0,
             read_waker: None,
@@ -389,10 +391,7 @@ async fn udp_writes_preserve_datagram_frame_boundaries() {
 fn udp_reads_preserve_datagram_frame_boundaries_during_buffer_growth() {
     let (mut stream, _, _, _) = test_stream([], None, None);
     stream.packet_mode = true;
-    stream.read_state = ReadState::ChunkLen {
-        buf: [0; 2],
-        filled: 0,
-    };
+    stream.read_state = ReadState::ChunkLen;
     stream.read_buf = vec![0x5a; 4096];
     let mut cx = test_context();
     let mut small = [0u8; 2048];
@@ -499,10 +498,7 @@ async fn tcp_write_all_preserves_bytes_across_frames() {
 #[tokio::test]
 async fn write_all_without_flush_is_drained_before_read() {
     let (mut stream, state, _, _) = test_stream([], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
 
     stream.write_all(b"request before response").await.unwrap();
     let mut response = [0u8; 1];
@@ -524,10 +520,7 @@ async fn write_all_without_flush_is_drained_before_read() {
 async fn pending_write_wakes_split_reader_to_drive_request() {
     let gate = IoGate::closed();
     let (mut stream, state, _, _) = test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
     let (mut read, mut write) = tokio::io::split(stream);
     let reader = tokio::spawn(async move {
         let mut response = [0u8; 1];
@@ -579,10 +572,7 @@ async fn pending_write_wakes_split_reader_to_drive_request() {
 async fn split_flush_survives_reader_takeover_then_abort() {
     let gate = IoGate::closed();
     let (mut stream, state, _, _) = test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
     let (mut read, mut write) = tokio::io::split(stream);
     let reader = tokio::spawn(async move {
         let mut response = [0u8; 1];
@@ -627,10 +617,7 @@ async fn split_flush_survives_reader_takeover_then_abort() {
 async fn split_shutdown_survives_reader_takeover() {
     let gate = IoGate::closed();
     let (mut stream, state, _, _) = test_stream([WriteAction::Gate(Arc::clone(&gate))], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
     let (mut read, mut write) = tokio::io::split(stream);
     let reader = tokio::spawn(async move {
         let mut response = [0u8; 1];
@@ -673,10 +660,7 @@ async fn split_shutdown_survives_reader_takeover() {
 async fn ws_like_read_poll_cannot_steal_flush_wakeup() {
     let gate = IoGate::closed();
     let (mut stream, state, _, _) = test_stream([], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
     {
         let mut state = state.lock().unwrap();
         state.flush_gate = Some(Arc::clone(&gate));
@@ -720,10 +704,7 @@ async fn ws_like_read_poll_cannot_steal_flush_wakeup() {
 #[test]
 fn cancelled_shutdown_eof_can_be_drained_by_read() {
     let (mut stream, state, _, _) = test_stream([WriteAction::PendingOnce], None, None);
-    stream.read_state = ReadState::RespLen {
-        buf: [0; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
     let mut cx = test_context();
 
     assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
@@ -762,10 +743,10 @@ fn chacha_frames_match_the_reference_implementation() {
     stream.write_aead = VmessAead::new(VmessSecurity::Chacha20Poly1305, &[0x11; 16]).unwrap();
     let reference = ChaCha20Poly1305::new((&chacha_key(&[0x11; 16])).into());
     for (count, payload) in [&b"first"[..], b"second"].into_iter().enumerate() {
-        let wire = stream
+        stream
             .encode_frame(payload, PendingFrameKind::Data)
-            .unwrap()
-            .wire;
+            .unwrap();
+        let wire = &stream.tx_wire;
         assert_eq!(
             usize::from(u16::from_be_bytes([wire[0], wire[1]])),
             wire.len() - 2
@@ -785,10 +766,7 @@ async fn aead_response_header_and_chacha_frames_decode() {
     stream.inner = AnyStream::new(client);
     stream.read_aead = VmessAead::new(VmessSecurity::Chacha20Poly1305, &stream.resp_key).unwrap();
     stream.resp_header = 0x7a;
-    stream.read_state = ReadState::RespLen {
-        buf: [0u8; 18],
-        filled: 0,
-    };
+    stream.read_state = ReadState::RespLen;
 
     // The server side is sealed with RustCrypto, independent of ring.
     let header = [0x7a, 0, 0, 0];
@@ -827,9 +805,9 @@ fn aead_eof_and_read_errors_are_sticky() {
     let nonce = VmessStream::aead_nonce(0, &eof_stream.resp_iv);
     let ciphertext = aead.encrypt((&nonce).into(), &[][..]).unwrap();
     eof_stream.read_state = ReadState::ChunkBody {
-        filled: ciphertext.len(),
-        buf: ciphertext,
+        len: ciphertext.len(),
     };
+    eof_stream.rx_wire = RxWireBuf::from_vec(ciphertext);
     let mut cx = test_context();
     let mut byte = [0u8; 1];
     let mut read_buf = ReadBuf::new(&mut byte);
@@ -849,10 +827,8 @@ fn aead_eof_and_read_errors_are_sticky() {
     ));
 
     let (mut failed, _, _, _) = test_stream([], None, None);
-    failed.read_state = ReadState::ChunkBody {
-        buf: vec![0; 16],
-        filled: 16,
-    };
+    failed.read_state = ReadState::ChunkBody { len: 16 };
+    failed.rx_wire = RxWireBuf::from_vec(vec![0; 16]);
     let mut read_buf = ReadBuf::new(&mut byte);
     let Poll::Ready(Err(first)) = Pin::new(&mut failed).poll_read(&mut cx, &mut read_buf) else {
         panic!("expected AEAD authentication failure");
@@ -1204,10 +1180,8 @@ fn aead_rejects_unauthenticated_zero_and_short_chunk_lengths() {
     let mut cx = test_context();
     for bad_len in [0u16, 1, (TAG_LEN - 1) as u16, 0x4001] {
         let (mut stream, _, _, _) = test_stream([], None, None);
-        stream.read_state = ReadState::ChunkLen {
-            buf: bad_len.to_be_bytes(),
-            filled: 2,
-        };
+        stream.read_state = ReadState::ChunkLen;
+        stream.rx_wire = RxWireBuf::from_vec(bad_len.to_be_bytes().to_vec());
         let mut out = [0u8; 8];
         let mut rb = ReadBuf::new(&mut out);
         let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_read(&mut cx, &mut rb) else {
@@ -1264,10 +1238,7 @@ async fn read_drains_buffered_bytes_and_ignores_write_poison() {
     let (mut buffered, _, _, _) = test_stream([], None, None);
     buffered.read_buf = b"buffered".to_vec();
     buffered.read_pos = 0;
-    buffered.read_state = ReadState::ChunkLen {
-        buf: [0; 2],
-        filled: 0,
-    };
+    buffered.read_state = ReadState::ChunkLen;
     buffered.read_poison = Some(StoredIoError {
         kind: io::ErrorKind::InvalidData,
         message: "later read error".to_string(),
@@ -1297,10 +1268,7 @@ async fn read_drains_buffered_bytes_and_ignores_write_poison() {
     let (client, mut server) = tokio::io::duplex(4096);
     let (mut stream, ..) = test_stream([], None, None);
     stream.inner = AnyStream::new(client);
-    stream.read_state = ReadState::ChunkLen {
-        buf: [0; 2],
-        filled: 0,
-    };
+    stream.read_state = ReadState::ChunkLen;
     stream.write_poison = Some(StoredIoError {
         kind: io::ErrorKind::BrokenPipe,
         message: "write side closed".to_string(),
@@ -1382,16 +1350,17 @@ fn legacy_stream_enforces_packet_mode_limit_clears_pending_write_plain_and_handl
         dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
         resp_header: 0,
         packet_mode: true,
-        state: LegacyReadState::RespHeader {
-            buf: [0; 4],
-            filled: 0,
-        },
+        state: LegacyReadState::RespHeader,
+        rx_wire: RxWireBuf::new(),
+        tx_wire: Vec::new(),
+        tx_offset: 0,
         read_buf: Vec::new(),
         read_pos: 0,
         pending_frame: None,
         pending_write_plain: None,
         flushed_write_plain: None,
         write_poison: None,
+        read_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     };
     let mut cx = test_context();
@@ -1455,16 +1424,17 @@ fn legacy_pending_flush_retry_same_buffer_sends_only_once() {
         dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
         resp_header: 0,
         packet_mode: false,
-        state: LegacyReadState::RespHeader {
-            buf: [0; 4],
-            filled: 0,
-        },
+        state: LegacyReadState::RespHeader,
+        rx_wire: RxWireBuf::new(),
+        tx_wire: Vec::new(),
+        tx_offset: 0,
         read_buf: Vec::new(),
         read_pos: 0,
         pending_frame: None,
         pending_write_plain: None,
         flushed_write_plain: None,
         write_poison: None,
+        read_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     };
     let mut cx = test_context();
@@ -1504,4 +1474,344 @@ fn append_addr_strips_ipv6_brackets_and_rejects_empty_host() {
 
     assert!(append_addr(&mut Vec::new(), "").is_err());
     assert!(append_addr(&mut Vec::new(), "[]").is_err());
+}
+
+fn encode_aead_server_frames(key: &[u8; 16], iv: &[u8; 16], chunks: &[&[u8]]) -> Vec<u8> {
+    let aead = Aes128Gcm::new_from_slice(key).unwrap();
+    let mut wire = Vec::new();
+    for (count, chunk) in chunks.iter().enumerate() {
+        let nonce = VmessStream::aead_nonce(count as u16, iv);
+        let ct = aead.encrypt((&nonce).into(), *chunk).unwrap();
+        wire.extend_from_slice(&(ct.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&ct);
+    }
+    wire
+}
+
+fn encode_legacy_server_frames(key: &[u8; 16], iv: &[u8; 16], chunks: &[&[u8]]) -> Vec<u8> {
+    let mut cfb = Cfb128::new(key, iv);
+    let mut wire = Vec::new();
+    for chunk in chunks {
+        let mut frame = Vec::with_capacity(6 + chunk.len());
+        frame.extend_from_slice(&((4 + chunk.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&fnv1a32(chunk).to_be_bytes());
+        frame.extend_from_slice(chunk);
+        cfb.apply(&mut frame, true);
+        wire.extend_from_slice(&frame);
+    }
+    wire
+}
+
+#[tokio::test]
+async fn tcp_rx_coalesces_multiple_aead_frames_into_single_32k_read() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Two full MAX_BODY_PLAINTEXT frames (32,770 wire bytes) fit in one
+        //    read-ahead chunk and coalesce into a single 32 KiB poll_read.
+        let (client, mut server) = tokio::io::duplex(128 * 1024);
+        let (mut stream, ..) = test_stream([], None, None);
+        stream.inner = AnyStream::new(client);
+        stream.read_state = ReadState::ChunkLen;
+
+        let f1 = vec![0x11u8; MAX_BODY_PLAINTEXT];
+        let f2 = vec![0x22u8; MAX_BODY_PLAINTEXT];
+        let f3 = vec![0x33u8; 256];
+        let wire =
+            encode_aead_server_frames(&stream.resp_key, &stream.resp_iv, &[&f1, &f2, &f3, &[]]);
+        server.write_all(&wire).await.unwrap();
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let n1 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n1, MAX_BODY_PLAINTEXT * 2);
+        assert_eq!(&buf[..MAX_BODY_PLAINTEXT], f1.as_slice());
+        assert_eq!(&buf[MAX_BODY_PLAINTEXT..n1], f2.as_slice());
+
+        let n2 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(n2, f3.len());
+        assert_eq!(&buf[..n2], f3.as_slice());
+        assert_eq!(stream.read(&mut buf).await.unwrap(), 0);
+
+        // 2. Four 8 KiB frames plus a trailing 4 KiB frame fill the entire 32 KiB
+        //    caller buffer on the first poll_read so relay_copy can scale to 32 KiB.
+        let (client2, mut server2) = tokio::io::duplex(128 * 1024);
+        let (mut stream2, ..) = test_stream([], None, None);
+        stream2.inner = AnyStream::new(client2);
+        stream2.read_state = ReadState::ChunkLen;
+
+        let a = vec![0xa1u8; 8 * 1024];
+        let b = vec![0xb2u8; 8 * 1024];
+        let c = vec![0xc3u8; 8 * 1024];
+        let d = vec![0xd4u8; 8 * 1024];
+        let e = vec![0xe5u8; 4 * 1024];
+        let wire2 = encode_aead_server_frames(
+            &stream2.resp_key,
+            &stream2.resp_iv,
+            &[&a, &b, &c, &d, &e, &[]],
+        );
+        server2.write_all(&wire2).await.unwrap();
+
+        let mut out = Vec::new();
+        let first = stream2.read(&mut buf).await.unwrap();
+        assert_eq!(first, 32 * 1024);
+        out.extend_from_slice(&buf[..first]);
+        stream2.read_to_end(&mut out).await.unwrap();
+        let mut expected = Vec::new();
+        for chunk in [&a, &b, &c, &d, &e] {
+            expected.extend_from_slice(chunk);
+        }
+        assert_eq!(out, expected);
+    })
+    .await
+    .expect("timed out");
+}
+
+#[tokio::test]
+async fn udp_packet_mode_delivers_strictly_one_aead_frame_per_read_even_with_32k_buffer() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let (mut stream, ..) = test_stream([], None, None);
+        stream.inner = AnyStream::new(client);
+        stream.packet_mode = true;
+        stream.read_state = ReadState::ChunkLen;
+
+        let big = vec![0x77u8; 2048];
+        let wire = encode_aead_server_frames(
+            &stream.resp_key,
+            &stream.resp_iv,
+            &[b"datagram-one", b"datagram-two-longer", &big, b"tail"],
+        );
+        server.write_all(&wire).await.unwrap();
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let n1 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], b"datagram-one");
+        let n2 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"datagram-two-longer");
+
+        // Undersized read directly from rx_wire fails without poisoning and
+        // preserves the full datagram for a larger retry buffer.
+        let mut small = [0u8; 512];
+        let err = stream.read(&mut small).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let n3 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n3], big.as_slice());
+
+        let n4 = stream.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n4], b"tail");
+    })
+    .await
+    .expect("timed out");
+}
+
+#[test]
+fn tcp_rx_coalescing_delivers_valid_frames_before_later_corrupt_frame() {
+    let (mut stream, ..) = test_stream([], None, None);
+    stream.read_state = ReadState::ChunkLen;
+
+    let mut wire = encode_aead_server_frames(&stream.resp_key, &stream.resp_iv, &[b"valid-first"]);
+    // Append a second frame with a valid length prefix but a corrupt tag.
+    wire.extend_from_slice(&(20u16).to_be_bytes());
+    wire.extend_from_slice(&[0xffu8; 20]);
+    stream.rx_wire = RxWireBuf::from_vec(wire);
+
+    let mut cx = test_context();
+    let mut out = [0u8; 1024];
+    let mut rb = ReadBuf::new(&mut out);
+    assert!(matches!(
+        Pin::new(&mut stream).poll_read(&mut cx, &mut rb),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(rb.filled(), b"valid-first");
+
+    let mut rb2 = ReadBuf::new(&mut out);
+    let Poll::Ready(Err(err)) = Pin::new(&mut stream).poll_read(&mut cx, &mut rb2) else {
+        panic!("expected sticky error on follow-up read");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+}
+
+#[tokio::test]
+async fn persistent_buffers_reuse_capacity_across_reads_and_writes() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. AEAD TX buffer capacity and allocation address stay stable across writes.
+        let (mut tx_stream, state, ..) = test_stream([], None, None);
+        let payload = vec![0x4au8; MAX_BODY_PLAINTEXT];
+        tx_stream.write_all(&payload).await.unwrap();
+        tx_stream.flush().await.unwrap();
+        let tx_ptr = tx_stream.tx_wire.as_ptr();
+        let tx_cap = tx_stream.tx_wire.capacity();
+        assert!(tx_cap >= MAX_BODY_PLAINTEXT + TAG_LEN + 2);
+        for _ in 0..7 {
+            tx_stream.write_all(&payload).await.unwrap();
+            tx_stream.flush().await.unwrap();
+            assert_eq!(tx_stream.tx_wire.as_ptr(), tx_ptr);
+            assert_eq!(tx_stream.tx_wire.capacity(), tx_cap);
+        }
+        assert_eq!(decrypt_frames(&state.lock().unwrap().wire).len(), 8);
+
+        // 2. AEAD RX wire buffer reuses capacity across multiple 32 KiB reads.
+        let (client, mut server) = tokio::io::duplex(256 * 1024);
+        let (mut rx_stream, ..) = test_stream([], None, None);
+        rx_stream.inner = AnyStream::new(client);
+        rx_stream.read_state = ReadState::ChunkLen;
+        let frames: Vec<&[u8]> = std::iter::repeat_n(payload.as_slice(), 8)
+            .chain(std::iter::once(&[][..]))
+            .collect();
+        let wire = encode_aead_server_frames(&rx_stream.resp_key, &rx_stream.resp_iv, &frames);
+        server.write_all(&wire).await.unwrap();
+
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut total = 0usize;
+        let n = rx_stream.read(&mut buf).await.unwrap();
+        assert_eq!(n, MAX_BODY_PLAINTEXT * 2);
+        total += n;
+        let rx_ptr = rx_stream.rx_wire.buf.as_ptr();
+        let rx_cap = rx_stream.rx_wire.buf.capacity();
+        assert!(rx_cap >= RX_READ_CHUNK);
+        loop {
+            let n = rx_stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            assert_eq!(rx_stream.rx_wire.buf.as_ptr(), rx_ptr);
+            assert_eq!(rx_stream.rx_wire.buf.capacity(), rx_cap);
+        }
+        assert_eq!(total, MAX_BODY_PLAINTEXT * 8);
+
+        // 3. Legacy stream reuses TX/RX buffers, coalesces TCP chunks, and
+        //    preserves UDP single-datagram boundaries.
+        let (lclient, mut lserver) = tokio::io::duplex(128 * 1024);
+        let mut legacy = VmessStreamLegacy {
+            inner: AnyStream::new(lclient),
+            enc: Cfb128::new(&[0x11; 16], &[0x22; 16]),
+            dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
+            resp_header: 0,
+            packet_mode: false,
+            state: LegacyReadState::ChunkLen,
+            rx_wire: RxWireBuf::new(),
+            tx_wire: Vec::new(),
+            tx_offset: 0,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            pending_frame: None,
+            pending_write_plain: None,
+            flushed_write_plain: None,
+            write_poison: None,
+            read_poison: None,
+            shutdown_state: LegacyShutdownState::Open,
+        };
+        let lwire = encode_legacy_server_frames(
+            &[0x33; 16],
+            &[0x44; 16],
+            &[b"legacy-1|", b"legacy-2|", &[]],
+        );
+        lserver.write_all(&lwire).await.unwrap();
+        let n = legacy.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"legacy-1|legacy-2|");
+        assert_eq!(legacy.read(&mut buf).await.unwrap(), 0);
+
+        legacy.write_all(&payload).await.unwrap();
+        let ltx_ptr = legacy.tx_wire.as_ptr();
+        let ltx_cap = legacy.tx_wire.capacity();
+        legacy.write_all(&payload).await.unwrap();
+        assert_eq!(legacy.tx_wire.as_ptr(), ltx_ptr);
+        assert_eq!(legacy.tx_wire.capacity(), ltx_cap);
+        assert!(legacy.pending_write_plain.is_none());
+
+        // Legacy UDP packet_mode delivers one frame per poll_read.
+        let (uclient, mut userver) = tokio::io::duplex(64 * 1024);
+        let mut legacy_udp = VmessStreamLegacy {
+            inner: AnyStream::new(uclient),
+            enc: Cfb128::new(&[0x11; 16], &[0x22; 16]),
+            dec: Some(Cfb128::new(&[0x33; 16], &[0x44; 16])),
+            resp_header: 0,
+            packet_mode: true,
+            state: LegacyReadState::ChunkLen,
+            rx_wire: RxWireBuf::new(),
+            tx_wire: Vec::new(),
+            tx_offset: 0,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            pending_frame: None,
+            pending_write_plain: None,
+            flushed_write_plain: None,
+            write_poison: None,
+            read_poison: None,
+            shutdown_state: LegacyShutdownState::Open,
+        };
+        let uwire = encode_legacy_server_frames(&[0x33; 16], &[0x44; 16], &[b"d1", b"d2"]);
+        userver.write_all(&uwire).await.unwrap();
+        let n1 = legacy_udp.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n1], b"d1");
+        let n2 = legacy_udp.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"d2");
+    })
+    .await
+    .expect("timed out");
+}
+
+#[test]
+fn ready_writes_do_not_allocate_combined_waker_or_spuriously_wake_parked_reader() {
+    struct CountingWake(AtomicUsize);
+
+    impl std::task::Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let read_hits = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let read_waker = Waker::from(Arc::clone(&read_hits));
+    let write_hits = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let write_waker = Waker::from(Arc::clone(&write_hits));
+    let mut write_cx = TaskContext::from_waker(&write_waker);
+
+    let (mut stream, ..) = test_stream([], None, None);
+    stream.read_waker = Some(read_waker.clone());
+
+    // Transitioning pending_frame None -> Some wakes the parked split reader once.
+    assert!(matches!(
+        Pin::new(&mut stream).poll_write(&mut write_cx, b"chunk-0"),
+        Poll::Ready(Ok(7))
+    ));
+    assert_eq!(read_hits.0.load(Ordering::SeqCst), 1);
+    assert!(stream.combined_waker_cache.is_none());
+    assert!(stream.write_waker.is_none());
+
+    // Simulate the reader re-parking while the writer continues streaming
+    // synchronously: no spurious wake_read and no CombinedIoWake allocation.
+    stream.read_waker = Some(read_waker);
+    for _ in 0..5 {
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write(&mut write_cx, b"stream-chunk"),
+            Poll::Ready(Ok(12))
+        ));
+        assert_eq!(read_hits.0.load(Ordering::SeqCst), 1);
+        assert!(stream.combined_waker_cache.is_none());
+        assert!(stream.write_waker.is_none());
+    }
+    assert!(matches!(
+        Pin::new(&mut stream).poll_flush(&mut write_cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read_hits.0.load(Ordering::SeqCst), 1);
+    assert!(stream.combined_waker_cache.is_none());
+    assert!(stream.write_waker.is_none());
+}
+
+#[cfg(feature = "bench-internals")]
+#[test]
+fn bench_helpers_round_trip_both_ciphers() {
+    let payload = vec![0xa5u8; 16 * 1024 - 16];
+    for security in ["aes-128-gcm", "chacha20-ietf-poly1305"] {
+        assert_eq!(
+            bench::encode_frames(security, &payload, 8),
+            (payload.len() + TAG_LEN + 2) * 8
+        );
+        let wire = bench::wire_frames(security, &payload, 8);
+        assert_eq!(bench::decode_frames(security, wire), payload.len() * 8);
+    }
 }

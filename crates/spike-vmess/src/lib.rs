@@ -30,6 +30,12 @@ const OPT_S: u8 = 0x01; // standard format
 const TAG_LEN: usize = 16;
 const MAX_BODY_PLAINTEXT: usize = 0x3fff - TAG_LEN;
 const MAX_LEGACY_BODY_PLAINTEXT: usize = 0x3fff - 4;
+/// Read-ahead target per underlying `poll_read`: 32 KiB plus headroom so two
+/// max-size 16 KiB frames (32,770 B) or four 8 KiB frames (32,840 B) plus the
+/// response header fit in one read and coalesce into a 32 KiB caller buffer.
+const RX_READ_CHUNK: usize = 32 * 1024 + 256;
+/// Minimum spare capacity retained before compacting or growing `RxWireBuf`.
+const RX_MIN_SPARE: usize = 16 * 1024 + 64;
 
 const KDF_SALT: &[u8] = b"VMess AEAD KDF";
 
@@ -207,12 +213,11 @@ async fn dial_vmess_over_cmd(
         resp_iv: resp_body_iv,
         resp_header,
         packet_mode: cmd == CMD_UDP,
-        read_state: ReadState::RespLen {
-            buf: [0u8; 18],
-            filled: 0,
-        },
+        read_state: ReadState::RespLen,
         write_count: 0,
         read_count: 0,
+        rx_wire: RxWireBuf::new(),
+        tx_wire: Vec::new(),
         read_buf: Vec::new(),
         read_pos: 0,
         read_waker: None,
@@ -360,47 +365,182 @@ async fn dial_vmess_legacy_over_cmd(
         dec: Some(Cfb128::new(&resp_key, &resp_iv)),
         resp_header,
         packet_mode: cmd == CMD_UDP,
-        state: LegacyReadState::RespHeader {
-            buf: [0u8; 4],
-            filled: 0,
-        },
+        state: LegacyReadState::RespHeader,
+        rx_wire: RxWireBuf::new(),
+        tx_wire: Vec::new(),
+        tx_offset: 0,
         read_buf: Vec::new(),
         read_pos: 0,
         pending_frame: None,
         pending_write_plain: None,
         flushed_write_plain: None,
         write_poison: None,
+        read_poison: None,
         shutdown_state: LegacyShutdownState::Open,
     }))
+}
+
+/// Reusable read-ahead wire buffer that avoids per-frame heap allocations and
+/// zero-fills by reading directly into spare capacity via `ReadBuf::uninit`.
+struct RxWireBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl RxWireBuf {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn from_vec(buf: Vec<u8>) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+
+    fn compact_and_reserve(&mut self) {
+        if self.pos > 0 {
+            if self.pos >= self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            } else if self.buf.capacity() - self.buf.len() < RX_MIN_SPARE {
+                let remaining = self.buf.len() - self.pos;
+                self.buf.copy_within(self.pos.., 0);
+                self.buf.truncate(remaining);
+                self.pos = 0;
+            }
+        }
+        if self.buf.capacity() < RX_READ_CHUNK {
+            self.buf.reserve_exact(RX_READ_CHUNK - self.buf.len());
+        } else if self.buf.capacity() - self.buf.len() < RX_MIN_SPARE {
+            self.buf.reserve(RX_MIN_SPARE);
+        }
+    }
+
+    fn poll_read_from_mapped(
+        &mut self,
+        inner: &mut AnyStream,
+        cx: &mut TaskContext<'_>,
+        on_read: impl FnOnce(&mut [u8]),
+    ) -> Poll<io::Result<usize>> {
+        self.compact_and_reserve();
+        let old_len = self.buf.len();
+        let spare = self.buf.spare_capacity_mut();
+        let read_len = spare.len().min(RX_READ_CHUNK);
+        let mut rb = ReadBuf::uninit(&mut spare[..read_len]);
+        let result = Pin::new(inner).poll_read(cx, &mut rb);
+        let n = rb.filled().len();
+        if n > 0 {
+            // SAFETY: `ReadBuf` guarantees its filled prefix (`n` bytes) within
+            // `spare[..read_len]` has been initialized by `poll_read`.
+            unsafe { self.buf.set_len(old_len + n) };
+            on_read(&mut self.buf[old_len..old_len + n]);
+        }
+        match result {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_read_from(
+        &mut self,
+        inner: &mut AnyStream,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<usize>> {
+        self.poll_read_from_mapped(inner, cx, |_| {})
+    }
+}
+
+enum DecodeOutcome {
+    Ready,
+    Continue,
+    NeedMore,
+    BufferTooSmall(usize),
+}
+
+fn udp_buffer_too_small(have: usize, need: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("VMess UDP receive buffer is too small: {have} < {need}"),
+    )
+}
+
+fn deliver_decrypted_payload(
+    payload: &[u8],
+    packet_mode: bool,
+    read_buf: &mut Vec<u8>,
+    read_pos: &mut usize,
+    out: &mut ReadBuf<'_>,
+) -> DecodeOutcome {
+    if packet_mode {
+        if out.remaining() < payload.len() {
+            read_buf.clear();
+            read_buf.extend_from_slice(payload);
+            *read_pos = 0;
+            return DecodeOutcome::BufferTooSmall(payload.len());
+        }
+        out.put_slice(payload);
+        return DecodeOutcome::Ready;
+    }
+    let take = out.remaining().min(payload.len());
+    out.put_slice(&payload[..take]);
+    if take < payload.len() {
+        read_buf.clear();
+        read_buf.extend_from_slice(&payload[take..]);
+        *read_pos = 0;
+    }
+    if out.remaining() == 0 {
+        DecodeOutcome::Ready
+    } else {
+        DecodeOutcome::Continue
+    }
 }
 
 /// Incremental read state for the legacy response stream.
 enum LegacyReadState {
     /// 4-byte response header: response-auth | option | command | command-len.
-    RespHeader {
-        buf: [u8; 4],
-        filled: usize,
-    },
+    RespHeader,
     /// Dropping the command payload the server attached to the response.
     CmdData {
         remaining: usize,
     },
     /// 2-byte big-endian chunk length.
-    ChunkLen {
-        buf: [u8; 2],
-        filled: usize,
-    },
-    /// Encrypted-body packet: FNV-1a checksum followed by plaintext.
+    ChunkLen,
+    /// Decrypted body packet: 4-byte FNV-1a checksum followed by plaintext.
     ChunkBody {
-        buf: Vec<u8>,
-        filled: usize,
+        len: usize,
     },
     Eof,
 }
 
 struct LegacyPendingFrame {
-    wire: Vec<u8>,
-    offset: usize,
     payload_len: usize,
     eof: bool,
 }
@@ -423,77 +563,135 @@ struct VmessStreamLegacy {
     resp_header: u8,
     packet_mode: bool,
     state: LegacyReadState,
+    rx_wire: RxWireBuf,
+    tx_wire: Vec<u8>,
+    tx_offset: usize,
     read_buf: Vec<u8>,
     read_pos: usize,
     pending_frame: Option<LegacyPendingFrame>,
     pending_write_plain: Option<Vec<u8>>,
     flushed_write_plain: Option<Vec<u8>>,
     write_poison: Option<StoredIoError>,
+    read_poison: Option<StoredIoError>,
     shutdown_state: LegacyShutdownState,
 }
 
 impl VmessStreamLegacy {
-    fn finish_read(&mut self, out: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        copy_buffered_read(
-            &mut self.read_buf,
-            &mut self.read_pos,
-            self.packet_mode,
-            out,
-        )
-    }
-
-    /// Read exactly `want` bytes into `buf[filled..]`, applying the CFB
-    /// decrypt stream. Works on field borrows so it can run inside a
-    /// `match &mut self.state` arm.
-    fn poll_read_exact_cfb(
-        inner: &mut AnyStream,
-        dec: &mut Cfb128,
-        cx: &mut TaskContext<'_>,
-        buf: &mut [u8],
-        filled: &mut usize,
-        want: usize,
-    ) -> Poll<io::Result<()>> {
-        while *filled < want {
-            let mut slice_buf = [0u8; 512];
-            let n = slice_buf.len().min(want - *filled);
-            let mut rb = ReadBuf::new(&mut slice_buf[..n]);
-            match Pin::new(&mut *inner).poll_read(cx, &mut rb) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let got = rb.filled().len();
-                    if got == 0 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "vmess legacy stream closed mid-frame",
-                        )));
+    fn decode_buffered(&mut self, out: &mut ReadBuf<'_>) -> io::Result<DecodeOutcome> {
+        let start_filled = out.filled().len();
+        loop {
+            match &mut self.state {
+                LegacyReadState::RespHeader => {
+                    if self.rx_wire.len() < 4 {
+                        return Ok(DecodeOutcome::NeedMore);
                     }
-                    dec.apply(&mut slice_buf[..got], false);
-                    buf[*filled..*filled + got].copy_from_slice(&slice_buf[..got]);
-                    *filled += got;
+                    let slice = self.rx_wire.as_slice();
+                    if slice[0] != self.resp_header {
+                        return Err(io::Error::other("bad vmess legacy response header"));
+                    }
+                    let cmd_len = usize::from(slice[3]);
+                    self.rx_wire.consume(4);
+                    self.state = if cmd_len > 0 {
+                        LegacyReadState::CmdData { remaining: cmd_len }
+                    } else {
+                        LegacyReadState::ChunkLen
+                    };
                 }
+                LegacyReadState::CmdData { remaining } => {
+                    if self.rx_wire.is_empty() {
+                        return Ok(DecodeOutcome::NeedMore);
+                    }
+                    let drop_n = (*remaining).min(self.rx_wire.len());
+                    self.rx_wire.consume(drop_n);
+                    *remaining -= drop_n;
+                    if *remaining == 0 {
+                        self.state = LegacyReadState::ChunkLen;
+                    }
+                }
+                LegacyReadState::ChunkLen => {
+                    if self.rx_wire.len() < 2 {
+                        return Ok(if out.filled().len() > start_filled {
+                            DecodeOutcome::Ready
+                        } else {
+                            DecodeOutcome::NeedMore
+                        });
+                    }
+                    let slice = self.rx_wire.as_slice();
+                    let len = u16::from_be_bytes([slice[0], slice[1]]) as usize;
+                    self.rx_wire.consume(2);
+                    if len == 0 {
+                        self.state = LegacyReadState::Eof;
+                        return Ok(DecodeOutcome::Ready);
+                    }
+                    if !(4..=0x4000).contains(&len) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid vmess legacy chunk length {len}"),
+                        ));
+                    }
+                    self.state = LegacyReadState::ChunkBody { len };
+                }
+                LegacyReadState::ChunkBody { len } => {
+                    let len = *len;
+                    if self.rx_wire.len() < len {
+                        return Ok(if out.filled().len() > start_filled {
+                            DecodeOutcome::Ready
+                        } else {
+                            DecodeOutcome::NeedMore
+                        });
+                    }
+                    let slice = self.rx_wire.as_slice();
+                    let stored = u32::from_be_bytes(slice[..4].try_into().expect("4 bytes"));
+                    let payload = &slice[4..len];
+                    if stored != fnv1a32(payload) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "vmess legacy chunk checksum mismatch",
+                        ));
+                    }
+                    if payload.is_empty() {
+                        self.rx_wire.consume(len);
+                        self.state = LegacyReadState::Eof;
+                        return Ok(DecodeOutcome::Ready);
+                    }
+                    let outcome = deliver_decrypted_payload(
+                        payload,
+                        self.packet_mode,
+                        &mut self.read_buf,
+                        &mut self.read_pos,
+                        out,
+                    );
+                    self.rx_wire.consume(len);
+                    self.state = LegacyReadState::ChunkLen;
+                    if !matches!(outcome, DecodeOutcome::Continue) {
+                        return Ok(outcome);
+                    }
+                }
+                LegacyReadState::Eof => return Ok(DecodeOutcome::Ready),
             }
         }
-        Poll::Ready(Ok(()))
     }
 
-    fn encode_frame(&mut self, payload: &[u8], eof: bool) -> LegacyPendingFrame {
+    fn encode_frame(&mut self, payload: &[u8], eof: bool) {
         let checksum = fnv1a32(payload);
-        let mut wire = Vec::with_capacity(6 + payload.len());
-        wire.extend_from_slice(&((4 + payload.len()) as u16).to_be_bytes());
-        wire.extend_from_slice(&checksum.to_be_bytes());
-        wire.extend_from_slice(payload);
-        self.enc.apply(&mut wire, true);
-        LegacyPendingFrame {
-            wire,
-            offset: 0,
+        self.tx_wire.clear();
+        self.tx_wire.reserve(6 + payload.len());
+        self.tx_wire
+            .extend_from_slice(&((4 + payload.len()) as u16).to_be_bytes());
+        self.tx_wire.extend_from_slice(&checksum.to_be_bytes());
+        self.tx_wire.extend_from_slice(payload);
+        self.enc.apply(&mut self.tx_wire, true);
+        self.tx_offset = 0;
+        self.pending_frame = Some(LegacyPendingFrame {
             payload_len: payload.len(),
             eof,
-        }
+        });
     }
 
     fn poison_write(&mut self, error: io::Error) -> io::Error {
         self.pending_frame = None;
+        self.tx_wire.clear();
+        self.tx_offset = 0;
         self.pending_write_plain = None;
         self.flushed_write_plain = None;
         self.write_poison = Some(StoredIoError::from_error(&error));
@@ -504,22 +702,24 @@ impl VmessStreamLegacy {
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<io::Result<Option<LegacyPendingFrame>>> {
-        let Some(pending) = self.pending_frame.as_mut() else {
+        if self.pending_frame.is_none() {
             return Poll::Ready(Ok(None));
-        };
-        while pending.offset < pending.wire.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &pending.wire[pending.offset..]) {
+        }
+        while self.tx_offset < self.tx_wire.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.tx_wire[self.tx_offset..]) {
                 Poll::Ready(Ok(0)) => {
                     let error = io::Error::new(io::ErrorKind::WriteZero, "vmess legacy write zero");
                     return Poll::Ready(Err(self.poison_write(error)));
                 }
-                Poll::Ready(Ok(written)) => pending.offset += written,
+                Poll::Ready(Ok(written)) => self.tx_offset += written,
                 Poll::Ready(Err(error)) => {
                     return Poll::Ready(Err(self.poison_write(error)));
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
+        self.tx_wire.clear();
+        self.tx_offset = 0;
         Poll::Ready(Ok(self.pending_frame.take()))
     }
 }
@@ -534,119 +734,73 @@ impl AsyncRead for VmessStreamLegacy {
             return Poll::Ready(Ok(()));
         }
         let this = &mut *self;
-        loop {
-            if this.read_pos < this.read_buf.len() {
-                return this.finish_read(out);
+        let start_filled = out.filled().len();
+        if this.read_pos < this.read_buf.len() {
+            match copy_buffered_read(
+                &mut this.read_buf,
+                &mut this.read_pos,
+                this.packet_mode,
+                out,
+            ) {
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {
+                    if !this.packet_mode
+                        && out.remaining() > 0
+                        && !this.rx_wire.is_empty()
+                        && this.read_poison.is_none()
+                        && !matches!(this.state, LegacyReadState::Eof)
+                        && let Err(error) = this.decode_buffered(out)
+                    {
+                        this.read_poison = Some(StoredIoError::from_error(&error));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => {}
             }
-            match &mut this.state {
-                LegacyReadState::RespHeader { buf, filled } => {
-                    let dec = this.dec.as_mut().expect("legacy dec initialized");
-                    let inner = &mut this.inner;
-                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 4) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            if buf[0] != this.resp_header {
-                                return Poll::Ready(Err(io::Error::other(
-                                    "bad vmess legacy response header",
-                                )));
-                            }
-                            let cmd_len = usize::from(buf[3]);
-                            if cmd_len > 0 {
-                                this.state = LegacyReadState::CmdData { remaining: cmd_len };
-                            } else {
-                                this.state = LegacyReadState::ChunkLen {
-                                    buf: [0u8; 2],
-                                    filled: 0,
-                                };
-                            }
-                        }
-                    }
+        }
+        if matches!(this.state, LegacyReadState::Eof) {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some(error) = this.read_poison.as_ref().map(StoredIoError::to_error) {
+            return Poll::Ready(Err(error));
+        }
+        loop {
+            match this.decode_buffered(out) {
+                Ok(DecodeOutcome::Ready) => return Poll::Ready(Ok(())),
+                Ok(DecodeOutcome::BufferTooSmall(remaining)) => {
+                    return Poll::Ready(Err(udp_buffer_too_small(out.remaining(), remaining)));
                 }
-                LegacyReadState::CmdData { remaining } => {
-                    let want = (*remaining).min(512);
-                    let mut discard = [0u8; 512];
-                    let mut rb = ReadBuf::new(&mut discard[..want]);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let got = rb.filled().len();
-                            if got == 0 {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "vmess legacy command data truncated",
-                                )));
-                            }
-                            let dec = this.dec.as_mut().expect("legacy dec initialized");
-                            dec.apply(&mut discard[..got], false);
-                            *remaining -= got;
-                            if *remaining == 0 {
-                                this.state = LegacyReadState::ChunkLen {
-                                    buf: [0u8; 2],
-                                    filled: 0,
-                                };
-                            }
-                        }
-                    }
+                Ok(DecodeOutcome::NeedMore | DecodeOutcome::Continue) => {}
+                Err(error) => {
+                    this.read_poison = Some(StoredIoError::from_error(&error));
+                    return if out.filled().len() > start_filled {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(error))
+                    };
                 }
-                LegacyReadState::ChunkLen { buf, filled } => {
-                    let dec = this.dec.as_mut().expect("legacy dec initialized");
-                    let inner = &mut this.inner;
-                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, 2) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let len = u16::from_be_bytes(*buf) as usize;
-                            if len == 0 {
-                                this.state = LegacyReadState::Eof;
-                                continue;
-                            }
-                            if !(4..=0x4000).contains(&len) {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("invalid vmess legacy chunk length {len}"),
-                                )));
-                            }
-                            this.state = LegacyReadState::ChunkBody {
-                                buf: vec![0u8; len],
-                                filled: 0,
-                            };
-                        }
-                    }
+            }
+            let dec = this.dec.as_mut().expect("legacy dec initialized");
+            match this
+                .rx_wire
+                .poll_read_from_mapped(&mut this.inner, cx, |chunk| dec.apply(chunk, false))
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    this.read_poison = Some(StoredIoError::from_error(&error));
+                    return Poll::Ready(Err(error));
                 }
-                LegacyReadState::ChunkBody { buf, filled } => {
-                    let dec = this.dec.as_mut().expect("legacy dec initialized");
-                    let inner = &mut this.inner;
-                    let want = buf.len();
-                    match Self::poll_read_exact_cfb(inner, dec, cx, buf, filled, want) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            let stored = u32::from_be_bytes(buf[..4].try_into().expect("4 bytes"));
-                            let payload = &buf[4..];
-                            if stored != fnv1a32(payload) {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "vmess legacy chunk checksum mismatch",
-                                )));
-                            }
-                            if payload.is_empty() {
-                                this.state = LegacyReadState::Eof;
-                                continue;
-                            }
-                            this.read_buf.clear();
-                            this.read_buf.extend_from_slice(payload);
-                            this.read_pos = 0;
-                            this.state = LegacyReadState::ChunkLen {
-                                buf: [0u8; 2],
-                                filled: 0,
-                            };
-                            return this.finish_read(out);
-                        }
-                    }
+                Poll::Ready(Ok(0)) => {
+                    let message = if matches!(this.state, LegacyReadState::CmdData { .. }) {
+                        "vmess legacy command data truncated"
+                    } else {
+                        "vmess legacy stream closed mid-frame"
+                    };
+                    let error = io::Error::new(io::ErrorKind::UnexpectedEof, message);
+                    this.read_poison = Some(StoredIoError::from_error(&error));
+                    return Poll::Ready(Err(error));
                 }
-                LegacyReadState::Eof => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(_)) => {}
             }
         }
     }
@@ -694,8 +848,19 @@ impl AsyncWrite for VmessStreamLegacy {
                 return Poll::Ready(Ok(flushed.len()));
             }
             let payload_len = buf.len().min(MAX_LEGACY_BODY_PLAINTEXT);
-            this.pending_frame = Some(this.encode_frame(&buf[..payload_len], false));
-            this.pending_write_plain = Some(buf[..payload_len].to_vec());
+            this.encode_frame(&buf[..payload_len], false);
+            return match this.poll_pending_frame(cx) {
+                Poll::Ready(Ok(Some(frame))) => {
+                    debug_assert!(!frame.eof);
+                    Poll::Ready(Ok(frame.payload_len))
+                }
+                Poll::Ready(Ok(None)) => Poll::Pending,
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => {
+                    this.pending_write_plain = Some(buf[..payload_len].to_vec());
+                    Poll::Pending
+                }
+            };
         }
         match this.poll_pending_frame(cx) {
             Poll::Ready(Ok(Some(frame))) => {
@@ -757,7 +922,7 @@ impl AsyncWrite for VmessStreamLegacy {
                 },
                 LegacyShutdownState::WriteEof => {
                     if self.pending_frame.is_none() {
-                        self.pending_frame = Some(self.encode_frame(&[], true));
+                        self.encode_frame(&[], true);
                     }
                     match self.poll_pending_frame(cx) {
                         Poll::Ready(Ok(Some(frame))) => {
@@ -792,15 +957,21 @@ impl AsyncWrite for VmessStreamLegacy {
 
 enum ReadState {
     /// AEAD response header length (18 bytes).
-    RespLen { buf: [u8; 18], filled: usize },
+    RespLen,
     /// AEAD response header payload.
-    RespPayload { buf: Vec<u8>, filled: usize },
+    RespPayload { len: usize },
     /// Body chunk length prefix (2 bytes).
-    ChunkLen { buf: [u8; 2], filled: usize },
+    ChunkLen,
     /// Body chunk payload.
-    ChunkBody { buf: Vec<u8>, filled: usize },
+    ChunkBody { len: usize },
     /// Zero-length chunk received (clean end-of-stream).
     Eof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IoSide {
+    Read,
+    Write,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -810,7 +981,6 @@ enum PendingFrameKind {
 }
 
 struct PendingFrame {
-    wire: Vec<u8>,
     offset: usize,
     kind: PendingFrameKind,
 }
@@ -946,11 +1116,13 @@ struct VmessStream {
     read_state: ReadState,
     write_count: u32,
     read_count: u32,
+    rx_wire: RxWireBuf,
+    tx_wire: Vec<u8>,
     read_buf: Vec<u8>,
     read_pos: usize,
     read_waker: Option<std::task::Waker>,
     write_waker: Option<std::task::Waker>,
-    /// Combined read/write waker, rebuilt only when either side changes.
+    /// Combined read/write waker, constructed lazily only when both sides park.
     combined_waker_cache: Option<std::task::Waker>,
     pending_frame: Option<PendingFrame>,
     write_poison: Option<StoredIoError>,
@@ -973,13 +1145,7 @@ fn copy_buffered_read(
 
     let remaining = read_buf.len() - *read_pos;
     if packet_mode && out.remaining() < remaining {
-        return Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "VMess UDP receive buffer is too small: {} < {remaining}",
-                out.remaining()
-            ),
-        )));
+        return Poll::Ready(Err(udp_buffer_too_small(out.remaining(), remaining)));
     }
 
     let count = out.remaining().min(remaining);
@@ -1013,18 +1179,16 @@ impl VmessStream {
     fn encode_frame(&mut self, data: &[u8], kind: PendingFrameKind) -> io::Result<PendingFrame> {
         let nonce = Self::checked_aead_nonce(self.write_count, &self.req_iv)?;
         let ct_len = data.len() + TAG_LEN;
-        let mut wire = Vec::with_capacity(2 + ct_len);
-        wire.extend_from_slice(&(ct_len as u16).to_be_bytes());
-        wire.extend_from_slice(data);
+        self.tx_wire.clear();
+        self.tx_wire.reserve(2 + ct_len);
+        self.tx_wire
+            .extend_from_slice(&(ct_len as u16).to_be_bytes());
+        self.tx_wire.extend_from_slice(data);
         self.write_aead
-            .seal_appending(&nonce, &mut wire, 2)
+            .seal_appending(&nonce, &mut self.tx_wire, 2)
             .map_err(|e| io::Error::other(format!("vmess seal: {e}")))?;
         self.write_count += 1;
-        Ok(PendingFrame {
-            wire,
-            offset: 0,
-            kind,
-        })
+        Ok(PendingFrame { offset: 0, kind })
     }
 
     fn register_read_waker(&mut self, waker: &std::task::Waker) {
@@ -1061,6 +1225,22 @@ impl VmessStream {
         waker
     }
 
+    fn combined_waker_on_pending(
+        &mut self,
+        waker: &std::task::Waker,
+        side: IoSide,
+    ) -> Option<std::task::Waker> {
+        match side {
+            IoSide::Read => self.register_read_waker(waker),
+            IoSide::Write => self.register_write_waker(waker),
+        }
+        if self.read_waker.is_some() && self.write_waker.is_some() {
+            Some(self.combined_waker())
+        } else {
+            None
+        }
+    }
+
     fn wake_read(&mut self) {
         if let Some(waker) = self.read_waker.take() {
             self.combined_waker_cache = None;
@@ -1089,6 +1269,7 @@ impl VmessStream {
 
     fn poison_write(&mut self, error: io::Error) -> io::Error {
         self.pending_frame = None;
+        self.tx_wire.clear();
         self.write_poison = Some(StoredIoError::from_error(&error));
         self.wake_read();
         self.wake_write();
@@ -1103,187 +1284,191 @@ impl VmessStream {
         let Some(pending) = self.pending_frame.take() else {
             return;
         };
+        self.tx_wire.clear();
         if pending.kind == PendingFrameKind::Eof && self.shutdown_state == ShutdownState::WriteEof {
             self.shutdown_state = ShutdownState::Flush;
         }
     }
 
-    fn poll_pending_frame(&mut self) -> Poll<io::Result<()>> {
-        let combined_waker = self.combined_waker();
-        let Some(pending) = self.pending_frame.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        let mut inner_cx = TaskContext::from_waker(&combined_waker);
-        while pending.offset < pending.wire.len() {
-            match Pin::new(&mut self.inner)
-                .poll_write(&mut inner_cx, &pending.wire[pending.offset..])
-            {
+    fn poll_inner_op<T>(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        side: IoSide,
+        mut op: impl FnMut(&mut Self, &mut TaskContext<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        match op(self, cx) {
+            Poll::Pending => {
+                let Some(combined) = self.combined_waker_on_pending(cx.waker(), side) else {
+                    return Poll::Pending;
+                };
+                let mut combined_cx = TaskContext::from_waker(&combined);
+                op(self, &mut combined_cx)
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_pending_frame(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        side: IoSide,
+    ) -> Poll<io::Result<()>> {
+        while let Some(offset) = self.pending_frame.as_ref().map(|p| p.offset) {
+            if offset >= self.tx_wire.len() {
+                self.finish_pending_frame();
+                return Poll::Ready(Ok(()));
+            }
+            match self.poll_inner_op(cx, side, |this, cx| {
+                Pin::new(&mut this.inner).poll_write(cx, &this.tx_wire[offset..])
+            }) {
                 Poll::Ready(Ok(0)) => {
                     let error = io::Error::new(io::ErrorKind::WriteZero, "vmess write zero");
                     return Poll::Ready(Err(self.poison_write(error)));
                 }
-                Poll::Ready(Ok(written)) => pending.offset += written,
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(self.poison_write(error)));
+                Poll::Ready(Ok(written)) => {
+                    if let Some(pending) = self.pending_frame.as_mut() {
+                        pending.offset += written;
+                    }
                 }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(self.poison_write(error))),
                 Poll::Pending => return Poll::Pending,
             }
         }
-        self.finish_pending_frame();
         Poll::Ready(Ok(()))
     }
 
-    fn poll_inner_flush(&mut self) -> Poll<io::Result<()>> {
-        let combined_waker = self.combined_waker();
-        let mut inner_cx = TaskContext::from_waker(&combined_waker);
-        match Pin::new(&mut self.inner).poll_flush(&mut inner_cx) {
+    fn poll_inner_flush(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_inner_op(cx, IoSide::Write, |this, cx| {
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(self.poison_write(error))),
             other => other,
         }
     }
 
-    fn poll_inner_shutdown(&mut self) -> Poll<io::Result<()>> {
-        let combined_waker = self.combined_waker();
-        let mut inner_cx = TaskContext::from_waker(&combined_waker);
-        match Pin::new(&mut self.inner).poll_shutdown(&mut inner_cx) {
+    fn poll_inner_shutdown(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.poll_inner_op(cx, IoSide::Write, |this, cx| {
+            Pin::new(&mut this.inner).poll_shutdown(cx)
+        }) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(self.poison_write(error))),
             other => other,
         }
     }
 
-    /// Fill `dst` from the inner stream without blocking. Always accounts for
-    /// partial fills (even on Pending) and maps an underlying EOF to an error.
-    fn poll_fill(
-        cx: &mut TaskContext<'_>,
-        inner: &mut AnyStream,
-        dst: &mut [u8],
-        filled: &mut usize,
-    ) -> Poll<io::Result<()>> {
-        if *filled >= dst.len() {
-            return Poll::Ready(Ok(()));
-        }
-        let mut sub = ReadBuf::new(&mut dst[*filled..]);
-        let result = Pin::new(&mut *inner).poll_read(cx, &mut sub);
-        let n = sub.filled().len();
-        *filled += n;
-        match result {
-            Poll::Ready(Ok(())) if n == 0 => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "vmess stream closed",
-            ))),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll_read_inner(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<usize>> {
+        self.poll_inner_op(cx, IoSide::Read, |this, cx| {
+            this.rx_wire.poll_read_from(&mut this.inner, cx)
+        })
     }
 
-    /// Advance the read state machine. Returns `Ok(Some(chunk))` when a
-    /// decrypted body chunk is complete (empty = clean EOF), `Ok(None)` when
-    /// the inner stream needs more data (caller returns Pending and retries
-    /// on wake). Never blocks: the tokio::io::split lock must not be held
-    /// while waiting on the server, or the write side starves.
-    fn advance_read(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let combined_waker = self.combined_waker();
-        let mut inner_cx = TaskContext::from_waker(&combined_waker);
+    /// Parse and decrypt as many complete AEAD frames from `rx_wire` as fit into
+    /// `out` (coalescing consecutive frames in TCP mode while preserving strict
+    /// single-datagram boundaries in UDP `packet_mode`).
+    fn decode_buffered(&mut self, out: &mut ReadBuf<'_>) -> io::Result<DecodeOutcome> {
+        let start_filled = out.filled().len();
         loop {
-            match &mut self.read_state {
-                ReadState::RespLen { buf, filled } => {
-                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < 18 => {}
-                        Poll::Ready(Ok(())) => {
-                            let rlen_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
-                            let rlen_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
-                            let rlen_pt = open_header(&rlen_key, &rlen_iv, buf).map_err(|e| {
-                                io::Error::other(format!("vmess resp len open: {e}"))
-                            })?;
-                            if rlen_pt.len() < 2 {
-                                return Err(io::Error::other("vmess resp len short"));
-                            }
-                            let resp_len = u16::from_be_bytes([rlen_pt[0], rlen_pt[1]]) as usize;
-                            self.read_state = ReadState::RespPayload {
-                                buf: vec![0u8; resp_len + 16],
-                                filled: 0,
-                            };
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
-                        Poll::Pending => return Ok(None),
+            match self.read_state {
+                ReadState::RespLen => {
+                    if self.rx_wire.len() < 18 {
+                        return Ok(DecodeOutcome::NeedMore);
+                    }
+                    let rlen_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Len Key"]);
+                    let rlen_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header Len IV"]);
+                    let rlen_pt = open_header(&rlen_key, &rlen_iv, &self.rx_wire.as_slice()[..18])
+                        .map_err(|e| io::Error::other(format!("vmess resp len open: {e}")))?;
+                    if rlen_pt.len() < 2 {
+                        return Err(io::Error::other("vmess resp len short"));
+                    }
+                    let resp_len = u16::from_be_bytes([rlen_pt[0], rlen_pt[1]]) as usize;
+                    self.rx_wire.consume(18);
+                    self.read_state = ReadState::RespPayload { len: resp_len + 16 };
+                }
+                ReadState::RespPayload { len } => {
+                    if self.rx_wire.len() < len {
+                        return Ok(DecodeOutcome::NeedMore);
+                    }
+                    let rh_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Key"]);
+                    let rh_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header IV"]);
+                    let resp_pt = open_header(&rh_key, &rh_iv, &self.rx_wire.as_slice()[..len])
+                        .map_err(|e| io::Error::other(format!("vmess resp header open: {e}")))?;
+                    if resp_pt.is_empty() || resp_pt[0] != self.resp_header {
+                        return Err(io::Error::other("vmess response header mismatch"));
+                    }
+                    self.rx_wire.consume(len);
+                    self.read_state = ReadState::ChunkLen;
+                }
+                ReadState::ChunkLen => {
+                    if self.rx_wire.len() < 2 {
+                        return Ok(if out.filled().len() > start_filled {
+                            DecodeOutcome::Ready
+                        } else {
+                            DecodeOutcome::NeedMore
+                        });
+                    }
+                    let slice = self.rx_wire.as_slice();
+                    let len = u16::from_be_bytes([slice[0], slice[1]]) as usize;
+                    if !(TAG_LEN..=0x4000).contains(&len) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid vmess AEAD chunk length: {len}"),
+                        ));
+                    }
+                    self.rx_wire.consume(2);
+                    self.read_state = ReadState::ChunkBody { len };
+                }
+                ReadState::ChunkBody { len } => {
+                    if self.rx_wire.len() < len {
+                        return Ok(if out.filled().len() > start_filled {
+                            DecodeOutcome::Ready
+                        } else {
+                            DecodeOutcome::NeedMore
+                        });
+                    }
+                    let nonce = Self::checked_aead_nonce(self.read_count, &self.resp_iv)?;
+                    let pt_len = self
+                        .read_aead
+                        .open_in_place(&nonce, &mut self.rx_wire.as_mut_slice()[..len])
+                        .map_err(|e| io::Error::other(format!("vmess open: {e}")))?;
+                    self.read_count += 1;
+                    if pt_len == 0 {
+                        self.rx_wire.consume(len);
+                        self.read_state = ReadState::Eof;
+                        return Ok(DecodeOutcome::Ready);
+                    }
+                    let outcome = deliver_decrypted_payload(
+                        &self.rx_wire.as_slice()[..pt_len],
+                        self.packet_mode,
+                        &mut self.read_buf,
+                        &mut self.read_pos,
+                        out,
+                    );
+                    self.rx_wire.consume(len);
+                    self.read_state = ReadState::ChunkLen;
+                    if !matches!(outcome, DecodeOutcome::Continue) {
+                        return Ok(outcome);
                     }
                 }
-                ReadState::RespPayload { buf, filled } => {
-                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < buf.len() => {}
-                        Poll::Ready(Ok(())) => {
-                            let rh_key = kdf16(&self.resp_key, &[b"AEAD Resp Header Key"]);
-                            let rh_iv = kdf12(&self.resp_iv, &[b"AEAD Resp Header IV"]);
-                            let resp_pt = open_header(&rh_key, &rh_iv, buf).map_err(|e| {
-                                io::Error::other(format!("vmess resp header open: {e}"))
-                            })?;
-                            if resp_pt.is_empty() || resp_pt[0] != self.resp_header {
-                                return Err(io::Error::other("vmess response header mismatch"));
-                            }
-                            self.read_state = ReadState::ChunkLen {
-                                buf: [0u8; 2],
-                                filled: 0,
-                            };
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
-                        Poll::Pending => return Ok(None),
-                    }
-                }
-                ReadState::ChunkLen { buf, filled } => {
-                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < 2 => {}
-                        Poll::Ready(Ok(())) => {
-                            let len = u16::from_be_bytes(*buf) as usize;
-                            if !(TAG_LEN..=0x4000).contains(&len) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("invalid vmess AEAD chunk length: {len}"),
-                                ));
-                            }
-                            self.read_state = ReadState::ChunkBody {
-                                buf: vec![0u8; len],
-                                filled: 0,
-                            };
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
-                        Poll::Pending => return Ok(None),
-                    }
-                }
-                ReadState::ChunkBody { buf, filled } => {
-                    match Self::poll_fill(&mut inner_cx, &mut self.inner, buf, filled) {
-                        Poll::Ready(Ok(())) if *filled < buf.len() => {}
-                        Poll::Ready(Ok(())) => {
-                            let nonce = Self::checked_aead_nonce(self.read_count, &self.resp_iv)?;
-                            let len = self
-                                .read_aead
-                                .open_in_place(&nonce, buf)
-                                .map_err(|e| io::Error::other(format!("vmess open: {e}")))?;
-                            // The frame buffer becomes the chunk: no second
-                            // allocation or copy for the plaintext.
-                            let mut pt = std::mem::take(buf);
-                            pt.truncate(len);
-                            self.read_count += 1;
-                            self.read_state = if pt.is_empty() {
-                                ReadState::Eof
-                            } else {
-                                ReadState::ChunkLen {
-                                    buf: [0u8; 2],
-                                    filled: 0,
-                                }
-                            };
-                            return Ok(Some(pt));
-                        }
-                        Poll::Ready(Err(e)) => return Err(e),
-                        Poll::Pending => return Ok(None),
-                    }
-                }
-                ReadState::Eof => return Ok(Some(Vec::new())),
+                ReadState::Eof => return Ok(DecodeOutcome::Ready),
             }
         }
     }
 
-    fn poll_write_impl(&mut self, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poison_read(&mut self, error: io::Error) -> io::Error {
+        self.read_poison = Some(StoredIoError::from_error(&error));
+        self.wake_write();
+        error
+    }
+
+    fn finish_write_poll<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if result.is_ready() {
+            self.clear_write_waker();
+        } else {
+            self.wake_read();
+        }
+        result
+    }
+
+    fn poll_write_impl(&mut self, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if let Some(error) = self.poisoned_error() {
             return Poll::Ready(Err(error));
         }
@@ -1302,12 +1487,11 @@ impl VmessStream {
                 ),
             )));
         }
-        if self.pending_frame.is_some() {
-            match self.poll_pending_frame() {
-                Poll::Ready(Ok(())) => self.wake_read(),
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
-            }
+        let had_pending = self.pending_frame.is_some();
+        if had_pending
+            && let Err(error) = std::task::ready!(self.poll_pending_frame(cx, IoSide::Write))
+        {
+            return Poll::Ready(Err(error));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -1319,35 +1503,31 @@ impl VmessStream {
             Err(error) => return Poll::Ready(Err(error)),
         };
         self.pending_frame = Some(pending);
-        self.wake_read();
+        if !had_pending {
+            self.wake_read();
+        }
         Poll::Ready(Ok(accepted))
     }
 
-    fn poll_flush_impl(&mut self) -> Poll<io::Result<()>> {
+    fn poll_flush_impl(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if let Some(error) = self.poisoned_error() {
             return Poll::Ready(Err(error));
         }
-        if self.pending_frame.is_some() {
-            match self.poll_pending_frame() {
-                Poll::Ready(Ok(())) => self.wake_read(),
-                other => return other,
-            }
+        if self.pending_frame.is_some()
+            && let Err(error) = std::task::ready!(self.poll_pending_frame(cx, IoSide::Write))
+        {
+            return Poll::Ready(Err(error));
         }
-        match self.poll_inner_flush() {
-            Poll::Ready(Ok(())) if self.shutdown_state == ShutdownState::Flush => {
-                self.shutdown_state = ShutdownState::Shutdown;
-                self.wake_read();
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Ok(())) => {
-                self.wake_read();
-                Poll::Ready(Ok(()))
-            }
-            other => other,
+        if let Err(error) = std::task::ready!(self.poll_inner_flush(cx)) {
+            return Poll::Ready(Err(error));
         }
+        if self.shutdown_state == ShutdownState::Flush {
+            self.shutdown_state = ShutdownState::Shutdown;
+        }
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown_impl(&mut self) -> Poll<io::Result<()>> {
+    fn poll_shutdown_impl(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         if let Some(error) = self.poisoned_error() {
             return Poll::Ready(Err(error));
         }
@@ -1359,11 +1539,11 @@ impl VmessStream {
             match self.shutdown_state {
                 ShutdownState::Open => unreachable!(),
                 ShutdownState::DrainData => {
-                    if self.pending_frame.is_some() {
-                        match self.poll_pending_frame() {
-                            Poll::Ready(Ok(())) => self.wake_read(),
-                            other => return other,
-                        }
+                    if self.pending_frame.is_some()
+                        && let Err(error) =
+                            std::task::ready!(self.poll_pending_frame(cx, IoSide::Write))
+                    {
+                        return Poll::Ready(Err(error));
                     }
                     self.shutdown_state = ShutdownState::WriteEof;
                 }
@@ -1374,48 +1554,66 @@ impl VmessStream {
                             Err(error) => return Poll::Ready(Err(error)),
                         };
                         self.pending_frame = Some(frame);
-                        self.wake_read();
                     }
-                    match self.poll_pending_frame() {
-                        Poll::Ready(Ok(())) => self.wake_read(),
-                        other => return other,
+                    if let Err(error) =
+                        std::task::ready!(self.poll_pending_frame(cx, IoSide::Write))
+                    {
+                        return Poll::Ready(Err(error));
                     }
                 }
-                ShutdownState::Flush => match self.poll_inner_flush() {
-                    Poll::Ready(Ok(())) => {
-                        self.shutdown_state = ShutdownState::Shutdown;
-                        self.wake_read();
+                ShutdownState::Flush => {
+                    if let Err(error) = std::task::ready!(self.poll_inner_flush(cx)) {
+                        return Poll::Ready(Err(error));
                     }
-                    other => return other,
-                },
-                ShutdownState::Shutdown => match self.poll_inner_shutdown() {
-                    Poll::Ready(Ok(())) => {
-                        self.shutdown_state = ShutdownState::Done;
-                        self.wake_read();
+                    self.shutdown_state = ShutdownState::Shutdown;
+                }
+                ShutdownState::Shutdown => {
+                    if let Err(error) = std::task::ready!(self.poll_inner_shutdown(cx)) {
+                        return Poll::Ready(Err(error));
                     }
-                    other => return other,
-                },
+                    self.shutdown_state = ShutdownState::Done;
+                }
                 ShutdownState::Done => return Poll::Ready(Ok(())),
             }
         }
     }
 
-    fn poll_read_impl(&mut self, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read_impl(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         if self.pending_frame.is_some() {
-            match self.poll_pending_frame() {
+            match self.poll_pending_frame(cx, IoSide::Read) {
                 Poll::Ready(Ok(())) => self.wake_write(),
                 // Write-side failures poison only the write path and wake any
                 // waiting writer; incoming or buffered response bytes remain readable.
                 Poll::Ready(Err(_)) | Poll::Pending => {}
             }
         }
+        let start_filled = buf.filled().len();
         if self.read_pos < self.read_buf.len() {
-            return copy_buffered_read(
+            match copy_buffered_read(
                 &mut self.read_buf,
                 &mut self.read_pos,
                 self.packet_mode,
                 buf,
-            );
+            ) {
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {
+                    if !self.packet_mode
+                        && buf.remaining() > 0
+                        && !self.rx_wire.is_empty()
+                        && self.read_poison.is_none()
+                        && !matches!(self.read_state, ReadState::Eof)
+                        && let Err(error) = self.decode_buffered(buf)
+                    {
+                        self.poison_read(error);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => {}
+            }
         }
         if matches!(self.read_state, ReadState::Eof) {
             return Poll::Ready(Ok(()));
@@ -1426,23 +1624,29 @@ impl VmessStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        match self.advance_read() {
-            Ok(Some(chunk)) if chunk.is_empty() => Poll::Ready(Ok(())),
-            Ok(Some(chunk)) => {
-                self.read_buf = chunk;
-                self.read_pos = 0;
-                copy_buffered_read(
-                    &mut self.read_buf,
-                    &mut self.read_pos,
-                    self.packet_mode,
-                    buf,
-                )
+        loop {
+            match self.decode_buffered(buf) {
+                Ok(DecodeOutcome::Ready) => return Poll::Ready(Ok(())),
+                Ok(DecodeOutcome::BufferTooSmall(remaining)) => {
+                    return Poll::Ready(Err(udp_buffer_too_small(buf.remaining(), remaining)));
+                }
+                Ok(DecodeOutcome::NeedMore | DecodeOutcome::Continue) => {}
+                Err(error) => {
+                    let error = self.poison_read(error);
+                    return if buf.filled().len() > start_filled {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Ready(Err(error))
+                    };
+                }
             }
-            Ok(None) => Poll::Pending,
-            Err(error) => {
-                self.read_poison = Some(StoredIoError::from_error(&error));
-                self.wake_write();
-                Poll::Ready(Err(error))
+            match std::task::ready!(self.poll_read_inner(cx)) {
+                Ok(0) => {
+                    let error = io::Error::new(io::ErrorKind::UnexpectedEof, "vmess stream closed");
+                    return Poll::Ready(Err(self.poison_read(error)));
+                }
+                Ok(_) => {}
+                Err(error) => return Poll::Ready(Err(self.poison_read(error))),
             }
         }
     }
@@ -1454,30 +1658,18 @@ impl AsyncWrite for VmessStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.register_write_waker(cx.waker());
-        let result = self.poll_write_impl(buf);
-        if result.is_ready() {
-            self.clear_write_waker();
-        }
-        result
+        let result = self.poll_write_impl(cx, buf);
+        self.finish_write_poll(result)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.register_write_waker(cx.waker());
-        let result = self.poll_flush_impl();
-        if result.is_ready() {
-            self.clear_write_waker();
-        }
-        result
+        let result = self.poll_flush_impl(cx);
+        self.finish_write_poll(result)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.register_write_waker(cx.waker());
-        let result = self.poll_shutdown_impl();
-        if result.is_ready() {
-            self.clear_write_waker();
-        }
-        result
+        let result = self.poll_shutdown_impl(cx);
+        self.finish_write_poll(result)
     }
 }
 
@@ -1487,8 +1679,7 @@ impl AsyncRead for VmessStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.register_read_waker(cx.waker());
-        let result = self.poll_read_impl(buf);
+        let result = self.poll_read_impl(cx, buf);
         if result.is_ready() {
             self.clear_read_waker();
         }
@@ -1709,6 +1900,8 @@ pub mod bench {
             read_state,
             write_count: 0,
             read_count: 0,
+            rx_wire: RxWireBuf::new(),
+            tx_wire: Vec::new(),
             read_buf: Vec::new(),
             read_pos: 0,
             read_waker: None,
@@ -1725,11 +1918,10 @@ pub mod bench {
         let mut stream = bench_stream(security, Vec::new(), ReadState::Eof);
         let mut total = 0;
         for _ in 0..repeat {
-            total += stream
+            stream
                 .encode_frame(payload, PendingFrameKind::Data)
-                .unwrap()
-                .wire
-                .len();
+                .unwrap();
+            total += stream.tx_wire.len();
         }
         total
     }
@@ -1749,20 +1941,22 @@ pub mod bench {
     }
 
     pub fn decode_frames(security: &str, wire: Vec<u8>) -> usize {
-        let mut stream = bench_stream(
-            security,
-            wire,
-            ReadState::ChunkLen {
-                buf: [0u8; 2],
-                filled: 0,
-            },
-        );
+        let mut stream = bench_stream(security, wire, ReadState::ChunkLen);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut out = vec![0u8; 32 * 1024];
         let mut total = 0;
         loop {
-            match stream.advance_read().unwrap() {
-                Some(pt) if pt.is_empty() => return total,
-                Some(pt) => total += pt.len(),
-                None => panic!("bench wire ended before EOF frame"),
+            let mut rb = ReadBuf::new(&mut out);
+            match Pin::new(&mut stream).poll_read(&mut cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    if n == 0 {
+                        return total;
+                    }
+                    total += n;
+                }
+                Poll::Ready(Err(error)) => panic!("bench decode failed: {error}"),
+                Poll::Pending => panic!("bench wire ended before EOF frame"),
             }
         }
     }
