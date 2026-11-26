@@ -626,7 +626,7 @@ mod tests {
             let client_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             client_udp
                 .send_to(
-                    &encode_socks5_udp("127.0.0.1", origin_addr.port(), b"mock-sub"),
+                    &encode_socks5_udp("127.0.0.1", origin_addr.port(), b"mock-sub").unwrap(),
                     SocketAddr::new(IpAddr::V4(bnd_ip), bnd_port),
                 )
                 .await

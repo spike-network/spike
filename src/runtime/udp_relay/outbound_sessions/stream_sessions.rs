@@ -198,8 +198,9 @@ pub(super) async fn session_vmess(
     idle_timeout: Duration,
 ) -> Result<()> {
     run_destination_flows(
-        "VMess",
+        "VMess UDP",
         MAX_VMESS_UDP_FLOWS_PER_SESSION,
+        8,
         reply_sink,
         rx,
         idle_timeout,
@@ -221,8 +222,9 @@ pub(in crate::runtime::udp_relay) async fn session_vless(
     idle_timeout: Duration,
 ) -> Result<()> {
     run_destination_flows(
-        "VLESS",
+        "VLESS UDP",
         MAX_VMESS_UDP_FLOWS_PER_SESSION,
+        8,
         reply_sink,
         rx,
         idle_timeout,
@@ -279,10 +281,11 @@ pub(super) async fn vless_udp_flow(
             .await
             .context("read VLESS UDP datagram")?
         {
-            replies
-                .send((destination.0.clone(), destination.1, payload))
-                .await
-                .map_err(|_| anyhow::anyhow!("VLESS UDP reply receiver closed"))?;
+            try_send_flow_reply(
+                &replies,
+                (destination.0.clone(), destination.1, payload),
+                "VLESS UDP",
+            )?;
         }
         Err::<(), _>(anyhow::anyhow!("VLESS UDP tunnel closed"))
     };
@@ -376,10 +379,11 @@ pub(in crate::runtime::udp_relay) async fn drive_vmess_udp_tunnel(
                 if count == 0 {
                     return Err(anyhow::anyhow!("VMess UDP tunnel closed"));
                 }
-                replies
-                    .send((destination.0.clone(), destination.1, buf[..count].to_vec()))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("VMess UDP reply receiver closed"))?;
+                try_send_flow_reply(
+                    &replies,
+                    (destination.0.clone(), destination.1, buf[..count].to_vec()),
+                    "VMess UDP",
+                )?;
             }
         }
     }
@@ -391,89 +395,37 @@ pub(super) async fn session_h2_connect_udp(
     transport: Option<StreamUnderlying>,
     reuse_scope: String,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
-    let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
-    let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
-
-    let mut idle = IdleTimer::new(idle_timeout);
-    let result = loop {
-        tokio::select! {
-            message = rx.recv() => {
-                let Some((host, port, payload)) = message else { break Ok(()); };
-                let key = (host.clone(), port);
-                let existing = destinations.get(&key).cloned();
-                let sender = match existing {
-                    Some(sender) if !sender.is_closed() => sender,
-                    _ => {
-                        destinations.remove(&key);
-                        if destinations.len() >= MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION {
-                            break Err(anyhow::anyhow!(
-                                "h2 CONNECT-UDP destination limit ({MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
-                            ));
-                        }
-                        let (sender, flow_rx) = mpsc::channel(64);
-                        let flow_key = key.clone();
-                        let flow_config = config.clone();
-                        let dial = H2ConnectUdpFlowDial {
-                            transport: transport.clone(),
-                            reuse_scope: reuse_scope.clone(),
-                            opts,
-                        };
-                        let replies = flow_reply_tx.clone();
-                        crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
-                            let result = h2_connect_udp_flow(
-                                &flow_config,
-                                flow_key.0.as_str(),
-                                flow_key.1,
-                                dial,
-                                flow_rx,
-                                replies,
-                            )
-                            .await;
-                            (flow_key, result)
-                        });
-                        destinations.insert(key.clone(), sender.clone());
-                        sender
-                    }
-                };
-                if sender.send(payload).await.is_err() {
-                    destinations.remove(&key);
-                }
+    run_destination_flows(
+        "h2 CONNECT-UDP",
+        MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION,
+        64,
+        reply_sink,
+        rx,
+        idle_timeout,
+        move |destination, flow_rx, replies| {
+            let flow_config = config.clone();
+            let dial = H2ConnectUdpFlowDial {
+                transport: transport.clone(),
+                reuse_scope: reuse_scope.clone(),
+                opts,
+            };
+            async move {
+                h2_connect_udp_flow(
+                    &flow_config,
+                    destination.0.as_str(),
+                    destination.1,
+                    dial,
+                    flow_rx,
+                    replies,
+                )
+                .await
             }
-            reply = flow_reply_rx.recv() => {
-                let Some((host, port, payload)) = reply else {
-                    break Err(anyhow::anyhow!("h2 CONNECT-UDP reply channel closed"));
-                };
-                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
-                    break Err(error);
-                }
-            }
-            completed = flows.join_next(), if !flows.is_empty() => {
-                match completed {
-                    Some(Ok((key, Ok(())))) => {
-                        destinations.remove(&key);
-                    }
-                    Some(Ok((key, Err(error)))) => {
-                        destinations.remove(&key);
-                        debug!(host = %key.0, port = key.1, %error, "h2 CONNECT-UDP flow closed");
-                    }
-                    Some(Err(error)) => break Err(anyhow::anyhow!(
-                        "h2 CONNECT-UDP flow task failed: {error}"
-                    )),
-                    None => break Err(anyhow::anyhow!("h2 CONNECT-UDP flow set stopped")),
-                }
-            }
-            _ = idle.restart() => {
-                if rx.is_empty() { break Ok(()); }
-            }
-        }
-    };
-    flows.abort_all();
-    while flows.join_next().await.is_some() {}
-    result
+        },
+    )
+    .await
 }
 
 pub(super) struct H2ConnectUdpFlowDial {
@@ -517,130 +469,89 @@ pub(super) async fn h2_connect_udp_flow(
                 writer.send_datagram(&payload).await?;
             }
             payload = reader.recv_datagram() => {
-                replies
-                    .send((host.to_string(), port, payload?))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("h2 CONNECT-UDP reply receiver closed"))?;
+                try_send_flow_reply(
+                    &replies,
+                    (host.to_string(), port, payload?),
+                    "h2 CONNECT-UDP",
+                )?;
             }
         }
     }
 }
 
-pub(super) async fn session_masque_connect_udp(
+pub(in crate::runtime::udp_relay) async fn session_masque_connect_udp(
     reply_sink: UdpReplySink,
     config: crate::runtime::outbound::h3_connect::H3ConnectConfig,
     reuse_scope: String,
     underlying: Option<crate::runtime::outbound::h3_connect::PolicyDatagramDial>,
     opts: DialOptions,
-    mut rx: mpsc::Receiver<UdpSessionPacket>,
+    rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut destinations = HashMap::<(String, u16), mpsc::Sender<Vec<u8>>>::new();
-    let mut flows = JoinSet::<((String, u16), Result<()>)>::new();
-    let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
+    run_destination_flows(
+        "MASQUE CONNECT-UDP",
+        MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION,
+        64,
+        reply_sink,
+        rx,
+        idle_timeout,
+        move |destination, flow_rx, replies| {
+            let flow_config = config.clone();
+            let dial = MasqueConnectUdpFlowDial {
+                reuse_scope: reuse_scope.clone(),
+                underlying: underlying.clone(),
+                opts,
+            };
+            async move {
+                masque_connect_udp_flow(
+                    &flow_config,
+                    destination.0.as_str(),
+                    destination.1,
+                    dial,
+                    flow_rx,
+                    replies,
+                )
+                .await
+            }
+        },
+    )
+    .await
+}
 
-    let mut idle = IdleTimer::new(idle_timeout);
-    let result = loop {
-        tokio::select! {
-            message = rx.recv() => {
-                let Some((host, port, payload)) = message else { break Ok(()); };
-                let key = (host.clone(), port);
-                let existing = destinations.get(&key).cloned();
-                let sender = match existing {
-                    Some(sender) if !sender.is_closed() => sender,
-                    _ => {
-                        destinations.remove(&key);
-                        if destinations.len() >= MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION {
-                            break Err(anyhow::anyhow!(
-                                "MASQUE CONNECT-UDP destination limit ({MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION}) reached"
-                            ));
-                        }
-                        let tunnel = if let Some(dial) = underlying.as_ref() {
-                            crate::runtime::outbound::h3_connect::open_connect_udp_over_policy_dial(
-                                &config,
-                                &reuse_scope,
-                                &host,
-                                port,
-                                opts,
-                                Arc::clone(dial),
-                            )
-                            .await
-                        } else {
-                            crate::runtime::outbound::h3_connect::open_connect_udp(
-                                &config,
-                                &reuse_scope,
-                                &host,
-                                port,
-                                opts,
-                            )
-                            .await
-                        };
-                        let tunnel = match tunnel {
-                            Ok(tunnel) => tunnel,
-                            Err(error) => break Err(error),
-                        };
-                        let (sender, flow_rx) = mpsc::channel(64);
-                        let flow_key = key.clone();
-                        let replies = flow_reply_tx.clone();
-                        crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
-                            let result = masque_connect_udp_flow(
-                                tunnel,
-                                flow_key.0.as_str(),
-                                flow_key.1,
-                                flow_rx,
-                                replies,
-                            )
-                            .await;
-                            (flow_key, result)
-                        });
-                        destinations.insert(key.clone(), sender.clone());
-                        sender
-                    }
-                };
-                if sender.send(payload).await.is_err() {
-                    destinations.remove(&key);
-                }
-            }
-            reply = flow_reply_rx.recv() => {
-                let Some((host, port, payload)) = reply else {
-                    break Err(anyhow::anyhow!("MASQUE CONNECT-UDP reply channel closed"));
-                };
-                if let Err(error) = reply_sink.send_owned(host, port, payload).await {
-                    break Err(error);
-                }
-            }
-            completed = flows.join_next(), if !flows.is_empty() => {
-                match completed {
-                    Some(Ok((key, Ok(())))) => {
-                        destinations.remove(&key);
-                    }
-                    Some(Ok((key, Err(error)))) => {
-                        destinations.remove(&key);
-                        debug!(host = %key.0, port = key.1, %error, "MASQUE CONNECT-UDP flow closed");
-                    }
-                    Some(Err(error)) => break Err(anyhow::anyhow!(
-                        "MASQUE CONNECT-UDP flow task failed: {error}"
-                    )),
-                    None => break Err(anyhow::anyhow!("MASQUE CONNECT-UDP flow set stopped")),
-                }
-            }
-            _ = idle.restart() => {
-                if rx.is_empty() { break Ok(()); }
-            }
-        }
-    };
-    flows.abort_all();
-    while flows.join_next().await.is_some() {}
-    result
+pub(super) struct MasqueConnectUdpFlowDial {
+    pub(super) reuse_scope: String,
+    pub(super) underlying: Option<crate::runtime::outbound::h3_connect::PolicyDatagramDial>,
+    pub(super) opts: DialOptions,
 }
 
 pub(super) async fn masque_connect_udp_flow(
-    tunnel: crate::runtime::outbound::h3_connect::H3ConnectUdp,
+    config: &crate::runtime::outbound::h3_connect::H3ConnectConfig,
     host: &str,
     port: u16,
+    dial: MasqueConnectUdpFlowDial,
     mut rx: mpsc::Receiver<Vec<u8>>,
     replies: mpsc::Sender<UdpSessionPacket>,
 ) -> Result<()> {
+    let tunnel = if let Some(underlying) = dial.underlying {
+        crate::runtime::outbound::h3_connect::open_connect_udp_over_policy_dial(
+            config,
+            &dial.reuse_scope,
+            host,
+            port,
+            dial.opts,
+            underlying,
+        )
+        .await?
+    } else {
+        crate::runtime::outbound::h3_connect::open_connect_udp(
+            config,
+            &dial.reuse_scope,
+            host,
+            port,
+            dial.opts,
+        )
+        .await?
+    };
     let (writer, mut reader) = tunnel.split();
     loop {
         tokio::select! {
@@ -649,13 +560,63 @@ pub(super) async fn masque_connect_udp_flow(
                 writer.send_datagram(&payload)?;
             }
             payload = reader.recv_datagram() => {
-                replies
-                    .send((host.to_string(), port, payload?))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("MASQUE CONNECT-UDP reply receiver closed"))?;
+                try_send_flow_reply(
+                    &replies,
+                    (host.to_string(), port, payload?),
+                    "MASQUE CONNECT-UDP",
+                )?;
             }
         }
     }
+}
+
+pub(in crate::runtime::udp_relay) fn degrade_unavailable_ipv6_bind<T>(
+    result: Result<T>,
+) -> Result<Option<T>> {
+    match result {
+        Ok(socket) => Ok(Some(socket)),
+        Err(error) if is_ipv6_bind_unavailable(&error) => {
+            debug!(%error, "IPv6 UDP socket unavailable; continuing with IPv4 only");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_ipv6_bind_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(is_ipv6_unavailable_io_error)
+}
+
+fn is_ipv6_unavailable_io_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL | libc::EPFNOSUPPORT)
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT
+                | windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT
+                | windows_sys::Win32::Networking::WinSock::WSAEADDRNOTAVAIL
+                | windows_sys::Win32::Networking::WinSock::WSAEPFNOSUPPORT
+        )
+    ) {
+        return true;
+    }
+    false
 }
 
 pub(in crate::runtime::udp_relay) async fn session_direct(
@@ -673,10 +634,10 @@ pub(in crate::runtime::udp_relay) async fn session_direct(
         opts,
     )?;
     let ipv6_socket = if opts.ipv6_enabled() {
-        Some(spike_transport::bind_udp_socket_with_preferred_address(
+        degrade_unavailable_ipv6_bind(spike_transport::bind_udp_socket_with_preferred_address(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
             opts,
-        )?)
+        ))?
     } else {
         None
     };
@@ -691,9 +652,16 @@ pub(in crate::runtime::udp_relay) async fn session_direct(
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break; };
-                let resolved = destinations
+                let resolved = match destinations
                     .resolve(resolver.as_deref(), &host, port, opts)
-                    .await?;
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        debug!(%host, port, %error, "direct UDP destination resolution failed");
+                        continue;
+                    }
+                };
                 if resolved.is_empty() {
                     debug!(%host, port, "direct UDP destination resolution returned no addresses");
                     continue;
@@ -702,7 +670,14 @@ pub(in crate::runtime::udp_relay) async fn session_direct(
                     let socket = if destination.is_ipv4() {
                         &ipv4
                     } else {
-                        ipv6.as_ref().context("IPv6 UDP socket is unavailable")?
+                        let Some(socket) = ipv6.as_ref() else {
+                            debug!(
+                                %destination,
+                                "skipping IPv6 direct UDP candidate because IPv6 socket is unavailable"
+                            );
+                            continue;
+                        };
+                        socket
                     };
                     match socket.send_to(&payload, destination).await {
                         Ok(_) => break,

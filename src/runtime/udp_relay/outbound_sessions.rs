@@ -4,18 +4,23 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 mod proxy_sessions;
 mod stream_sessions;
 
-#[cfg(test)]
-pub(super) use proxy_sessions::SsUdpCrypto;
 pub(crate) use proxy_sessions::is_quic_initial;
 use proxy_sessions::*;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+pub(super) use proxy_sessions::{
+    SnellStreamPath, SnellUdpServer, SnellV5DestinationTable, SnellV5QuicTransport,
+    SnellV5SessionLimits, SsUdpCrypto, encode_snell_udp,
+    session_snell_v5_auto_quic_proxy_with_limits,
+};
+#[cfg(test)]
 pub(crate) use proxy_sessions::{Socks5UdpServer, Socks5UdpTransport, session_socks5};
 #[cfg(any(test, feature = "bench-internals"))]
 pub(super) use stream_sessions::session_direct;
 use stream_sessions::*;
 #[cfg(test)]
 pub(super) use stream_sessions::{
-    VmessUdpFailureStage, drive_vmess_udp_tunnel, session_vless, vmess_udp_failure_drops_tunnel,
+    VmessUdpFailureStage, degrade_unavailable_ipv6_bind, drive_vmess_udp_tunnel,
+    session_masque_connect_udp, session_vless, vmess_udp_failure_drops_tunnel,
 };
 
 pub(super) struct PreparedOutboundSession {
@@ -764,9 +769,48 @@ fn flow_open_failed(error: anyhow::Error) -> anyhow::Error {
     error.context(UdpFlowOpenFailed)
 }
 
-async fn run_destination_flows<F, Fut>(
+fn try_send_flow_reply(
+    replies: &mpsc::Sender<UdpSessionPacket>,
+    packet: UdpSessionPacket,
+    label: &str,
+) -> Result<()> {
+    match replies.try_send(packet) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full((host, port, _))) => {
+            debug!(
+                %host,
+                port,
+                flow = label,
+                "dropping UDP reply because the reply channel is full"
+            );
+            Ok(())
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            bail!("{label} reply receiver closed")
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DestinationFlow {
+    id: u64,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+fn remove_destination_flow(
+    destinations: &mut HashMap<(String, u16), DestinationFlow>,
+    key: &(String, u16),
+    flow_id: u64,
+) {
+    if destinations.get(key).is_some_and(|flow| flow.id == flow_id) {
+        destinations.remove(key);
+    }
+}
+
+pub(super) async fn run_destination_flows<F, Fut>(
     label: &'static str,
     limit: usize,
+    flow_queue_capacity: usize,
     reply_sink: UdpReplySink,
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
@@ -776,7 +820,8 @@ where
     F: Fn((String, u16), mpsc::Receiver<Vec<u8>>, mpsc::Sender<UdpSessionPacket>) -> Fut,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    let mut destinations: HashMap<(String, u16), mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut destinations: HashMap<(String, u16), DestinationFlow> = HashMap::new();
+    let mut next_flow_id = 0u64;
     let mut flows = tokio::task::JoinSet::new();
     let (flow_reply_tx, mut flow_reply_rx) = mpsc::channel::<UdpSessionPacket>(256);
 
@@ -789,32 +834,53 @@ where
         tokio::select! {
             msg = rx.recv() => {
                 let Some((host, port, payload)) = msg else { break Ok(()); };
-                let key = (host.clone(), port);
-                let sender = match destinations.get(&key) {
-                    Some(sender) => sender.clone(),
-                    None => {
+                let key = (host, port);
+                let flow = match destinations.get(&key).cloned() {
+                    Some(flow) if !flow.tx.is_closed() => flow,
+                    _ => {
+                        destinations.remove(&key);
+                        if destinations.len() >= limit {
+                            destinations.retain(|_, flow| !flow.tx.is_closed());
+                        }
                         if destinations.len() >= limit {
                             break Err(anyhow::anyhow!(
-                                "{label} UDP destination limit ({limit}) reached"
+                                "{label} destination limit ({limit}) reached"
                             ));
                         }
-                        let (flow_tx, flow_rx) = mpsc::channel(8);
+                        next_flow_id += 1;
+                        let flow_id = next_flow_id;
+                        let (flow_tx, flow_rx) = mpsc::channel(flow_queue_capacity);
                         let flow_key = key.clone();
-                        let flow = open_flow(key.clone(), flow_rx, flow_reply_tx.clone());
+                        let future = open_flow(key.clone(), flow_rx, flow_reply_tx.clone());
                         crate::runtime::dns::spawn_connector_task_in(&mut flows, async move {
-                            (flow_key, flow.await)
+                            (flow_key, flow_id, future.await)
                         });
-                        destinations.insert(key.clone(), flow_tx.clone());
-                        flow_tx
+                        let flow = DestinationFlow {
+                            id: flow_id,
+                            tx: flow_tx,
+                        };
+                        destinations.insert(key.clone(), flow.clone());
+                        flow
                     }
                 };
-                if sender.send(payload).await.is_err() {
-                    destinations.remove(&key);
+                match flow.tx.try_send(payload) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!(
+                            host = %key.0,
+                            port = key.1,
+                            flow = label,
+                            "dropping UDP datagram because the destination flow queue is full"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        remove_destination_flow(&mut destinations, &key, flow.id);
+                    }
                 }
             }
             reply = flow_reply_rx.recv() => {
                 let Some((host, port, payload)) = reply else {
-                    break Err(anyhow::anyhow!("{label} UDP reply channel closed"));
+                    break Err(anyhow::anyhow!("{label} reply channel closed"));
                 };
                 delivered_reply = true;
                 if let Err(error) = reply_sink.send_owned(host, port, payload).await {
@@ -823,26 +889,27 @@ where
             }
             completed = flows.join_next(), if !flows.is_empty() => {
                 match completed {
-                    Some(Ok((key, Ok(())))) => {
-                        destinations.remove(&key);
+                    Some(Ok((key, flow_id, Ok(())))) => {
+                        remove_destination_flow(&mut destinations, &key, flow_id);
                     }
-                    Some(Ok((key, Err(error))))
+                    Some(Ok((key, flow_id, Err(error))))
                         if !delivered_reply
                             && error.downcast_ref::<UdpFlowOpenFailed>().is_some() =>
                     {
+                        remove_destination_flow(&mut destinations, &key, flow_id);
                         break Err(error.context(format!(
-                            "{label} UDP flow to {}:{}",
+                            "{label} flow to {}:{}",
                             key.0, key.1
                         )));
                     }
-                    Some(Ok((key, Err(error)))) => {
-                        destinations.remove(&key);
-                        debug!(host = %key.0, port = key.1, %error, "{label} UDP flow closed");
+                    Some(Ok((key, flow_id, Err(error)))) => {
+                        remove_destination_flow(&mut destinations, &key, flow_id);
+                        debug!(host = %key.0, port = key.1, %error, "{label} flow closed");
                     }
                     Some(Err(error)) => break Err(anyhow::anyhow!(
-                        "{label} UDP flow task failed: {error}"
+                        "{label} flow task failed: {error}"
                     )),
-                    None => break Err(anyhow::anyhow!("{label} UDP flow set stopped")),
+                    None => break Err(anyhow::anyhow!("{label} flow set stopped")),
                 }
             }
             _ = idle.restart() => {

@@ -101,8 +101,8 @@ mod tests {
     fn split_packets() -> (Vec<u8>, Vec<u8>) {
         let (first, second) = quic_test_packets::split_initials(1);
         (
-            encode_socks5_udp("192.0.2.1", 443, &first),
-            encode_socks5_udp("192.0.2.1", 443, &second),
+            encode_socks5_udp("192.0.2.1", 443, &first).unwrap(),
+            encode_socks5_udp("192.0.2.1", 443, &second).unwrap(),
         )
     }
 

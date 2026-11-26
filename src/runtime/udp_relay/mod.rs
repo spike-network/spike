@@ -19,7 +19,7 @@ pub(crate) use crate::runtime::transport::PolicyDatagram;
 use cache::*;
 pub(crate) use outbound_sessions::is_quic_initial;
 use outbound_sessions::*;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) use outbound_sessions::{Socks5UdpServer, Socks5UdpTransport, session_socks5};
 use session::*;
 pub(crate) use session::{
@@ -62,6 +62,7 @@ const DIRECT_ADDRESS_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const MAX_DIRECT_ADDRESS_CACHE_ENTRIES: usize = 512;
 const MAX_DIRECT_ADDRESSES_PER_DESTINATION: usize = 32;
 const MAX_SNELL_QPM_FLOWS_PER_SESSION: usize = 256;
+const MAX_SNELL_V5_DESTINATIONS_PER_SESSION: usize = 512;
 const MAX_VMESS_UDP_FLOWS_PER_SESSION: usize = 256;
 const MAX_H2_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
 const MAX_MASQUE_CONNECT_UDP_FLOWS_PER_SESSION: usize = 256;
@@ -897,16 +898,13 @@ pub(crate) fn parse_socks5_udp(packet: &[u8]) -> Result<(String, u16, &[u8])> {
     Ok((host, port, rest))
 }
 
-pub(crate) fn encode_socks5_udp(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0, 0, 0];
-    out.extend_from_slice(&encode_socks_addr(host, port).unwrap_or_else(|_| {
-        let mut v = vec![0x03, host.len() as u8];
-        v.extend_from_slice(host.as_bytes());
-        v.extend_from_slice(&port.to_be_bytes());
-        v
-    }));
+pub(crate) fn encode_socks5_udp(host: &str, port: u16, payload: &[u8]) -> Result<Vec<u8>> {
+    let addr = encode_socks_addr(host, port)?;
+    let mut out = Vec::with_capacity(3 + addr.len() + payload.len());
+    out.extend_from_slice(&[0, 0, 0]);
+    out.extend_from_slice(&addr);
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 /// Same packet as `encode_socks5_udp` for the text form of `source`.
@@ -938,8 +936,13 @@ fn encode_socks_addr(host: &str, port: u16) -> Result<Vec<u8>> {
         out.extend_from_slice(&ip.octets());
     } else {
         let b = host.as_bytes();
+        if b.is_empty() {
+            bail!("SOCKS5 target host must not be empty");
+        }
+        let len = u8::try_from(b.len())
+            .map_err(|_| anyhow::anyhow!("SOCKS5 target host exceeds 255 bytes"))?;
         out.push(0x03);
-        out.push(b.len() as u8);
+        out.push(len);
         out.extend_from_slice(b);
     }
     out.extend_from_slice(&port.to_be_bytes());

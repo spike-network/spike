@@ -428,15 +428,10 @@ impl UdpReplySink {
                 client,
                 metrics,
                 activity,
-            } => send_socks5_reply(
-                socket,
-                metrics,
-                activity,
-                *client,
-                &encode_socks5_udp(host, port, payload),
-                &host,
-                port,
-            ),
+            } => {
+                let packet = encode_socks5_udp(host, port, payload)?;
+                send_socks5_reply(socket, metrics, activity, *client, &packet, &host, port)
+            }
             Self::Channel(sender) => {
                 send_channel_reply(sender, (host.to_string(), port, payload.to_vec()))
             }
@@ -598,7 +593,7 @@ mod reply_sink_tests {
             let source: SocketAddr = source.parse().unwrap();
             assert_eq!(
                 encode_socks5_udp_from(source, b"payload"),
-                encode_socks5_udp(&source.ip().to_string(), source.port(), b"payload"),
+                encode_socks5_udp(&source.ip().to_string(), source.port(), b"payload").unwrap(),
                 "{source}"
             );
         }
