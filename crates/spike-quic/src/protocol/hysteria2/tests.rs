@@ -949,7 +949,12 @@ fn transport_config_applies_high_bdp_windows_client_bidi_limit_and_obfs_mtud() {
         false,
         obfs_mtu_overhead(Some("mock-psk"), None),
     );
-    assert_eq!(brutal_handle.unwrap().load(Ordering::Relaxed), 100_000_000);
+    assert_eq!(
+        brutal_handle.unwrap().mode(),
+        crate::brutal::BrutalMode::Brutal {
+            target_bps: 100_000_000,
+        }
+    );
     let sal_dbg = format!("{sal:?}");
     assert!(sal_dbg.contains("upper_bound: 1444"), "{sal_dbg}");
 
@@ -1057,6 +1062,8 @@ fn obfs_udp_forwards_may_fragment_and_reuses_recv_and_send_scratch() {
 
 #[test]
 fn parse_auth_headers_handles_cc_rx_and_udp_modes() {
+    use crate::brutal::{BrutalControl, BrutalMode};
+
     let mut headers = http::HeaderMap::new();
     headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("6250000"));
     headers.insert("Hysteria-UDP", http::HeaderValue::from_static("true"));
@@ -1064,31 +1071,47 @@ fn parse_auth_headers_handles_cc_rx_and_udp_modes() {
     assert_eq!(info.server_cc_rx, Some(ServerCcRx::MaxBps(50_000_000)));
     assert_eq!(info.udp_enabled, Some(true));
 
-    let target = AtomicU64::new(100_000_000);
-    apply_server_cc_rx(&target, info.server_cc_rx);
-    assert_eq!(target.load(Ordering::Relaxed), 50_000_000);
+    let control = BrutalControl::new(100_000_000);
+    apply_server_cc_rx(&control, info.server_cc_rx);
+    assert_eq!(
+        control.mode(),
+        BrutalMode::Brutal {
+            target_bps: 50_000_000,
+        }
+    );
 
     // Higher server RX must not raise client TX above configured upload rate.
-    let lower_client = AtomicU64::new(20_000_000);
+    let lower_client = BrutalControl::new(20_000_000);
     apply_server_cc_rx(&lower_client, info.server_cc_rx);
-    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
+    assert_eq!(
+        lower_client.mode(),
+        BrutalMode::Brutal {
+            target_bps: 20_000_000,
+        }
+    );
 
-    // "auto" and "0" keep the configured rate untouched.
-    headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("auto"));
-    headers.insert("Hysteria-UDP", http::HeaderValue::from_static("false"));
-    let auto_info = parse_auth_response_headers(&headers);
-    assert_eq!(auto_info.server_cc_rx, Some(ServerCcRx::Auto));
-    assert_eq!(auto_info.udp_enabled, Some(false));
-    apply_server_cc_rx(&lower_client, auto_info.server_cc_rx);
-    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
-
+    // "0" (Unlimited) keeps the configured Brutal rate untouched.
     headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("0"));
     headers.remove("Hysteria-UDP");
     let unlimited = parse_auth_response_headers(&headers);
     assert_eq!(unlimited.server_cc_rx, Some(ServerCcRx::Unlimited));
     assert_eq!(unlimited.udp_enabled, None);
     apply_server_cc_rx(&lower_client, unlimited.server_cc_rx);
-    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
+    assert_eq!(
+        lower_client.mode(),
+        BrutalMode::Brutal {
+            target_bps: 20_000_000,
+        }
+    );
+
+    // "auto" switches the controller out of Brutal into standard congestion control.
+    headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("auto"));
+    headers.insert("Hysteria-UDP", http::HeaderValue::from_static("false"));
+    let auto_info = parse_auth_response_headers(&headers);
+    assert_eq!(auto_info.server_cc_rx, Some(ServerCcRx::Auto));
+    assert_eq!(auto_info.udp_enabled, Some(false));
+    apply_server_cc_rx(&lower_client, auto_info.server_cc_rx);
+    assert_eq!(lower_client.mode(), BrutalMode::Auto);
 }
 
 #[tokio::test]
@@ -1142,12 +1165,10 @@ async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
             .await
             .unwrap();
         assert_eq!(
-            session
-                .brutal_target_bps
-                .as_ref()
-                .unwrap()
-                .load(Ordering::Relaxed),
-            50_000_000
+            session.brutal_control.as_ref().unwrap().mode(),
+            crate::brutal::BrutalMode::Brutal {
+                target_bps: 50_000_000,
+            }
         );
         drop(session);
 
@@ -1164,12 +1185,10 @@ async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
             .await
             .unwrap();
         assert_eq!(
-            udp_session
-                .brutal_target_bps
-                .as_ref()
-                .unwrap()
-                .load(Ordering::Relaxed),
-            50_000_000
+            udp_session.brutal_control.as_ref().unwrap().mode(),
+            crate::brutal::BrutalMode::Brutal {
+                target_bps: 50_000_000,
+            }
         );
         drop(udp_session);
 
@@ -1178,6 +1197,104 @@ async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
     })
     .await
     .expect("hy2 auth header negotiation test timed out");
+}
+
+#[tokio::test]
+async fn auth_cc_rx_auto_switches_live_controller_to_standard_cc() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_ep = hy2_test_endpoint();
+        let addr = server_ep.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut guards = Vec::new();
+            for idx in 0..2 {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                let h3_conn = conn.clone();
+                let h3_task = tokio::spawn(async move {
+                    let mut h3 = h3::server::Connection::<_, bytes::Bytes>::new(
+                        h3_quinn::Connection::new(h3_conn),
+                    )
+                    .await
+                    .unwrap();
+                    let resolver = h3.accept().await.unwrap().unwrap();
+                    let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(AUTH_STATUS_OK)
+                                .header("Hysteria-CC-RX", "auto")
+                                .header("Hysteria-UDP", "true")
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.finish().await.unwrap();
+                    h3
+                });
+                let h3 = h3_task.await.unwrap();
+                if idx == 0 {
+                    // Echo one post-auth bi-stream so Quinn drives on_sent/on_ack/on_end_acks
+                    // through the switched standard CC controller.
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let payload = recv.read_to_end(16 * 1024).await.unwrap();
+                    send.write_all(&payload).await.unwrap();
+                    send.finish().unwrap();
+                }
+                guards.push((conn, h3));
+            }
+            let _ = done_rx.await;
+            (server_ep, guards)
+        });
+
+        let client = hy2_test_client();
+        let mut cfg = hy2_test_config(addr.port());
+        // Use MIN_BPS so Brutal cwnd would stay floored at 4 * MTU (~4.8-5.8 KiB),
+        // making the switch to standard BBR (~240 KiB initial window) observable on
+        // the live QUIC connection's cwnd stat.
+        cfg.upload_bandwidth_bps = Some(crate::brutal::MIN_BPS);
+        let opts = DialOptions::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+        let session = connect_session(&cfg, opts, None, &client.resolver, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            session.brutal_control.as_ref().unwrap().mode(),
+            crate::brutal::BrutalMode::Auto
+        );
+        let (mut send, mut recv) = session.conn.open_bi().await.unwrap();
+        send.write_all(&[0x5a; 4096]).await.unwrap();
+        send.finish().unwrap();
+        let echoed = recv.read_to_end(16 * 1024).await.unwrap();
+        assert_eq!(echoed.len(), 4096);
+        let tcp_cwnd = session.conn.stats().path.cwnd;
+        assert!(
+            tcp_cwnd >= 100_000,
+            "expected standard CC window after Hysteria-CC-RX: auto, got {tcp_cwnd}"
+        );
+        drop(session);
+
+        let udp_session = Hy2UdpSession::connect(&cfg, opts, None, &client.resolver, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            udp_session.brutal_control.as_ref().unwrap().mode(),
+            crate::brutal::BrutalMode::Auto
+        );
+        let udp_cwnd = udp_session.conn.stats().path.cwnd;
+        assert!(
+            udp_cwnd >= 100_000,
+            "expected standard CC window on UDP session after Hysteria-CC-RX: auto, got {udp_cwnd}"
+        );
+        drop(udp_session);
+
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("hy2 auth auto CC test timed out");
 }
 
 #[test]

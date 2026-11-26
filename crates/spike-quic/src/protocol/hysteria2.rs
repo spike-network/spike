@@ -34,7 +34,6 @@ use spike_transport::{
 };
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -94,7 +93,7 @@ struct Hy2Session {
     _endpoint: Endpoint,
     _auth: H3AuthGuard,
     #[cfg(test)]
-    brutal_target_bps: Option<Arc<AtomicU64>>,
+    brutal_control: Option<crate::brutal::BrutalControl>,
 }
 
 enum Hy2TcpOpen {
@@ -357,7 +356,7 @@ async fn connect_session(
         dial_opts,
     )?;
     let obfs_overhead = obfs_mtu_overhead(cfg.salamander.as_deref(), cfg.gecko.as_deref());
-    let (client_cfg, brutal_target_bps) = make_client_config(
+    let (client_cfg, brutal_control) = make_client_config(
         cfg.skip_cert_verify,
         cfg.server_cert_fingerprint_sha256,
         &cfg.alpn,
@@ -398,8 +397,8 @@ async fn connect_session(
             dial_opts.timeout.as_millis()
         )
     })??;
-    if let Some(target_bps) = &brutal_target_bps {
-        apply_server_cc_rx(target_bps, auth.info.server_cc_rx);
+    if let Some(control) = &brutal_control {
+        apply_server_cc_rx(control, auth.info.server_cc_rx);
     }
     if let Some(schedule) = &hopping {
         schedule.activate();
@@ -410,7 +409,7 @@ async fn connect_session(
         _endpoint: endpoint,
         _auth: auth,
         #[cfg(test)]
-        brutal_target_bps,
+        brutal_control,
     })
 }
 
@@ -430,7 +429,7 @@ struct Hy2UdpSession {
     _endpoint: Endpoint,
     _auth: H3AuthGuard,
     #[cfg(test)]
-    brutal_target_bps: Option<Arc<AtomicU64>>,
+    brutal_control: Option<crate::brutal::BrutalControl>,
     router: Arc<Hy2UdpRouter>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -687,7 +686,7 @@ impl Hy2UdpSession {
             dial_opts,
         )?;
         let obfs_overhead = obfs_mtu_overhead(cfg.salamander.as_deref(), cfg.gecko.as_deref());
-        let (client_cfg, brutal_target_bps) = make_client_config(
+        let (client_cfg, brutal_control) = make_client_config(
             cfg.skip_cert_verify,
             cfg.server_cert_fingerprint_sha256,
             &cfg.alpn,
@@ -725,8 +724,8 @@ impl Hy2UdpSession {
                 dial_opts.timeout.as_millis()
             )
         })??;
-        if let Some(target_bps) = &brutal_target_bps {
-            apply_server_cc_rx(target_bps, auth.info.server_cc_rx);
+        if let Some(control) = &brutal_control {
+            apply_server_cc_rx(control, auth.info.server_cc_rx);
         }
         if auth.info.udp_enabled == Some(false) {
             bail!("hysteria2 server disabled UDP relay (Hysteria-UDP: false)");
@@ -771,7 +770,7 @@ impl Hy2UdpSession {
             _endpoint: endpoint,
             _auth: auth,
             #[cfg(test)]
-            brutal_target_bps,
+            brutal_control,
             router,
             reader,
         })
@@ -1041,7 +1040,7 @@ fn build_transport_config(
     upload_bps: Option<u64>,
     policy_transport: bool,
     obfs_overhead: u16,
-) -> (quinn::TransportConfig, Option<Arc<AtomicU64>>) {
+) -> (quinn::TransportConfig, Option<crate::brutal::BrutalControl>) {
     let mut transport = quinn::TransportConfig::default();
     crate::session::apply_liveness(&mut transport);
     transport
@@ -1059,13 +1058,12 @@ fn build_transport_config(
         mtud.upper_bound(DEFAULT_MTUD_UPPER_BOUND.saturating_sub(obfs_overhead));
         transport.mtu_discovery_config(Some(mtud));
     }
-    let brutal_target_bps = upload_bps.map(|bps| {
-        let factory = crate::brutal::BrutalFactory::new(bps);
-        let handle = factory.target_bps_handle();
+    let brutal_control = upload_bps.map(|bps| {
+        let (factory, control) = crate::brutal::BrutalFactory::pair(bps);
         transport.congestion_controller_factory(Arc::new(factory));
-        handle
+        control
     });
-    (transport, brutal_target_bps)
+    (transport, brutal_control)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1079,7 +1077,7 @@ fn make_client_config(
     client_identity: Option<&TlsClientIdentity>,
     policy_transport: bool,
     obfs_overhead: u16,
-) -> Result<(ClientConfig, Option<Arc<AtomicU64>>)> {
+) -> Result<(ClientConfig, Option<crate::brutal::BrutalControl>)> {
     let alpn = if configured_alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -1100,10 +1098,10 @@ fn make_client_config(
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
     let mut client = ClientConfig::new(Arc::new(quic_tls));
-    let (transport, brutal_target_bps) =
+    let (transport, brutal_control) =
         build_transport_config(upload_bps, policy_transport, obfs_overhead);
     client.transport_config(Arc::new(transport));
-    Ok((client, brutal_target_bps))
+    Ok((client, brutal_control))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1161,16 +1159,22 @@ fn parse_auth_response_headers(headers: &http::HeaderMap) -> Hy2AuthInfo {
     }
 }
 
-fn apply_server_cc_rx(target_bps: &AtomicU64, server_cc_rx: Option<ServerCcRx>) {
-    if let Some(ServerCcRx::MaxBps(server_rx_bps)) = server_cc_rx {
-        let clamped_rx = server_rx_bps.max(crate::brutal::MIN_BPS);
-        let prev = target_bps.fetch_min(clamped_rx, Ordering::AcqRel);
-        debug!(
-            client_tx_bps = prev,
-            server_rx_bps = clamped_rx,
-            effective_tx_bps = prev.min(clamped_rx),
-            "hysteria2 negotiated Brutal TX rate from Hysteria-CC-RX"
-        );
+fn apply_server_cc_rx(control: &crate::brutal::BrutalControl, server_cc_rx: Option<ServerCcRx>) {
+    match server_cc_rx {
+        Some(ServerCcRx::Auto) => {
+            control.enable_auto_cc();
+            debug!("hysteria2 switched congestion controller to standard auto CC");
+        }
+        Some(ServerCcRx::MaxBps(server_rx_bps)) => {
+            let (prev, effective) = control.clamp_target_bps(server_rx_bps);
+            debug!(
+                client_tx_bps = prev,
+                server_rx_bps = server_rx_bps.max(crate::brutal::MIN_BPS),
+                effective_tx_bps = effective,
+                "hysteria2 negotiated Brutal TX rate from Hysteria-CC-RX"
+            );
+        }
+        Some(ServerCcRx::Unlimited) | None => {}
     }
 }
 

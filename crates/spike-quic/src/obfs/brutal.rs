@@ -1,28 +1,27 @@
 //! Hysteria2-style Brutal congestion controller for quinn.
 //!
-//! Computes a congestion window that matches the target send rate under Quinn's
-//! 1.25x token-bucket pacer, compensating for observed packet loss over a
-//! 5-bucket x 1-second sliding window.
+//! Computes a congestion window that matches the target send rate
+//! (`cwnd / rtt = (bps / 8) / ack_rate`), compensating for observed packet loss
+//! over a 5-bucket x 1-second sliding window, with an atomic switch to standard
+//! congestion control (`BBR`) when the server negotiates `Hysteria-CC-RX: auto`.
 
-use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
+use quinn::congestion::{BbrConfig, Controller, ControllerFactory, ControllerMetrics};
 use quinn_proto::RttEstimator;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Minimum Brutal target rate in bits per second (64 kbps).
 pub const MIN_BPS: u64 = 64_000;
-/// Quinn's `Pacer` refills tokens at `1.25 * window / srtt`.
-const PACER_GAIN: f64 = 1.25;
 /// Number of 1-second buckets in the loss-tracking sliding window.
 const SLOT_COUNT: usize = 5;
 /// Minimum acknowledged + lost packets in the sliding window before applying
 /// loss compensation.
 const MIN_SAMPLE_PACKETS: u64 = 50;
 /// Floor for the observed ack ratio (`acked / (acked + lost)`), capping loss
-/// compensation at 5x.
-const MIN_ACK_RATE: f64 = 0.2;
+/// compensation at 1.25x.
+const MIN_ACK_RATE: f64 = 0.8;
 /// Minimum congestion window in MTU-sized packets.
 const MIN_CWND_PACKETS: u64 = 4;
 /// Upper bound on congestion window (256 MiB), staying well below Quinn's
@@ -37,36 +36,93 @@ fn clamp_bps(bps: u64) -> u64 {
     bps.max(MIN_BPS)
 }
 
-/// Factory holding target bandwidth in **bits per second**, backed by a shared
-/// atomic so post-handshake negotiation (e.g. `Hysteria-CC-RX`) can dynamically
-/// clamp the live controller rate.
+/// Effective congestion-control mode of a live Hysteria2 controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrutalMode {
+    /// Fixed-rate Brutal pacing at `target_bps` bits per second.
+    Brutal { target_bps: u64 },
+    /// Standard congestion control (`BBR`) requested via `Hysteria-CC-RX: auto`.
+    Auto,
+}
+
+/// Shared runtime control state for updating live controllers created by a
+/// [`BrutalFactory`] after post-handshake negotiation (e.g. `Hysteria-CC-RX`).
+#[derive(Debug, Clone)]
+pub struct BrutalControl {
+    target_bps: Arc<AtomicU64>,
+    use_auto_cc: Arc<AtomicBool>,
+}
+
+impl BrutalControl {
+    /// Create a control handle initialized to Brutal mode at `bps` bits per second.
+    pub fn new(bps: u64) -> Self {
+        Self {
+            target_bps: Arc::new(AtomicU64::new(clamp_bps(bps))),
+            use_auto_cc: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Clamp the Brutal target rate to at most `max_bps` (floored at [`MIN_BPS`]).
+    /// Returns `(previous_bps, effective_bps)`.
+    pub fn clamp_target_bps(&self, max_bps: u64) -> (u64, u64) {
+        let clamped = clamp_bps(max_bps);
+        let prev = self.target_bps.fetch_min(clamped, Ordering::AcqRel);
+        (prev, prev.min(clamped))
+    }
+
+    /// Switch live controllers from Brutal pacing to standard congestion control.
+    pub fn enable_auto_cc(&self) {
+        self.use_auto_cc.store(true, Ordering::Release);
+    }
+
+    /// Snapshot the current effective congestion-control mode.
+    pub fn mode(&self) -> BrutalMode {
+        if self.use_auto_cc.load(Ordering::Acquire) {
+            BrutalMode::Auto
+        } else {
+            BrutalMode::Brutal {
+                target_bps: clamp_bps(self.target_bps.load(Ordering::Relaxed)),
+            }
+        }
+    }
+}
+
+/// Factory holding target bandwidth in **bits per second** and a standard-CC
+/// fallback (`BBR`), backed by shared atomics so post-handshake negotiation
+/// (e.g. `Hysteria-CC-RX`) can dynamically clamp the Brutal rate or switch the
+/// live controller into standard congestion control.
 #[derive(Debug, Clone)]
 pub struct BrutalFactory {
-    target_bps: Arc<AtomicU64>,
+    control: BrutalControl,
+    fallback: Arc<BbrConfig>,
 }
 
 impl BrutalFactory {
     /// Create a factory initialized to `bps` bits per second.
     pub fn new(bps: u64) -> Self {
-        Self {
-            target_bps: Arc::new(AtomicU64::new(clamp_bps(bps))),
-        }
+        Self::pair(bps).0
     }
 
-    /// Create a factory backed by an externally shared target-rate atomic.
-    pub fn with_shared_rate(target_bps: Arc<AtomicU64>) -> Self {
-        Self { target_bps }
-    }
-
-    /// Return a handle to the shared target bandwidth (bits per second).
-    pub fn target_bps_handle(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.target_bps)
+    /// Create a factory paired with a shared [`BrutalControl`] handle.
+    pub fn pair(bps: u64) -> (Self, BrutalControl) {
+        let control = BrutalControl::new(bps);
+        let factory = Self {
+            control: control.clone(),
+            fallback: Arc::new(BbrConfig::default()),
+        };
+        (factory, control)
     }
 }
 
 impl ControllerFactory for BrutalFactory {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
-        Box::new(Brutal::new(Arc::clone(&self.target_bps), now, current_mtu))
+        let fallback = Arc::clone(&self.fallback).build(now, current_mtu);
+        Box::new(Hy2Controller::new(
+            self.control.clone(),
+            fallback,
+            now,
+            current_mtu,
+        ))
     }
 }
 
@@ -166,9 +222,9 @@ impl Brutal {
         } else {
             self.rtt.as_secs_f64()
         };
-        // Quinn paces at `1.25 * cwnd / rtt`, so divide by `PACER_GAIN` to keep
-        // the effective send rate aligned with `(bps / 8) / ack_rate`.
-        let bytes = (bps as f64 / 8.0) * rtt_secs / (self.ack_rate * PACER_GAIN);
+        // Quinn's 1.25x pacer only smooths bursts while in-flight bytes stay
+        // capped at `cwnd`, so sustained throughput is `cwnd / rtt`.
+        let bytes = (bps as f64 / 8.0) * rtt_secs / self.ack_rate;
         let min_cwnd = self.mtu.saturating_mul(MIN_CWND_PACKETS);
         if !bytes.is_finite() || bytes <= min_cwnd as f64 {
             min_cwnd
@@ -256,6 +312,135 @@ impl Controller for Brutal {
 
     fn initial_window(&self) -> u64 {
         self.window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Live Hysteria2 congestion controller wrapping [`Brutal`] and a standard
+/// congestion controller fallback (`BBR`). Switches cleanly to `fallback` once
+/// `use_auto_cc` is set by `Hysteria-CC-RX: auto`.
+struct Hy2Controller {
+    brutal: Brutal,
+    fallback: Box<dyn Controller>,
+    use_auto_cc: Arc<AtomicBool>,
+}
+
+impl Clone for Hy2Controller {
+    fn clone(&self) -> Self {
+        Self {
+            brutal: self.brutal.clone(),
+            fallback: self.fallback.clone_box(),
+            use_auto_cc: Arc::clone(&self.use_auto_cc),
+        }
+    }
+}
+
+impl Hy2Controller {
+    fn new(
+        control: BrutalControl,
+        fallback: Box<dyn Controller>,
+        now: Instant,
+        current_mtu: u16,
+    ) -> Self {
+        Self {
+            brutal: Brutal::new(control.target_bps, now, current_mtu),
+            fallback,
+            use_auto_cc: control.use_auto_cc,
+        }
+    }
+
+    fn is_auto_cc(&self) -> bool {
+        self.use_auto_cc.load(Ordering::Acquire)
+    }
+}
+
+impl Controller for Hy2Controller {
+    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+        if self.is_auto_cc() {
+            self.fallback.on_sent(now, bytes, last_packet_number);
+        }
+    }
+
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        if self.is_auto_cc() {
+            self.fallback.on_ack(now, sent, bytes, app_limited, rtt);
+        } else {
+            self.brutal.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        if self.is_auto_cc() {
+            self.fallback
+                .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        if self.is_auto_cc() {
+            self.fallback
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        } else {
+            self.brutal
+                .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.fallback.on_mtu_update(new_mtu);
+        if !self.is_auto_cc() {
+            self.brutal.on_mtu_update(new_mtu);
+        }
+    }
+
+    fn window(&self) -> u64 {
+        if self.is_auto_cc() {
+            self.fallback.window()
+        } else {
+            self.brutal.window()
+        }
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        if self.is_auto_cc() {
+            self.fallback.metrics()
+        } else {
+            self.brutal.metrics()
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        if self.is_auto_cc() {
+            self.fallback.initial_window()
+        } else {
+            self.brutal.initial_window()
+        }
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -366,95 +551,203 @@ mod tests {
     }
 
     #[test]
-    fn cwnd_matches_target_rate_under_quinn_pacer_across_rtts() {
+    fn cwnd_matches_target_rate_over_ack_rate_across_rtts() {
         let start = Instant::now();
         let target_bps = 100_000_000; // 100 Mbps = 12_500_000 B/s
         let target_bytes_per_sec = target_bps as f64 / 8.0;
-        let factory = Arc::new(BrutalFactory::new(target_bps));
-        let mut ctrl = Brutal::new(factory.target_bps_handle(), start, 1200);
+        let (_factory, control) = BrutalFactory::pair(target_bps);
+        let mut ctrl = Brutal::new(Arc::clone(&control.target_bps), start, 1200);
 
         for rtt_ms in [1u64, 20, 100] {
             let rtt = Duration::from_millis(rtt_ms);
             ctrl.on_ack_sample(start, rtt);
             let cwnd = ctrl.window();
-            let paced_bytes_per_sec = PACER_GAIN * cwnd as f64 / rtt.as_secs_f64();
-            let ratio = paced_bytes_per_sec / target_bytes_per_sec;
+            let sustained_bytes_per_sec = cwnd as f64 / rtt.as_secs_f64();
+            let expected_bytes_per_sec = target_bytes_per_sec / ctrl.ack_rate;
+            let ratio = sustained_bytes_per_sec / expected_bytes_per_sec;
             assert!(
                 (ratio - 1.0).abs() < 0.01,
-                "rtt={rtt_ms}ms cwnd={cwnd} paced={paced_bytes_per_sec} ratio={ratio}"
+                "rtt={rtt_ms}ms cwnd={cwnd} sustained={sustained_bytes_per_sec} ratio={ratio}"
             );
         }
 
         // Zero RTT sample keeps the previous non-zero RTT rather than blowing up.
         let prev_cwnd = ctrl.window();
+        let prev_rtt = ctrl.rtt;
         ctrl.on_ack_sample(start, Duration::ZERO);
+        assert_eq!(ctrl.rtt, prev_rtt);
         assert_eq!(ctrl.window(), prev_cwnd);
 
-        // Explicit zero internal RTT falls back to 1ms safely.
+        // With 10% loss (>= 50 samples), cwnd / rtt matches target / ack_rate.
+        let rtt = Duration::from_millis(20);
+        for _ in 0..50 {
+            ctrl.on_ack_sample(start, rtt);
+        }
+        ctrl.on_congestion_event(start, start, false, 6 * 1200);
+        assert!((ctrl.ack_rate - 0.9).abs() < 1e-9);
+        let compensated_rate = ctrl.window() as f64 / rtt.as_secs_f64();
+        let expected_rate = target_bytes_per_sec / ctrl.ack_rate;
+        assert!(
+            ((compensated_rate / expected_rate) - 1.0).abs() < 0.01,
+            "compensated={compensated_rate} expected={expected_rate}"
+        );
+
+        // Explicit zero internal RTT falls back to 1ms safely (with ack_rate reset to 1.0).
+        ctrl.ack_rate = 1.0;
         ctrl.rtt = Duration::ZERO;
         ctrl.recompute();
-        assert_eq!(ctrl.window(), 10_000);
+        assert_eq!(ctrl.window(), 12_500);
     }
 
     #[test]
     fn sliding_window_expires_old_buckets_and_clamps_loss_compensation() {
         let start = Instant::now();
         let target_bps = 100_000_000;
-        let rtt = Duration::from_millis(20); // baseline cwnd = 200_000 B
+        let rtt = Duration::from_millis(20); // baseline cwnd = 250_000 B
         let mut ctrl = Brutal::new(Arc::new(AtomicU64::new(target_bps)), start, 1200);
 
         // Fewer than 50 packets total => no loss compensation yet.
         for _ in 0..20 {
             ctrl.on_ack_sample(start, rtt);
         }
-        ctrl.on_congestion_event(start, start, false, 20 * 1200);
+        ctrl.on_congestion_event(start, start, false, 2 * 1200);
         assert_eq!(ctrl.ack_rate, 1.0);
-        assert_eq!(ctrl.window(), 200_000);
+        assert_eq!(ctrl.window(), 250_000);
 
-        // Reach 50% loss with >= 50 samples (30 acked + 30 lost = 60 packets).
-        for _ in 0..10 {
+        // Reach 10% loss with >= 50 samples (54 acked + 6 lost = 60 packets).
+        for _ in 0..34 {
             ctrl.on_ack_sample(start, rtt);
         }
-        ctrl.on_congestion_event(start, start, false, 10 * 1200);
-        assert!((ctrl.ack_rate - 0.5).abs() < 1e-9);
-        assert_eq!(ctrl.window(), 400_000);
+        ctrl.on_congestion_event(start, start, false, 4 * 1200);
+        assert!((ctrl.ack_rate - 0.9).abs() < 1e-9);
+        assert_eq!(ctrl.window(), 277_778);
 
         // ECN-only congestion events (lost_bytes == 0) must not count as loss.
         ctrl.on_congestion_event(start, start, false, 0);
-        assert!((ctrl.ack_rate - 0.5).abs() < 1e-9);
+        assert!((ctrl.ack_rate - 0.9).abs() < 1e-9);
 
-        // Extreme loss (95%) clamps ack_rate to MIN_ACK_RATE = 0.2 (5x cap).
+        // Heavy loss (50% and 95%) clamps ack_rate to MIN_ACK_RATE = 0.8 (1.25x cap).
+        ctrl.on_congestion_event(start + Duration::from_secs(1), start, false, 60 * 1200);
+        assert!((ctrl.ack_rate - MIN_ACK_RATE).abs() < 1e-9);
+        assert_eq!(ctrl.window(), 312_500);
+
         ctrl.on_congestion_event(start + Duration::from_secs(1), start, false, 600 * 1200);
         assert!((ctrl.ack_rate - MIN_ACK_RATE).abs() < 1e-9);
-        assert_eq!(ctrl.window(), 1_000_000);
+        assert_eq!(ctrl.window(), 312_500);
 
         // After 5 seconds pass since t=1 (at t=6), both t=0 and t=1 buckets expire
         // even though slot 0 has not been overwritten yet.
         let t6 = start + Duration::from_secs(6);
         ctrl.on_ack_sample(t6, rtt);
         assert_eq!(ctrl.ack_rate, 1.0);
-        assert_eq!(ctrl.window(), 200_000);
+        assert_eq!(ctrl.window(), 250_000);
     }
 
     #[test]
     fn shared_target_bps_updates_live_controller_immediately() {
         let start = Instant::now();
-        let factory = Arc::new(BrutalFactory::new(200_000_000));
-        let handle = factory.target_bps_handle();
-        let mut ctrl = Brutal::new(Arc::clone(&handle), start, 1200);
-        ctrl.on_ack_sample(start, Duration::from_millis(20));
-        assert_eq!(ctrl.window(), 400_000);
+        let (factory, control) = BrutalFactory::pair(200_000_000);
+        let ctrl = Arc::new(factory).build(start, 1200);
+        // Default initial RTT is 100ms: 200 Mbps = 25 MB/s => 2_500_000 B window.
+        assert_eq!(ctrl.window(), 2_500_000);
 
         // Simulate post-handshake Hysteria-CC-RX clamping client TX to 50 Mbps.
-        handle.fetch_min(50_000_000, Ordering::AcqRel);
-        assert_eq!(ctrl.window(), 100_000);
+        let (prev, effective) = control.clamp_target_bps(50_000_000);
+        assert_eq!(prev, 200_000_000);
+        assert_eq!(effective, 50_000_000);
+        assert_eq!(
+            control.mode(),
+            BrutalMode::Brutal {
+                target_bps: 50_000_000
+            }
+        );
+        assert_eq!(ctrl.window(), 625_000);
         let metrics = ctrl.metrics();
-        assert_eq!(metrics.congestion_window, 100_000);
+        assert_eq!(metrics.congestion_window, 625_000);
         assert_eq!(metrics.pacing_rate, Some(50_000_000));
 
-        // Subsequent ACKs preserve the clamped rate.
-        ctrl.on_ack_sample(start + Duration::from_millis(20), Duration::from_millis(20));
-        assert_eq!(ctrl.window(), 100_000);
+        // Subsequent ACK samples preserve the clamped rate at updated RTTs.
+        let mut inner = Brutal::new(Arc::clone(&control.target_bps), start, 1200);
+        inner.on_ack_sample(start + Duration::from_millis(20), Duration::from_millis(20));
+        assert_eq!(inner.window(), 125_000);
+    }
+
+    #[test]
+    fn auto_cc_switches_live_controller_to_bbr_and_delegates_all_methods() {
+        let start = Instant::now();
+        let (factory, control) = BrutalFactory::pair(MIN_BPS);
+        let factory = Arc::new(factory);
+        let mut ctrl = Arc::clone(&factory).build(start, 1200);
+        assert_eq!(
+            control.mode(),
+            BrutalMode::Brutal {
+                target_bps: MIN_BPS
+            }
+        );
+        assert_eq!(ctrl.window(), 4 * 1200);
+        assert_eq!(ctrl.initial_window(), 4 * 1200);
+        assert_eq!(ctrl.metrics().pacing_rate, Some(MIN_BPS));
+
+        // MTU updates before switching must propagate to both Brutal and BBR fallback.
+        ctrl.on_mtu_update(1400);
+        assert_eq!(ctrl.window(), 4 * 1400);
+
+        // Switch live controller to standard CC via Hysteria-CC-RX: auto.
+        control.enable_auto_cc();
+        assert_eq!(control.mode(), BrutalMode::Auto);
+
+        let mut reference = Arc::new(BbrConfig::default()).build(start, 1200);
+        reference.on_mtu_update(1400);
+        assert_eq!(ctrl.window(), reference.window());
+        assert_eq!(ctrl.initial_window(), reference.initial_window());
+        assert_ne!(ctrl.window(), 4 * 1400);
+        assert_eq!(
+            ctrl.metrics().congestion_window,
+            reference.metrics().congestion_window
+        );
+        assert_eq!(ctrl.metrics().pacing_rate, reference.metrics().pacing_rate);
+
+        // Clamping Brutal target_bps after switching to auto must not affect the live controller.
+        control.clamp_target_bps(MIN_BPS);
+        assert_eq!(control.mode(), BrutalMode::Auto);
+        assert_eq!(ctrl.window(), reference.window());
+
+        // Drive Controller event methods and verify identical state to standalone BBR.
+        let t1 = start + Duration::from_millis(5);
+        let t2 = start + Duration::from_millis(10);
+        let t3 = start + Duration::from_millis(30);
+        let t4 = start + Duration::from_millis(55);
+
+        ctrl.on_sent(t1, 1400, 1);
+        reference.on_sent(t1, 1400, 1);
+        ctrl.on_sent(t2, 1400, 2);
+        reference.on_sent(t2, 1400, 2);
+
+        ctrl.on_end_acks(t3, 1400, false, Some(1));
+        reference.on_end_acks(t3, 1400, false, Some(1));
+
+        ctrl.on_congestion_event(t4, t2, false, 1400);
+        reference.on_congestion_event(t4, t2, false, 1400);
+        ctrl.on_end_acks(t4, 0, false, Some(2));
+        reference.on_end_acks(t4, 0, false, Some(2));
+
+        ctrl.on_mtu_update(1440);
+        reference.on_mtu_update(1440);
+
+        assert_eq!(ctrl.window(), reference.window());
+        assert_eq!(ctrl.initial_window(), reference.initial_window());
+        assert_eq!(
+            ctrl.metrics().congestion_window,
+            reference.metrics().congestion_window
+        );
+        assert_eq!(ctrl.metrics().ssthresh, reference.metrics().ssthresh);
+        assert_eq!(ctrl.metrics().pacing_rate, reference.metrics().pacing_rate);
+
+        // Cloned and newly built controllers (e.g. after path migration) stay in auto CC.
+        let cloned = ctrl.clone_box();
+        assert_eq!(cloned.window(), reference.window());
+        let migrated = factory.build(t4, 1440);
+        assert_eq!(migrated.initial_window(), reference.initial_window());
     }
 
     #[test]
