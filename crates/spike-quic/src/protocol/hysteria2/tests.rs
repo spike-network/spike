@@ -503,3 +503,248 @@ async fn injected_resolver_forwards_arguments_and_selects_first_address() {
     .await
     .unwrap();
 }
+
+#[test]
+fn ipv6_hosts_are_bracketed_on_tcp_and_udp_wire_formats() {
+    assert_eq!(format_host_port("2001:db8::1", 443), "[2001:db8::1]:443");
+    assert_eq!(format_host_port("[2001:db8::1]", 443), "[2001:db8::1]:443");
+    assert_eq!(format_host_port("192.0.2.1", 443), "192.0.2.1:443");
+    assert_eq!(
+        format_host_port("target.example.test", 443),
+        "target.example.test:443"
+    );
+
+    let tcp_req = encode_tcp_request(&format_host_port("2001:db8::1", 443));
+    let expected = b"[2001:db8::1]:443";
+    assert!(
+        tcp_req.windows(expected.len()).any(|w| w == expected),
+        "TCPRequest must encode bracketed IPv6 address"
+    );
+
+    let udp_datagrams = hy2_udp_datagrams(1, 2, "2001:db8::1", 53, b"dns", 600).unwrap();
+    let expected_udp = b"[2001:db8::1]:53";
+    assert!(
+        udp_datagrams[0]
+            .windows(expected_udp.len())
+            .any(|w| w == expected_udp),
+        "UDP datagram must encode bracketed IPv6 address"
+    );
+    let parsed = parse_hy2_udp_message(&udp_datagrams[0]).unwrap();
+    assert_eq!(parsed.address, Some(("2001:db8::1".to_string(), 53)));
+}
+
+fn hy2_test_endpoint() -> quinn::Endpoint {
+    let certified = rcgen::generate_simple_self_signed(vec!["proxy.example.test".into()]).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                .into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let server = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+    ));
+    quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+}
+
+fn hy2_test_config(port: u16) -> Hy2Config {
+    Hy2Config {
+        server: "127.0.0.1".into(),
+        port,
+        password: "mock-password".into(),
+        sni: Some("proxy.example.test".into()),
+        skip_cert_verify: true,
+        server_cert_fingerprint_sha256: None,
+        alpn: Vec::new(),
+        client_identity: None,
+        server_cert_verify_name: None,
+        port_hopping: None,
+        salamander: None,
+        gecko: None,
+        download_bandwidth_bps: None,
+        upload_bandwidth_bps: None,
+    }
+}
+
+fn hy2_test_client() -> Hy2Client {
+    let tcp_metrics: &'static PoolTelemetry =
+        Box::leak(Box::new(PoolTelemetry::new("hy2-tcp-test", 16, 1, false)));
+    let udp_metrics: &'static PoolTelemetry =
+        Box::leak(Box::new(PoolTelemetry::new("hy2-udp-test", 16, 1, false)));
+    let resolver: Resolver = Arc::new(|host, port, _opts| {
+        Box::pin(async move {
+            let ip: std::net::IpAddr = host.parse()?;
+            Ok(vec![SocketAddr::new(ip, port)])
+        })
+    });
+    Hy2Client::new(tcp_metrics, udp_metrics, resolver)
+}
+
+#[tokio::test]
+async fn dial_tcp_does_not_evict_concurrently_replaced_healthy_session() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_ep = hy2_test_endpoint();
+        let addr = server_ep.local_addr().unwrap();
+        let (stale_opened_tx, stale_opened_rx) = tokio::sync::oneshot::channel();
+        let (release_stale_tx, release_stale_rx) = tokio::sync::oneshot::channel();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            let c1 = server_ep.accept().await.unwrap().await.unwrap();
+            accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let c1_h3_conn = c1.clone();
+            let h3_1 = tokio::spawn(async move {
+                let mut h3 = h3::server::Connection::<_, bytes::Bytes>::new(
+                    h3_quinn::Connection::new(c1_h3_conn),
+                )
+                .await
+                .unwrap();
+                let resolver = h3.accept().await.unwrap().unwrap();
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(AUTH_STATUS_OK)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+                h3
+            });
+
+            let c2 = server_ep.accept().await.unwrap().await.unwrap();
+            accepted_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let c2_h3_conn = c2.clone();
+            let h3_2 = tokio::spawn(async move {
+                let mut h3 = h3::server::Connection::<_, bytes::Bytes>::new(
+                    h3_quinn::Connection::new(c2_h3_conn),
+                )
+                .await
+                .unwrap();
+                let resolver = h3.accept().await.unwrap().unwrap();
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(AUTH_STATUS_OK)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                stream.finish().await.unwrap();
+                h3
+            });
+
+            let (_c1_send, _c1_recv) = c1.accept_bi().await.unwrap();
+            let _ = stale_opened_tx.send(());
+
+            let (mut c2_send, mut c2_recv) = c2.accept_bi().await.unwrap();
+            let mut req_buf = [0u8; 64];
+            let _ = c2_recv.read(&mut req_buf).await.unwrap();
+            c2_send.write_all(&[0, 0, 0]).await.unwrap();
+            c2_send.finish().unwrap();
+
+            let _ = release_stale_rx.await;
+            (server_ep, c1, c2, h3_1.await.unwrap(), h3_2.await.unwrap())
+        });
+
+        let client = Arc::new(hy2_test_client());
+        let cfg = hy2_test_config(addr.port());
+        let opts = DialOptions {
+            timeout: Duration::from_millis(600),
+            ..DialOptions::default()
+        };
+        let key = session_key(&cfg, opts, "hy2-cache-race", false);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+        let (cell1, _s1) = client
+            .sessions
+            .get_or_try_init(key.clone(), || async {
+                connect_session(&cfg, opts, None, &client.resolver, deadline)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .unwrap();
+
+        let s2 = Arc::new(
+            connect_session(&cfg, opts, None, &client.resolver, deadline)
+                .await
+                .unwrap(),
+        );
+
+        let client_a = Arc::clone(&client);
+        let cfg_a = cfg.clone();
+        let dial_a = tokio::spawn(async move {
+            client_a
+                .dial_tcp(
+                    &cfg_a,
+                    "target.example.test",
+                    443,
+                    opts,
+                    "hy2-cache-race",
+                    None,
+                )
+                .await
+        });
+
+        stale_opened_rx.await.unwrap();
+        client.sessions.remove_if(&key, &cell1);
+        let (cell2, _) = client
+            .sessions
+            .get_or_try_init(key.clone(), || async move { Ok::<_, anyhow::Error>(s2) })
+            .await
+            .unwrap();
+
+        let _stream = dial_a.await.unwrap().unwrap();
+        let (after_cell, _) = client
+            .sessions
+            .get(&key)
+            .expect("healthy cell2 was evicted");
+        assert!(Arc::ptr_eq(&after_cell, &cell2));
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "must not dial a third QUIC connection"
+        );
+        let _ = release_stale_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("hy2 cache race test timed out");
+}
+
+#[tokio::test]
+async fn dial_tcp_enforces_dial_timeout_when_resolver_hangs() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let tcp_metrics: &'static PoolTelemetry =
+            Box::leak(Box::new(PoolTelemetry::new("hy2-timeout-tcp", 4, 1, false)));
+        let udp_metrics: &'static PoolTelemetry =
+            Box::leak(Box::new(PoolTelemetry::new("hy2-timeout-udp", 4, 1, false)));
+        let resolver: Resolver = Arc::new(|_host, _port, _opts| Box::pin(std::future::pending()));
+        let client = Hy2Client::new(tcp_metrics, udp_metrics, resolver);
+        let cfg = hy2_test_config(443);
+        let opts = DialOptions {
+            timeout: Duration::from_millis(80),
+            ..DialOptions::default()
+        };
+        let err = client
+            .dial_tcp(&cfg, "target.example.test", 443, opts, "hy2-timeout", None)
+            .await
+            .err()
+            .expect("hung resolver must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+    })
+    .await
+    .unwrap();
+}

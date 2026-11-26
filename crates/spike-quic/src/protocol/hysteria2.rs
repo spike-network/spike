@@ -152,59 +152,72 @@ impl Hy2Client {
         scope: &str,
         datagram: Option<PolicyDatagram>,
     ) -> Result<AnyStream> {
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
         let cache = &self.sessions;
         let mut datagram = datagram;
-        let cached = cache
-            .get(&key)
-            .filter(|(_, session)| session.conn.close_reason().is_none());
-        if let Some((cell, session)) = cached {
-            // A restarted server may silently discard packets for an old QUIC
-            // connection until its idle timeout expires. Give a reused session
-            // a bounded slice of the configured dial budget (at most half and
-            // capped at two seconds), then rebuild it once so one stale cache
-            // entry cannot consume the entire caller deadline.
-            let retry_timeout = (dial_opts.timeout / 2)
-                .min(std::time::Duration::from_secs(2))
-                .max(std::time::Duration::from_millis(1));
-            match tokio::time::timeout(
-                retry_timeout,
-                open_tcp_stream(session, target_host, target_port),
-            )
-            .await
-            {
-                Ok(Ok(Hy2TcpOpen::Connected(stream))) => return Ok(stream),
-                Ok(Ok(Hy2TcpOpen::Rejected(message))) => {
-                    return Err(TargetRejected { message }.into());
+        if let Some((cell, session)) = cache.get(&key) {
+            if session.conn.close_reason().is_some() {
+                cache.remove_if(&key, &cell);
+            } else {
+                // A restarted server may silently discard packets for an old QUIC
+                // connection until its idle timeout expires. Give a reused session
+                // a bounded slice of the configured dial budget (at most half and
+                // capped at two seconds), then rebuild it once so one stale cache
+                // entry cannot consume the entire caller deadline.
+                let remaining =
+                    remaining_budget(deadline, "hysteria2 TCP dial", dial_opts.timeout)?;
+                let retry_timeout = (dial_opts.timeout / 2)
+                    .min(std::time::Duration::from_secs(2))
+                    .max(std::time::Duration::from_millis(1))
+                    .min(remaining);
+                match tokio::time::timeout(
+                    retry_timeout,
+                    open_tcp_stream(session, target_host, target_port),
+                )
+                .await
+                {
+                    Ok(Ok(Hy2TcpOpen::Connected(stream))) => return Ok(stream),
+                    Ok(Ok(Hy2TcpOpen::Rejected(message))) => {
+                        return Err(TargetRejected { message }.into());
+                    }
+                    Ok(Err(error)) => {
+                        debug!(%error, "hysteria2 cached session failed; rebuilding");
+                    }
+                    Err(_) => {
+                        debug!(
+                            timeout_ms = retry_timeout.as_millis(),
+                            "hysteria2 cached session timed out; rebuilding"
+                        );
+                    }
                 }
-                Ok(Err(error)) => {
-                    debug!(%error, "hysteria2 cached session failed; rebuilding");
-                }
-                Err(_) => {
-                    debug!(
-                        timeout_ms = retry_timeout.as_millis(),
-                        "hysteria2 cached session timed out; rebuilding"
-                    );
-                }
+                cache.remove_if(&key, &cell);
             }
-            cache.remove_if(&key, &cell);
         }
 
-        if let Some((cell, _)) = cache.get(&key) {
-            cache.remove_if(&key, &cell);
-        }
         let config = cfg.clone();
         let resolver = Arc::clone(&self.resolver);
-        let (cell, session) = cache
-            .get_or_try_init(key.clone(), || async move {
-                connect_session(&config, dial_opts, datagram.take(), &resolver)
+        let init_budget = remaining_budget(deadline, "hysteria2 connect", dial_opts.timeout)?;
+        let (cell, session) = tokio::time::timeout(
+            init_budget,
+            cache.get_or_try_init(key.clone(), || async move {
+                connect_session(&config, dial_opts, datagram.take(), &resolver, deadline)
                     .await
                     .map(Arc::new)
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "hysteria2 connect timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })??;
 
+        let stream_budget =
+            remaining_budget(deadline, "hysteria2 TCP stream open", dial_opts.timeout)?;
         match tokio::time::timeout(
-            dial_opts.timeout,
+            stream_budget,
             open_tcp_stream(session, target_host, target_port),
         )
         .await
@@ -226,6 +239,30 @@ impl Hy2Client {
     }
 }
 
+fn remaining_budget(
+    deadline: tokio::time::Instant,
+    step: &str,
+    total: std::time::Duration,
+) -> Result<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        bail!("{step} timed out after {} ms", total.as_millis());
+    }
+    Ok(remaining)
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 async fn open_tcp_stream(
     session: Arc<Hy2Session>,
     target_host: &str,
@@ -234,7 +271,7 @@ async fn open_tcp_stream(
     // Open proxy stream on the shared authenticated connection.
     let (mut send, mut recv) = session.conn.open_bi().await.context("hysteria2 open_bi")?;
 
-    let addr_str = format!("{target_host}:{target_port}");
+    let addr_str = format_host_port(target_host, target_port);
     let req = encode_tcp_request(&addr_str);
     send.write_all(&req)
         .await
@@ -260,6 +297,7 @@ async fn connect_session(
     dial_opts: DialOptions,
     datagram: Option<PolicyDatagram>,
     resolver: &Resolver,
+    deadline: tokio::time::Instant,
 ) -> Result<Hy2Session> {
     let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
     let port = hopping
@@ -274,7 +312,18 @@ async fn connect_session(
     let addr = if datagram.is_some() {
         policy_peer(&cfg.server, port)
     } else {
-        resolve_udp_addr(resolver, &cfg.server, port, dial_opts).await?
+        let budget = remaining_budget(deadline, "hysteria2 resolve", dial_opts.timeout)?;
+        tokio::time::timeout(
+            budget,
+            resolve_udp_addr(resolver, &cfg.server, port, dial_opts),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "hysteria2 resolve timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })??
     };
     debug!(%addr, sni = %server_name, "hysteria2 quic dial");
 
@@ -305,12 +354,31 @@ async fn connect_session(
     let connecting = endpoint
         .connect(addr, server_name)
         .with_context(|| format!("hysteria2 connect setup {addr}"))?;
-    let conn = connecting
+    let handshake_budget =
+        remaining_budget(deadline, "hysteria2 quic handshake", dial_opts.timeout)?;
+    let conn = tokio::time::timeout(handshake_budget, connecting)
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "hysteria2 quic handshake {addr} timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })?
         .with_context(|| format!("hysteria2 quic handshake {addr}"))?;
 
     // HTTP/3 auth on this connection
-    let auth = auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
+    let auth_budget = remaining_budget(deadline, "hysteria2 auth", dial_opts.timeout)?;
+    let auth = tokio::time::timeout(
+        auth_budget,
+        auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "hysteria2 auth timed out after {} ms",
+            dial_opts.timeout.as_millis()
+        )
+    })??;
 
     Ok(Hy2Session {
         conn,
@@ -363,32 +431,41 @@ impl Hy2Client {
         scope: &str,
         mut datagram: Option<PolicyDatagram>,
     ) -> Result<Hy2UdpLease> {
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
         let cache = Arc::clone(&self.udp_sessions);
         let resolver = Arc::clone(&self.resolver);
         let cached = cache.get(&key);
         let (cell, session) = match cached {
             Some((cell, session)) if session.is_reusable() => (cell, session),
-            Some((cell, _)) => {
-                cache.remove_if(&key, &cell);
+            maybe_stale => {
+                if let Some((cell, _)) = maybe_stale {
+                    cache.remove_if(&key, &cell);
+                }
                 let config = cfg.clone();
-                cache
-                    .get_or_try_init(key.clone(), || async move {
-                        Hy2UdpSession::connect(&config, dial_opts, datagram.take(), &resolver)
-                            .await
-                            .map(Arc::new)
-                    })
-                    .await?
-            }
-            None => {
-                let config = cfg.clone();
-                cache
-                    .get_or_try_init(key.clone(), || async move {
-                        Hy2UdpSession::connect(&config, dial_opts, datagram.take(), &resolver)
-                            .await
-                            .map(Arc::new)
-                    })
-                    .await?
+                let budget =
+                    remaining_budget(deadline, "hysteria2-udp connect", dial_opts.timeout)?;
+                tokio::time::timeout(
+                    budget,
+                    cache.get_or_try_init(key.clone(), || async move {
+                        Hy2UdpSession::connect(
+                            &config,
+                            dial_opts,
+                            datagram.take(),
+                            &resolver,
+                            deadline,
+                        )
+                        .await
+                        .map(Arc::new)
+                    }),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "hysteria2-udp connect timed out after {} ms",
+                        dial_opts.timeout.as_millis()
+                    )
+                })??
             }
         };
         Ok(Hy2UdpLease {
@@ -404,7 +481,9 @@ impl Hy2Client {
 
     /// Open an unpooled native UDP association for the one-shot relay path.
     pub async fn connect_udp(&self, cfg: &Hy2Config, dial_opts: DialOptions) -> Result<Hy2UdpConn> {
-        let session = Arc::new(Hy2UdpSession::connect(cfg, dial_opts, None, &self.resolver).await?);
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
+        let session =
+            Arc::new(Hy2UdpSession::connect(cfg, dial_opts, None, &self.resolver, deadline).await?);
         Ok(Hy2UdpConn::new(session))
     }
 }
@@ -543,6 +622,7 @@ impl Hy2UdpSession {
         dial_opts: DialOptions,
         datagram: Option<PolicyDatagram>,
         resolver: &Resolver,
+        deadline: tokio::time::Instant,
     ) -> Result<Self> {
         let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
         let port = hopping
@@ -553,7 +633,18 @@ impl Hy2UdpSession {
         let addr = if datagram.is_some() {
             policy_peer(&cfg.server, port)
         } else {
-            resolve_udp_addr(resolver, &cfg.server, port, dial_opts).await?
+            let budget = remaining_budget(deadline, "hysteria2-udp resolve", dial_opts.timeout)?;
+            tokio::time::timeout(
+                budget,
+                resolve_udp_addr(resolver, &cfg.server, port, dial_opts),
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "hysteria2-udp resolve timed out after {} ms",
+                    dial_opts.timeout.as_millis()
+                )
+            })??
         };
         let socket = datagram.map(|datagram| {
             let socket: Arc<dyn quinn::AsyncUdpSocket> =
@@ -577,12 +668,32 @@ impl Hy2UdpSession {
             cfg.server_cert_verify_name.as_deref(),
             cfg.client_identity.as_deref(),
         )?);
-        let conn = endpoint
+        let connecting = endpoint
             .connect(addr, server_name)
-            .with_context(|| format!("hysteria2-udp connect setup {addr}"))?
+            .with_context(|| format!("hysteria2-udp connect setup {addr}"))?;
+        let handshake_budget =
+            remaining_budget(deadline, "hysteria2-udp quic handshake", dial_opts.timeout)?;
+        let conn = tokio::time::timeout(handshake_budget, connecting)
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "hysteria2-udp quic handshake {addr} timed out after {} ms",
+                    dial_opts.timeout.as_millis()
+                )
+            })?
             .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
-        let auth = auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps).await?;
+        let auth_budget = remaining_budget(deadline, "hysteria2-udp auth", dial_opts.timeout)?;
+        let auth = tokio::time::timeout(
+            auth_budget,
+            auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "hysteria2-udp auth timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })??;
         let router = Arc::new(Hy2UdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
@@ -671,7 +782,7 @@ fn hy2_udp_datagrams(
     payload: &[u8],
     max: usize,
 ) -> Result<Vec<Vec<u8>>> {
-    let addr = format!("{host}:{port}");
+    let addr = format_host_port(host, port);
     let mut header = Vec::with_capacity(16 + addr.len());
     header.extend_from_slice(&session_id.to_be_bytes());
     header.extend_from_slice(&pkt_id.to_be_bytes());
@@ -1443,33 +1554,21 @@ impl AsyncWrite for Hy2Stream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        match Pin::new(&mut self.send).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        match Pin::new(&mut self.send).poll_flush(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        match Pin::new(&mut self.send).poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
 

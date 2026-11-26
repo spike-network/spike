@@ -154,8 +154,13 @@ impl AsyncUdpSocket for PhysicalUdpSocket {
         loop {
             ready!(self.io.poll_recv_ready(cx))?;
             match self.receive(bufs, meta) {
+                Ok(count) => return Poll::Ready(Ok(count)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
+                Err(error) if is_fatal_recv_error(&error) => return Poll::Ready(Err(error)),
+                Err(error) => {
+                    tracing::debug!(%error, "ignoring transient QUIC UDP receive error");
+                    continue;
+                }
             }
         }
     }
@@ -175,6 +180,25 @@ impl AsyncUdpSocket for PhysicalUdpSocket {
     fn max_receive_segments(&self) -> usize {
         self.state.gro_segments()
     }
+}
+
+fn is_fatal_recv_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10038)) {
+        // Winsock WSAENOTSOCK.
+        return true;
+    }
+    false
 }
 
 type Readiness = Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>;
@@ -591,5 +615,33 @@ mod tests {
         poll_fn(|cx| poller.as_mut().poll_writable(cx))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn transient_udp_recv_errors_are_not_treated_as_fatal() {
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::InvalidData,
+        ] {
+            assert!(
+                !is_fatal_recv_error(&io::Error::from(kind)),
+                "{kind:?} should be treated as transient"
+            );
+        }
+        for kind in [
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                is_fatal_recv_error(&io::Error::from(kind)),
+                "{kind:?} should be treated as fatal"
+            );
+        }
     }
 }

@@ -138,6 +138,7 @@ impl TuicClient {
         scope: &str,
         mut datagram: Option<PolicyDatagram>,
     ) -> Result<AnyStream> {
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
         // TCP Connect on bi stream: `VER + 0x01 + ADDR` (tuic-core framing).
         let mut hdr = Vec::new();
@@ -150,36 +151,67 @@ impl TuicClient {
         append_addr(&mut hdr, target_host, target_port)?;
         let cache = &self.sessions;
         for attempt in 0..2 {
-            let cached = cache
-                .get(&key)
-                .filter(|(_, session)| session.conn.close_reason().is_none());
-            let (cell, session) = if let Some(cached) = cached {
-                cached
-            } else {
-                if let Some((cell, _)) = cache.get(&key) {
-                    cache.remove_if(&key, &cell);
+            let (cell, session, reused) = match cache.get(&key) {
+                Some((cell, session)) if session.conn.close_reason().is_none() => {
+                    (cell, session, true)
                 }
-                let config = cfg.clone();
-                let session_datagram = datagram.take();
-                let resolver = Arc::clone(&self.resolver);
-                cache
-                    .get_or_try_init(key.clone(), || async move {
-                        connect_session(&config, dial_opts, session_datagram, &resolver)
+                maybe_stale => {
+                    if let Some((stale_cell, _)) = maybe_stale {
+                        cache.remove_if(&key, &stale_cell);
+                    }
+                    let config = cfg.clone();
+                    let session_datagram = datagram.take();
+                    let resolver = Arc::clone(&self.resolver);
+                    let budget = remaining_budget(deadline, "tuic connect", dial_opts.timeout)?;
+                    let (cell, session) = tokio::time::timeout(
+                        budget,
+                        cache.get_or_try_init(key.clone(), || async move {
+                            connect_session(
+                                &config,
+                                dial_opts,
+                                session_datagram,
+                                &resolver,
+                                deadline,
+                            )
                             .await
                             .map(Arc::new)
-                    })
-                    .await?
+                        }),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "tuic connect timed out after {} ms",
+                            dial_opts.timeout.as_millis()
+                        )
+                    })??;
+                    (cell, session, false)
+                }
             };
 
-            let opened = tokio::time::timeout(dial_opts.timeout, session.conn.open_bi())
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "tuic open_bi timed out after {} ms",
-                        dial_opts.timeout.as_millis()
-                    )
-                })
-                .and_then(|result| result.context("tuic open_bi"));
+            let attempt_deadline = if reused && attempt == 0 {
+                let remaining = remaining_budget(deadline, "tuic open_bi", dial_opts.timeout)?;
+                let slice = (dial_opts.timeout / 2)
+                    .min(std::time::Duration::from_secs(2))
+                    .max(std::time::Duration::from_millis(1))
+                    .min(remaining);
+                tokio::time::Instant::now() + slice
+            } else {
+                deadline
+            };
+
+            let open_budget = remaining_budget(attempt_deadline, "tuic open_bi", dial_opts.timeout);
+            let opened = match open_budget {
+                Ok(budget) => tokio::time::timeout(budget, session.conn.open_bi())
+                    .await
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "tuic open_bi timed out after {} ms",
+                            dial_opts.timeout.as_millis()
+                        )
+                    })
+                    .and_then(|result| result.context("tuic open_bi")),
+                Err(error) => Err(error),
+            };
             let (mut send, mut recv) = match opened {
                 Ok(streams) => streams,
                 Err(error) => {
@@ -191,24 +223,53 @@ impl TuicClient {
                     return Err(error);
                 }
             };
-            if let Err(error) = send.write_all(&hdr).await {
+            let write_result =
+                match remaining_budget(attempt_deadline, "tuic write Connect", dial_opts.timeout) {
+                    Ok(budget) => tokio::time::timeout(budget, send.write_all(&hdr))
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "tuic write Connect timed out after {} ms",
+                                dial_opts.timeout.as_millis()
+                            )
+                        })
+                        .and_then(|result| result.context("tuic write Connect")),
+                    Err(error) => Err(error),
+                };
+            if let Err(error) = write_result {
                 cache.remove_if(&key, &cell);
                 if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
                     debug!(%error, "tuic session Connect write failed; rebuilding once");
                     continue;
                 }
-                return Err(error).context("tuic write Connect");
+                return Err(error);
             }
 
             if cfg.token.is_some() {
                 let mut response = [0_u8; 3];
-                if let Err(error) = recv.read_exact(&mut response).await {
+                let read_result = match remaining_budget(
+                    attempt_deadline,
+                    "tuic v4 read Connect response",
+                    dial_opts.timeout,
+                ) {
+                    Ok(budget) => tokio::time::timeout(budget, recv.read_exact(&mut response))
+                        .await
+                        .map_err(|_| {
+                            anyhow::anyhow!(
+                                "tuic v4 read Connect response timed out after {} ms",
+                                dial_opts.timeout.as_millis()
+                            )
+                        })
+                        .and_then(|result| result.context("tuic v4 read Connect response")),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = read_result {
                     cache.remove_if(&key, &cell);
                     if attempt == 0 && (!key.policy_transport || datagram.is_some()) {
                         debug!(%error, "tuic v4 Connect response failed; rebuilding once");
                         continue;
                     }
-                    return Err(error).context("tuic v4 read Connect response");
+                    return Err(error);
                 }
                 if response != [VER4, 0xff, 0x00] {
                     bail!("tuic v4 Connect failed: response {response:02x?}");
@@ -225,11 +286,24 @@ impl TuicClient {
     }
 }
 
+fn remaining_budget(
+    deadline: tokio::time::Instant,
+    step: &str,
+    total: std::time::Duration,
+) -> Result<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        bail!("{step} timed out after {} ms", total.as_millis());
+    }
+    Ok(remaining)
+}
+
 async fn connect_session(
     cfg: &TuicConfig,
     dial_opts: DialOptions,
     datagram: Option<PolicyDatagram>,
     resolver: &Resolver,
+    deadline: tokio::time::Instant,
 ) -> Result<TuicSession> {
     let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
     let port = hopping
@@ -240,7 +314,15 @@ async fn connect_session(
     let addr = if datagram.is_some() {
         policy_peer(&cfg.server, port)
     } else {
-        resolve_addr(resolver, &cfg.server, port, dial_opts).await?
+        let budget = remaining_budget(deadline, "tuic resolve", dial_opts.timeout)?;
+        tokio::time::timeout(budget, resolve_addr(resolver, &cfg.server, port, dial_opts))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "tuic resolve timed out after {} ms",
+                    dial_opts.timeout.as_millis()
+                )
+            })??
     };
     let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
     debug!(%addr, sni = %server_name, "tuic quic dial");
@@ -267,20 +349,38 @@ async fn connect_session(
         policy_transport,
     )?);
 
-    let conn = endpoint
+    let connecting = endpoint
         .connect(addr, server_name)
-        .context("tuic connect setup")?
+        .context("tuic connect setup")?;
+    let handshake_budget = remaining_budget(deadline, "tuic quic handshake", dial_opts.timeout)?;
+    let conn = tokio::time::timeout(handshake_budget, connecting)
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "tuic quic handshake timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })?
         .context("tuic quic handshake")?;
 
     // Authenticate on uni stream
-    if let Some(token) = &cfg.token {
-        auth_v4(&conn, token).await?;
-    } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
-        auth_v5(&conn, uuid, password).await?;
-    } else {
-        bail!("tuic requires token= (v4) or uuid=+password= (v5)");
-    }
+    let auth_budget = remaining_budget(deadline, "tuic auth", dial_opts.timeout)?;
+    tokio::time::timeout(auth_budget, async {
+        if let Some(token) = &cfg.token {
+            auth_v4(&conn, token).await
+        } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
+            auth_v5(&conn, uuid, password).await
+        } else {
+            bail!("tuic requires token= (v4) or uuid=+password= (v5)");
+        }
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "tuic auth timed out after {} ms",
+            dial_opts.timeout.as_millis()
+        )
+    })??;
 
     Ok(TuicSession {
         conn,
@@ -334,31 +434,39 @@ impl TuicClient {
         scope: &str,
         mut datagram: Option<PolicyDatagram>,
     ) -> Result<TuicUdpLease> {
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
         let cache = Arc::clone(&self.udp_sessions);
         let resolver = Arc::clone(&self.resolver);
         let (cell, session) = match cache.get(&key) {
             Some((cell, session)) if session.is_reusable() => (cell, session),
-            Some((cell, _)) => {
-                cache.remove_if(&key, &cell);
+            maybe_stale => {
+                if let Some((cell, _)) = maybe_stale {
+                    cache.remove_if(&key, &cell);
+                }
                 let config = cfg.clone();
-                cache
-                    .get_or_try_init(key.clone(), || async move {
-                        TuicUdpSession::connect(&config, dial_opts, datagram.take(), &resolver)
-                            .await
-                            .map(Arc::new)
-                    })
-                    .await?
-            }
-            None => {
-                let config = cfg.clone();
-                cache
-                    .get_or_try_init(key.clone(), || async move {
-                        TuicUdpSession::connect(&config, dial_opts, datagram.take(), &resolver)
-                            .await
-                            .map(Arc::new)
-                    })
-                    .await?
+                let budget = remaining_budget(deadline, "tuic-udp connect", dial_opts.timeout)?;
+                tokio::time::timeout(
+                    budget,
+                    cache.get_or_try_init(key.clone(), || async move {
+                        TuicUdpSession::connect(
+                            &config,
+                            dial_opts,
+                            datagram.take(),
+                            &resolver,
+                            deadline,
+                        )
+                        .await
+                        .map(Arc::new)
+                    }),
+                )
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "tuic-udp connect timed out after {} ms",
+                        dial_opts.timeout.as_millis()
+                    )
+                })??
             }
         };
         Ok(TuicUdpLease {
@@ -378,8 +486,10 @@ impl TuicClient {
         cfg: &TuicConfig,
         dial_opts: DialOptions,
     ) -> Result<TuicUdpConn> {
-        let session =
-            Arc::new(TuicUdpSession::connect(cfg, dial_opts, None, &self.resolver).await?);
+        let deadline = tokio::time::Instant::now() + dial_opts.timeout;
+        let session = Arc::new(
+            TuicUdpSession::connect(cfg, dial_opts, None, &self.resolver, deadline).await?,
+        );
         Ok(TuicUdpConn::new(session))
     }
 }
@@ -539,6 +649,7 @@ impl TuicUdpSession {
         dial_opts: DialOptions,
         datagram: Option<PolicyDatagram>,
         resolver: &Resolver,
+        deadline: tokio::time::Instant,
     ) -> Result<Self> {
         let hopping = cfg.port_hopping.as_ref().map(PortHoppingConfig::schedule);
         let port = hopping
@@ -548,7 +659,15 @@ impl TuicUdpSession {
         let addr = if datagram.is_some() {
             policy_peer(&cfg.server, port)
         } else {
-            resolve_addr(resolver, &cfg.server, port, dial_opts).await?
+            let budget = remaining_budget(deadline, "tuic-udp resolve", dial_opts.timeout)?;
+            tokio::time::timeout(budget, resolve_addr(resolver, &cfg.server, port, dial_opts))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "tuic-udp resolve timed out after {} ms",
+                        dial_opts.timeout.as_millis()
+                    )
+                })??
         };
         let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
         let policy_transport = datagram.is_some();
@@ -572,20 +691,39 @@ impl TuicUdpSession {
             cfg.client_identity.as_deref(),
             policy_transport,
         )?);
-        let conn = endpoint
+        let connecting = endpoint
             .connect(addr, server_name)
-            .context("tuic-udp connect setup")?
+            .context("tuic-udp connect setup")?;
+        let handshake_budget =
+            remaining_budget(deadline, "tuic-udp quic handshake", dial_opts.timeout)?;
+        let conn = tokio::time::timeout(handshake_budget, connecting)
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "tuic-udp quic handshake timed out after {} ms",
+                    dial_opts.timeout.as_millis()
+                )
+            })?
             .context("tuic-udp quic handshake")?;
-        let ver = if let Some(token) = &cfg.token {
-            auth_v4(&conn, token).await?;
-            VER4
-        } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
-            auth_v5(&conn, uuid, password).await?;
-            VER5
-        } else {
-            bail!("tuic-udp requires token= (v4) or uuid=+password= (v5)");
-        };
+        let auth_budget = remaining_budget(deadline, "tuic-udp auth", dial_opts.timeout)?;
+        let ver = tokio::time::timeout(auth_budget, async {
+            if let Some(token) = &cfg.token {
+                auth_v4(&conn, token).await?;
+                Ok(VER4)
+            } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
+                auth_v5(&conn, uuid, password).await?;
+                Ok(VER5)
+            } else {
+                bail!("tuic-udp requires token= (v4) or uuid=+password= (v5)");
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "tuic-udp auth timed out after {} ms",
+                dial_opts.timeout.as_millis()
+            )
+        })??;
         let router = Arc::new(TuicUdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
@@ -1015,33 +1153,21 @@ impl AsyncWrite for TuicStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, std::io::Error>> {
-        match Pin::new(&mut self.send).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        match Pin::new(&mut self.send).poll_flush(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
     }
 
     fn poll_shutdown(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(), std::io::Error>> {
-        match Pin::new(&mut self.send).poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(std::io::Error::other(e))),
-            Poll::Pending => Poll::Pending,
-        }
+        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
 
@@ -1162,5 +1288,198 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "no address for empty.example.test:8443");
+    }
+
+    fn tuic_test_endpoint() -> quinn::Endpoint {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["proxy.example.test".into()]).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certified.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+        ));
+        quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap()
+    }
+
+    fn tuic_v4_test_config(port: u16) -> TuicConfig {
+        TuicConfig {
+            server: "127.0.0.1".into(),
+            port,
+            token: Some("mock-token".into()),
+            uuid: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            alpn: Vec::new(),
+            client_identity: None,
+            server_cert_verify_name: None,
+            port_hopping: None,
+        }
+    }
+
+    fn tuic_test_client() -> TuicClient {
+        let tcp_metrics: &'static PoolTelemetry =
+            Box::leak(Box::new(PoolTelemetry::new("tuic-tcp-test", 16, 1, false)));
+        let udp_metrics: &'static PoolTelemetry =
+            Box::leak(Box::new(PoolTelemetry::new("tuic-udp-test", 16, 1, false)));
+        let resolver: Resolver = Arc::new(|host, port, _opts| {
+            Box::pin(async move {
+                let ip: std::net::IpAddr = host.parse()?;
+                Ok(vec![SocketAddr::new(ip, port)])
+            })
+        });
+        TuicClient::new(tcp_metrics, udp_metrics, resolver)
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_does_not_evict_concurrently_replaced_healthy_session() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let (stale_opened_tx, stale_opened_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let accepted_server = Arc::clone(&accepted);
+
+            let server = tokio::spawn(async move {
+                // Connection 1: accepts auth + bi-stream, then withholds v4 Connect response.
+                let c1 = server_ep.accept().await.unwrap().await.unwrap();
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let _auth1 = c1.accept_uni().await.unwrap();
+
+                // Connection 2: healthy replacement session that replies immediately.
+                let c2 = server_ep.accept().await.unwrap().await.unwrap();
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let _auth2 = c2.accept_uni().await.unwrap();
+
+                let (_c1_send, _c1_recv) = c1.accept_bi().await.unwrap();
+                let _ = stale_opened_tx.send(());
+
+                let (mut c2_send, mut c2_recv) = c2.accept_bi().await.unwrap();
+                let mut hdr = [0u8; 64];
+                let _ = c2_recv.read(&mut hdr).await.unwrap();
+                c2_send.write_all(&[VER4, 0xff, 0x00]).await.unwrap();
+                c2_send.finish().unwrap();
+
+                let _ = release_rx.await;
+                (server_ep, c1, c2)
+            });
+
+            let client = Arc::new(tuic_test_client());
+            let cfg = tuic_v4_test_config(addr.port());
+            let opts = DialOptions {
+                timeout: Duration::from_millis(600),
+                ..DialOptions::default()
+            };
+            let key = session_key(&cfg, opts, "tuic-cache-race", false);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+            let (cell1, _) = client
+                .sessions
+                .get_or_try_init(key.clone(), || async {
+                    connect_session(&cfg, opts, None, &client.resolver, deadline)
+                        .await
+                        .map(Arc::new)
+                })
+                .await
+                .unwrap();
+
+            let s2 = Arc::new(
+                connect_session(&cfg, opts, None, &client.resolver, deadline)
+                    .await
+                    .unwrap(),
+            );
+
+            let client_a = Arc::clone(&client);
+            let cfg_a = cfg.clone();
+            let dial_a = tokio::spawn(async move {
+                client_a
+                    .dial_tcp(
+                        &cfg_a,
+                        "target.example.test",
+                        443,
+                        opts,
+                        "tuic-cache-race",
+                        None,
+                    )
+                    .await
+            });
+
+            stale_opened_rx.await.unwrap();
+            client.sessions.remove_if(&key, &cell1);
+            let (cell2, _) = client
+                .sessions
+                .get_or_try_init(key.clone(), || async move { Ok::<_, anyhow::Error>(s2) })
+                .await
+                .unwrap();
+
+            let _stream = dial_a.await.unwrap().unwrap();
+            let (after_cell, _) = client
+                .sessions
+                .get(&key)
+                .expect("healthy cell2 was evicted");
+            assert!(Arc::ptr_eq(&after_cell, &cell2));
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            let _ = release_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic cache race test timed out");
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_v4_times_out_when_connect_response_stalls() {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                let _auth = conn.accept_uni().await.unwrap();
+                let _bi = conn.accept_bi().await.unwrap();
+                let _ = release_rx.await;
+                (server_ep, conn)
+            });
+
+            let client = tuic_test_client();
+            let cfg = tuic_v4_test_config(addr.port());
+            let opts = DialOptions {
+                timeout: Duration::from_millis(120),
+                ..DialOptions::default()
+            };
+            let err = client
+                .dial_tcp(
+                    &cfg,
+                    "target.example.test",
+                    443,
+                    opts,
+                    "tuic-v4-timeout",
+                    None,
+                )
+                .await
+                .err()
+                .expect("stalled v4 Connect response must time out");
+            assert!(err.to_string().contains("timed out"), "{err}");
+            let _ = release_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic v4 timeout test timed out");
     }
 }

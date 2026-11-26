@@ -404,7 +404,8 @@ impl H3SessionPool {
                 self.invalidate_transport_generation(&session).await;
                 let (replacement, permit, reused) = self
                     .reserve_or_connect(config, opts, &mut datagram, None, policy_transport)
-                    .await?;
+                    .await
+                    .with_context(|| format!("HTTP/3 replacement after: {error:#}"))?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 let replacement_error = match replacement
                     .open_stream(retry_request, permit, open_timeout, Arc::downgrade(self))
@@ -462,7 +463,7 @@ impl H3SessionPool {
 
                 self.invalidate_transport_generation(&replacement).await;
                 let mut no_datagram = None;
-                let (retry_session, retry_permit, _) = self
+                let (retry_session, retry_permit, reused) = self
                     .reserve_or_connect(config, opts, &mut no_datagram, None, false)
                     .await
                     .with_context(|| {
@@ -470,7 +471,7 @@ impl H3SessionPool {
                             "HTTP/3 second replacement after: {error:#}; replacement failed: {replacement_error:#}"
                         )
                     })?;
-                let retry_timeout = session_open_timeout(opts.timeout, true);
+                let retry_timeout = session_open_timeout(opts.timeout, reused);
                 match retry_session
                     .open_stream(
                         retry_on_replacement,
@@ -534,7 +535,8 @@ impl H3SessionPool {
                         datagram_dial,
                         policy_transport,
                     )
-                    .await?;
+                    .await
+                    .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
                 match replacement
                     .open_connect_udp(retry_request, permit, open_timeout, Arc::downgrade(self))
@@ -778,6 +780,18 @@ fn clone_request(request: &Request<()>) -> Result<Request<()>> {
     Ok(clone)
 }
 
+fn remaining_budget(
+    deadline: tokio::time::Instant,
+    step: &str,
+    total: Duration,
+) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        anyhow::bail!("{step} timed out after {total:?}");
+    }
+    Ok(remaining)
+}
+
 impl H3Session {
     async fn connect_with(
         config: &H3ConnectConfig,
@@ -787,6 +801,7 @@ impl H3Session {
         telemetry: &'static PoolTelemetry,
         resolver: &Resolver,
     ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + opts.timeout;
         let hopping = config
             .port_hopping
             .as_ref()
@@ -798,7 +813,13 @@ impl H3Session {
         let peer = if policy_transport {
             policy_peer(&config.server, port, opts)?
         } else {
-            resolve_addr(resolver, &config.server, port, opts).await?
+            let resolve_budget = remaining_budget(deadline, "HTTP/3 resolve", opts.timeout)?;
+            tokio::time::timeout(
+                resolve_budget,
+                resolve_addr(resolver, &config.server, port, opts),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("HTTP/3 resolve timed out after {:?}", opts.timeout))??
         };
         let (server_name, disable_sni) = resolve_sni(&config.server, config.sni.as_deref());
         let socket = datagram.map(|datagram| {
@@ -812,18 +833,35 @@ impl H3Session {
             disable_sni,
             policy_transport,
         )?);
-        let connection = endpoint
+        let connecting = endpoint
             .connect(peer, server_name)
-            .with_context(|| format!("set up HTTP/3 connection to {peer}"))?
+            .with_context(|| format!("set up HTTP/3 connection to {peer}"))?;
+        let handshake_budget = remaining_budget(deadline, "HTTP/3 QUIC handshake", opts.timeout)?;
+        let connection = tokio::time::timeout(handshake_budget, connecting)
             .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "HTTP/3 QUIC handshake with {server_name} at {peer} timed out after {:?}",
+                    opts.timeout
+                )
+            })?
             .with_context(|| format!("HTTP/3 QUIC handshake with {server_name} at {peer}"))?;
 
         let mut builder = h3::client::builder();
         builder.enable_extended_connect(true).enable_datagram(true);
-        let (mut driver, sender) = builder
-            .build(h3_quinn::Connection::new(connection.clone()))
-            .await
-            .context("initialize HTTP/3 client")?;
+        let build_budget = remaining_budget(deadline, "initialize HTTP/3 client", opts.timeout)?;
+        let (mut driver, sender) = tokio::time::timeout(
+            build_budget,
+            builder.build(h3_quinn::Connection::new(connection.clone())),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "initialize HTTP/3 client timed out after {:?}",
+                opts.timeout
+            )
+        })?
+        .context("initialize HTTP/3 client")?;
         let dead = Arc::new(AtomicBool::new(false));
         let driver_dead = Arc::clone(&dead);
         let driver = spike_transport::tasks::spawn(async move {
@@ -868,8 +906,8 @@ impl H3Session {
     }
 
     fn alive(&self) -> bool {
-        !self.dead.load(Ordering::Acquire)
-            && !self.retiring.load(Ordering::Acquire)
+        !self.dead.load(Ordering::SeqCst)
+            && !self.retiring.load(Ordering::SeqCst)
             && self.connection.close_reason().is_none()
     }
 
@@ -880,17 +918,21 @@ impl H3Session {
         timeout: Duration,
         pool: Weak<H3SessionPool>,
     ) -> Result<H3ConnectStream> {
+        let deadline = tokio::time::Instant::now() + timeout;
         self.apply_request_headers(&mut request)?;
         let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
         let mut sender = self.sender.clone();
+        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT request", timeout)?;
         let mut request_stream =
-            match tokio::time::timeout(timeout, sender.send_request(request)).await {
+            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
                 Ok(result) => result.context("send HTTP/3 CONNECT request")?,
                 Err(_) => {
                     anyhow::bail!("HTTP/3 CONNECT request timed out after {timeout:?}");
                 }
             };
-        let response = match tokio::time::timeout(timeout, request_stream.recv_response()).await {
+        let recv_budget = remaining_budget(deadline, "HTTP/3 CONNECT response", timeout)?;
+        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
+        {
             Ok(result) => result.context("receive HTTP/3 CONNECT response")?,
             Err(_) => {
                 anyhow::bail!("HTTP/3 CONNECT response timed out after {timeout:?}");
@@ -913,11 +955,13 @@ impl H3Session {
         timeout: Duration,
         pool: Weak<H3SessionPool>,
     ) -> Result<H3ConnectUdp> {
+        let deadline = tokio::time::Instant::now() + timeout;
         self.apply_request_headers(&mut request)?;
         let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
         let mut sender = self.sender.clone();
+        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT-UDP request", timeout)?;
         let mut request_stream =
-            match tokio::time::timeout(timeout, sender.send_request(request)).await {
+            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
                 Ok(result) => result.context("send HTTP/3 CONNECT-UDP request")?,
                 Err(_) => {
                     anyhow::bail!("HTTP/3 CONNECT-UDP request timed out after {timeout:?}");
@@ -930,7 +974,15 @@ impl H3Session {
             .expect("HTTP/3 datagram flow registry poisoned")
             .insert(quarter_stream_id, datagram_tx.clone());
 
-        let response = match tokio::time::timeout(timeout, request_stream.recv_response()).await {
+        let recv_budget = match remaining_budget(deadline, "HTTP/3 CONNECT-UDP response", timeout) {
+            Ok(budget) => budget,
+            Err(error) => {
+                self.remove_datagram_flow(quarter_stream_id);
+                return Err(error);
+            }
+        };
+        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
+        {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
                 self.remove_datagram_flow(quarter_stream_id);
@@ -948,7 +1000,7 @@ impl H3Session {
             self.remove_datagram_flow(quarter_stream_id);
             return Err(ConnectStatusError(response.status()).into());
         }
-        if let Err(error) = self.wait_for_datagram_support(timeout).await {
+        if let Err(error) = self.wait_for_datagram_support(deadline).await {
             self.remove_datagram_flow(quarter_stream_id);
             return Err(error);
         }
@@ -1004,15 +1056,15 @@ impl H3Session {
     }
 
     fn retire(&self, reason: &'static str) {
-        self.retiring.store(true, Ordering::Release);
-        self.dead.store(true, Ordering::Release);
+        self.retiring.store(true, Ordering::SeqCst);
+        self.dead.store(true, Ordering::SeqCst);
         self.connection
             .close(quinn::VarInt::from_u32(0x10c), reason.as_bytes());
     }
 
     fn retire_when_idle(&self) {
-        self.retiring.store(true, Ordering::Release);
-        if self.users.load(Ordering::Acquire) == 0 {
+        self.retiring.store(true, Ordering::SeqCst);
+        if self.users.load(Ordering::SeqCst) == 0 {
             self.connection.close(
                 quinn::VarInt::from_u32(0x10c),
                 b"pooled HTTP/3 session invalidated",
@@ -1021,10 +1073,10 @@ impl H3Session {
     }
 
     fn release_user(&self) -> Option<u64> {
-        let previous = self.users.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.users.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous > 0, "HTTP/3 session user count underflow");
         if previous == 1
-            && (self.retiring.load(Ordering::Acquire) || self.dead.load(Ordering::Acquire))
+            && (self.retiring.load(Ordering::SeqCst) || self.dead.load(Ordering::SeqCst))
         {
             self.connection.close(
                 quinn::VarInt::from_u32(0x10c),
@@ -1035,12 +1087,12 @@ impl H3Session {
     }
 
     fn fully_idle(&self) -> bool {
-        self.users.load(Ordering::Acquire) == 0
+        self.users.load(Ordering::SeqCst) == 0
             && self.streams.available_permits() == self.stream_capacity
     }
 
-    async fn wait_for_datagram_support(&self, timeout: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + timeout.min(SETTINGS_WAIT_LIMIT);
+    async fn wait_for_datagram_support(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let wait_deadline = deadline.min(tokio::time::Instant::now() + SETTINGS_WAIT_LIMIT);
         loop {
             if self.sender.settings().enable_datagram() {
                 return Ok(());
@@ -1048,10 +1100,11 @@ impl H3Session {
             if !self.alive() {
                 anyhow::bail!("HTTP/3 connection closed before advertising H3_DATAGRAM");
             }
-            if tokio::time::Instant::now() >= deadline {
+            let remaining = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
                 anyhow::bail!("MASQUE server did not advertise H3_DATAGRAM support");
             }
-            tokio::time::sleep(SETTINGS_POLL_INTERVAL).await;
+            tokio::time::sleep(SETTINGS_POLL_INTERVAL.min(remaining)).await;
         }
     }
 
@@ -1363,7 +1416,7 @@ impl H3SessionLease {
             anyhow::bail!("HTTP/3 session retired before request registration");
         }
         session.usage_epoch.fetch_add(1, Ordering::AcqRel);
-        if session.users.fetch_add(1, Ordering::AcqRel) == 0 {
+        if session.users.fetch_add(1, Ordering::SeqCst) == 0 {
             session.telemetry.active_opened();
         }
         if !session.alive() {

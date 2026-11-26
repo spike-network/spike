@@ -36,32 +36,38 @@ pub struct PolicyUdpSocket {
 }
 
 impl PolicyUdpSocket {
-    pub fn new(mut datagram: PolicyDatagram, server: String, peer: SocketAddr) -> Arc<Self> {
+    pub fn new(datagram: PolicyDatagram, server: String, peer: SocketAddr) -> Arc<Self> {
         let (outgoing, mut outgoing_rx) =
             mpsc::channel::<OutgoingPacket>(POLICY_PACKET_QUEUE_CAPACITY);
         let (incoming_tx, incoming) = mpsc::channel::<Vec<u8>>(POLICY_PACKET_QUEUE_CAPACITY);
         let driver_error = Arc::new(Mutex::new(None));
         let task_error = Arc::clone(&driver_error);
+        let (mut sender, mut receiver) = datagram.split();
         let task = spike_transport::tasks::spawn(async move {
-            let result: anyhow::Result<()> = async {
+            // Run outgoing sends and incoming receives as independent concurrent
+            // futures so a full lower send queue can never block draining replies.
+            let send_loop = async {
+                while let Some((destination_port, packet)) = outgoing_rx.recv().await {
+                    sender
+                        .send(server.clone(), destination_port, packet)
+                        .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            let recv_loop = async {
                 loop {
-                    tokio::select! {
-                        packet = outgoing_rx.recv() => {
-                            let Some((destination_port, packet)) = packet else { break; };
-                            datagram.send(server.clone(), destination_port, packet).await?;
-                        }
-                        reply = datagram.recv() => {
-                            let (_host, _port, packet) = reply?;
-                            match incoming_tx.try_send(packet) {
-                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => break,
-                            }
-                        }
+                    let (_host, _port, packet) = receiver.recv().await?;
+                    match incoming_tx.try_send(packet) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
-                Ok(())
-            }
-            .await;
+                Ok::<(), anyhow::Error>(())
+            };
+            let result = tokio::select! {
+                result = send_loop => result,
+                result = recv_loop => result,
+            };
             if let Err(error) = result
                 && let Ok(mut stored) = task_error.lock()
             {
@@ -166,21 +172,26 @@ impl AsyncUdpSocket for PolicyUdpSocket {
             .incoming
             .lock()
             .map_err(|_| io::Error::other("policy UDP receive lock poisoned"))?;
-        match Pin::new(&mut *incoming).poll_recv(cx) {
-            Poll::Ready(Some(packet)) => {
-                let length = packet.len().min(bufs[0].len());
-                bufs[0][..length].copy_from_slice(&packet[..length]);
-                meta[0] = quinn::udp::RecvMeta {
-                    addr: self.peer,
-                    len: length,
-                    stride: length,
-                    ecn: None,
-                    dst_ip: None,
-                };
-                Poll::Ready(Ok(1))
+        loop {
+            match Pin::new(&mut *incoming).poll_recv(cx) {
+                Poll::Ready(Some(packet)) => {
+                    if packet.len() > bufs[0].len() {
+                        continue;
+                    }
+                    let length = packet.len();
+                    bufs[0][..length].copy_from_slice(&packet);
+                    meta[0] = quinn::udp::RecvMeta {
+                        addr: self.peer,
+                        len: length,
+                        stride: length,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    return Poll::Ready(Ok(1));
+                }
+                Poll::Ready(None) => return Poll::Ready(Err(self.closed_error())),
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Ready(None) => Poll::Ready(Err(self.closed_error())),
-            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -344,5 +355,98 @@ mod tests {
             .expect("full receive queue blocked policy datagram sends")
             .unwrap();
         assert_eq!(sent.2, b"quic ack");
+    }
+
+    #[tokio::test]
+    async fn quinn_socket_keeps_receiving_when_policy_send_queue_is_full() {
+        use quinn::AsyncUdpSocket;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (session_tx, _session_rx) = mpsc::channel(1);
+            let (reply_tx, reply_rx) = mpsc::channel(4);
+            let (done_tx, done) = oneshot::channel::<Result<()>>();
+            let task = tokio::spawn(async move {
+                let _done_tx = done_tx;
+                pending::<()>().await;
+            });
+            let datagram = PolicyDatagram::new(session_tx, reply_rx, done, task);
+            let peer: SocketAddr = "198.51.100.1:443".parse().unwrap();
+            let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
+            let transmit = quinn::udp::Transmit {
+                destination: peer,
+                ecn: None,
+                contents: b"blocked-send",
+                segment_size: None,
+                src_ip: None,
+            };
+
+            // Saturate the downstream session_tx (cap=1) so the send loop is
+            // blocked awaiting downstream send capacity.
+            socket.try_send(&transmit).unwrap();
+            socket.try_send(&transmit).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Incoming replies must still flow without deadlocking on the blocked send.
+            reply_tx
+                .send((
+                    "proxy.example.test".into(),
+                    peer.port(),
+                    b"reply-ok".to_vec(),
+                ))
+                .await
+                .unwrap();
+
+            let mut buf = [0u8; 64];
+            let mut meta = [quinn::udp::RecvMeta::default()];
+            let count =
+                poll_fn(|cx| socket.poll_recv(cx, &mut [io::IoSliceMut::new(&mut buf)], &mut meta))
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(&buf[..meta[0].len], b"reply-ok");
+            assert_eq!(meta[0].stride, b"reply-ok".len());
+        })
+        .await
+        .expect("full policy send queue deadlocked poll_recv");
+    }
+
+    #[tokio::test]
+    async fn quinn_socket_drops_oversized_incoming_datagrams_without_truncating() {
+        use quinn::AsyncUdpSocket;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (session_tx, _session_rx) = mpsc::channel(4);
+            let (reply_tx, reply_rx) = mpsc::channel(4);
+            let (done_tx, done) = oneshot::channel::<Result<()>>();
+            let task = tokio::spawn(async move {
+                let _done_tx = done_tx;
+                pending::<()>().await;
+            });
+            let datagram = PolicyDatagram::new(session_tx, reply_rx, done, task);
+            let peer: SocketAddr = "198.51.100.2:443".parse().unwrap();
+            let socket = PolicyUdpSocket::new(datagram, "proxy.example.test".into(), peer);
+
+            reply_tx
+                .send(("proxy.example.test".into(), peer.port(), vec![0xaa; 32]))
+                .await
+                .unwrap();
+            reply_tx
+                .send(("proxy.example.test".into(), peer.port(), b"good".to_vec()))
+                .await
+                .unwrap();
+
+            let mut small_buf = [0u8; 8];
+            let mut meta = [quinn::udp::RecvMeta::default()];
+            let count = poll_fn(|cx| {
+                socket.poll_recv(cx, &mut [io::IoSliceMut::new(&mut small_buf)], &mut meta)
+            })
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(&small_buf[..meta[0].len], b"good");
+            assert_eq!(meta[0].stride, 4);
+        })
+        .await
+        .expect("oversized datagram drop test timed out");
     }
 }

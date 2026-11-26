@@ -53,7 +53,10 @@ mod windows_packet_info;
 #[path = "route/windows_route_interface.rs"]
 mod windows_route_interface;
 
-pub use datagram::{DatagramFeedback, DatagramObserver, PolicyDatagram, UdpSessionPacket};
+pub use datagram::{
+    DatagramFeedback, DatagramObserver, PolicyDatagram, PolicyDatagramReceiver,
+    PolicyDatagramSender, UdpSessionPacket,
+};
 #[cfg(target_os = "linux")]
 pub use route_interface::routed_interface;
 pub use socket::{

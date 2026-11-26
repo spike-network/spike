@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Both wire formats count fragments in one byte.
 const MAX_FRAGMENTS: usize = u8::MAX as usize;
+/// Maximum reassembled UDP payload size.
+const MAX_UDP_PAYLOAD: usize = 65_535;
 /// Incomplete packets kept per QUIC session before the oldest is dropped.
 const PENDING_MAX: usize = 32;
 /// Lost fragments leave partial packets behind; expire them like UDP would.
@@ -53,6 +55,7 @@ pub(crate) struct Defragmenter<A> {
 struct Pending<A> {
     chunks: Vec<Option<Vec<u8>>>,
     missing: usize,
+    total_bytes: usize,
     address: Option<A>,
     created: Instant,
 }
@@ -80,6 +83,9 @@ impl<A> Defragmenter<A> {
         if total == 0 || id >= total {
             bail!("UDP fragment {id} of {total} is out of range");
         }
+        if payload.len() > MAX_UDP_PAYLOAD {
+            bail!("UDP packet exceeds maximum payload size ({MAX_UDP_PAYLOAD} bytes)");
+        }
         if total == 1 {
             let Some(address) = address else {
                 bail!("unfragmented UDP packet has no address");
@@ -102,6 +108,7 @@ impl<A> Defragmenter<A> {
         let pending = self.pending.entry(key).or_insert_with(|| Pending {
             chunks: vec![None; usize::from(total)],
             missing: usize::from(total),
+            total_bytes: 0,
             address: None,
             created: Instant::now(),
         });
@@ -109,7 +116,13 @@ impl<A> Defragmenter<A> {
         if slot.is_some() {
             return Ok(None);
         }
+        let next_total = pending.total_bytes.saturating_add(payload.len());
+        if next_total > MAX_UDP_PAYLOAD {
+            self.pending.remove(&key);
+            bail!("fragmented UDP packet exceeds maximum payload size ({MAX_UDP_PAYLOAD} bytes)");
+        }
         *slot = Some(payload.to_vec());
+        pending.total_bytes = next_total;
         pending.missing -= 1;
         if pending.address.is_none() {
             pending.address = address;
@@ -124,10 +137,11 @@ impl<A> Defragmenter<A> {
         let Some(address) = pending.address else {
             bail!("fragmented UDP packet has no address");
         };
-        Ok(Some((
-            address,
-            pending.chunks.into_iter().flatten().flatten().collect(),
-        )))
+        let mut joined = Vec::with_capacity(pending.total_bytes);
+        for chunk in pending.chunks.into_iter().flatten() {
+            joined.extend_from_slice(&chunk);
+        }
+        Ok(Some((address, joined)))
     }
 
     fn expire(&mut self) {
@@ -254,5 +268,56 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(defragmenter.pending.len(), PENDING_MAX);
+    }
+
+    #[test]
+    fn rejects_reassembled_payloads_larger_than_max_udp_payload() {
+        let mut defragmenter = Defragmenter::default();
+        let oversize = vec![0x5a_u8; MAX_UDP_PAYLOAD + 1];
+        assert!(
+            defragmenter
+                .push(fragment(
+                    10,
+                    0,
+                    1,
+                    Some("oversize.example.test:53"),
+                    &oversize
+                ))
+                .is_err()
+        );
+
+        let chunk_a = vec![0x11_u8; 40_000];
+        let chunk_b = vec![0x22_u8; 25_536];
+        assert!(
+            defragmenter
+                .push(fragment(
+                    11,
+                    0,
+                    2,
+                    Some("oversize.example.test:53"),
+                    &chunk_a
+                ))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            defragmenter
+                .push(fragment(11, 1, 2, None, &chunk_b))
+                .is_err()
+        );
+        assert!(defragmenter.pending.is_empty());
+
+        let exact_b = vec![0x22_u8; MAX_UDP_PAYLOAD - chunk_a.len()];
+        assert!(
+            defragmenter
+                .push(fragment(12, 0, 2, Some("exact.example.test:53"), &chunk_a))
+                .unwrap()
+                .is_none()
+        );
+        let (_, joined) = defragmenter
+            .push(fragment(12, 1, 2, None, &exact_b))
+            .unwrap()
+            .unwrap();
+        assert_eq!(joined.len(), MAX_UDP_PAYLOAD);
     }
 }

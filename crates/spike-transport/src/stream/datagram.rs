@@ -3,14 +3,16 @@
 use anyhow::{Result, bail};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(test, feature = "test-support"))]
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub type UdpSessionPacket = (String, u16, Vec<u8>);
 pub type DatagramFeedback<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+type SharedObserver = Option<Arc<Mutex<Box<dyn DatagramObserver>>>>;
 
 /// Policy-owned observation only; transport does not select or mutate routes.
 /// Returning no feedback avoids allocating futures after the first observation.
@@ -21,6 +23,14 @@ pub trait DatagramObserver: Send + Sync {
     fn failure(&mut self) -> Option<DatagramFeedback<'_>>;
 }
 
+struct PolicyDatagramTask(JoinHandle<()>);
+
+impl Drop for PolicyDatagramTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Bidirectional datagram session provided by one resolved policy leaf.
 ///
 /// Each packet retains its destination/source address and message boundary, so
@@ -29,8 +39,23 @@ pub struct PolicyDatagram {
     tx: mpsc::Sender<UdpSessionPacket>,
     rx: mpsc::Receiver<UdpSessionPacket>,
     done: oneshot::Receiver<Result<()>>,
-    task: JoinHandle<()>,
+    task: PolicyDatagramTask,
     observer: Option<Box<dyn DatagramObserver>>,
+}
+
+/// Sending half of a split [`PolicyDatagram`].
+pub struct PolicyDatagramSender {
+    tx: mpsc::Sender<UdpSessionPacket>,
+    observer: SharedObserver,
+    _task: Arc<PolicyDatagramTask>,
+}
+
+/// Receiving half of a split [`PolicyDatagram`].
+pub struct PolicyDatagramReceiver {
+    rx: mpsc::Receiver<UdpSessionPacket>,
+    done: oneshot::Receiver<Result<()>>,
+    observer: SharedObserver,
+    _task: Arc<PolicyDatagramTask>,
 }
 
 impl PolicyDatagram {
@@ -46,9 +71,36 @@ impl PolicyDatagram {
             tx,
             rx,
             done,
-            task,
+            task: PolicyDatagramTask(task),
             observer: None,
         }
+    }
+
+    /// Split into independent send and receive halves so backpressure in one
+    /// direction cannot block progress in the other.
+    pub fn split(self) -> (PolicyDatagramSender, PolicyDatagramReceiver) {
+        let Self {
+            tx,
+            rx,
+            done,
+            task,
+            observer,
+        } = self;
+        let task = Arc::new(task);
+        let observer = observer.map(|observer| Arc::new(Mutex::new(observer)));
+        (
+            PolicyDatagramSender {
+                tx,
+                observer: observer.clone(),
+                _task: Arc::clone(&task),
+            },
+            PolicyDatagramReceiver {
+                rx,
+                done,
+                observer,
+                _task: task,
+            },
+        )
     }
 
     /// Attach policy-owned feedback without changing the transport's route.
@@ -165,9 +217,77 @@ impl PolicyDatagram {
     }
 }
 
-impl Drop for PolicyDatagram {
-    fn drop(&mut self) {
-        self.task.abort();
+impl PolicyDatagramSender {
+    pub async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
+        if let Some(observer) = &self.observer {
+            observer.lock().await.sent();
+        }
+        let result = self
+            .tx
+            .send((host, port, payload))
+            .await
+            .map_err(|_| anyhow::anyhow!("policy datagram transport closed"));
+        if result.is_err() {
+            report_shared_failure(&self.observer).await;
+        }
+        result
+    }
+}
+
+impl PolicyDatagramReceiver {
+    pub async fn recv(&mut self) -> Result<UdpSessionPacket> {
+        loop {
+            let silent_remaining = if let Some(observer) = &self.observer {
+                observer.lock().await.response_timeout()
+            } else {
+                None
+            };
+            let packet = if let Some(remaining) = silent_remaining {
+                tokio::select! {
+                    packet = self.rx.recv() => packet,
+                    () = tokio::time::sleep(remaining) => {
+                        report_shared_failure(&self.observer).await;
+                        continue;
+                    }
+                }
+            } else {
+                self.rx.recv().await
+            };
+            if let Some(packet) = packet {
+                report_shared_success(&self.observer).await;
+                return Ok(packet);
+            }
+            break;
+        }
+        match (&mut self.done).await {
+            Ok(Ok(())) => std::future::pending().await,
+            Ok(Err(error)) => {
+                report_shared_failure(&self.observer).await;
+                Err(error)
+            }
+            Err(_) => {
+                report_shared_failure(&self.observer).await;
+                bail!("policy datagram transport task stopped unexpectedly")
+            }
+        }
+    }
+}
+
+async fn report_shared_success(observer: &SharedObserver) {
+    if let Some(observer) = observer {
+        let mut guard = observer.lock().await;
+        if let Some(feedback) = guard.success() {
+            feedback.await;
+        }
+    }
+}
+
+async fn report_shared_failure(observer: &SharedObserver) {
+    if let Some(observer) = observer {
+        let mut guard = observer.lock().await;
+        if let Some(feedback) = guard.failure() {
+            feedback.await;
+        }
     }
 }
 
@@ -284,13 +404,13 @@ mod tests {
             }
         }
         let mut fixture = fixture();
-        fixture.datagram.task.abort();
+        fixture.datagram.task.0.abort();
         let (dropped, notified) = oneshot::channel();
         let guard = NotifyDrop(Some(dropped));
-        fixture.datagram.task = tokio::spawn(async move {
+        fixture.datagram.task = PolicyDatagramTask(tokio::spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await;
-        });
+        }));
         drop(fixture.datagram);
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
