@@ -458,6 +458,7 @@ fn udp_error_classification_separates_transient_rebind_and_fatal() {
         io::ErrorKind::Interrupted,
         io::ErrorKind::TimedOut,
         io::ErrorKind::OutOfMemory,
+        io::ErrorKind::PermissionDenied,
     ] {
         assert_eq!(
             classify_udp_error(&io::Error::new(kind, "transient")),
@@ -466,7 +467,7 @@ fn udp_error_classification_separates_transient_rebind_and_fatal() {
         );
     }
     #[cfg(unix)]
-    for code in [libc::ENOBUFS, libc::ENOMEM, libc::EMSGSIZE] {
+    for code in [libc::ENOBUFS, libc::ENOMEM, libc::EMSGSIZE, libc::EPERM] {
         assert_eq!(
             classify_udp_error(&io::Error::from_raw_os_error(code)),
             UdpErrorAction::Transient,
@@ -488,7 +489,6 @@ fn udp_error_classification_separates_transient_rebind_and_fatal() {
         io::ErrorKind::NetworkUnreachable,
         io::ErrorKind::HostUnreachable,
         io::ErrorKind::ConnectionAborted,
-        io::ErrorKind::PermissionDenied,
     ] {
         assert_eq!(
             classify_udp_error(&io::Error::new(kind, "network changed")),
@@ -524,6 +524,10 @@ enum MockDirectSocket {
     FailSend(io::ErrorKind),
     FailRecv(io::ErrorKind),
     Real(Arc<UdpSocket>),
+    Scripted {
+        socket: Arc<UdpSocket>,
+        send_errors: Arc<Mutex<std::collections::VecDeque<Option<io::ErrorKind>>>>,
+    },
 }
 
 impl DirectSocketSession for &MockDirectSocket {
@@ -532,6 +536,16 @@ impl DirectSocketSession for &MockDirectSocket {
             MockDirectSocket::FailSend(kind) => Err(io::Error::new(*kind, "mock send failure")),
             MockDirectSocket::FailRecv(_) => Ok(packet.len()),
             MockDirectSocket::Real(socket) => socket.send(packet).await,
+            MockDirectSocket::Scripted {
+                socket,
+                send_errors,
+            } => {
+                let next = send_errors.lock().unwrap().pop_front().flatten();
+                if let Some(kind) = next {
+                    return Err(io::Error::new(kind, "scripted send failure"));
+                }
+                socket.send(packet).await
+            }
         }
     }
 
@@ -539,13 +553,17 @@ impl DirectSocketSession for &MockDirectSocket {
         match self {
             MockDirectSocket::FailSend(_) => std::future::pending().await,
             MockDirectSocket::FailRecv(kind) => Err(io::Error::new(*kind, "mock recv failure")),
-            MockDirectSocket::Real(socket) => socket.recv(buffer).await,
+            MockDirectSocket::Real(socket) | MockDirectSocket::Scripted { socket, .. } => {
+                socket.recv(buffer).await
+            }
         }
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {
         match self {
-            MockDirectSocket::Real(socket) => socket.peer_addr().ok(),
+            MockDirectSocket::Real(socket) | MockDirectSocket::Scripted { socket, .. } => {
+                socket.peer_addr().ok()
+            }
             MockDirectSocket::FailSend(_) | MockDirectSocket::FailRecv(_) => None,
         }
     }
@@ -559,24 +577,28 @@ impl DirectSocketOwner for MockDirectSocket {
     }
 }
 
+fn mock_direct_runtime() -> Arc<Mutex<WireGuardSessionRuntime>> {
+    Arc::new(Mutex::new(WireGuardSessionRuntime {
+        peers: vec![WireGuardPeerRuntime {
+            transport: "direct".into(),
+            transport_endpoint: None,
+            handshake_started: None,
+            last_handshake: None,
+            error: None,
+        }],
+        error: None,
+    }))
+}
+
 #[tokio::test]
-async fn direct_peer_rebinds_on_addr_not_available_and_caps_consecutive_failures() {
+async fn direct_peer_rebinds_on_addr_not_available_and_stops_when_budget_expires() {
     tokio::time::timeout(Duration::from_secs(5), async {
         // 1. Recovery: first send fails with AddrNotAvailable -> rebind succeeds -> packet retried and reply received.
         let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let server_addr = server.local_addr().unwrap();
         let rebind_calls = Arc::new(AtomicUsize::new(0));
         let rebind_calls_clone = Arc::clone(&rebind_calls);
-        let runtime = Arc::new(Mutex::new(WireGuardSessionRuntime {
-            peers: vec![WireGuardPeerRuntime {
-                transport: "direct".into(),
-                transport_endpoint: None,
-                handshake_started: None,
-                last_handshake: None,
-                error: None,
-            }],
-            error: None,
-        }));
+        let runtime = mock_direct_runtime();
         let (send, outgoing) = peer_channel(4);
         let (incoming, mut received) = peer_event_channel(4);
         let worker = tokio::spawn(run_direct_peer_loop(
@@ -588,6 +610,11 @@ async fn direct_peer_rebinds_on_addr_not_available_and_caps_consecutive_failures
             },
             MockDirectSocket::FailSend(io::ErrorKind::AddrNotAvailable),
             false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(200),
+                base_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(40),
+            },
             move || {
                 let calls = Arc::clone(&rebind_calls_clone);
                 async move {
@@ -624,21 +651,13 @@ async fn direct_peer_rebinds_on_addr_not_available_and_caps_consecutive_failures
         drop(send);
         worker.await.unwrap();
 
-        // 2. Cap: persistent AddrNotAvailable + failing rebinds emit PeerEvent::Error cleanly.
+        // 2. Time budget expiration: persistent AddrNotAvailable + failing rebinds emit PeerEvent::Error cleanly.
         let failed_rebinds = Arc::new(AtomicUsize::new(0));
         let failed_rebinds_clone = Arc::clone(&failed_rebinds);
-        let runtime2 = Arc::new(Mutex::new(WireGuardSessionRuntime {
-            peers: vec![WireGuardPeerRuntime {
-                transport: "direct".into(),
-                transport_endpoint: None,
-                handshake_started: None,
-                last_handshake: None,
-                error: None,
-            }],
-            error: None,
-        }));
+        let runtime2 = mock_direct_runtime();
         let (_send2, outgoing2) = peer_channel(4);
         let (incoming2, mut received2) = peer_event_channel(4);
+        let started = Instant::now();
         let worker2 = tokio::spawn(run_direct_peer_loop(
             PeerWorker {
                 peer: 0,
@@ -648,6 +667,11 @@ async fn direct_peer_rebinds_on_addr_not_available_and_caps_consecutive_failures
             },
             MockDirectSocket::FailRecv(io::ErrorKind::AddrNotAvailable),
             false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(120),
+                base_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(30),
+            },
             move || {
                 let calls = Arc::clone(&failed_rebinds_clone);
                 async move {
@@ -658,10 +682,19 @@ async fn direct_peer_rebinds_on_addr_not_available_and_caps_consecutive_failures
             |_current| async { Ok(None) },
         ));
         let Some(PeerEvent::Error { peer: 0, reason }) = received2.recv().await else {
-            panic!("expected PeerEvent::Error after consecutive rebind failures");
+            panic!("expected PeerEvent::Error after rebind budget expired");
         };
         assert!(reason.contains("rebind failed"), "{reason}");
-        assert_eq!(failed_rebinds.load(Ordering::SeqCst), 5);
+        assert!(
+            failed_rebinds.load(Ordering::SeqCst) >= 4,
+            "expected multiple backed-off rebind attempts before budget expiry, got {}",
+            failed_rebinds.load(Ordering::SeqCst)
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "rebind budget exited too early: {:?}",
+            started.elapsed()
+        );
         worker2.await.unwrap();
     })
     .await
@@ -760,6 +793,413 @@ async fn driver_clamps_tcp_mss_in_both_outbound_and_inbound_directions() {
             &IpAddress::Ipv4(*peer_ep.ip()),
             &IpAddress::Ipv4(*local_ep.ip()),
         ));
+
+        harness.driver.abort();
+        let _ = harness.driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
+    assert_eq!(NETSTACK_TCP_BUFFER_SIZE, 512 * 1024);
+
+    let policy = RebindPolicy::default();
+    assert_eq!(policy.failure_budget, Duration::from_secs(30));
+    assert_eq!(policy.base_backoff, Duration::from_millis(50));
+    assert_eq!(policy.max_backoff, Duration::from_secs(2));
+    assert_eq!(policy.backoff_delay(1), None);
+    assert_eq!(policy.backoff_delay(2), Some(Duration::from_millis(50)));
+    assert_eq!(policy.backoff_delay(3), Some(Duration::from_millis(100)));
+    assert_eq!(policy.backoff_delay(4), Some(Duration::from_millis(200)));
+    assert_eq!(policy.backoff_delay(5), Some(Duration::from_millis(400)));
+    assert_eq!(policy.backoff_delay(6), Some(Duration::from_millis(800)));
+    assert_eq!(policy.backoff_delay(7), Some(Duration::from_millis(1600)));
+    assert_eq!(policy.backoff_delay(8), Some(Duration::from_secs(2)));
+    assert_eq!(policy.backoff_delay(25), Some(Duration::from_secs(2)));
+}
+
+#[test]
+fn split_inner_packet_uses_zero_copy_fast_path_within_mtu_and_fragments_oversized() {
+    let v4_ids = AtomicU16::new(1);
+    let v6_ids = AtomicU32::new(1);
+
+    let exact_mtu = ipv4_udp_packet(0, &[0x2a; 1280 - 20]);
+    assert_eq!(exact_mtu.len(), 1280);
+    match split_inner_packet(&exact_mtu, 1280, &v4_ids, &v6_ids).unwrap() {
+        PacketFragments::Single(slice) => {
+            assert_eq!(slice.as_ptr(), exact_mtu.as_ptr());
+            assert_eq!(slice.len(), exact_mtu.len());
+        }
+        PacketFragments::Multiple(_) => panic!("expected zero-copy fast path for packet <= MTU"),
+    }
+
+    let oversized = ipv4_udp_packet(0, &[0x3b; 1400]);
+    match split_inner_packet(&oversized, 1280, &v4_ids, &v6_ids).unwrap() {
+        PacketFragments::Multiple(fragments) => {
+            assert!(fragments.len() >= 2);
+            assert!(fragments.iter().all(|fragment| fragment.len() <= 1280));
+        }
+        PacketFragments::Single(_) => panic!("expected fragmentation for packet > MTU"),
+    }
+}
+
+#[tokio::test]
+async fn direct_peer_treats_permission_denied_as_transient_without_rebind() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        client.connect(server_addr).await.unwrap();
+
+        let rebind_calls = Arc::new(AtomicUsize::new(0));
+        let rebind_calls_clone = Arc::clone(&rebind_calls);
+        let errors = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Some(io::ErrorKind::PermissionDenied),
+            Some(io::ErrorKind::PermissionDenied),
+            None,
+        ])));
+        let runtime = mock_direct_runtime();
+        let (send, outgoing) = peer_channel(8);
+        let (incoming, mut received) = peer_event_channel(8);
+        let worker = tokio::spawn(run_direct_peer_loop(
+            PeerWorker {
+                peer: 0,
+                outgoing,
+                incoming,
+                runtime: Arc::clone(&runtime),
+            },
+            MockDirectSocket::Scripted {
+                socket: Arc::new(client),
+                send_errors: errors,
+            },
+            false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(100),
+                base_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+            move || {
+                let calls = Arc::clone(&rebind_calls_clone);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    bail!("permission denied must never trigger rebind")
+                }
+            },
+            |_current| async { Ok(None) },
+        ));
+
+        send.try_send_packet(0, b"drop-eperm-1".to_vec()).unwrap();
+        send.try_send_packet(0, b"drop-eperm-2".to_vec()).unwrap();
+        send.try_send_packet(0, b"after-eperm".to_vec()).unwrap();
+
+        let mut buf = [0u8; 64];
+        let (len, peer_addr) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"after-eperm");
+        server.send_to(b"eperm-ok", peer_addr).await.unwrap();
+        let Some(PeerEvent::Packet {
+            peer: 0, packet, ..
+        }) = received.recv().await
+        else {
+            panic!("expected reply after transient PermissionDenied errors");
+        };
+        assert_eq!(packet, b"eperm-ok");
+        assert_eq!(rebind_calls.load(Ordering::SeqCst), 0);
+
+        drop(send);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_peer_recovers_after_more_than_five_rebind_failures_within_budget() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let rebind_calls = Arc::new(AtomicUsize::new(0));
+        let rebind_calls_clone = Arc::clone(&rebind_calls);
+        let runtime = mock_direct_runtime();
+        let (send, outgoing) = peer_channel(4);
+        let (incoming, mut received) = peer_event_channel(4);
+        let worker = tokio::spawn(run_direct_peer_loop(
+            PeerWorker {
+                peer: 0,
+                outgoing,
+                incoming,
+                runtime: Arc::clone(&runtime),
+            },
+            MockDirectSocket::FailSend(io::ErrorKind::NetworkUnreachable),
+            false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(500),
+                base_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(20),
+            },
+            move || {
+                let calls = Arc::clone(&rebind_calls_clone);
+                async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if attempt <= 7 {
+                        bail!("mock wifi roaming attempt {attempt}");
+                    }
+                    let fresh = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                    fresh.connect(server_addr).await?;
+                    Ok(MockDirectSocket::Real(Arc::new(fresh)))
+                }
+            },
+            |_current| async { Ok(None) },
+        ));
+
+        send.try_send_packet(0, b"\x04roam-recovered".to_vec())
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (len, peer_addr) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"\x04roam-recovered");
+        server.send_to(b"roam-reply", peer_addr).await.unwrap();
+        let Some(PeerEvent::Packet {
+            peer: 0, packet, ..
+        }) = received.recv().await
+        else {
+            panic!("expected reply after recovering on 8th rebind attempt");
+        };
+        assert_eq!(packet, b"roam-reply");
+        assert_eq!(rebind_calls.load(Ordering::SeqCst), 8);
+        assert_eq!(runtime.lock().unwrap().peers[0].error, None);
+
+        drop(send);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_peer_resets_budget_after_traffic_and_caps_broken_rebound_sockets() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Two separate failure waves whose combined duration exceeds a single budget
+        //    both recover because healthy traffic between them resets the failure window.
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let rebind_calls = Arc::new(AtomicUsize::new(0));
+        let rebind_calls_clone = Arc::clone(&rebind_calls);
+        let runtime = mock_direct_runtime();
+        let (send, outgoing) = peer_channel(8);
+        let (incoming, mut received) = peer_event_channel(8);
+        let worker = tokio::spawn(run_direct_peer_loop(
+            PeerWorker {
+                peer: 0,
+                outgoing,
+                incoming,
+                runtime: Arc::clone(&runtime),
+            },
+            MockDirectSocket::FailSend(io::ErrorKind::AddrNotAvailable),
+            false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(160),
+                base_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(30),
+            },
+            move || {
+                let calls = Arc::clone(&rebind_calls_clone);
+                async move {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if matches!(attempt, 1..=4 | 6..=9) {
+                        bail!("mock temporary outage attempt {attempt}");
+                    }
+                    let fresh = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                    fresh.connect(server_addr).await?;
+                    if attempt == 5 {
+                        // Succeed once, then fail on the second send to trigger wave 2.
+                        Ok(MockDirectSocket::Scripted {
+                            socket: Arc::new(fresh),
+                            send_errors: Arc::new(Mutex::new(std::collections::VecDeque::from([
+                                None,
+                                Some(io::ErrorKind::AddrNotAvailable),
+                            ]))),
+                        })
+                    } else {
+                        Ok(MockDirectSocket::Real(Arc::new(fresh)))
+                    }
+                }
+            },
+            |_current| async { Ok(None) },
+        ));
+
+        let mut buf = [0u8; 64];
+        send.try_send_packet(0, b"wave-1".to_vec()).unwrap();
+        let (len, peer_addr) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"wave-1");
+        server.send_to(b"reply-1", peer_addr).await.unwrap();
+        let Some(PeerEvent::Packet { packet, .. }) = received.recv().await else {
+            panic!("expected reply for wave 1");
+        };
+        assert_eq!(packet, b"reply-1");
+
+        send.try_send_packet(0, b"wave-2".to_vec()).unwrap();
+        let (len, peer_addr) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"wave-2");
+        server.send_to(b"reply-2", peer_addr).await.unwrap();
+        let Some(PeerEvent::Packet { packet, .. }) = received.recv().await else {
+            panic!("expected reply for wave 2 after budget reset");
+        };
+        assert_eq!(packet, b"reply-2");
+        assert_eq!(rebind_calls.load(Ordering::SeqCst), 10);
+        drop(send);
+        worker.await.unwrap();
+
+        // 2. If rebind() returns sockets that keep failing with AddrNotAvailable, the
+        //    continuous failure window still expires cleanly instead of spinning forever.
+        let broken_rebinds = Arc::new(AtomicUsize::new(0));
+        let broken_rebinds_clone = Arc::clone(&broken_rebinds);
+        let (_send2, outgoing2) = peer_channel(4);
+        let (incoming2, mut received2) = peer_event_channel(4);
+        let worker2 = tokio::spawn(run_direct_peer_loop(
+            PeerWorker {
+                peer: 0,
+                outgoing: outgoing2,
+                incoming: incoming2,
+                runtime: mock_direct_runtime(),
+            },
+            MockDirectSocket::FailRecv(io::ErrorKind::AddrNotAvailable),
+            false,
+            RebindPolicy {
+                failure_budget: Duration::from_millis(100),
+                base_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(25),
+            },
+            move || {
+                let calls = Arc::clone(&broken_rebinds_clone);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(MockDirectSocket::FailRecv(io::ErrorKind::AddrNotAvailable))
+                }
+            },
+            |_current| async { Ok(None) },
+        ));
+        let Some(PeerEvent::Error { peer: 0, reason }) = received2.recv().await else {
+            panic!("expected PeerEvent::Error when rebound sockets remain unusable");
+        };
+        assert!(reason.contains("rebind attempts"), "{reason}");
+        assert!(broken_rebinds.load(Ordering::SeqCst) >= 3);
+        worker2.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn driver_reuses_scratch_buffers_for_handshake_flush_and_data_packets() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let local_private = x25519::StaticSecret::from([25_u8; 32]);
+        let local_public = x25519::PublicKey::from(&local_private);
+        let peer_private = x25519::StaticSecret::from([26_u8; 32]);
+        let peer_public = x25519::PublicKey::from(&peer_private);
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             self-ip-v6 = 2001:db8::2\n\
+             mtu = 1280\n\
+             peer = (public-key = {}, allowed-ips = \"192.0.2.0/24, 2001:db8::/64\", endpoint = 203.0.113.26:51820)",
+            b64(&local_private.to_bytes()),
+            b64(peer_public.as_bytes()),
+        ));
+        let mut harness = spawn_driver_harness(
+            config_from_profile(&source, "test").unwrap(),
+            &local_private,
+            16,
+        );
+        let mut peer = Tunn::new(peer_private, local_public, None, None, 28, None);
+
+        // Queue an outbound IPv4 packet before any handshake completes so BoringTun buffers it
+        // and flushes it via the `WriteToNetwork` chaining loop after the handshake response.
+        let mut queued_v4 = ipv4_udp_packet(0x02, b"queued-before-handshake");
+        queued_v4[12..16].copy_from_slice(&Ipv4Addr::new(192, 0, 2, 2).octets());
+        queued_v4[16..20].copy_from_slice(&Ipv4Addr::new(192, 0, 2, 1).octets());
+        let checksum = ipv4_header_checksum(&queued_v4[..20]);
+        queued_v4[10..12].copy_from_slice(&checksum.to_be_bytes());
+        harness.stack_pipe.tx.send_async(&queued_v4).await;
+
+        let Some(PeerOutgoing::Packet(init)) = harness.peer_rxs[0].recv().await else {
+            panic!("expected handshake initiation triggered by queued packet");
+        };
+        assert_eq!(init[0], 1);
+        let mut scratch = vec![0_u8; 2048];
+        let TunnResult::WriteToNetwork(resp) = peer.decapsulate(None, &init, &mut scratch) else {
+            panic!("expected handshake response");
+        };
+        assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+            peer: 0,
+            packet: resp.to_vec(),
+            source: None,
+        }));
+
+        // Expect keepalive plus the flushed queued packet from the WriteToNetwork chain.
+        let mut saw_queued = false;
+        while !saw_queued {
+            let Some(PeerOutgoing::Packet(enc)) = harness.peer_rxs[0].recv().await else {
+                panic!("expected encrypted packet after handshake");
+            };
+            match peer.decapsulate(None, &enc, &mut scratch) {
+                TunnResult::Done => {}
+                TunnResult::WriteToTunnelV4(inner, _) => {
+                    assert_eq!(&inner[20..], b"queued-before-handshake");
+                    assert_eq!(inner[1] & 0b11, 0, "outbound ECN bits must be cleared");
+                    saw_queued = true;
+                }
+                other => panic!("unexpected peer decapsulate result: {other:?}"),
+            }
+        }
+
+        // Send multiple inbound IPv4 (with ECN bits) and IPv6 packets to exercise scratch reuse
+        // and immediate loop break after WriteToTunnelV4 / WriteToTunnelV6.
+        for round in 0..4u8 {
+            let mut inbound_v4 = ipv4_udp_packet(0x03, &[0x40 + round; 64]);
+            inbound_v4[12..16].copy_from_slice(&Ipv4Addr::new(192, 0, 2, 1).octets());
+            inbound_v4[16..20].copy_from_slice(&Ipv4Addr::new(192, 0, 2, 2).octets());
+            inbound_v4[10..12].fill(0);
+            let sum = ipv4_header_checksum(&inbound_v4[..20]);
+            inbound_v4[10..12].copy_from_slice(&sum.to_be_bytes());
+            let TunnResult::WriteToNetwork(enc_v4) = peer.encapsulate(&inbound_v4, &mut scratch)
+            else {
+                panic!("expected encrypted inbound IPv4 packet");
+            };
+            assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+                peer: 0,
+                packet: enc_v4.to_vec(),
+                source: None,
+            }));
+            let delivered_v4 = harness.stack_pipe.rx.recv_async().await.unwrap();
+            assert_eq!(delivered_v4[1] & 0b11, 0, "inbound IPv4 ECN must be cleared");
+            assert_eq!(ipv4_header_checksum(&delivered_v4[..20]), 0);
+            assert_eq!(&delivered_v4[20..], &[0x40 + round; 64]);
+
+            let mut inbound_v6 = ipv6_udp_packet(&[0x80 + round; 64]);
+            inbound_v6[1] |= 0x30; // Set IPv6 ECN bits
+            inbound_v6[8..24]
+                .copy_from_slice(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1).octets());
+            inbound_v6[24..40]
+                .copy_from_slice(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2).octets());
+            let TunnResult::WriteToNetwork(enc_v6) = peer.encapsulate(&inbound_v6, &mut scratch)
+            else {
+                panic!("expected encrypted inbound IPv6 packet");
+            };
+            assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+                peer: 0,
+                packet: enc_v6.to_vec(),
+                source: None,
+            }));
+            let delivered_v6 = harness.stack_pipe.rx.recv_async().await.unwrap();
+            assert_eq!(
+                delivered_v6[1] & 0x30,
+                0,
+                "inbound IPv6 ECN must be cleared"
+            );
+            assert_eq!(&delivered_v6[40..], &[0x80 + round; 64]);
+        }
 
         harness.driver.abort();
         let _ = harness.driver.await;

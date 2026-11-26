@@ -7,7 +7,10 @@
 //! A runtime handler attached to the policy engine routes both, and its UDP
 //! replies come back here to be encrypted for the peer.
 
-use super::{NETSTACK_INGRESS_BYTES, NETSTACK_MTU, NETWORK_PACKET_QUEUE, WireGuardConfig};
+use super::{
+    NETSTACK_INGRESS_BYTES, NETSTACK_MTU, NETSTACK_TCP_BUFFER_SIZE, NETWORK_PACKET_QUEUE,
+    WireGuardConfig,
+};
 use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpDatagram, parse_udp_packet};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -134,7 +137,7 @@ pub(super) async fn start(
 ) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
     let netstack_config = ts_netstack_smoltcp::netcore::Config {
         mtu: NETSTACK_MTU,
-        tcp_buffer_size: 64 * 1024,
+        tcp_buffer_size: NETSTACK_TCP_BUFFER_SIZE,
         command_channel_capacity: Some(256),
         ..Default::default()
     };

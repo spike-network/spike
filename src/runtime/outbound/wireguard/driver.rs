@@ -1,9 +1,9 @@
 use super::*;
 
 const DIRECT_RECEIVE_ERROR_DELAY: Duration = Duration::from_millis(50);
-const MAX_CONSECUTIVE_REBIND_FAILURES: usize = 5;
+const REBIND_FAILURE_BUDGET: Duration = Duration::from_secs(30);
 const DIRECT_REBIND_BASE_BACKOFF: Duration = Duration::from_millis(50);
-const DIRECT_REBIND_MAX_BACKOFF: Duration = Duration::from_millis(800);
+const DIRECT_REBIND_MAX_BACKOFF: Duration = Duration::from_secs(2);
 const TCP_PROTOCOL: u8 = 6;
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_OPTION_EOL: u8 = 0;
@@ -226,9 +226,9 @@ pub(super) struct PeerWorker {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UdpErrorAction {
-    /// Temporary ICMP or socket buffer condition; keep using the same socket.
+    /// Temporary ICMP, firewall/conntrack, or socket buffer condition; keep using the same socket.
     Transient,
-    /// Local address, interface, route, or permission state changed; rebind a fresh socket.
+    /// Local address, interface, or route state changed; rebind a fresh socket.
     Rebind,
     /// Unrecoverable socket error; stop the peer transport.
     Fatal,
@@ -242,7 +242,6 @@ pub(super) fn classify_udp_error(error: &io::Error) -> UdpErrorAction {
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::PermissionDenied
     );
     #[cfg(unix)]
     let rebind_os = matches!(error.raw_os_error(), Some(libc::EHOSTDOWN));
@@ -262,6 +261,8 @@ pub(super) fn classify_udp_error(error: &io::Error) -> UdpErrorAction {
             | io::ErrorKind::Interrupted
             | io::ErrorKind::TimedOut
             | io::ErrorKind::OutOfMemory
+            // On Linux, transient nf_conntrack exhaustion and firewall rejects surface as EPERM.
+            | io::ErrorKind::PermissionDenied
     );
     #[cfg(unix)]
     let transient_os = matches!(
@@ -279,17 +280,187 @@ pub(super) fn classify_udp_error(error: &io::Error) -> UdpErrorAction {
     UdpErrorAction::Fatal
 }
 
-fn rebind_backoff_delay(attempt: usize) -> Option<Duration> {
-    if attempt <= 1 {
-        return None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RebindPolicy {
+    pub(super) failure_budget: Duration,
+    pub(super) base_backoff: Duration,
+    pub(super) max_backoff: Duration,
+}
+
+impl Default for RebindPolicy {
+    fn default() -> Self {
+        Self {
+            failure_budget: REBIND_FAILURE_BUDGET,
+            base_backoff: DIRECT_REBIND_BASE_BACKOFF,
+            max_backoff: DIRECT_REBIND_MAX_BACKOFF,
+        }
     }
-    let shift = u32::try_from(attempt - 2).unwrap_or(u32::MAX).min(10);
-    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-    Some(
-        DIRECT_REBIND_BASE_BACKOFF
-            .saturating_mul(factor)
-            .min(DIRECT_REBIND_MAX_BACKOFF),
-    )
+}
+
+impl RebindPolicy {
+    pub(super) fn backoff_delay(&self, attempt: usize) -> Option<Duration> {
+        if attempt <= 1 {
+            return None;
+        }
+        let shift = u32::try_from(attempt - 2).unwrap_or(u32::MAX).min(20);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        Some(
+            self.base_backoff
+                .saturating_mul(factor)
+                .min(self.max_backoff),
+        )
+    }
+
+    fn budget_exhausted(&self, elapsed: Duration) -> bool {
+        elapsed >= self.failure_budget
+    }
+
+    fn next_backoff_within_budget(
+        &self,
+        attempt: usize,
+        elapsed: Duration,
+    ) -> std::result::Result<Option<Duration>, ()> {
+        let Some(delay) = self.backoff_delay(attempt) else {
+            return Ok(None);
+        };
+        let remaining = self.failure_budget.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(());
+        }
+        Ok(Some(delay.min(remaining)))
+    }
+}
+
+#[derive(Default)]
+struct RebindWindow {
+    started: Option<tokio::time::Instant>,
+    attempts: usize,
+    last_rebound: Option<tokio::time::Instant>,
+}
+
+impl RebindWindow {
+    fn is_active(&self) -> bool {
+        self.started.is_some() || self.attempts > 0 || self.last_rebound.is_some()
+    }
+
+    fn reset(&mut self) {
+        self.started = None;
+        self.attempts = 0;
+        self.last_rebound = None;
+    }
+
+    fn prepare_recovery(&mut self, now: tokio::time::Instant, policy: &RebindPolicy) {
+        if let Some(rebound_at) = self.last_rebound
+            && policy.budget_exhausted(now.saturating_duration_since(rebound_at))
+        {
+            self.reset();
+        }
+        self.started.get_or_insert(now);
+    }
+
+    fn begin_attempt(
+        &mut self,
+        now: tokio::time::Instant,
+        policy: &RebindPolicy,
+        context: &str,
+        error: &io::Error,
+    ) -> std::result::Result<Option<Duration>, String> {
+        let started = *self.started.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(started);
+        if self.attempts > 0 && policy.budget_exhausted(elapsed) {
+            return Err(format!(
+                "{context} after {} rebind attempts over {:.1}s: {error}",
+                self.attempts,
+                elapsed.as_secs_f64(),
+            ));
+        }
+
+        let next_attempt = self.attempts + 1;
+        let delay = match policy.next_backoff_within_budget(next_attempt, elapsed) {
+            Ok(delay) => delay,
+            Err(()) => {
+                return Err(format!(
+                    "{context} after {} rebind attempts over {:.1}s: {error}",
+                    self.attempts,
+                    elapsed.as_secs_f64(),
+                ));
+            }
+        };
+        self.attempts = next_attempt;
+        Ok(delay)
+    }
+
+    fn record_rebound(
+        &mut self,
+        now: tokio::time::Instant,
+        peer: usize,
+        error: &io::Error,
+        updated: Option<SocketAddr>,
+    ) {
+        self.started.get_or_insert(now);
+        self.last_rebound = Some(now);
+        tracing::info!(
+            peer,
+            attempt = self.attempts,
+            %error,
+            ?updated,
+            "rebound WireGuard endpoint transport after network/address error"
+        );
+    }
+
+    fn record_rebind_failure(
+        &mut self,
+        now: tokio::time::Instant,
+        policy: &RebindPolicy,
+        peer: usize,
+        context: &str,
+        error: &io::Error,
+        rebind_error: &anyhow::Error,
+    ) -> std::result::Result<(), String> {
+        let started = *self.started.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(started);
+        tracing::warn!(
+            peer,
+            attempt = self.attempts,
+            elapsed_ms = elapsed.as_millis() as u64,
+            error = %format_args!("{rebind_error:#}"),
+            "failed to rebind WireGuard endpoint transport"
+        );
+        if policy.budget_exhausted(elapsed) {
+            return Err(format!(
+                "{context} (rebind failed after {} attempts over {:.1}s: {rebind_error:#}): {error}",
+                self.attempts,
+                elapsed.as_secs_f64(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_persistent_send_error(
+        &mut self,
+        now: tokio::time::Instant,
+        policy: &RebindPolicy,
+        peer: usize,
+        error: &io::Error,
+    ) -> std::result::Result<(), String> {
+        let started = *self.started.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(started);
+        if policy.budget_exhausted(elapsed) {
+            return Err(format!(
+                "send WireGuard endpoint datagram after {} network/address errors over {:.1}s: {error}",
+                self.attempts,
+                elapsed.as_secs_f64(),
+            ));
+        }
+        tracing::debug!(
+            peer,
+            attempt = self.attempts,
+            elapsed_ms = elapsed.as_millis() as u64,
+            %error,
+            "WireGuard endpoint send error persisted after rebind"
+        );
+        Ok(())
+    }
 }
 
 fn clear_peer_error(runtime: &Arc<Mutex<WireGuardSessionRuntime>>, peer: usize) {
@@ -380,6 +551,7 @@ pub(super) async fn run_direct_peer(
         worker,
         DirectUdpOwner { socket, metrics },
         refresh_enabled,
+        RebindPolicy::default(),
         move || {
             let config = rebind_config.clone();
             let resolver = Arc::clone(&rebind_resolver);
@@ -421,6 +593,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
     worker: PeerWorker,
     mut socket: S,
     refresh_enabled: bool,
+    rebind_policy: RebindPolicy,
     mut rebind: Rebind,
     mut refresh_socket: Refresh,
 ) where
@@ -453,7 +626,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
         refresh_interval,
     );
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut consecutive_rebind_failures: usize = 0;
+    let mut rebind_window = RebindWindow::default();
     let mut pending_retry: Option<Vec<u8>> = None;
 
     loop {
@@ -462,7 +635,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
             if let Some(packet) = pending_retry.take() {
                 match session.send_packet(&packet).await {
                     Ok(_) => {
-                        consecutive_rebind_failures = 0;
+                        rebind_window.reset();
                         clear_peer_error(&runtime, peer);
                     }
                     Err(error) => {
@@ -476,24 +649,15 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                                 );
                             }
                             UdpErrorAction::Rebind => {
-                                consecutive_rebind_failures += 1;
-                                if consecutive_rebind_failures >= MAX_CONSECUTIVE_REBIND_FAILURES {
-                                    incoming
-                                        .send_error(
-                                            peer,
-                                            format!(
-                                                "send WireGuard endpoint datagram after {consecutive_rebind_failures} network/address errors: {error}"
-                                            ),
-                                        )
-                                        .await;
+                                if let Err(reason) = rebind_window.record_persistent_send_error(
+                                    tokio::time::Instant::now(),
+                                    &rebind_policy,
+                                    peer,
+                                    &error,
+                                ) {
+                                    incoming.send_error(peer, reason).await;
                                     return;
                                 }
-                                tracing::debug!(
-                                    peer,
-                                    attempt = consecutive_rebind_failures,
-                                    %error,
-                                    "WireGuard endpoint send error persisted after rebind"
-                                );
                             }
                             UdpErrorAction::Fatal => {
                                 incoming
@@ -520,8 +684,8 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                         };
                         match session.send_packet(&packet).await {
                             Ok(_) => {
-                                if consecutive_rebind_failures > 0 {
-                                    consecutive_rebind_failures = 0;
+                                if rebind_window.is_active() {
+                                    rebind_window.reset();
                                     clear_peer_error(&runtime, peer);
                                 }
                             }
@@ -552,8 +716,8 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                     received = session.recv_packet(&mut buffer) => {
                         match received {
                             Ok(length) => {
-                                if consecutive_rebind_failures > 0 {
-                                    consecutive_rebind_failures = 0;
+                                if rebind_window.is_active() {
+                                    rebind_window.reset();
                                     clear_peer_error(&runtime, peer);
                                 }
                                 if !incoming.try_send_packet(PeerPacketEvent {
@@ -606,63 +770,77 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
             LoopAction::Rebind {
                 context,
                 error,
-                retry_packet,
+                mut retry_packet,
             } => {
-                consecutive_rebind_failures += 1;
-                if consecutive_rebind_failures > MAX_CONSECUTIVE_REBIND_FAILURES {
-                    incoming
-                        .send_error(
-                            peer,
-                            format!(
-                                "{context} after {MAX_CONSECUTIVE_REBIND_FAILURES} rebind attempts: {error}"
-                            ),
-                        )
-                        .await;
-                    return;
-                }
-                if let Some(delay) = rebind_backoff_delay(consecutive_rebind_failures) {
-                    tokio::time::sleep(delay).await;
-                }
-                match rebind().await {
-                    Ok(refreshed) => {
-                        let updated = refreshed.session().peer_addr();
-                        tracing::info!(
-                            peer,
-                            attempt = consecutive_rebind_failures,
-                            %error,
-                            ?updated,
-                            "rebound WireGuard endpoint transport after network/address error"
-                        );
-                        socket = refreshed;
-                        let mut status = runtime
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(status) = status.peers.get_mut(peer) {
-                            status.transport_endpoint = updated.map(|value| value.to_string());
-                        }
-                        pending_retry = retry_packet;
-                    }
-                    Err(rebind_error) => {
-                        record_peer_error(&runtime, peer, &format!("{rebind_error:#}"));
-                        tracing::warn!(
-                            peer,
-                            attempt = consecutive_rebind_failures,
-                            error = %format_args!("{rebind_error:#}"),
-                            "failed to rebind WireGuard endpoint transport"
-                        );
-                        if consecutive_rebind_failures >= MAX_CONSECUTIVE_REBIND_FAILURES {
-                            incoming
-                                .send_error(
-                                    peer,
-                                    format!(
-                                        "{context} (rebind failed after {consecutive_rebind_failures} attempts: {rebind_error:#}): {error}"
-                                    ),
-                                )
-                                .await;
+                rebind_window.prepare_recovery(tokio::time::Instant::now(), &rebind_policy);
+
+                loop {
+                    let delay = match rebind_window.begin_attempt(
+                        tokio::time::Instant::now(),
+                        &rebind_policy,
+                        context,
+                        &error,
+                    ) {
+                        Ok(delay) => delay,
+                        Err(reason) => {
+                            incoming.send_error(peer, reason).await;
                             return;
                         }
-                        if consecutive_rebind_failures == 1 {
-                            tokio::time::sleep(DIRECT_REBIND_BASE_BACKOFF).await;
+                    };
+                    if let Some(delay) = delay {
+                        let sleep = tokio::time::sleep(delay);
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                _ = &mut sleep => break,
+                                packet = outgoing.recv() => match packet {
+                                    None => return,
+                                    Some(PeerOutgoing::Packet(latest)) => {
+                                        if retry_packet
+                                            .as_ref()
+                                            .is_none_or(|existing| !is_handshake_packet(existing))
+                                        {
+                                            retry_packet = Some(latest);
+                                        }
+                                    }
+                                    Some(PeerOutgoing::Learn(_) | PeerOutgoing::Transport(_)) => {}
+                                }
+                            }
+                        }
+                    }
+
+                    match rebind().await {
+                        Ok(refreshed) => {
+                            let updated = refreshed.session().peer_addr();
+                            rebind_window.record_rebound(
+                                tokio::time::Instant::now(),
+                                peer,
+                                &error,
+                                updated,
+                            );
+                            socket = refreshed;
+                            let mut status = runtime
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if let Some(status) = status.peers.get_mut(peer) {
+                                status.transport_endpoint = updated.map(|value| value.to_string());
+                            }
+                            pending_retry = retry_packet;
+                            break;
+                        }
+                        Err(rebind_error) => {
+                            record_peer_error(&runtime, peer, &format!("{rebind_error:#}"));
+                            if let Err(reason) = rebind_window.record_rebind_failure(
+                                tokio::time::Instant::now(),
+                                &rebind_policy,
+                                peer,
+                                context,
+                                &error,
+                                &rebind_error,
+                            ) {
+                                incoming.send_error(peer, reason).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -679,7 +857,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                             "updated WireGuard endpoint transport"
                         );
                         socket = refreshed;
-                        consecutive_rebind_failures = 0;
+                        rebind_window.reset();
                         let mut status = runtime
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -861,41 +1039,70 @@ pub(super) async fn run_policy_peer(
     }
 }
 
-/// Whether the first result of decapsulating a datagram shows that it came
-/// from the configured peer. Cookie replies are sent without authenticating
-/// the initiation, so they prove nothing.
-pub(super) fn proves_peer(result: &OwnedTunnResult, is_data: bool) -> bool {
-    match result {
-        OwnedTunnResult::Network(packet) => packet.first() != Some(&3),
-        OwnedTunnResult::Tunnel(_, _) => true,
-        OwnedTunnResult::Done => is_data,
-        OwnedTunnResult::Error(_) => false,
-    }
-}
-
 pub(super) struct TunnelPeer {
     pub(super) config: WireGuardPeerConfig,
     pub(super) tunnel: Tunn,
 }
 
-pub(super) enum OwnedTunnResult {
+enum DecapAction {
     Done,
     Network(Vec<u8>),
-    Tunnel(Vec<u8>, IpAddr),
+    Tunnel {
+        start: usize,
+        end: usize,
+        source: IpAddr,
+    },
     Error(String),
 }
 
-pub(super) fn own_tunn_result(result: TunnResult<'_>) -> OwnedTunnResult {
-    match result {
-        TunnResult::Done => OwnedTunnResult::Done,
-        TunnResult::Err(error) => OwnedTunnResult::Error(format!("{error:?}")),
-        TunnResult::WriteToNetwork(packet) => OwnedTunnResult::Network(packet.to_vec()),
-        TunnResult::WriteToTunnelV4(packet, source) => {
-            OwnedTunnResult::Tunnel(packet.to_vec(), IpAddr::V4(source))
+impl DecapAction {
+    /// Whether the first result of decapsulating a datagram shows that it came
+    /// from the configured peer. Cookie replies are sent without authenticating
+    /// the initiation, so they prove nothing.
+    fn proves_peer(&self, is_data: bool) -> bool {
+        match self {
+            Self::Network(packet) => packet.first() != Some(&3),
+            Self::Tunnel { .. } => true,
+            Self::Done => is_data,
+            Self::Error(_) => false,
         }
-        TunnResult::WriteToTunnelV6(packet, source) => {
-            OwnedTunnResult::Tunnel(packet.to_vec(), IpAddr::V6(source))
+    }
+}
+
+#[inline]
+fn ensure_scratch_len(scratch: &mut Vec<u8>, required: usize) {
+    if scratch.len() < required {
+        scratch.resize(required, 0);
+    }
+}
+
+fn clear_layer3_ecn_in_place(packet: &mut [u8], mode: EcnMode) {
+    if mode.enables_layer3() || packet.is_empty() {
+        return;
+    }
+    match packet[0] >> 4 {
+        4 if packet.len() >= 20 => {
+            let old_tos = packet[1];
+            let new_tos = old_tos & !0b11;
+            if old_tos != new_tos {
+                packet[1] = new_tos;
+                // Changing the TOS byte changes the IPv4 header checksum by
+                // exactly the same one's-complement delta.
+                let old_word = u16::from_be_bytes([packet[0], old_tos]);
+                let new_word = u16::from_be_bytes([packet[0], new_tos]);
+                let checksum = u16::from_be_bytes([packet[10], packet[11]]);
+                let sum = u32::from(!checksum) + u32::from(!old_word) + u32::from(new_word);
+                let folded = (sum & 0xffff) + (sum >> 16);
+                let folded = (folded & 0xffff) + (folded >> 16);
+                packet[10..12].copy_from_slice(&(!(folded as u16)).to_be_bytes());
+            }
         }
+        6 if packet.len() >= 40 => {
+            // IPv6 traffic class spans the low nibble of byte 0 and the high
+            // nibble of byte 1. Its two ECN bits are bits 5 and 4 of byte 1.
+            packet[1] &= 0b1100_1111;
+        }
+        _ => {}
     }
 }
 
@@ -905,14 +1112,14 @@ pub(super) fn own_tunn_result(result: TunnResult<'_>) -> OwnedTunnResult {
 /// locally generated packets are normally Not-ECT. This still matters for raw
 /// UDP packets and for future stack support: `auto`/`off` clear only the two
 /// ECN bits while preserving DSCP, and explicit `on` preserves the markings.
-pub(super) fn normalize_layer3_ecn(mut packet: bytes::Bytes, mode: EcnMode) -> bytes::Bytes {
+pub(super) fn normalize_layer3_ecn(packet: bytes::Bytes, mode: EcnMode) -> bytes::Bytes {
     if mode.enables_layer3() || packet.is_empty() {
         return packet;
     }
 
     let has_ecn = match packet[0] >> 4 {
-        4 => packet.get(1).is_some_and(|tos| tos & 0b11 != 0),
-        6 => packet.get(1).is_some_and(|class| class & 0b0011_0000 != 0),
+        4 => packet.len() >= 20 && packet[1] & 0b11 != 0,
+        6 => packet.len() >= 40 && packet[1] & 0b0011_0000 != 0,
         _ => false,
     };
     if !has_ecn {
@@ -920,32 +1127,8 @@ pub(super) fn normalize_layer3_ecn(mut packet: bytes::Bytes, mode: EcnMode) -> b
     }
 
     let mut owned = packet.to_vec();
-    match owned[0] >> 4 {
-        4 if owned.len() >= 20 => {
-            let old_tos = owned[1];
-            let new_tos = old_tos & !0b11;
-            if old_tos != new_tos {
-                owned[1] = new_tos;
-                // Changing the TOS byte changes the IPv4 header checksum by
-                // exactly the same one's-complement delta.
-                let old_word = u16::from_be_bytes([owned[0], old_tos]);
-                let new_word = u16::from_be_bytes([owned[0], new_tos]);
-                let checksum = u16::from_be_bytes([owned[10], owned[11]]);
-                let sum = u32::from(!checksum) + u32::from(!old_word) + u32::from(new_word);
-                let folded = (sum & 0xffff) + (sum >> 16);
-                let folded = (folded & 0xffff) + (folded >> 16);
-                owned[10..12].copy_from_slice(&(!(folded as u16)).to_be_bytes());
-            }
-        }
-        6 if owned.len() >= 40 => {
-            // IPv6 traffic class spans the low nibble of byte 0 and the high
-            // nibble of byte 1. Its two ECN bits are bits 5 and 4 of byte 1.
-            owned[1] &= 0b1100_1111;
-        }
-        _ => return packet,
-    }
-    packet = bytes::Bytes::from(owned);
-    packet
+    clear_layer3_ecn_in_place(&mut owned, mode);
+    bytes::Bytes::from(owned)
 }
 
 fn next_ipv4_identification(counter: &AtomicU16) -> u16 {
@@ -966,19 +1149,45 @@ fn next_ipv6_identification(counter: &AtomicU32) -> u32 {
     }
 }
 
+pub(super) enum PacketFragments<'a> {
+    Single(&'a [u8]),
+    Multiple(Vec<Vec<u8>>),
+}
+
+pub(super) fn split_inner_packet<'a>(
+    packet: &'a [u8],
+    mtu: usize,
+    ipv4_identification: &AtomicU16,
+    ipv6_identification: &AtomicU32,
+) -> Result<PacketFragments<'a>> {
+    if packet.len() <= mtu {
+        return Ok(PacketFragments::Single(packet));
+    }
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => Ok(PacketFragments::Multiple(fragment_ipv4_packet(
+            packet,
+            mtu,
+            ipv4_identification,
+        )?)),
+        Some(6) => Ok(PacketFragments::Multiple(fragment_ipv6_packet(
+            packet,
+            mtu,
+            next_ipv6_identification(ipv6_identification),
+        )?)),
+        _ => bail!("WireGuard netstack emitted a non-IP packet"),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn fragment_inner_packet(
     packet: &[u8],
     mtu: usize,
     ipv4_identification: &AtomicU16,
     ipv6_identification: &AtomicU32,
 ) -> Result<Vec<Vec<u8>>> {
-    if packet.len() <= mtu {
-        return Ok(vec![packet.to_vec()]);
-    }
-    match packet.first().map(|byte| byte >> 4) {
-        Some(4) => fragment_ipv4_packet(packet, mtu, ipv4_identification),
-        Some(6) => fragment_ipv6_packet(packet, mtu, next_ipv6_identification(ipv6_identification)),
-        _ => bail!("WireGuard netstack emitted a non-IP packet"),
+    match split_inner_packet(packet, mtu, ipv4_identification, ipv6_identification)? {
+        PacketFragments::Single(packet) => Ok(vec![packet.to_vec()]),
+        PacketFragments::Multiple(fragments) => Ok(fragments),
     }
 }
 
@@ -1306,6 +1515,30 @@ fn clamp_tcp_mss_bytes(packet: Bytes, mtu: usize) -> Bytes {
     Bytes::from(owned)
 }
 
+fn encapsulate_fragment(
+    peer: usize,
+    fragment: &[u8],
+    peers: &mut [TunnelPeer],
+    transports: &[PeerSender],
+    runtime: &Arc<Mutex<WireGuardSessionRuntime>>,
+    encap_scratch: &mut Vec<u8>,
+) -> Result<()> {
+    ensure_scratch_len(encap_scratch, fragment.len().saturating_add(256).max(2048));
+    match peers[peer].tunnel.encapsulate(fragment, encap_scratch) {
+        TunnResult::WriteToNetwork(packet) => {
+            send_peer_packet(peer, packet.to_vec(), peers, transports, runtime)?;
+        }
+        TunnResult::Done => {}
+        TunnResult::Err(error) => {
+            bail!("WireGuard encapsulation failed for peer {peer}: {error:?}");
+        }
+        TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+            bail!("WireGuard encapsulation returned an inbound tunnel packet");
+        }
+    }
+    Ok(())
+}
+
 /// Encrypt one inner packet for the peer whose allowed-ips cover its
 /// destination.
 #[allow(clippy::too_many_arguments)]
@@ -1318,6 +1551,7 @@ pub(super) fn send_inner_packet(
     ecn: EcnMode,
     ipv4_identification: &AtomicU16,
     ipv6_identification: &AtomicU32,
+    encap_scratch: &mut Vec<u8>,
 ) -> Result<()> {
     let packet = normalize_layer3_ecn(packet, ecn);
     let packet = clamp_tcp_mss_bytes(packet, config.mtu);
@@ -1326,27 +1560,22 @@ pub(super) fn send_inner_packet(
     let peer = config
         .peer_for(destination)
         .with_context(|| format!("no WireGuard peer allowed-ips route for {destination}"))?;
-    for fragment in fragment_inner_packet(
+    match split_inner_packet(
         &packet,
         config.mtu,
         ipv4_identification,
         ipv6_identification,
     )? {
-        let mut output = vec![0; fragment.len().saturating_add(256).max(2048)];
-        match own_tunn_result(peers[peer].tunnel.encapsulate(&fragment, &mut output)) {
-            OwnedTunnResult::Network(packet) => {
-                send_peer_packet(peer, packet, peers, transports, runtime)?;
+        PacketFragments::Single(fragment) => {
+            encapsulate_fragment(peer, fragment, peers, transports, runtime, encap_scratch)
+        }
+        PacketFragments::Multiple(fragments) => {
+            for fragment in &fragments {
+                encapsulate_fragment(peer, fragment, peers, transports, runtime, encap_scratch)?;
             }
-            OwnedTunnResult::Done => {}
-            OwnedTunnResult::Error(error) => {
-                bail!("WireGuard encapsulation failed for peer {peer}: {error}");
-            }
-            OwnedTunnResult::Tunnel(_, _) => {
-                bail!("WireGuard encapsulation returned an inbound tunnel packet");
-            }
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// The packet and command channels the tunnel driver multiplexes.
@@ -1380,6 +1609,9 @@ pub(super) async fn run_wireguard_driver(
     let mut learned: Vec<Option<SocketAddr>> = vec![None; peers.len()];
     let ipv4_identification = AtomicU16::new(rand::random::<u16>().max(1));
     let ipv6_identification = AtomicU32::new(rand::random::<u32>().max(1));
+    let initial_scratch = config.mtu.saturating_add(256).max(2048);
+    let mut encap_scratch = vec![0_u8; initial_scratch];
+    let mut decap_scratch = vec![0_u8; initial_scratch];
     let mut dropped_ingress: u64 = 0;
     let result = async {
         loop {
@@ -1392,17 +1624,17 @@ pub(super) async fn run_wireguard_driver(
                         DriverCommand::Probe { started, response } => {
                             let mut sent = 0usize;
                             let mut failures = Vec::new();
+                            let required = config.mtu.saturating_add(256).max(2048);
+                            ensure_scratch_len(&mut encap_scratch, required);
                             for peer in 0..peers.len() {
-                                let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
-                                match own_tunn_result(
-                                    peers[peer]
-                                        .tunnel
-                                        .format_handshake_initiation(&mut output, true),
-                                ) {
-                                    OwnedTunnResult::Network(packet) => {
+                                match peers[peer]
+                                    .tunnel
+                                    .format_handshake_initiation(&mut encap_scratch, true)
+                                {
+                                    TunnResult::WriteToNetwork(packet) => {
                                         match send_peer_packet(
                                             peer,
-                                            packet,
+                                            packet.to_vec(),
                                             &peers,
                                             &peer_transports,
                                             &runtime,
@@ -1414,13 +1646,14 @@ pub(super) async fn run_wireguard_driver(
                                             )),
                                         }
                                     }
-                                    OwnedTunnResult::Done => failures.push(format!(
+                                    TunnResult::Done => failures.push(format!(
                                         "peer {peer}: handshake initiation produced no packet"
                                     )),
-                                    OwnedTunnResult::Error(error) => failures.push(format!(
-                                        "peer {peer}: {error}"
+                                    TunnResult::Err(error) => failures.push(format!(
+                                        "peer {peer}: {error:?}"
                                     )),
-                                    OwnedTunnResult::Tunnel(_, _) => failures.push(format!(
+                                    TunnResult::WriteToTunnelV4(_, _)
+                                    | TunnResult::WriteToTunnelV6(_, _) => failures.push(format!(
                                         "peer {peer}: handshake initiation returned tunnel data"
                                     )),
                                 }
@@ -1453,6 +1686,7 @@ pub(super) async fn run_wireguard_driver(
                         ecn,
                         &ipv4_identification,
                         &ipv6_identification,
+                        &mut encap_scratch,
                     ) {
                         tracing::debug!(
                             error = %format_args!("{error:#}"),
@@ -1482,6 +1716,7 @@ pub(super) async fn run_wireguard_driver(
                         ecn,
                         &ipv4_identification,
                         &ipv6_identification,
+                        &mut encap_scratch,
                     ) {
                         tracing::debug!(error = %format_args!("{error:#}"), "dropping WireGuard peer access reply");
                     }
@@ -1502,37 +1737,63 @@ pub(super) async fn run_wireguard_driver(
                             if peers[peer].config.client_id.is_some() && packet.len() >= 4 {
                                 packet[1..4].fill(0);
                             }
+                            let required_decap =
+                                config.mtu.saturating_add(256).max(packet.len()).max(2048);
+                            ensure_scratch_len(&mut decap_scratch, required_decap);
                             let mut input = packet.as_slice();
                             let mut accepted_handshake = false;
                             let mut decrypted_data = false;
                             loop {
-                                let mut output = vec![
-                                    0;
-                                    config.mtu.saturating_add(256).max(packet.len()).max(2048)
-                                ];
                                 let first = !input.is_empty();
-                                let result = own_tunn_result(
-                                    peers[peer].tunnel.decapsulate(None, input, &mut output),
-                                );
+                                let scratch_base = decap_scratch.as_ptr() as usize;
+                                let action = match peers[peer].tunnel.decapsulate(
+                                    None,
+                                    input,
+                                    &mut decap_scratch,
+                                ) {
+                                    TunnResult::Done => DecapAction::Done,
+                                    TunnResult::WriteToNetwork(reply) => {
+                                        DecapAction::Network(reply.to_vec())
+                                    }
+                                    TunnResult::WriteToTunnelV4(decrypted, source) => {
+                                        let start = decrypted.as_ptr() as usize - scratch_base;
+                                        DecapAction::Tunnel {
+                                            start,
+                                            end: start + decrypted.len(),
+                                            source: IpAddr::V4(source),
+                                        }
+                                    }
+                                    TunnResult::WriteToTunnelV6(decrypted, source) => {
+                                        let start = decrypted.as_ptr() as usize - scratch_base;
+                                        DecapAction::Tunnel {
+                                            start,
+                                            end: start + decrypted.len(),
+                                            source: IpAddr::V6(source),
+                                        }
+                                    }
+                                    TunnResult::Err(error) => {
+                                        DecapAction::Error(format!("{error:?}"))
+                                    }
+                                };
                                 input = &[];
                                 // Learn before replying so a handshake response
                                 // reaches a peer that connected from a new address.
                                 if first
                                     && let Some(source) = source
                                     && learned[peer] != Some(source)
-                                    && proves_peer(&result, is_data)
+                                    && action.proves_peer(is_data)
                                 {
                                     learned[peer] = Some(source);
                                     peer_transports[peer].send_learn(peer, source).await?;
                                 }
-                                match result {
-                                    OwnedTunnResult::Done => {
+                                match action {
+                                    DecapAction::Done => {
                                         if first && is_data {
                                             decrypted_data = true;
                                         }
                                         break;
                                     }
-                                    OwnedTunnResult::Network(packet) => {
+                                    DecapAction::Network(packet) => {
                                         let generated_response = packet.first() == Some(&2);
                                         send_peer_packet(
                                             peer,
@@ -1544,23 +1805,24 @@ pub(super) async fn run_wireguard_driver(
                                         accepted_handshake |=
                                             is_handshake_response || generated_response;
                                     }
-                                    OwnedTunnResult::Tunnel(mut packet, source) => {
+                                    DecapAction::Tunnel { start, end, source } => {
                                         if is_data {
                                             decrypted_data = true;
                                         }
                                         if config.peer_for(source) == Some(peer) {
-                                            clamp_tcp_mss(&mut packet, config.mtu);
-                                            let packet = normalize_layer3_ecn(
-                                                bytes::Bytes::from(packet),
-                                                ecn,
-                                            );
-                                            let packet = match inbound.as_mut() {
-                                                Some(inbound) => inbound.accept(packet, Instant::now()),
-                                                None => Some(packet),
+                                            let decrypted = &mut decap_scratch[start..end];
+                                            clamp_tcp_mss(decrypted, config.mtu);
+                                            clear_layer3_ecn_in_place(decrypted, ecn);
+                                            let delivered = match inbound.as_mut() {
+                                                Some(inbound) => inbound
+                                                    .accept(
+                                                        bytes::Bytes::copy_from_slice(decrypted),
+                                                        Instant::now(),
+                                                    )
+                                                    .map(|packet| pipe.tx.try_send(&packet)),
+                                                None => Some(pipe.tx.try_send(decrypted)),
                                             };
-                                            if let Some(packet) = packet
-                                                && !pipe.tx.try_send(&packet)
-                                            {
+                                            if delivered == Some(false) {
                                                 dropped_ingress += 1;
                                                 if dropped_ingress == 1
                                                     || dropped_ingress.is_power_of_two()
@@ -1575,8 +1837,11 @@ pub(super) async fn run_wireguard_driver(
                                         } else {
                                             tracing::warn!(peer, %source, "dropping WireGuard packet outside peer allowed-ips");
                                         }
+                                        // BoringTun only chains additional responses after
+                                        // `WriteToNetwork`, never after delivering a decrypted packet.
+                                        break;
                                     }
-                                    OwnedTunnResult::Error(error) => {
+                                    DecapAction::Error(error) => {
                                         tracing::debug!(
                                             peer,
                                             ?message_type,
@@ -1623,24 +1888,25 @@ pub(super) async fn run_wireguard_driver(
                 }
                 _ = timer.tick() => {
                     pending_probes.retain(|probe| !probe.response.is_closed());
+                    let required = config.mtu.saturating_add(256).max(2048);
+                    ensure_scratch_len(&mut encap_scratch, required);
                     for peer in 0..peers.len() {
-                        let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
-                        let result = peers[peer].tunnel.update_timers(&mut output);
-                        match own_tunn_result(result) {
-                            OwnedTunnResult::Network(packet) => {
+                        match peers[peer].tunnel.update_timers(&mut encap_scratch) {
+                            TunnResult::WriteToNetwork(packet) => {
                                 send_peer_packet(
                                     peer,
-                                    packet,
+                                    packet.to_vec(),
                                     &peers,
                                     &peer_transports,
                                     &runtime,
                                 )?;
                             }
-                            OwnedTunnResult::Done => {}
-                            OwnedTunnResult::Error(error) => {
-                                tracing::trace!(peer, %error, "WireGuard timer event");
+                            TunnResult::Done => {}
+                            TunnResult::Err(error) => {
+                                tracing::trace!(peer, error = ?error, "WireGuard timer event");
                             }
-                            OwnedTunnResult::Tunnel(_, _) => {
+                            TunnResult::WriteToTunnelV4(_, _)
+                            | TunnResult::WriteToTunnelV6(_, _) => {
                                 bail!("WireGuard timer returned an inbound tunnel packet");
                             }
                         }

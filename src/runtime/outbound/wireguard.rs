@@ -52,6 +52,7 @@ const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
 const NETSTACK_MTU: usize = 65_535;
+const NETSTACK_TCP_BUFFER_SIZE: usize = 512 * 1024;
 const NETWORK_PACKET_QUEUE: usize = 256;
 const NETSTACK_INGRESS_BYTES: usize = NETWORK_PACKET_QUEUE * 4096;
 const PEER_CONTROL_QUEUE: usize = 32;
@@ -415,7 +416,7 @@ impl WireGuardSession {
             mtu: NETSTACK_MTU,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
-            tcp_buffer_size: 64 * 1024,
+            tcp_buffer_size: NETSTACK_TCP_BUFFER_SIZE,
             command_channel_capacity: Some(256),
             ..Default::default()
         };
