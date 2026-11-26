@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 #[cfg(any(test, feature = "test-support"))]
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 pub type UdpSessionPacket = (String, u16, Vec<u8>);
@@ -47,6 +47,7 @@ pub struct PolicyDatagram {
 pub struct PolicyDatagramSender {
     tx: mpsc::Sender<UdpSessionPacket>,
     observer: SharedObserver,
+    first_send_notify: Arc<Notify>,
     _task: Arc<PolicyDatagramTask>,
 }
 
@@ -55,6 +56,7 @@ pub struct PolicyDatagramReceiver {
     rx: mpsc::Receiver<UdpSessionPacket>,
     done: Option<oneshot::Receiver<Result<()>>>,
     observer: SharedObserver,
+    first_send_notify: Arc<Notify>,
     _task: Arc<PolicyDatagramTask>,
 }
 
@@ -88,16 +90,19 @@ impl PolicyDatagram {
         } = self;
         let task = Arc::new(task);
         let observer = observer.map(|observer| Arc::new(Mutex::new(observer)));
+        let first_send_notify = Arc::new(Notify::new());
         (
             PolicyDatagramSender {
                 tx,
                 observer: observer.clone(),
+                first_send_notify: Arc::clone(&first_send_notify),
                 _task: Arc::clone(&task),
             },
             PolicyDatagramReceiver {
                 rx,
                 done,
                 observer,
+                first_send_notify,
                 _task: task,
             },
         )
@@ -228,7 +233,14 @@ impl PolicyDatagram {
 impl PolicyDatagramSender {
     pub async fn send(&mut self, host: String, port: u16, payload: Vec<u8>) -> Result<()> {
         if let Some(observer) = &self.observer {
-            observer.lock().await.sent();
+            let mut guard = observer.lock().await;
+            let had_timeout = guard.response_timeout().is_some();
+            guard.sent();
+            let armed = !had_timeout && guard.response_timeout().is_some();
+            drop(guard);
+            if armed {
+                self.first_send_notify.notify_waiters();
+            }
         }
         let result = self
             .tx
@@ -245,7 +257,13 @@ impl PolicyDatagramSender {
 impl PolicyDatagramReceiver {
     pub async fn recv(&mut self) -> Result<UdpSessionPacket> {
         loop {
+            let notified = self.first_send_notify.notified();
+            tokio::pin!(notified);
             let silent_remaining = if let Some(observer) = &self.observer {
+                // Register before reading `response_timeout()` so a concurrent
+                // first outbound send cannot race between observing `None` and
+                // waiting in `select!`.
+                notified.as_mut().enable();
                 observer.lock().await.response_timeout()
             } else {
                 None
@@ -257,6 +275,11 @@ impl PolicyDatagramReceiver {
                         report_shared_failure(&self.observer).await;
                         continue;
                     }
+                }
+            } else if self.observer.is_some() {
+                tokio::select! {
+                    packet = self.rx.recv() => packet,
+                    () = &mut notified => continue,
                 }
             } else {
                 self.rx.recv().await
@@ -489,6 +512,109 @@ mod tests {
                     .to_string()
                     .contains("closed")
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn split_receiver_arms_silent_timeout_when_recv_starts_before_first_send() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        struct SilentObserver {
+            timeout: Duration,
+            first_sent_at: Option<Instant>,
+            feedback_reported: bool,
+            failures: Arc<AtomicUsize>,
+            failure_tx: Option<oneshot::Sender<()>>,
+        }
+
+        impl DatagramObserver for SilentObserver {
+            fn sent(&mut self) {
+                if self.first_sent_at.is_none() {
+                    self.first_sent_at = Some(Instant::now());
+                }
+            }
+
+            fn response_timeout(&self) -> Option<Duration> {
+                (!self.feedback_reported)
+                    .then_some(self.first_sent_at)
+                    .flatten()
+                    .map(|sent_at| self.timeout.saturating_sub(sent_at.elapsed()))
+            }
+
+            fn success(&mut self) -> Option<DatagramFeedback<'_>> {
+                self.feedback_reported = true;
+                None
+            }
+
+            fn failure(&mut self) -> Option<DatagramFeedback<'_>> {
+                if self.feedback_reported || self.first_sent_at.is_none() {
+                    return None;
+                }
+                self.feedback_reported = true;
+                let failures = Arc::clone(&self.failures);
+                let tx = self.failure_tx.take();
+                Some(Box::pin(async move {
+                    failures.fetch_add(1, Ordering::SeqCst);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                }))
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let Fixture {
+                datagram,
+                mut requests,
+                replies,
+                completion,
+            } = fixture();
+            let failures = Arc::new(AtomicUsize::new(0));
+            let (failure_tx, failure_rx) = oneshot::channel();
+            let datagram = datagram.with_observer(Box::new(SilentObserver {
+                timeout: Duration::from_millis(50),
+                first_sent_at: None,
+                feedback_reported: false,
+                failures: Arc::clone(&failures),
+                failure_tx: Some(failure_tx),
+            }));
+            let (mut sender, mut receiver) = datagram.split();
+
+            // Start recv() BEFORE the first outbound send while response_timeout() is None.
+            let recv_task = tokio::spawn(async move { receiver.recv().await });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                failures.load(Ordering::SeqCst),
+                0,
+                "silent failure must not fire before the first outbound send"
+            );
+
+            // First outbound send must wake the parked receiver and arm the silent timeout.
+            sender
+                .send("silent.example.test".into(), 443, b"mock-initial".to_vec())
+                .await
+                .unwrap();
+            let sent = requests.recv().await.unwrap();
+            assert_eq!(sent.0, "silent.example.test");
+
+            tokio::time::timeout(Duration::from_secs(2), failure_rx)
+                .await
+                .expect("silent failure observer did not fire after first send")
+                .unwrap();
+            assert_eq!(failures.load(Ordering::SeqCst), 1);
+
+            // A subsequent reply still delivers normally without duplicating failure feedback.
+            replies
+                .send(("silent.example.test".into(), 443, b"late-reply".to_vec()))
+                .await
+                .unwrap();
+            let got = recv_task.await.unwrap().unwrap();
+            assert_eq!(got.2, b"late-reply");
+            assert_eq!(failures.load(Ordering::SeqCst), 1);
+            drop(completion);
         })
         .await
         .unwrap();
