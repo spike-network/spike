@@ -495,7 +495,7 @@ fn text_logs_keep_one_chain_field_on_relay_events() {
     let logs = runtime.finish();
     let relay = logs
         .lines()
-        .find(|line| line.contains("relay: spawning two copy tasks"))
+        .find(|line| line.contains("relay: starting single-task bidirectional copy"))
         .expect("missing relay debug event");
 
     assert_eq!(relay.matches(" chain=").count(), 1, "{relay}");
@@ -563,7 +563,7 @@ fn log_level_overrides_rust_log_and_profile() {
     let logs = runtime.finish();
 
     assert!(
-        logs.contains("relay: spawning two copy tasks"),
+        logs.contains("relay: starting single-task bidirectional copy"),
         "CLI verbose must override RUST_LOG=error and Profile warning: {logs}"
     );
 }
@@ -586,7 +586,7 @@ fn loglevel_alias_overrides_rust_log_and_profile() {
 
     assert!(logs.contains("invalid HTTP request line"), "{logs}");
     assert!(
-        !logs.contains("relay: spawning two copy tasks"),
+        !logs.contains("relay: starting single-task bidirectional copy"),
         "--loglevel warning must override RUST_LOG and Profile verbose: {logs}"
     );
 }
@@ -615,7 +615,7 @@ fn reload_updates_profile_logging_but_preserves_explicit_cli_override() {
         origin.finish();
         let logs = runtime.finish();
         assert_eq!(
-            logs.contains("relay: spawning two copy tasks"),
+            logs.contains("relay: starting single-task bidirectional copy"),
             override_level.is_none(),
             "{logs}"
         );

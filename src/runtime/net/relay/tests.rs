@@ -430,8 +430,21 @@ async fn relay_error_reclaims_the_peer_after_its_in_flight_poll_returns() {
         })
     };
 
+    // `finish_relay_tasks` coordinates two spawned tasks (used by Linux splice);
+    // verify abort waits for an in-flight peer poll on another worker thread
+    // before dropping the peer stream.
+    let (mut a_read, mut a_write) = tokio::io::split(failing);
+    let (mut b_read, mut b_write) = tokio::io::split(blocking);
+    let tasks = RelayTasks {
+        client_to_remote: tokio::spawn(async move {
+            copy_then_shutdown(&mut a_read, &mut b_write).await
+        }),
+        remote_to_client: tokio::spawn(async move {
+            copy_then_shutdown(&mut b_read, &mut a_write).await
+        }),
+    };
     let result =
-        tokio::time::timeout(std::time::Duration::from_secs(5), relay(failing, blocking)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), finish_relay_tasks(tasks)).await;
     release.store(true, Ordering::Release);
     releaser.join().unwrap();
     let error = result
@@ -990,4 +1003,335 @@ async fn relay_flushes_tail_bytes_on_tls_abrupt_close_without_close_notify() {
             .as_slice(),
         b"mock-final-tls-payload"
     );
+}
+
+/// Writer that stages bytes in `poll_write` and requires one `Poll::Pending`
+/// cycle in `poll_flush` before delivering them, exercising async flush state
+/// transitions (`FlushingForError` / `FlushingForShutdown` / `read_or_flush`).
+struct AsyncPendingFlushWriter {
+    staged: Vec<u8>,
+    delivered: Arc<std::sync::Mutex<Vec<u8>>>,
+    pending_flushes_remaining: usize,
+}
+
+impl AsyncWrite for AsyncPendingFlushWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.staged.extend_from_slice(buffer);
+        std::task::Poll::Ready(Ok(buffer.len()))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pending_flushes_remaining > 0 {
+            self.pending_flushes_remaining -= 1;
+            context.waker().wake_by_ref();
+            return std::task::Poll::Pending;
+        }
+        let staged = std::mem::take(&mut self.staged);
+        self.delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(&staged);
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn single_task_relay_full_duplex_tiny_buffers_and_asymmetric_half_close() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // 1) Simultaneous full-duplex transfer under tiny 32-byte duplex buffers
+        //    on a single-threaded runtime + first-chunk observation + client-first
+        //    asymmetric half-close.
+        let (relay_client, client) = tokio::io::duplex(32);
+        let (relay_remote, remote) = tokio::io::duplex(32);
+
+        let observed_upload = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let observed_download = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let upload_sink = Arc::clone(&observed_upload);
+        let download_sink = Arc::clone(&observed_download);
+        let observers = RelayObservers {
+            upload: Some(Box::new(move |chunk: &[u8]| {
+                upload_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(chunk.to_vec());
+            })),
+            download: Some(Box::new(move |chunk: &[u8]| {
+                download_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(chunk.to_vec());
+            })),
+        };
+
+        let relay_task = tokio::spawn(relay_observing(relay_client, relay_remote, observers));
+
+        let upload_payload: Vec<u8> = (0..(96 * 1024 + 19))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let download_first: Vec<u8> = (0..(64 * 1024 + 13))
+            .map(|i| ((i * 17 + 11) & 0xff) as u8)
+            .collect();
+        let download_after_eof: Vec<u8> = (0..(32 * 1024 + 5))
+            .map(|i| ((i * 23 + 3) & 0xff) as u8)
+            .collect();
+
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+
+        let expected_upload = upload_payload.clone();
+        let expected_upload_prefix = upload_payload[..64].to_vec();
+        let expected_download = [download_first.as_slice(), download_after_eof.as_slice()].concat();
+
+        let client_writer = tokio::spawn(async move {
+            client_write.write_all(&upload_payload).await.unwrap();
+            client_write.shutdown().await.unwrap();
+        });
+        let client_reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            client_read.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let remote_peer = tokio::spawn(async move {
+            // Stream first download chunk concurrently while reading client upload.
+            let write_first = tokio::spawn(async move {
+                remote_write.write_all(&download_first).await.unwrap();
+                remote_write
+            });
+            let mut got_upload = Vec::new();
+            remote_read.read_to_end(&mut got_upload).await.unwrap();
+            assert_eq!(got_upload, expected_upload);
+            // Only after observing client's clean half-close EOF, send the tail
+            // response and close the reverse direction.
+            let mut remote_write = write_first.await.unwrap();
+            remote_write.write_all(&download_after_eof).await.unwrap();
+            remote_write.shutdown().await.unwrap();
+        });
+
+        client_writer.await.unwrap();
+        remote_peer.await.unwrap();
+        let got_download = client_reader.await.unwrap();
+        assert_eq!(got_download, expected_download);
+        relay_task.await.unwrap().unwrap();
+
+        {
+            let uploads = observed_upload
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(uploads.len(), 1);
+            assert!(expected_upload_prefix.starts_with(&uploads[0]));
+            assert!(!uploads[0].is_empty());
+
+            let downloads = observed_download
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(downloads.len(), 1);
+            assert!(expected_download.starts_with(&downloads[0]));
+            assert!(!downloads[0].is_empty());
+        }
+
+        // 2) Reverse asymmetric half-close: remote closes first, then client
+        //    streams a bulk upload through tiny 24-byte buffers.
+        let (relay_client, mut client) = tokio::io::duplex(24);
+        let (relay_remote, mut remote) = tokio::io::duplex(24);
+        let relay_task = tokio::spawn(relay(relay_client, relay_remote));
+
+        remote.write_all(b"banner-then-eof").await.unwrap();
+        remote.shutdown().await.unwrap();
+        let mut banner = Vec::new();
+        client.read_to_end(&mut banner).await.unwrap();
+        assert_eq!(banner, b"banner-then-eof");
+
+        let post_close_upload: Vec<u8> = (0..(48 * 1024 + 7))
+            .map(|i| ((i * 13 + 5) & 0xff) as u8)
+            .collect();
+        let expected_post_close = post_close_upload.clone();
+        let uploader = tokio::spawn(async move {
+            client.write_all(&post_close_upload).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut got_post_close = Vec::new();
+        remote.read_to_end(&mut got_post_close).await.unwrap();
+        uploader.await.unwrap();
+        assert_eq!(got_post_close, expected_post_close);
+        relay_task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("full-duplex tiny-buffer relay must not deadlock or time out");
+}
+
+#[tokio::test]
+async fn single_task_relay_flushes_tail_bytes_on_expected_disconnect_and_grows_buffer() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // 1) Flush-on-expected-disconnect (including async Pending flush) in both
+        //    client->remote and remote->client directions.
+        for disconnect in [
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "peer closed connection without sending TLS close_notify",
+            ),
+        ] {
+            let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let client = ReadWritePair {
+                read: ChunkThenFinishReader {
+                    chunk: Some(b"client-tail-before-reset".to_vec()),
+                    finish: Some(Err(disconnect)),
+                },
+                write: tokio::io::sink(),
+            };
+            let remote = ReadWritePair {
+                read: RelayTestStream::pending(Arc::new(AtomicBool::new(false))),
+                write: AsyncPendingFlushWriter {
+                    staged: Vec::new(),
+                    delivered: Arc::clone(&delivered),
+                    pending_flushes_remaining: 2,
+                },
+            };
+            relay(client, remote).await.unwrap();
+            assert_eq!(
+                delivered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_slice(),
+                b"client-tail-before-reset"
+            );
+        }
+
+        // 2) Flush-while-reader-waits directly through single-task relay.
+        let (mut peer, client_side) = tokio::io::duplex(256);
+        let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let remote = ReadWritePair {
+            read: RelayTestStream::pending(Arc::new(AtomicBool::new(false))),
+            write: FlushGatedWriter {
+                staged: Vec::new(),
+                delivered: Arc::clone(&delivered),
+            },
+        };
+        let relay_task = tokio::spawn(relay(client_side, remote));
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        loop {
+            let ready = delivered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_slice()
+                == b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n";
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        relay_task.abort();
+        let _ = relay_task.await;
+
+        // 3) Adaptive buffer growth (8 KiB -> 16 KiB -> 32 KiB) directly through relay.
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = ReadWritePair {
+            read: BufferRecordingReader {
+                remaining: MAX_RELAY_BUFFER_SIZE * 2,
+                requested: Arc::clone(&requested),
+            },
+            write: tokio::io::sink(),
+        };
+        let remote = ReadWritePair {
+            read: tokio::io::empty(),
+            write: tokio::io::sink(),
+        };
+        relay(client, remote).await.unwrap();
+        let sizes = requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            &sizes[..3],
+            &[
+                INITIAL_RELAY_BUFFER_SIZE,
+                INITIAL_RELAY_BUFFER_SIZE * 2,
+                MAX_RELAY_BUFFER_SIZE,
+            ]
+        );
+        assert!(sizes.iter().all(|size| *size <= MAX_RELAY_BUFFER_SIZE));
+    })
+    .await
+    .expect("expected-disconnect flush and buffer growth test should finish within 5s");
+}
+
+#[tokio::test]
+async fn single_task_relay_fairness_and_coop_yield_under_saturated_streams() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let upload_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let download_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Large enough (~8 MiB each) to span hundreds of chunks and multiple coop
+        // budgets on a single-threaded Tokio runtime.
+        let total_per_direction = MAX_RELAY_BUFFER_SIZE * 256;
+        let client = ReadWritePair {
+            read: BufferRecordingReader {
+                remaining: total_per_direction,
+                requested: Arc::clone(&upload_sizes),
+            },
+            write: tokio::io::sink(),
+        };
+        let remote = ReadWritePair {
+            read: BufferRecordingReader {
+                remaining: total_per_direction,
+                requested: Arc::clone(&download_sizes),
+            },
+            write: tokio::io::sink(),
+        };
+
+        let relay_done = Arc::new(AtomicBool::new(false));
+        let sibling_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sibling = {
+            let relay_done = Arc::clone(&relay_done);
+            let sibling_ticks = Arc::clone(&sibling_ticks);
+            tokio::spawn(async move {
+                while !relay_done.load(Ordering::Acquire) {
+                    sibling_ticks.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+
+        // Let the sibling enter the run queue alongside the relay task.
+        tokio::task::yield_now().await;
+        relay(client, remote).await.unwrap();
+        relay_done.store(true, Ordering::Release);
+        sibling.await.unwrap();
+
+        assert!(
+            sibling_ticks.load(Ordering::Relaxed) >= 2,
+            "tight single-task relay must yield via tokio::task::coop so sibling tasks run"
+        );
+        assert!(
+            upload_sizes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                > 256
+        );
+        assert!(
+            download_sizes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                > 256
+        );
+    })
+    .await
+    .expect("saturated single-task relay must yield fairly and finish within 5s");
 }
