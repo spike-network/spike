@@ -6,11 +6,14 @@
 //! node assigned, and a peer's address is learned from packets the peer's
 //! tunnel has authenticated.
 
-use super::{PeerEvent, PeerOutgoing, WireGuardSessionRuntime, record_peer_error};
+use super::{
+    PeerEventSender, PeerOutgoing, PeerPacketEvent, PeerReceiver, WireGuardSessionRuntime,
+    record_peer_error,
+};
 use anyhow::{Context, Result};
-use boringtun::noise::Packet;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::rate_limiter::RateLimiter;
+use boringtun::noise::{Packet, TunnResult};
 use boringtun::x25519;
 use spike_transport::UdpTrafficContext;
 use std::collections::HashMap;
@@ -210,12 +213,20 @@ async fn read_datagrams(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RoutedDatagram {
+    Peer(usize),
+    CookieReply(Vec<u8>),
+    Drop,
+}
+
 /// Route the session's datagrams to the peer they belong to.
 pub(super) async fn run_listen_demux(
     endpoint: Arc<ListenEndpoint>,
     private_key: [u8; 32],
     public_keys: Vec<[u8; 32]>,
-    incoming: mpsc::Sender<PeerEvent>,
+    incoming: PeerEventSender,
+    traffic: UdpTrafficContext,
 ) {
     let mut datagrams = endpoint.subscribe();
     let private = x25519::StaticSecret::from(private_key);
@@ -235,21 +246,31 @@ pub(super) async fn run_listen_demux(
                 if let Some(reserved) = packet.get_mut(1..4) {
                     reserved.fill(0);
                 }
-                let Some(peer) = route_datagram(&packet, &private, &public, &public_keys, &limiter)
-                else {
-                    tracing::trace!(%source, "dropping WireGuard datagram for no configured peer");
-                    continue;
-                };
-                if incoming
-                    .send(PeerEvent::Packet {
-                        peer,
-                        packet,
-                        source: Some(source),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
+                match route_datagram(
+                    source.ip(),
+                    &packet,
+                    &private,
+                    &public,
+                    &public_keys,
+                    &limiter,
+                ) {
+                    RoutedDatagram::Peer(peer) => {
+                        if !incoming.try_send_packet(PeerPacketEvent {
+                            peer,
+                            packet,
+                            source: Some(source),
+                        }) {
+                            return;
+                        }
+                    }
+                    RoutedDatagram::CookieReply(reply) => {
+                        if let Err(error) = endpoint.send_to(&reply, source, &traffic).await {
+                            tracing::debug!(%source, %error, "failed to send WireGuard cookie reply");
+                        }
+                    }
+                    RoutedDatagram::Drop => {
+                        tracing::trace!(%source, "dropping WireGuard datagram for no configured peer");
+                    }
                 }
             }
         }
@@ -257,19 +278,30 @@ pub(super) async fn run_listen_demux(
 }
 
 fn route_datagram(
+    source: IpAddr,
     packet: &[u8],
     private: &x25519::StaticSecret,
     public: &x25519::PublicKey,
     public_keys: &[[u8; 32]],
     limiter: &RateLimiter,
-) -> Option<usize> {
+) -> RoutedDatagram {
     let mut cookie = [0; 64];
-    let receiver_index = match limiter.verify_packet(None, packet, &mut cookie).ok()? {
+    let verified = match limiter.verify_packet(Some(source), packet, &mut cookie) {
+        Ok(packet) => packet,
+        Err(TunnResult::WriteToNetwork(reply)) => {
+            return RoutedDatagram::CookieReply(reply.to_vec());
+        }
+        Err(_) => return RoutedDatagram::Drop,
+    };
+    let receiver_index = match verified {
         Packet::HandshakeInit(initiation) => {
-            let half = parse_handshake_anon(private, public, &initiation).ok()?;
+            let Ok(half) = parse_handshake_anon(private, public, &initiation) else {
+                return RoutedDatagram::Drop;
+            };
             return public_keys
                 .iter()
-                .position(|key| *key == half.peer_static_public);
+                .position(|key| *key == half.peer_static_public)
+                .map_or(RoutedDatagram::Drop, RoutedDatagram::Peer);
         }
         Packet::HandshakeResponse(response) => response.receiver_idx,
         Packet::PacketCookieReply(reply) => reply.receiver_idx,
@@ -278,9 +310,10 @@ fn route_datagram(
     // Sessions number their tunnels from one and keep the number in the
     // upper 24 bits of every index they assign.
     usize::try_from(receiver_index >> 8)
-        .ok()?
-        .checked_sub(1)
+        .ok()
+        .and_then(|peer| peer.checked_sub(1))
         .filter(|peer| *peer < public_keys.len())
+        .map_or(RoutedDatagram::Drop, RoutedDatagram::Peer)
 }
 
 /// Send a peer's datagrams from the listen socket to its latest address.
@@ -288,7 +321,7 @@ pub(super) async fn run_listen_peer(
     peer: usize,
     endpoint: Arc<ListenEndpoint>,
     mut address: Option<SocketAddr>,
-    mut outgoing: mpsc::Receiver<PeerOutgoing>,
+    mut outgoing: PeerReceiver,
     runtime: Arc<Mutex<WireGuardSessionRuntime>>,
     traffic: UdpTrafficContext,
 ) {
@@ -349,6 +382,7 @@ mod tests {
         let private = x25519::StaticSecret::from([7; 32]);
         let public = x25519::PublicKey::from(&private);
         let limiter = RateLimiter::new(&public, HANDSHAKE_ROUTING_LIMIT);
+        let source = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
         let keys = [[1; 32], [2; 32]];
         let data = |index: u32| {
             let mut packet = vec![0; 32];
@@ -357,24 +391,85 @@ mod tests {
             packet
         };
         assert_eq!(
-            route_datagram(&data(2 << 8 | 5), &private, &public, &keys, &limiter),
-            Some(1)
+            route_datagram(
+                source,
+                &data(2 << 8 | 5),
+                &private,
+                &public,
+                &keys,
+                &limiter
+            ),
+            RoutedDatagram::Peer(1)
         );
         assert_eq!(
-            route_datagram(&data(1 << 8), &private, &public, &keys, &limiter),
-            Some(0)
+            route_datagram(source, &data(1 << 8), &private, &public, &keys, &limiter),
+            RoutedDatagram::Peer(0)
         );
         assert_eq!(
-            route_datagram(&data(3 << 8), &private, &public, &keys, &limiter),
-            None
+            route_datagram(source, &data(3 << 8), &private, &public, &keys, &limiter),
+            RoutedDatagram::Drop
         );
         assert_eq!(
-            route_datagram(&data(5), &private, &public, &keys, &limiter),
-            None
+            route_datagram(source, &data(5), &private, &public, &keys, &limiter),
+            RoutedDatagram::Drop
         );
         assert_eq!(
-            route_datagram(&[1, 0, 0, 0], &private, &public, &keys, &limiter),
-            None
+            route_datagram(source, &[1, 0, 0, 0], &private, &public, &keys, &limiter),
+            RoutedDatagram::Drop
+        );
+    }
+
+    #[test]
+    fn handshake_under_load_returns_cookie_reply_and_accepts_cookie_retry() {
+        let server_private = x25519::StaticSecret::from([7; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let client_private = x25519::StaticSecret::from([8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let limiter = RateLimiter::new(&server_public, 0);
+        let source = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let keys = [client_public.to_bytes()];
+
+        let mut client =
+            boringtun::noise::Tunn::new(client_private, server_public, None, None, 1, None);
+        let mut init_buf = [0_u8; 256];
+        let TunnResult::WriteToNetwork(initiation) =
+            client.format_handshake_initiation(&mut init_buf, false)
+        else {
+            panic!("expected handshake initiation");
+        };
+        let RoutedDatagram::CookieReply(cookie_reply) = route_datagram(
+            source,
+            initiation,
+            &server_private,
+            &server_public,
+            &keys,
+            &limiter,
+        ) else {
+            panic!("expected cookie reply under load");
+        };
+        assert_eq!(cookie_reply.len(), 64);
+        assert_eq!(cookie_reply[0], 3);
+
+        let mut scratch = [0_u8; 256];
+        assert!(matches!(
+            client.decapsulate(None, &cookie_reply, &mut scratch),
+            TunnResult::Done
+        ));
+        let TunnResult::WriteToNetwork(retried) =
+            client.format_handshake_initiation(&mut init_buf, true)
+        else {
+            panic!("expected retried handshake initiation with cookie");
+        };
+        assert_eq!(
+            route_datagram(
+                source,
+                retried,
+                &server_private,
+                &server_public,
+                &keys,
+                &limiter,
+            ),
+            RoutedDatagram::Peer(0)
         );
     }
 

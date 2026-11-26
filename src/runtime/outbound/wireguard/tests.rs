@@ -109,7 +109,11 @@ async fn direct_peer_endpoint_refresh_rebinds_its_metered_socket_across_families
         old_endpoint.port(),
     ))
     .unwrap();
-    let socket = connect_direct_endpoint(&config, &[old_endpoint])
+    let dial_options = DialOptions {
+        ipv6: true,
+        ..Default::default()
+    };
+    let socket = connect_direct_endpoint(&config, &[old_endpoint], dial_options)
         .await
         .unwrap();
     let responder = DnsResolver::new(crate::runtime::dns::DnsConfig {
@@ -152,8 +156,8 @@ async fn direct_peer_endpoint_refresh_rebinds_its_metered_socket_across_families
         error: None,
     }));
     let metrics = RuntimeMetrics::new();
-    let (send, outgoing) = mpsc::channel(4);
-    let (incoming, mut received) = mpsc::channel(4);
+    let (send, outgoing) = peer_channel(4);
+    let (incoming, mut received) = peer_event_channel(4);
     let worker = tokio::spawn(run_direct_peer(
         PeerWorker {
             peer: 0,
@@ -165,11 +169,10 @@ async fn direct_peer_endpoint_refresh_rebinds_its_metered_socket_across_families
         socket,
         Arc::new(arc_swap::ArcSwapOption::from(Some(resolver))),
         Arc::clone(&metrics),
+        dial_options,
     ));
     let first = b"\x04first";
-    send.send(PeerOutgoing::Packet(first.to_vec()))
-        .await
-        .unwrap();
+    send.try_send_packet(0, first.to_vec()).unwrap();
     let mut buffer = [0; 32];
     let (bytes, peer) = old_server.recv_from(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..bytes], first);
@@ -200,9 +203,7 @@ async fn direct_peer_endpoint_refresh_rebinds_its_metered_socket_across_families
     .await
     .unwrap();
     let second = b"\x04second";
-    send.send(PeerOutgoing::Packet(second.to_vec()))
-        .await
-        .unwrap();
+    send.try_send_packet(0, second.to_vec()).unwrap();
     let (bytes, peer) =
         tokio::time::timeout(Duration::from_secs(1), new_server.recv_from(&mut buffer))
             .await
@@ -249,9 +250,10 @@ async fn host_session() -> (Arc<WireGuardSession>, UdpSocket) {
         peer.local_addr().unwrap(),
     ));
     let config = config_from_profile(&source, "test").unwrap();
-    let transports = prepare_direct_transports(&config, None, RuntimeMetrics::new())
-        .await
-        .unwrap();
+    let transports =
+        prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+            .await
+            .unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
         .await
         .unwrap();
@@ -412,9 +414,10 @@ async fn native_probe_completes_on_first_valid_peer_handshake() {
     });
 
     let metrics = RuntimeMetrics::new();
-    let transports = prepare_direct_transports(&config, None, Arc::clone(&metrics))
-        .await
-        .unwrap();
+    let transports =
+        prepare_direct_transports(&config, None, Arc::clone(&metrics), DialOptions::default())
+            .await
+            .unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
         .await
         .unwrap();
@@ -513,9 +516,10 @@ async fn listen_port_accepts_a_peer_and_replies_to_its_address() {
     let handler: Arc<dyn PeerInboundHandler> =
         Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
     let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
-    let transports = prepare_direct_transports(&config, None, RuntimeMetrics::new())
-        .await
-        .unwrap();
+    let transports =
+        prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+            .await
+            .unwrap();
     let PeerTransport::Listen { endpoint, .. } = &transports[1] else {
         panic!("expected a listen transport");
     };
@@ -719,7 +723,7 @@ async fn peer_access_delivers_peer_datagrams_and_encrypts_replies() {
         Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
     let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
     let metrics = RuntimeMetrics::new();
-    let transports = prepare_direct_transports(&config, None, metrics)
+    let transports = prepare_direct_transports(&config, None, metrics, DialOptions::default())
         .await
         .unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, Some(slot))
@@ -825,7 +829,7 @@ async fn refused_peer_port_fails_right_away() {
     });
 
     let metrics = RuntimeMetrics::new();
-    let transports = prepare_direct_transports(&config, None, metrics)
+    let transports = prepare_direct_transports(&config, None, metrics, DialOptions::default())
         .await
         .unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
@@ -1015,7 +1019,7 @@ async fn peer_access_accepts_tcp_dns_to_the_session_address() {
         Arc::new(CaptureInbound(std::sync::Mutex::new(Some(attached))));
     let (_slot, slot) = tokio::sync::watch::channel(Some(handler));
     let metrics = RuntimeMetrics::new();
-    let transports = prepare_direct_transports(&config, None, metrics)
+    let transports = prepare_direct_transports(&config, None, metrics, DialOptions::default())
         .await
         .unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, Some(slot))
@@ -1232,21 +1236,30 @@ fn ipv6_udp_packet(payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn fragments_oversized_ipv4_and_ipv6_packets_independently() {
-    let ids = AtomicU32::new(7);
+    let v4_ids = AtomicU16::new(0x1111);
+    let v6_ids = AtomicU32::new(7);
     let small = ipv4_udp_packet(1, &[0x11; 40]);
     assert_eq!(
-        fragment_inner_packet(&small, 1280, &ids).unwrap(),
+        fragment_inner_packet(&small, 1280, &v4_ids, &v6_ids).unwrap(),
         vec![small]
     );
 
-    let first = ipv4_udp_packet(0x1111, &(0u8..200).collect::<Vec<_>>());
-    let second = ipv4_udp_packet(0x2222, &[0x5a; 200]);
-    let first_frags = fragment_inner_packet(&first, 80, &ids).unwrap();
-    let second_frags = fragment_inner_packet(&second, 80, &ids).unwrap();
+    let first = ipv4_udp_packet(0, &(0u8..200).collect::<Vec<_>>());
+    let second = ipv4_udp_packet(0, &[0x5a; 200]);
+    let first_frags = fragment_inner_packet(&first, 80, &v4_ids, &v6_ids).unwrap();
+    let second_frags = fragment_inner_packet(&second, 80, &v4_ids, &v6_ids).unwrap();
     assert!(first_frags.len() >= 3);
     assert!(second_frags.len() >= 3);
-    assert_eq!(&first_frags[0][4..6], &0x1111u16.to_be_bytes());
-    assert_eq!(&second_frags[0][4..6], &0x2222u16.to_be_bytes());
+    assert!(
+        first_frags
+            .iter()
+            .all(|fragment| fragment[4..6] == 0x1111u16.to_be_bytes())
+    );
+    assert!(
+        second_frags
+            .iter()
+            .all(|fragment| fragment[4..6] == 0x1112u16.to_be_bytes())
+    );
     assert_ne!(first_frags[0][20..], second_frags[0][20..]);
     let rebuilt: Vec<u8> = first_frags
         .iter()
@@ -1254,14 +1267,14 @@ fn fragments_oversized_ipv4_and_ipv6_packets_independently() {
         .collect();
     assert_eq!(rebuilt, first[20..]);
     assert_eq!(
-        u16::from_be_bytes([first_frags[0][6], first_frags[0][7]]) & 0x2000,
+        u16::from_be_bytes([first_frags[0][6], first_frags[0][7]]) & 0x6000,
         0x2000
     );
     assert_eq!(
         u16::from_be_bytes([
             first_frags.last().unwrap()[6],
             first_frags.last().unwrap()[7]
-        ]) & 0x2000,
+        ]) & 0x6000,
         0
     );
     assert_eq!(ipv4_checksum(&first_frags[0]), 0);
@@ -1269,8 +1282,8 @@ fn fragments_oversized_ipv4_and_ipv6_packets_independently() {
 
     let v6_a = ipv6_udp_packet(&(0u8..180).collect::<Vec<_>>());
     let v6_b = ipv6_udp_packet(&[0xa5; 180]);
-    let a_frags = fragment_inner_packet(&v6_a, 80, &ids).unwrap();
-    let b_frags = fragment_inner_packet(&v6_b, 80, &ids).unwrap();
+    let a_frags = fragment_inner_packet(&v6_a, 80, &v4_ids, &v6_ids).unwrap();
+    let b_frags = fragment_inner_packet(&v6_b, 80, &v4_ids, &v6_ids).unwrap();
     assert!(a_frags.len() >= 3);
     assert!(b_frags.len() >= 3);
     assert_eq!(&a_frags[0][44..48], &7u32.to_be_bytes());
@@ -1287,33 +1300,445 @@ fn fragments_oversized_ipv4_and_ipv6_packets_independently() {
 
 #[test]
 fn concurrent_fragmentation_does_not_mix_packet_identity() {
-    let ids = Arc::new(AtomicU32::new(1));
+    let v4_ids = Arc::new(AtomicU16::new(1));
+    let v6_ids = Arc::new(AtomicU32::new(1));
     let handles: Vec<_> = (0..16)
         .map(|index| {
-            let ids = Arc::clone(&ids);
+            let v4_ids = Arc::clone(&v4_ids);
+            let v6_ids = Arc::clone(&v6_ids);
             std::thread::spawn(move || {
-                let ipv4 = ipv4_udp_packet(0x1000 + index, &vec![index as u8; 400]);
+                let ipv4 = ipv4_udp_packet(0, &vec![index as u8; 400]);
                 let ipv6 = ipv6_udp_packet(&vec![0x80 | index as u8; 400]);
-                let ipv4_frags = fragment_inner_packet(&ipv4, 128, &ids).unwrap();
-                let ipv6_frags = fragment_inner_packet(&ipv6, 128, &ids).unwrap();
+                let ipv4_frags = fragment_inner_packet(&ipv4, 128, &v4_ids, &v6_ids).unwrap();
+                let ipv6_frags = fragment_inner_packet(&ipv6, 128, &v4_ids, &v6_ids).unwrap();
+                let assigned_v4_id = u16::from_be_bytes([ipv4_frags[0][4], ipv4_frags[0][5]]);
+                assert_ne!(assigned_v4_id, 0);
                 assert!(ipv4_frags.iter().all(|fragment| {
-                    fragment[4..6] == (0x1000u16 + index).to_be_bytes()
+                    fragment[4..6] == assigned_v4_id.to_be_bytes()
+                        && ipv4_checksum(fragment) == 0
                         && fragment[20..].iter().all(|byte| *byte == index as u8)
                 }));
+                let assigned_v6_id = u32::from_be_bytes(ipv6_frags[0][44..48].try_into().unwrap());
+                assert_ne!(assigned_v6_id, 0);
                 assert!(ipv6_frags.iter().all(|fragment| {
-                    fragment[48..]
-                        .iter()
-                        .all(|byte| *byte == (0x80 | index as u8))
+                    fragment[44..48] == assigned_v6_id.to_be_bytes()
+                        && fragment[48..]
+                            .iter()
+                            .all(|byte| *byte == (0x80 | index as u8))
                 }));
-                (ipv4_frags.len(), ipv6_frags.len())
+                (
+                    ipv4_frags.len(),
+                    ipv6_frags.len(),
+                    assigned_v4_id,
+                    assigned_v6_id,
+                )
             })
         })
         .collect();
+    let mut seen_v4 = std::collections::HashSet::new();
+    let mut seen_v6 = std::collections::HashSet::new();
     for handle in handles {
-        let (ipv4_len, ipv6_len) = handle.join().unwrap();
+        let (ipv4_len, ipv6_len, v4_id, v6_id) = handle.join().unwrap();
         assert!(ipv4_len > 1);
         assert!(ipv6_len > 1);
+        assert!(seen_v4.insert(v4_id), "duplicate IPv4 fragment id {v4_id}");
+        assert!(seen_v6.insert(v6_id), "duplicate IPv6 fragment id {v6_id}");
     }
+}
+
+#[test]
+fn ipv4_fragment_ids_wrap_without_assigning_zero() {
+    let v4_ids = AtomicU16::new(u16::MAX - 1);
+    let packet = ipv4_udp_packet(0, &[0x42; 200]);
+    let mut assigned = Vec::new();
+    for _ in 0..4 {
+        let fragments = fragment_ipv4_packet(&packet, 80, &v4_ids).unwrap();
+        assert!(fragments.len() >= 3);
+        let id = u16::from_be_bytes([fragments[0][4], fragments[0][5]]);
+        for fragment in &fragments {
+            assert_eq!(&fragment[4..6], &id.to_be_bytes());
+            assert_eq!(u16::from_be_bytes([fragment[6], fragment[7]]) & 0x4000, 0);
+            assert_eq!(ipv4_checksum(fragment), 0);
+        }
+        assigned.push(id);
+    }
+    assert_eq!(assigned, vec![u16::MAX - 1, u16::MAX, 1, 2]);
+}
+
+struct DriverHarness {
+    stack_pipe: WakingPipe,
+    peer_rxs: Vec<PeerReceiver>,
+    peer_event_tx: PeerEventSender,
+    cmd_tx: mpsc::Sender<DriverCommand>,
+    healthy: Arc<AtomicBool>,
+    driver: JoinHandle<()>,
+}
+
+fn spawn_driver_harness(
+    config: Arc<WireGuardConfig>,
+    local_private: &x25519::StaticSecret,
+    queue_capacity: usize,
+) -> DriverHarness {
+    let (stack_pipe, network_pipe) = WakingPipe::bounded(queue_capacity);
+    let mut peer_txs = Vec::with_capacity(config.peers.len());
+    let mut peer_rxs = Vec::with_capacity(config.peers.len());
+    let mut peer_runtimes = Vec::with_capacity(config.peers.len());
+    for _ in 0..config.peers.len() {
+        let (tx, rx) = peer_channel(queue_capacity);
+        peer_txs.push(tx);
+        peer_rxs.push(rx);
+        peer_runtimes.push(WireGuardPeerRuntime {
+            transport: "direct".into(),
+            transport_endpoint: None,
+            handshake_started: None,
+            last_handshake: None,
+            error: None,
+        });
+    }
+    let (peer_event_tx, peer_events) = peer_event_channel(queue_capacity);
+    let (cmd_tx, commands) = mpsc::channel(4);
+    let healthy = Arc::new(AtomicBool::new(true));
+    let runtime = Arc::new(Mutex::new(WireGuardSessionRuntime {
+        peers: peer_runtimes,
+        error: None,
+    }));
+    let peers = config
+        .peers
+        .iter()
+        .enumerate()
+        .map(|(index, peer)| TunnelPeer {
+            config: peer.clone(),
+            tunnel: Tunn::new(
+                local_private.clone(),
+                x25519::PublicKey::from(peer.public_key),
+                None,
+                None,
+                (index + 1) as u32,
+                None,
+            ),
+        })
+        .collect();
+    let driver = tokio::spawn(run_wireguard_driver(
+        config,
+        peers,
+        DriverIo {
+            pipe: network_pipe,
+            peer_transports: peer_txs,
+            peer_events,
+            commands,
+            inbound: None,
+        },
+        Arc::clone(&healthy),
+        runtime,
+        EcnMode::Off,
+    ));
+    DriverHarness {
+        stack_pipe,
+        peer_rxs,
+        peer_event_tx,
+        cmd_tx,
+        healthy,
+        driver,
+    }
+}
+
+async fn complete_test_handshake(
+    peer: usize,
+    client: &mut Tunn,
+    peer_event_tx: &PeerEventSender,
+    peer_rx: &mut PeerReceiver,
+) {
+    let mut buf = vec![0_u8; 2048];
+    let TunnResult::WriteToNetwork(init) = client.format_handshake_initiation(&mut buf, false)
+    else {
+        panic!("expected initiation");
+    };
+    assert!(peer_event_tx.try_send_packet(PeerPacketEvent {
+        peer,
+        packet: init.to_vec(),
+        source: None,
+    }));
+    let Some(PeerOutgoing::Packet(resp)) = peer_rx.recv().await else {
+        panic!("expected response");
+    };
+    let mut out = vec![0_u8; 2048];
+    if let TunnResult::WriteToNetwork(keepalive) = client.decapsulate(None, &resp, &mut out) {
+        assert!(peer_event_tx.try_send_packet(PeerPacketEvent {
+            peer,
+            packet: keepalive.to_vec(),
+            source: None,
+        }));
+    }
+}
+
+fn test_ipv4_udp(source: [u8; 4], destination: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = 28 + payload.len();
+    let mut packet = vec![0_u8; total];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&source);
+    packet[16..20].copy_from_slice(&destination);
+    let checksum = ipv4_checksum(&packet);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    packet[20..22].copy_from_slice(&40_000_u16.to_be_bytes());
+    packet[22..24].copy_from_slice(&50_000_u16.to_be_bytes());
+    packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    packet[28..].copy_from_slice(payload);
+    packet
+}
+
+#[tokio::test]
+async fn longest_prefix_rpf_rejects_spoofed_source_from_broader_peer() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let local_private = x25519::StaticSecret::from([10_u8; 32]);
+        let local_public = x25519::PublicKey::from(&local_private);
+        let broad_private = x25519::StaticSecret::from([11_u8; 32]);
+        let broad_public = x25519::PublicKey::from(&broad_private);
+        let specific_private = x25519::StaticSecret::from([12_u8; 32]);
+        let specific_public = x25519::PublicKey::from(&specific_private);
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let source = profile(&format!(
+            "private-key = {}\nself-ip = 192.0.2.1\n\
+             peer = (public-key = {}, allowed-ips = 0.0.0.0/0, endpoint = 203.0.113.10:51820), \
+             (public-key = {}, allowed-ips = 192.0.2.10/32, endpoint = 203.0.113.11:51820)",
+            b64(&local_private.to_bytes()),
+            b64(broad_public.as_bytes()),
+            b64(specific_public.as_bytes()),
+        ));
+        let mut harness = spawn_driver_harness(
+            config_from_profile(&source, "test").unwrap(),
+            &local_private,
+            8,
+        );
+        let mut broad = Tunn::new(broad_private, local_public, None, None, 20, None);
+        let mut specific = Tunn::new(specific_private, local_public, None, None, 21, None);
+        complete_test_handshake(
+            0,
+            &mut broad,
+            &harness.peer_event_tx,
+            &mut harness.peer_rxs[0],
+        )
+        .await;
+        complete_test_handshake(
+            1,
+            &mut specific,
+            &harness.peer_event_tx,
+            &mut harness.peer_rxs[1],
+        )
+        .await;
+
+        let mut sealed = vec![0_u8; 2048];
+        let spoofed = test_ipv4_udp([192, 0, 2, 10], [192, 0, 2, 1], b"evil");
+        let TunnResult::WriteToNetwork(from_broad) = broad.encapsulate(&spoofed, &mut sealed)
+        else {
+            panic!("expected encrypted spoofed packet");
+        };
+        assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+            peer: 0,
+            packet: from_broad.to_vec(),
+            source: None,
+        }));
+        let legit = test_ipv4_udp([192, 0, 2, 10], [192, 0, 2, 1], b"good");
+        let TunnResult::WriteToNetwork(from_specific) = specific.encapsulate(&legit, &mut sealed)
+        else {
+            panic!("expected encrypted legitimate packet");
+        };
+        assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+            peer: 1,
+            packet: from_specific.to_vec(),
+            source: None,
+        }));
+
+        let delivered = harness.stack_pipe.rx.recv_async().await.unwrap();
+        assert_eq!(&delivered[28..], b"good");
+        assert!(harness.stack_pipe.rx.try_recv().is_none());
+        harness.driver.abort();
+        let _ = harness.driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn full_pipe_and_peer_queues_drop_excess_without_deadlocking() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let local_private = x25519::StaticSecret::from([13_u8; 32]);
+        let local_public = x25519::PublicKey::from(&local_private);
+        let peer_private = x25519::StaticSecret::from([14_u8; 32]);
+        let peer_public = x25519::PublicKey::from(&peer_private);
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let source = profile(&format!(
+            "private-key = {}\nself-ip = 192.0.2.2\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.14:51820)",
+            b64(&local_private.to_bytes()),
+            b64(peer_public.as_bytes()),
+        ));
+        let mut harness = spawn_driver_harness(
+            config_from_profile(&source, "test").unwrap(),
+            &local_private,
+            1,
+        );
+        let mut client = Tunn::new(peer_private, local_public, None, None, 22, None);
+        complete_test_handshake(
+            0,
+            &mut client,
+            &harness.peer_event_tx,
+            &mut harness.peer_rxs[0],
+        )
+        .await;
+
+        let inbound_pkt = test_ipv4_udp([192, 0, 2, 1], [192, 0, 2, 2], b"in!!");
+        let outbound_pkt = test_ipv4_udp([192, 0, 2, 2], [192, 0, 2, 1], b"out!");
+        for _ in 0..8 {
+            let mut sealed = vec![0_u8; 2048];
+            if let TunnResult::WriteToNetwork(encrypted) =
+                client.encapsulate(&inbound_pkt, &mut sealed)
+            {
+                assert!(harness.peer_event_tx.try_send_packet(PeerPacketEvent {
+                    peer: 0,
+                    packet: encrypted.to_vec(),
+                    source: None,
+                }));
+            }
+            harness.stack_pipe.tx.send_async(&outbound_pkt).await;
+            tokio::task::yield_now().await;
+        }
+        let (probe_tx, _probe_rx) = oneshot::channel();
+        harness
+            .cmd_tx
+            .send(DriverCommand::Probe {
+                started: Instant::now(),
+                response: probe_tx,
+            })
+            .await
+            .unwrap();
+        assert!(harness.healthy.load(Ordering::Acquire));
+        assert!(harness.stack_pipe.rx.try_recv().is_some());
+        assert!(harness.peer_rxs[0].recv().await.is_some());
+        harness.driver.abort();
+        let _ = harness.driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn passive_responder_records_last_handshake_and_ready_status() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let client_private = x25519::StaticSecret::from([15_u8; 32]);
+        let client_public = x25519::PublicKey::from(&client_private);
+        let server_private = x25519::StaticSecret::from([16_u8; 32]);
+        let server_public = x25519::PublicKey::from(&server_private);
+        let source = profile(&format!(
+            "private-key = {}\n\
+             self-ip = 192.0.2.2\n\
+             listen-port = 0\n\
+             peer = (public-key = {}, allowed-ips = 192.0.2.0/24)",
+            base64::engine::general_purpose::STANDARD.encode(server_private.to_bytes()),
+            base64::engine::general_purpose::STANDARD.encode(client_public.as_bytes()),
+        ));
+        let config = config_from_profile(&source, "test").unwrap();
+        let transports =
+            prepare_direct_transports(&config, None, RuntimeMetrics::new(), DialOptions::default())
+                .await
+                .unwrap();
+        let PeerTransport::Listen { endpoint, .. } = &transports[0] else {
+            panic!("expected listen transport");
+        };
+        let port = endpoint.local_addr().unwrap().port();
+        let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
+            .await
+            .unwrap();
+
+        let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let server = (Ipv4Addr::LOCALHOST, port);
+        let mut client = Tunn::new(client_private, server_public, None, None, 25, None);
+        let mut output = vec![0_u8; 2048];
+        let TunnResult::WriteToNetwork(initiation) =
+            client.format_handshake_initiation(&mut output, false)
+        else {
+            panic!("expected initiation");
+        };
+        client_socket.send_to(initiation, server).await.unwrap();
+        let mut received = vec![0_u8; 2048];
+        let length = client_socket.recv(&mut received).await.unwrap();
+        assert_eq!(received[0], 2, "expected passive handshake response");
+        let _ = length;
+
+        let mut report = configured_runtime_status(&session.config, false);
+        session.populate_runtime_status(&mut report, &session.config);
+        assert_eq!(report.state, "ready");
+        assert_eq!(report.peers[0].handshake_state, "ready");
+        assert!(report.peers[0].last_handshake_age_ms.is_some());
+        drop(session);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_peer_survives_transient_udp_connection_refused() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Reserve and immediately close a loopback UDP port so sends trigger ECONNREFUSED.
+        let closed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let peer_config = parse_peer(&format!(
+            "public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {closed_addr}",
+            key(17),
+        ))
+        .unwrap();
+        let socket = connect_direct_endpoint(&peer_config, &[closed_addr], DialOptions::default())
+            .await
+            .unwrap();
+        let runtime = Arc::new(Mutex::new(WireGuardSessionRuntime {
+            peers: vec![WireGuardPeerRuntime {
+                transport: "direct".into(),
+                transport_endpoint: Some(closed_addr.to_string()),
+                handshake_started: None,
+                last_handshake: None,
+                error: None,
+            }],
+            error: None,
+        }));
+        let (send, outgoing) = peer_channel(4);
+        let (incoming, mut received) = peer_event_channel(4);
+        let worker = tokio::spawn(run_direct_peer(
+            PeerWorker {
+                peer: 0,
+                outgoing,
+                incoming,
+                runtime: Arc::clone(&runtime),
+            },
+            peer_config,
+            socket,
+            EndpointResolver::default(),
+            RuntimeMetrics::new(),
+            DialOptions::default(),
+        ));
+
+        for _ in 0..3 {
+            send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !worker.is_finished(),
+            "transient ICMP/UDP error must not terminate direct peer worker"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), received.recv())
+                .await
+                .is_err(),
+            "transient UDP error must not emit fatal PeerEvent::Error"
+        );
+        drop(send);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(any(

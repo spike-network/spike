@@ -1,10 +1,13 @@
 use super::*;
 
+const DIRECT_RECEIVE_ERROR_DELAY: Duration = Duration::from_millis(50);
+
 pub(crate) enum PeerTransport {
     Direct {
         socket: Arc<UdpSocket>,
         resolver: Option<Arc<DnsResolver>>,
         metrics: Arc<RuntimeMetrics>,
+        dial_options: DialOptions,
     },
     Policy(PolicyDatagram),
     /// The section's shared listen socket, with the peer's configured
@@ -43,18 +46,21 @@ pub(crate) async fn prepare_direct_transports(
     config: &WireGuardConfig,
     resolver: Option<Arc<DnsResolver>>,
     metrics: Arc<RuntimeMetrics>,
+    dial_options: DialOptions,
 ) -> Result<Vec<PeerTransport>> {
     if let Some(port) = config.listen_port {
-        return prepare_listen_transports(config, port, resolver, metrics).await;
+        return prepare_listen_transports(config, port, resolver, metrics, dial_options).await;
     }
     let mut transports = Vec::with_capacity(config.peers.len());
     for peer in &config.peers {
-        let addresses = resolve_endpoint_addresses(peer, resolver.as_deref(), false).await?;
-        let socket = connect_direct_endpoint(peer, &addresses).await?;
+        let addresses =
+            resolve_endpoint_addresses(peer, resolver.as_deref(), false, dial_options).await?;
+        let socket = connect_direct_endpoint(peer, &addresses, dial_options).await?;
         transports.push(PeerTransport::Direct {
             socket,
             resolver: resolver.clone(),
             metrics: Arc::clone(&metrics),
+            dial_options,
         });
     }
     Ok(transports)
@@ -65,6 +71,7 @@ pub(super) async fn prepare_listen_transports(
     port: u16,
     resolver: Option<Arc<DnsResolver>>,
     metrics: Arc<RuntimeMetrics>,
+    dial_options: DialOptions,
 ) -> Result<Vec<PeerTransport>> {
     let endpoint = listen::ListenEndpoint::bind(port, metrics.udp_traffic_context()).await?;
     let local = endpoint.local_addr()?;
@@ -73,7 +80,7 @@ pub(super) async fn prepare_listen_transports(
         let address = if peer.has_endpoint() {
             // The peer can still connect in, so an unresolved endpoint only
             // delays this node's first handshake.
-            match resolve_endpoint_addresses(peer, resolver.as_deref(), false).await {
+            match resolve_endpoint_addresses(peer, resolver.as_deref(), false, dial_options).await {
                 Ok(addresses) => listen::reachable_address(local, &addresses),
                 Err(error) => {
                     tracing::warn!(peer = index, error = %format_args!("{error:#}"), "failed to resolve WireGuard peer endpoint");
@@ -95,18 +102,14 @@ pub(super) async fn prepare_listen_transports(
 pub(super) async fn connect_direct_endpoint(
     peer: &WireGuardPeerConfig,
     addresses: &[SocketAddr],
+    dial_options: DialOptions,
 ) -> Result<Arc<UdpSocket>> {
     let mut last_error = None;
     for address in addresses {
-        let bind = if address.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        match UdpSocket::bind(bind).await {
+        match bind_udp_socket(address.is_ipv6(), dial_options.for_peer(address.ip())) {
             Ok(socket) => match socket.connect(address).await {
                 Ok(()) => return Ok(Arc::new(socket)),
-                Err(error) => last_error = Some(error),
+                Err(error) => last_error = Some(anyhow::Error::new(error)),
             },
             Err(error) => last_error = Some(error),
         }
@@ -117,7 +120,7 @@ pub(super) async fn connect_direct_endpoint(
         peer.endpoint_port,
         last_error
             .as_ref()
-            .map(|error| format!(": {error}"))
+            .map(|error| format!(": {error:#}"))
             .unwrap_or_default()
     )
 }
@@ -126,11 +129,21 @@ pub(super) async fn resolve_endpoint_addresses(
     peer: &WireGuardPeerConfig,
     resolver: Option<&DnsResolver>,
     fresh: bool,
+    dial_options: DialOptions,
 ) -> Result<Vec<SocketAddr>> {
     if let Ok(address) = peer.endpoint_host.parse::<IpAddr>() {
+        if !dial_options.ip_version.allows(address, dial_options.ipv6) {
+            bail!(
+                "WireGuard endpoint {}:{} blocked by ip-version={:?} (ipv6={})",
+                peer.endpoint_host,
+                peer.endpoint_port,
+                dial_options.ip_version,
+                dial_options.ipv6,
+            );
+        }
         return Ok(vec![SocketAddr::new(address, peer.endpoint_port)]);
     }
-    let mut addresses = if let Some(resolver) = resolver {
+    let addresses = if let Some(resolver) = resolver {
         let resolved = if fresh {
             resolver.resolve_fresh(&peer.endpoint_host).await
         } else {
@@ -151,12 +164,18 @@ pub(super) async fn resolve_endpoint_addresses(
             })?
             .collect::<Vec<_>>()
     };
-    addresses.sort();
-    addresses.dedup();
+    let mut addresses = spike_transport::order_dial_candidates(
+        addresses.into_iter().filter(|address| {
+            dial_options
+                .ip_version
+                .allows(address.ip(), dial_options.ipv6)
+        }),
+        dial_options.ip_version,
+    );
     addresses.truncate(MAX_ENDPOINT_ADDRESSES);
     if addresses.is_empty() {
         bail!(
-            "WireGuard endpoint {}:{} resolved to no addresses",
+            "WireGuard endpoint {}:{} resolved to no usable addresses",
             peer.endpoint_host,
             peer.endpoint_port
         );
@@ -190,9 +209,37 @@ pub(super) struct PendingProbe {
 /// The channels and status slot a per-peer transport worker owns.
 pub(super) struct PeerWorker {
     pub(super) peer: usize,
-    pub(super) outgoing: mpsc::Receiver<PeerOutgoing>,
-    pub(super) incoming: mpsc::Sender<PeerEvent>,
+    pub(super) outgoing: PeerReceiver,
+    pub(super) incoming: PeerEventSender,
     pub(super) runtime: Arc<Mutex<WireGuardSessionRuntime>>,
+}
+
+fn is_transient_udp_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOBUFS | libc::ENOMEM | libc::EHOSTDOWN | libc::EMSGSIZE)
+    ) {
+        return true;
+    }
+    false
 }
 
 pub(super) async fn run_direct_peer(
@@ -201,6 +248,7 @@ pub(super) async fn run_direct_peer(
     mut socket: Arc<UdpSocket>,
     resolver: EndpointResolver,
     metrics: Arc<RuntimeMetrics>,
+    dial_options: DialOptions,
 ) {
     let PeerWorker {
         peer,
@@ -228,41 +276,53 @@ pub(super) async fn run_direct_peer(
                 };
                 if let Err(error) = send_direct_peer_packet(&metered, &packet).await {
                     record_peer_error(&runtime, peer, &error.to_string());
-                    let _ = incoming.send(PeerEvent::Error {
-                        peer,
-                        reason: format!("send WireGuard endpoint datagram: {error}"),
-                    }).await;
+                    if is_transient_udp_error(&error) {
+                        tracing::debug!(peer, %error, "transient WireGuard endpoint send error");
+                        continue;
+                    }
+                    incoming
+                        .send_error(peer, format!("send WireGuard endpoint datagram: {error}"))
+                        .await;
                     return;
                 }
             }
             received = metered.recv(&mut buffer) => {
                 match received {
                     Ok(length) => {
-                        if incoming.send(PeerEvent::Packet {
+                        if !incoming.try_send_packet(PeerPacketEvent {
                             peer,
                             packet: buffer[..length].to_vec(),
                             source: None,
-                        }).await.is_err() {
+                        }) {
                             return;
                         }
                     }
                     Err(error) => {
                         record_peer_error(&runtime, peer, &error.to_string());
-                        let _ = incoming.send(PeerEvent::Error {
-                            peer,
-                            reason: format!("receive WireGuard endpoint datagram: {error}"),
-                        }).await;
+                        if is_transient_udp_error(&error) {
+                            // Unreachable notices for earlier sends surface here on
+                            // connected UDP sockets; the socket itself keeps working.
+                            tracing::debug!(peer, %error, "transient WireGuard endpoint receive error");
+                            tokio::time::sleep(DIRECT_RECEIVE_ERROR_DELAY).await;
+                            continue;
+                        }
+                        incoming
+                            .send_error(
+                                peer,
+                                format!("receive WireGuard endpoint datagram: {error}"),
+                            )
+                            .await;
                         return;
                     }
                 }
             }
             _ = refresh.tick(), if refresh_enabled => {
                 let resolver = resolver.load_full();
-                match resolve_endpoint_addresses(&config, resolver.as_deref(), true).await {
+                match resolve_endpoint_addresses(&config, resolver.as_deref(), true, dial_options).await {
                     Ok(addresses) => {
                         let current = socket.peer_addr().ok();
                         if current.is_none_or(|current| !addresses.contains(&current)) {
-                            match connect_direct_endpoint(&config, &addresses).await {
+                            match connect_direct_endpoint(&config, &addresses, dial_options).await {
                                 Ok(refreshed) => {
                                     let updated = refreshed.peer_addr().ok();
                                     tracing::info!(peer, ?current, ?updated, "updated WireGuard endpoint transport");
@@ -405,10 +465,12 @@ pub(super) async fn run_policy_peer(
                     .await
                 {
                     record_peer_error(&runtime, peer, &format!("{error:#}"));
-                    let _ = incoming.send(PeerEvent::Error {
-                        peer,
-                        reason: format!("send WireGuard underlying datagram: {error:#}"),
-                    }).await;
+                    incoming
+                        .send_error(
+                            peer,
+                            format!("send WireGuard underlying datagram: {error:#}"),
+                        )
+                        .await;
                     return;
                 }
             }
@@ -425,16 +487,22 @@ pub(super) async fn run_policy_peer(
                             );
                             continue;
                         }
-                        if incoming.send(PeerEvent::Packet { peer, packet, source: None }).await.is_err() {
+                        if !incoming.try_send_packet(PeerPacketEvent {
+                            peer,
+                            packet,
+                            source: None,
+                        }) {
                             return;
                         }
                     }
                     Err(error) => {
                         record_peer_error(&runtime, peer, &format!("{error:#}"));
-                        let _ = incoming.send(PeerEvent::Error {
-                            peer,
-                            reason: format!("receive WireGuard underlying datagram: {error:#}"),
-                        }).await;
+                        incoming
+                            .send_error(
+                                peer,
+                                format!("receive WireGuard underlying datagram: {error:#}"),
+                            )
+                            .await;
                         return;
                     }
                 }
@@ -530,21 +598,36 @@ pub(super) fn normalize_layer3_ecn(mut packet: bytes::Bytes, mode: EcnMode) -> b
     packet
 }
 
+fn next_ipv4_identification(counter: &AtomicU16) -> u16 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn next_ipv6_identification(counter: &AtomicU32) -> u32 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 pub(super) fn fragment_inner_packet(
     packet: &[u8],
     mtu: usize,
+    ipv4_identification: &AtomicU16,
     ipv6_identification: &AtomicU32,
 ) -> Result<Vec<Vec<u8>>> {
     if packet.len() <= mtu {
         return Ok(vec![packet.to_vec()]);
     }
     match packet.first().map(|byte| byte >> 4) {
-        Some(4) => fragment_ipv4_packet(packet, mtu),
-        Some(6) => fragment_ipv6_packet(
-            packet,
-            mtu,
-            ipv6_identification.fetch_add(1, Ordering::Relaxed),
-        ),
+        Some(4) => fragment_ipv4_packet(packet, mtu, ipv4_identification),
+        Some(6) => fragment_ipv6_packet(packet, mtu, next_ipv6_identification(ipv6_identification)),
         _ => bail!("WireGuard netstack emitted a non-IP packet"),
     }
 }
@@ -565,7 +648,11 @@ pub(super) fn ipv4_header_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-pub(super) fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<u8>>> {
+pub(super) fn fragment_ipv4_packet(
+    packet: &[u8],
+    mtu: usize,
+    ipv4_identification: &AtomicU16,
+) -> Result<Vec<Vec<u8>>> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         bail!("cannot fragment a non-IPv4 packet");
     }
@@ -585,6 +672,7 @@ pub(super) fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<
     if fragment_payload_len == 0 {
         bail!("WireGuard MTU {mtu} is too small for IPv4 fragmentation");
     }
+    let identification = next_ipv4_identification(ipv4_identification).to_be_bytes();
     let payload = &packet[header_len..total_len];
     let mut fragments = Vec::with_capacity(payload.len().div_ceil(fragment_payload_len));
     for (index, chunk) in payload.chunks(fragment_payload_len).enumerate() {
@@ -599,6 +687,7 @@ pub(super) fn fragment_ipv4_packet(packet: &[u8], mtu: usize) -> Result<Vec<Vec<
                 .context("IPv4 fragment length overflow")?
                 .to_be_bytes(),
         );
+        fragment[4..6].copy_from_slice(&identification);
         let offset_units = u16::try_from(offset / 8).context("IPv4 fragment offset overflow")?;
         let flags_and_offset = (if more_fragments { 0x2000 } else { 0 }) | offset_units;
         fragment[6..8].copy_from_slice(&flags_and_offset.to_be_bytes());
@@ -663,11 +752,11 @@ pub(super) fn fragment_ipv6_packet(
     Ok(fragments)
 }
 
-pub(super) async fn send_peer_packet(
+pub(super) fn send_peer_packet(
     peer: usize,
     mut packet: Vec<u8>,
     peers: &[TunnelPeer],
-    transports: &[mpsc::Sender<PeerOutgoing>],
+    transports: &[PeerSender],
     runtime: &Arc<Mutex<WireGuardSessionRuntime>>,
 ) -> Result<()> {
     if packet.first() == Some(&1) {
@@ -684,21 +773,20 @@ pub(super) async fn send_peer_packet(
         }
         packet[1..4].copy_from_slice(&client_id);
     }
-    transports[peer]
-        .send(PeerOutgoing::Packet(packet))
-        .await
-        .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))
+    transports[peer].try_send_packet(peer, packet)
 }
 
 /// Encrypt one inner packet for the peer whose allowed-ips cover its
 /// destination.
-pub(super) async fn send_inner_packet(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn send_inner_packet(
     packet: Bytes,
     config: &WireGuardConfig,
     peers: &mut [TunnelPeer],
-    transports: &[mpsc::Sender<PeerOutgoing>],
+    transports: &[PeerSender],
     runtime: &Arc<Mutex<WireGuardSessionRuntime>>,
     ecn: EcnMode,
+    ipv4_identification: &AtomicU16,
     ipv6_identification: &AtomicU32,
 ) -> Result<()> {
     let packet = normalize_layer3_ecn(packet, ecn);
@@ -707,11 +795,16 @@ pub(super) async fn send_inner_packet(
     let peer = config
         .peer_for(destination)
         .with_context(|| format!("no WireGuard peer allowed-ips route for {destination}"))?;
-    for fragment in fragment_inner_packet(&packet, config.mtu, ipv6_identification)? {
+    for fragment in fragment_inner_packet(
+        &packet,
+        config.mtu,
+        ipv4_identification,
+        ipv6_identification,
+    )? {
         let mut output = vec![0; fragment.len().saturating_add(256).max(2048)];
         match own_tunn_result(peers[peer].tunnel.encapsulate(&fragment, &mut output)) {
             OwnedTunnResult::Network(packet) => {
-                send_peer_packet(peer, packet, peers, transports, runtime).await?;
+                send_peer_packet(peer, packet, peers, transports, runtime)?;
             }
             OwnedTunnResult::Done => {}
             OwnedTunnResult::Error(error) => {
@@ -728,8 +821,8 @@ pub(super) async fn send_inner_packet(
 /// The packet and command channels the tunnel driver multiplexes.
 pub(super) struct DriverIo {
     pub(super) pipe: WakingPipe,
-    pub(super) peer_transports: Vec<mpsc::Sender<PeerOutgoing>>,
-    pub(super) peer_events: mpsc::Receiver<PeerEvent>,
+    pub(super) peer_transports: Vec<PeerSender>,
+    pub(super) peer_events: PeerEventReceiver,
     pub(super) commands: mpsc::Receiver<DriverCommand>,
     pub(super) inbound: Option<(inbound::PeerInbound, inbound::PeerInboundEgress)>,
 }
@@ -754,7 +847,9 @@ pub(super) async fn run_wireguard_driver(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_probes: Vec<PendingProbe> = Vec::new();
     let mut learned: Vec<Option<SocketAddr>> = vec![None; peers.len()];
-    let ipv6_identification = AtomicU32::new(1);
+    let ipv4_identification = AtomicU16::new(rand::random::<u16>().max(1));
+    let ipv6_identification = AtomicU32::new(rand::random::<u32>().max(1));
+    let mut dropped_ingress: u64 = 0;
     let result = async {
         loop {
             tokio::select! {
@@ -781,7 +876,6 @@ pub(super) async fn run_wireguard_driver(
                                             &peer_transports,
                                             &runtime,
                                         )
-                                        .await
                                         {
                                             Ok(()) => sent += 1,
                                             Err(error) => failures.push(format!(
@@ -819,16 +913,21 @@ pub(super) async fn run_wireguard_driver(
                     if let Some(inbound) = inbound.as_mut() {
                         inbound.observe_outgoing(&packet, Instant::now());
                     }
-                    send_inner_packet(
+                    if let Err(error) = send_inner_packet(
                         packet,
                         &config,
                         &mut peers,
                         &peer_transports,
                         &runtime,
                         ecn,
+                        &ipv4_identification,
                         &ipv6_identification,
-                    )
-                    .await?;
+                    ) {
+                        tracing::debug!(
+                            error = %format_args!("{error:#}"),
+                            "dropping WireGuard egress packet"
+                        );
+                    }
                 }
                 packet = async {
                     match inbound_egress.as_mut() {
@@ -850,10 +949,9 @@ pub(super) async fn run_wireguard_driver(
                         &peer_transports,
                         &runtime,
                         ecn,
+                        &ipv4_identification,
                         &ipv6_identification,
-                    )
-                    .await
-                    {
+                    ) {
                         tracing::debug!(error = %format_args!("{error:#}"), "dropping WireGuard peer access reply");
                     }
                 }
@@ -875,6 +973,7 @@ pub(super) async fn run_wireguard_driver(
                             }
                             let mut input = packet.as_slice();
                             let mut accepted_handshake = false;
+                            let mut decrypted_data = false;
                             loop {
                                 let mut output = vec![0; config.mtu.saturating_add(256).max(2048)];
                                 let first = !input.is_empty();
@@ -890,26 +989,32 @@ pub(super) async fn run_wireguard_driver(
                                     && proves_peer(&result, is_data)
                                 {
                                     learned[peer] = Some(source);
-                                    peer_transports[peer]
-                                        .send(PeerOutgoing::Learn(source))
-                                        .await
-                                        .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))?;
+                                    peer_transports[peer].send_learn(peer, source).await?;
                                 }
                                 match result {
-                                    OwnedTunnResult::Done => break,
+                                    OwnedTunnResult::Done => {
+                                        if first && is_data {
+                                            decrypted_data = true;
+                                        }
+                                        break;
+                                    }
                                     OwnedTunnResult::Network(packet) => {
+                                        let generated_response = packet.first() == Some(&2);
                                         send_peer_packet(
                                             peer,
                                             packet,
                                             &peers,
                                             &peer_transports,
                                             &runtime,
-                                        )
-                                        .await?;
-                                        accepted_handshake |= is_handshake_response;
+                                        )?;
+                                        accepted_handshake |=
+                                            is_handshake_response || generated_response;
                                     }
                                     OwnedTunnResult::Tunnel(packet, source) => {
-                                        if peers[peer].config.allows(source) {
+                                        if is_data {
+                                            decrypted_data = true;
+                                        }
+                                        if config.peer_for(source) == Some(peer) {
                                             let packet = normalize_layer3_ecn(
                                                 bytes::Bytes::from(packet),
                                                 ecn,
@@ -918,8 +1023,19 @@ pub(super) async fn run_wireguard_driver(
                                                 Some(inbound) => inbound.accept(packet, Instant::now()),
                                                 None => Some(packet),
                                             };
-                                            if let Some(packet) = packet {
-                                                pipe.tx.send_async(&packet).await;
+                                            if let Some(packet) = packet
+                                                && !pipe.tx.try_send(&packet)
+                                            {
+                                                dropped_ingress += 1;
+                                                if dropped_ingress == 1
+                                                    || dropped_ingress.is_power_of_two()
+                                                {
+                                                    tracing::debug!(
+                                                        peer,
+                                                        dropped = dropped_ingress,
+                                                        "dropping WireGuard tunnel packet at netstack ingress limit"
+                                                    );
+                                                }
                                             }
                                         } else {
                                             tracing::warn!(peer, %source, "dropping WireGuard packet outside peer allowed-ips");
@@ -938,7 +1054,15 @@ pub(super) async fn run_wireguard_driver(
                                     }
                                 }
                             }
-                            if accepted_handshake {
+                            let confirmed_passive = decrypted_data
+                                && peers[peer].tunnel.time_since_last_handshake().is_some()
+                                && runtime
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .peers
+                                    .get(peer)
+                                    .is_some_and(|status| status.last_handshake.is_none());
+                            if accepted_handshake || confirmed_passive {
                                 let mut status = runtime
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -975,8 +1099,7 @@ pub(super) async fn run_wireguard_driver(
                                     &peers,
                                     &peer_transports,
                                     &runtime,
-                                )
-                                .await?;
+                                )?;
                             }
                             OwnedTunnResult::Done => {}
                             OwnedTunnResult::Error(error) => {

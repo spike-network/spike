@@ -701,6 +701,7 @@ impl PolicyEngine {
                         &config,
                         probe_resolver,
                         self.runtime_metrics(),
+                        leaf.physical_dial_options(self.dial_options()),
                     )
                     .await
                 }

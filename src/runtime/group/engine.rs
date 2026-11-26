@@ -1006,6 +1006,7 @@ impl PolicyEngine {
                         config,
                         probe_resolver.clone(),
                         self.runtime_metrics(),
+                        dial_options,
                     )
                     .await
                 }

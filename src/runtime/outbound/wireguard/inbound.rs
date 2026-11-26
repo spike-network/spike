@@ -7,7 +7,7 @@
 //! A runtime handler attached to the policy engine routes both, and its UDP
 //! replies come back here to be encrypted for the peer.
 
-use super::{NETSTACK_MTU, NETWORK_PACKET_QUEUE, WireGuardConfig};
+use super::{NETSTACK_INGRESS_BYTES, NETWORK_PACKET_QUEUE, WireGuardConfig};
 use crate::runtime::network::tun_packet::{TunPacketSink, TunUdpDatagram, parse_udp_packet};
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -133,17 +133,18 @@ pub(super) async fn start(
     slot: PeerInboundSlot,
 ) -> Result<(PeerInbound, PeerInboundEgress, PeerInboundTasks)> {
     let netstack_config = ts_netstack_smoltcp::netcore::Config {
-        mtu: NETSTACK_MTU,
+        mtu: config.mtu,
         tcp_buffer_size: 64 * 1024,
         command_channel_capacity: Some(256),
         ..Default::default()
     };
-    let (stack_pipe, network_pipe) = WakingPipe::bounded(NETWORK_PACKET_QUEUE);
+    let (stack_pipe, network_pipe) =
+        WakingPipe::ingress_bounded(NETWORK_PACKET_QUEUE, NETSTACK_INGRESS_BYTES);
     let stack = Netstack::new(
         WakingPipeDev {
             pipe: stack_pipe,
             medium: Medium::Ip,
-            mtu: NETSTACK_MTU,
+            mtu: config.mtu,
         },
         netstack_config,
     );
@@ -433,11 +434,20 @@ async fn run_forwarder(
     connections: mpsc::Sender<PeerTcpConnection>,
 ) {
     let mut listeners = ForwardListeners::default();
+    let mut dropped: u64 = 0;
     while let Some(ForwardPacket { packet, listen }) = packets.recv().await {
         if let Some(port) = listen {
             listeners.ensure(&command, port, &connections).await;
         }
-        stack.send_async(&packet).await;
+        if !stack.try_send(&packet) {
+            dropped += 1;
+            if dropped == 1 || dropped.is_power_of_two() {
+                tracing::debug!(
+                    dropped,
+                    "dropping WireGuard peer TCP packet at forwarding netstack ingress limit"
+                );
+            }
+        }
     }
 }
 

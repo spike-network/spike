@@ -19,7 +19,7 @@ pub(crate) use inbound::{PeerInboundHandler, PeerInboundIo, PeerInboundSlot, Pee
 use crate::runtime::dns::{
     AddressAnswer, DnsResolver, SessionHostItem, parse_address_response, query_address_families,
 };
-use crate::runtime::outbound::EcnMode;
+use crate::runtime::outbound::{DialOptions, EcnMode, bind_udp_socket};
 use crate::runtime::stats::{MeteredUdpSocket, RuntimeMetrics};
 use crate::runtime::transport::datagram::{PolicyDatagram, UdpSessionPacket};
 use anyhow::{Context, Result, bail};
@@ -36,7 +36,7 @@ use std::hash::Hash;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -51,11 +51,9 @@ use ts_netstack_smoltcp::{CreateSocket, Netstack, WakingPipe, WakingPipeDev};
 const DEFAULT_MTU: usize = 1280;
 const MIN_MTU: usize = 576;
 const MAX_MTU: usize = 1420;
-/// Userspace netstack MTU. Keep this at the IPv4 maximum so smoltcp emits
-/// complete packets instead of sharing its single egress fragmenter slot.
-/// The WireGuard driver then fragments each packet against the tunnel MTU.
-const NETSTACK_MTU: usize = 65_535;
 const NETWORK_PACKET_QUEUE: usize = 256;
+const NETSTACK_INGRESS_BYTES: usize = NETWORK_PACKET_QUEUE * 4096;
+const PEER_CONTROL_QUEUE: usize = 32;
 const MAX_POOLED_SESSIONS: usize = 128;
 const MAX_ENDPOINT_ADDRESSES: usize = 32;
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
@@ -129,12 +127,184 @@ enum PeerEvent {
     },
 }
 
+struct PeerPacketEvent {
+    peer: usize,
+    packet: Vec<u8>,
+    source: Option<SocketAddr>,
+}
+
+struct PeerErrorEvent {
+    peer: usize,
+    reason: String,
+}
+
+#[derive(Clone)]
+struct PeerEventSender {
+    packets: mpsc::Sender<PeerPacketEvent>,
+    errors: mpsc::Sender<PeerErrorEvent>,
+    dropped_packets: Arc<AtomicU64>,
+}
+
+impl PeerEventSender {
+    fn try_send_packet(&self, event: PeerPacketEvent) -> bool {
+        match self.packets.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                let dropped = self.dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_power_of_two() {
+                    tracing::debug!(
+                        peer = event.peer,
+                        dropped,
+                        "dropping incoming WireGuard datagram at driver queue limit"
+                    );
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    async fn send_error(&self, peer: usize, reason: String) {
+        let _ = self.errors.send(PeerErrorEvent { peer, reason }).await;
+    }
+}
+
+struct PeerEventReceiver {
+    packets: mpsc::Receiver<PeerPacketEvent>,
+    errors: mpsc::Receiver<PeerErrorEvent>,
+    errors_open: bool,
+}
+
+impl PeerEventReceiver {
+    async fn recv(&mut self) -> Option<PeerEvent> {
+        loop {
+            tokio::select! {
+                biased;
+                error = self.errors.recv(), if self.errors_open => match error {
+                    Some(PeerErrorEvent { peer, reason }) => {
+                        return Some(PeerEvent::Error { peer, reason });
+                    }
+                    None => self.errors_open = false,
+                },
+                packet = self.packets.recv() => {
+                    return packet.map(|PeerPacketEvent { peer, packet, source }| PeerEvent::Packet {
+                        peer,
+                        packet,
+                        source,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn peer_event_channel(packet_capacity: usize) -> (PeerEventSender, PeerEventReceiver) {
+    let (packets_tx, packets_rx) = mpsc::channel(packet_capacity);
+    let (errors_tx, errors_rx) = mpsc::channel(PEER_CONTROL_QUEUE);
+    (
+        PeerEventSender {
+            packets: packets_tx,
+            errors: errors_tx,
+            dropped_packets: Arc::new(AtomicU64::new(0)),
+        },
+        PeerEventReceiver {
+            packets: packets_rx,
+            errors: errors_rx,
+            errors_open: true,
+        },
+    )
+}
+
+enum PeerControl {
+    /// The peer's tunnel authenticated a packet from this address.
+    Learn(SocketAddr),
+    /// Carry later datagrams over a reopened underlying-policy transport.
+    Transport(Box<PolicyDatagram>),
+}
+
 enum PeerOutgoing {
     Packet(Vec<u8>),
     /// The peer's tunnel authenticated a packet from this address.
     Learn(SocketAddr),
     /// Carry later datagrams over a reopened underlying-policy transport.
     Transport(Box<PolicyDatagram>),
+}
+
+#[derive(Clone)]
+struct PeerSender {
+    packets: mpsc::Sender<Vec<u8>>,
+    control: mpsc::Sender<PeerControl>,
+    dropped_packets: Arc<AtomicU64>,
+}
+
+impl PeerSender {
+    fn try_send_packet(&self, peer: usize, packet: Vec<u8>) -> Result<()> {
+        match self.packets.try_send(packet) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let dropped = self.dropped_packets.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_power_of_two() {
+                    tracing::debug!(
+                        peer,
+                        dropped,
+                        "dropping outgoing WireGuard datagram at peer queue limit"
+                    );
+                }
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                bail!("WireGuard peer transport {peer} stopped")
+            }
+        }
+    }
+
+    async fn send_learn(&self, peer: usize, source: SocketAddr) -> Result<()> {
+        self.control
+            .send(PeerControl::Learn(source))
+            .await
+            .map_err(|_| anyhow::anyhow!("WireGuard peer transport {peer} stopped"))
+    }
+}
+
+struct PeerReceiver {
+    packets: mpsc::Receiver<Vec<u8>>,
+    control: mpsc::Receiver<PeerControl>,
+    control_open: bool,
+}
+
+impl PeerReceiver {
+    async fn recv(&mut self) -> Option<PeerOutgoing> {
+        loop {
+            tokio::select! {
+                biased;
+                control = self.control.recv(), if self.control_open => match control {
+                    Some(PeerControl::Learn(source)) => return Some(PeerOutgoing::Learn(source)),
+                    Some(PeerControl::Transport(datagram)) => {
+                        return Some(PeerOutgoing::Transport(datagram));
+                    }
+                    None => self.control_open = false,
+                },
+                packet = self.packets.recv() => return packet.map(PeerOutgoing::Packet),
+            }
+        }
+    }
+}
+
+fn peer_channel(packet_capacity: usize) -> (PeerSender, PeerReceiver) {
+    let (packets_tx, packets_rx) = mpsc::channel(packet_capacity);
+    let (control_tx, control_rx) = mpsc::channel(PEER_CONTROL_QUEUE);
+    (
+        PeerSender {
+            packets: packets_tx,
+            control: control_tx,
+            dropped_packets: Arc::new(AtomicU64::new(0)),
+        },
+        PeerReceiver {
+            packets: packets_rx,
+            control: control_rx,
+            control_open: true,
+        },
+    )
 }
 
 fn record_peer_error(runtime: &Arc<Mutex<WireGuardSessionRuntime>>, peer: usize, error: &str) {
@@ -163,8 +333,8 @@ pub(crate) struct WireGuardSession {
     inbound_tasks: Option<inbound::PeerInboundTasks>,
     /// Resolver for refreshing direct peer endpoints.
     endpoint_resolver: EndpointResolver,
-    /// Peers carried by an underlying policy, with their task's queue.
-    underlying_peers: Vec<(usize, mpsc::Sender<PeerOutgoing>)>,
+    /// Peers carried by an underlying policy, with their task's control queue.
+    underlying_peers: Vec<(usize, mpsc::Sender<PeerControl>)>,
 }
 
 type EndpointResolver = Arc<arc_swap::ArcSwapOption<DnsResolver>>;
@@ -240,20 +410,20 @@ impl WireGuardSession {
             error: None,
         }));
 
-        let mut netstack_config = ts_netstack_smoltcp::netcore::Config {
-            mtu: NETSTACK_MTU,
+        let netstack_config = ts_netstack_smoltcp::netcore::Config {
+            mtu: config.mtu,
             udp_buffer_size: 65_535,
             udp_message_count: 64,
             tcp_buffer_size: 64 * 1024,
             command_channel_capacity: Some(256),
             ..Default::default()
         };
-        netstack_config.mtu = NETSTACK_MTU;
-        let (stack_pipe, network_pipe) = WakingPipe::bounded(NETWORK_PACKET_QUEUE);
+        let (stack_pipe, network_pipe) =
+            WakingPipe::ingress_bounded(NETWORK_PACKET_QUEUE, NETSTACK_INGRESS_BYTES);
         let device = WakingPipeDev {
             pipe: stack_pipe,
             medium: Medium::Ip,
-            mtu: NETSTACK_MTU,
+            mtu: config.mtu,
         };
         let stack = Netstack::new(device, netstack_config);
         let command = stack.command_channel();
@@ -278,14 +448,15 @@ impl WireGuardSession {
             None => (None, None),
         };
 
-        let (peer_event_tx, peer_events) = mpsc::channel(NETWORK_PACKET_QUEUE);
+        let (peer_event_tx, peer_events) = peer_event_channel(NETWORK_PACKET_QUEUE);
         let mut peer_senders = Vec::with_capacity(transports.len());
         let mut peer_tasks = Vec::with_capacity(transports.len() + 1);
         let mut listen_endpoint = None;
         let endpoint_resolver = EndpointResolver::default();
         let mut underlying_peers = Vec::new();
         for (index, transport) in transports.into_iter().enumerate() {
-            let (sender, receiver) = mpsc::channel(NETWORK_PACKET_QUEUE);
+            let (sender, receiver) = peer_channel(NETWORK_PACKET_QUEUE);
+            let control_sender = sender.control.clone();
             peer_senders.push(sender);
             let events = peer_event_tx.clone();
             let endpoint_host = config.peers[index].endpoint_host.clone();
@@ -295,6 +466,7 @@ impl WireGuardSession {
                     socket,
                     resolver,
                     metrics,
+                    dial_options,
                 } => {
                     if resolver.is_some() {
                         endpoint_resolver.store(resolver);
@@ -311,11 +483,12 @@ impl WireGuardSession {
                             socket,
                             Arc::clone(&endpoint_resolver),
                             metrics,
+                            dial_options,
                         )),
                     )
                 }
                 PeerTransport::Policy(datagram) => {
-                    underlying_peers.push((index, peer_senders[index].clone()));
+                    underlying_peers.push((index, control_sender));
                     crate::runtime::dns::spawn_connector_task(
                         crate::runtime::dns::inherit_connector_dns(run_policy_peer(
                             PeerWorker {
@@ -335,24 +508,26 @@ impl WireGuardSession {
                     address,
                     metrics,
                 } => {
-                    listen_endpoint.get_or_insert_with(|| Arc::clone(&endpoint));
+                    let traffic = metrics.udp_traffic_context();
+                    listen_endpoint.get_or_insert_with(|| (Arc::clone(&endpoint), traffic.clone()));
                     tokio::spawn(listen::run_listen_peer(
                         index,
                         endpoint,
                         address,
                         receiver,
                         Arc::clone(&runtime),
-                        metrics.udp_traffic_context(),
+                        traffic,
                     ))
                 }
             });
         }
-        if let Some(endpoint) = listen_endpoint {
+        if let Some((endpoint, traffic)) = listen_endpoint {
             peer_tasks.push(tokio::spawn(listen::run_listen_demux(
                 endpoint,
                 config.private_key,
                 config.peers.iter().map(|peer| peer.public_key).collect(),
                 peer_event_tx.clone(),
+                traffic,
             )));
         }
         drop(peer_event_tx);
@@ -439,7 +614,7 @@ impl WireGuardSession {
             return false;
         };
         sender
-            .send(PeerOutgoing::Transport(Box::new(datagram)))
+            .send(PeerControl::Transport(Box::new(datagram)))
             .await
             .is_ok()
     }

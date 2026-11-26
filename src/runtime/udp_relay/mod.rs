@@ -512,6 +512,7 @@ async fn open_leaf_datagram(
                             &config,
                             resolvers.probe.clone(),
                             engine.runtime_metrics(),
+                            dial_options,
                         )
                         .await
                     }
