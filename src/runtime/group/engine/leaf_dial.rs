@@ -511,13 +511,11 @@ impl PolicyEngine {
             } else {
                 "DIRECT".to_string()
             };
-            let reuse_scope = format!(
-                "{:p}:{policy}:{via_scope}:shadow={}",
-                Arc::as_ptr(self),
-                shadow_tls
-                    .as_ref()
-                    .map_or(0, |config| config.version().as_u8())
-            );
+            let base_scope = self.reusable_transport_scope(policy, underlying.as_deref());
+            let shadow_version = shadow_tls
+                .as_ref()
+                .map_or(0, |config| config.version().as_u8());
+            let reuse_scope = format!("{base_scope}:via={via_scope}:shadow={shadow_version}");
             let client = crate::runtime::outbound::snell::v6::client::SnellV6Client::new(
                 psk.as_bytes().to_vec(),
                 user_key.as_bytes().to_vec(),
@@ -534,13 +532,7 @@ impl PolicyEngine {
                     .get(chain_len..)
                     .filter(|hops| !hops.is_empty())?
                     .join("::");
-                Some(format!(
-                    "{:p}:{policy}:{via}:shadow={}",
-                    Arc::as_ptr(self),
-                    shadow_tls
-                        .as_ref()
-                        .map_or(0, |config| config.version().as_u8())
-                ))
+                Some(format!("{base_scope}:via={via}:shadow={shadow_version}"))
             };
             let result =
                 crate::runtime::outbound::snell::v6::reuse::dial_reused_with_physical_identity(

@@ -5,7 +5,7 @@ mod crypto;
 mod profile;
 mod record;
 
-pub use client::{SnellV6Client, V6Conn, V6UdpConn, build_tcp_reader, parse_reply};
+pub use client::{SnellV6Client, V6Conn, V6UdpConn, build_tcp_reader, parse_reply, reply_io_error};
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub use record::bench;

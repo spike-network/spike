@@ -1109,3 +1109,369 @@ impl<T> Drop for PoolLockProbe<T> {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
+
+#[tokio::test]
+async fn reuse_server_rejection_surfaces_error_without_invalidating_siblings_or_redialing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mode = Mode::UnsafeRaw;
+    let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+    let scope = "reject-sibling-scope";
+    let server_name = "snell-v6.example.test";
+    clear_scope(scope);
+
+    // Park a healthy sibling READY session first.
+    let (sib_a, sib_b) = tokio::io::duplex(1 << 20);
+    let sib_server = tokio::spawn(async move {
+        serve_reuse_session(AnyStream::new(sib_b), PSK.as_bytes(), mode, 2)
+            .await
+            .unwrap()
+    });
+    let payload = b"mock-sibling";
+    let mut sib_conn = dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4400,
+        V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async { Ok(AnyStream::new(sib_a)) },
+    )
+    .await
+    .unwrap();
+    complete_logical(&mut sib_conn, payload).await.unwrap();
+    drop(sib_conn);
+
+    // Park a second READY session (LIFO: borrowed next) whose server rejects the 2nd CONNECT.
+    let (rej_a, rej_b) = tokio::io::duplex(1 << 20);
+    let rej_server = tokio::spawn(async move {
+        let (read, write) = tokio::io::split(AnyStream::new(rej_b));
+        let mut reader = RawReader::new(read);
+        let mut writer = RawWriter::new(write);
+        // 1st CONNECT succeeds.
+        let _ = reader.read_record().await.unwrap().unwrap();
+        writer.write_bytes(&[REPLY_TUNNEL]).await.unwrap();
+        while let Some(rec) = reader.read_record().await.unwrap() {
+            if rec.is_empty() {
+                break;
+            }
+            writer.write_bytes(&rec).await.unwrap();
+        }
+        writer.write_zero_chunk().await.unwrap();
+        // 2nd CONNECT is explicitly rejected with code 7.
+        let _ = reader.read_record().await.unwrap().unwrap();
+        writer
+            .write_bytes(&[0x02, 7, 4, b'd', b'e', b'n', b'y'])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    });
+    let mut rej_conn = dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4401,
+        V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async { Ok(AnyStream::new(rej_a)) },
+    )
+    .await
+    .unwrap();
+    complete_logical(&mut rej_conn, payload).await.unwrap();
+    drop(rej_conn);
+    // Move the rejecting session onto port 4400's pool so it sits on top of the sibling.
+    let rej_key = pool_key(
+        &client,
+        scope,
+        server_name,
+        4401,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
+    let shared_key = pool_key(
+        &client,
+        scope,
+        server_name,
+        4400,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
+    {
+        let mut guard = pool().lock().unwrap();
+        let rej_entry = guard.sessions.remove(&rej_key).unwrap().pop().unwrap();
+        guard
+            .sessions
+            .entry(shared_key)
+            .or_default()
+            .push(rej_entry);
+    }
+    assert_eq!(ready_session_count(&client, scope, server_name, 4400), 2);
+
+    let redials = Arc::new(AtomicUsize::new(0));
+    let redials_ref = Arc::clone(&redials);
+    let err = match dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4400,
+        V6Target {
+            host: "blocked.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async move {
+            redials_ref.fetch_add(1, Ordering::SeqCst);
+            panic!("explicit server rejection must not silently redial");
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("expected server rejection error"),
+        Err(error) => error,
+    };
+    assert!(is_rejected_with_code(&err), "{err:#}");
+    assert_eq!(redials.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        ready_session_count(&client, scope, server_name, 4400),
+        1,
+        "sibling READY session must remain pooled"
+    );
+
+    // The remaining sibling still serves a subsequent request without dialing.
+    let mut reused = dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4400,
+        V6Target {
+            host: "ok.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async { panic!("healthy sibling must still be reused") },
+    )
+    .await
+    .unwrap();
+    complete_logical(&mut reused, payload).await.unwrap();
+    drop(reused);
+    rej_server.await.unwrap();
+    assert_eq!(sib_server.await.unwrap(), 2);
+    clear_scope(scope);
+}
+
+#[tokio::test]
+async fn reuse_idle_session_expires_after_ttl() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mode = Mode::UnsafeRaw;
+    let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+    let scope = "idle-ttl-scope";
+    let server_name = "snell-v6.example.test";
+    clear_scope(scope);
+
+    let (a1, b1) = tokio::io::duplex(1 << 20);
+    let server1 = tokio::spawn(async move {
+        serve_reuse_session(AnyStream::new(b1), PSK.as_bytes(), mode, 2)
+            .await
+            .unwrap()
+    });
+    let builds = Arc::new(AtomicUsize::new(0));
+    let builds1 = Arc::clone(&builds);
+    let mut conn1 = dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4410,
+        V6Target {
+            host: "first.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async move {
+            builds1.fetch_add(1, Ordering::SeqCst);
+            Ok(AnyStream::new(a1))
+        },
+    )
+    .await
+    .unwrap();
+    complete_logical(&mut conn1, b"mock-1").await.unwrap();
+    drop(conn1);
+    assert_eq!(ready_session_count(&client, scope, server_name, 4410), 1);
+
+    // Age only this test's pooled entry past IDLE_SESSION_TTL so parallel tests
+    // sharing the process-global pool are unaffected.
+    let key = pool_key(
+        &client,
+        scope,
+        server_name,
+        4410,
+        crate::runtime::outbound::DialOptions::default().physical_identity(),
+    );
+    {
+        let mut guard = pool().lock().unwrap();
+        let entry = guard
+            .sessions
+            .get_mut(&key)
+            .and_then(|list| list.first_mut())
+            .expect("pooled entry present");
+        entry.idle_since = entry
+            .idle_since
+            .checked_sub(IDLE_SESSION_TTL + Duration::from_secs(1))
+            .expect("monotonic clock supports TTL subtraction");
+    }
+
+    let (a2, b2) = tokio::io::duplex(1 << 20);
+    let server2 = tokio::spawn(async move {
+        serve_reuse_session(AnyStream::new(b2), PSK.as_bytes(), mode, 1)
+            .await
+            .unwrap()
+    });
+    let builds2 = Arc::clone(&builds);
+    let mut conn2 = dial_reused(
+        client.clone(),
+        scope,
+        server_name,
+        4410,
+        V6Target {
+            host: "second.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async move {
+            builds2.fetch_add(1, Ordering::SeqCst);
+            Ok(AnyStream::new(a2))
+        },
+    )
+    .await
+    .unwrap();
+    complete_logical(&mut conn2, b"mock-2").await.unwrap();
+    drop(conn2);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+    assert_eq!(server1.await.unwrap(), 1);
+    assert_eq!(server2.await.unwrap(), 1);
+    clear_scope(scope);
+}
+
+#[tokio::test]
+async fn reuse_stored_scope_lease_tracks_clear_and_non_utf8_keys_do_not_collide() {
+    let client_a = SnellV6Client::new(vec![0x80, 0x01], vec![0xfe], Mode::UnsafeRaw);
+    let client_b = SnellV6Client::new(vec![0x81, 0x01], vec![0xff], Mode::UnsafeRaw);
+    let phys = crate::runtime::outbound::DialOptions::default().physical_identity();
+    assert!(
+        pool_key(&client_a, "scope", "snell-v6.example.test", 4400, phys)
+            != pool_key(&client_b, "scope", "snell-v6.example.test", 4400, phys),
+        "distinct non-UTF-8 keys must not collide"
+    );
+
+    let mode = Mode::UnsafeRaw;
+    let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+    let lookup_scope = "lease-split-lookup:A";
+    let stored_scope = "lease-split-stored:B";
+    clear_scope("lease-split-");
+
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let server = tokio::spawn(async move {
+        serve_reuse_session(AnyStream::new(b), PSK.as_bytes(), mode, 1)
+            .await
+            .unwrap()
+    });
+    let mut conn = dial_reused(
+        client.clone(),
+        lookup_scope,
+        "snell-v6.example.test",
+        4411,
+        V6Target {
+            host: "alpha.example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| Some(stored_scope.to_string()),
+        || async { Ok(AnyStream::new(a)) },
+    )
+    .await
+    .unwrap();
+    // Clearing the stored scope while the connection is active must stop it
+    // from returning to the pool on close.
+    clear_scope(stored_scope);
+    complete_logical(&mut conn, b"mock-stored").await.unwrap();
+    drop(conn);
+    assert_eq!(
+        ready_session_count(&client, stored_scope, "snell-v6.example.test", 4411),
+        0
+    );
+    assert_eq!(server.await.unwrap(), 1);
+    clear_scope("lease-split-");
+}
+
+#[tokio::test]
+async fn reuse_conn_poll_write_rejects_changed_buffer_and_flushes_underlying() {
+    use tokio::io::AsyncReadExt as _;
+
+    let mode = Mode::UnsafeRaw;
+    let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
+    let scope = "reuse-cancel-write-scope";
+    clear_scope(scope);
+
+    let (a, mut b) = tokio::io::duplex(16);
+    let read_connect = tokio::spawn(async move {
+        let mut header = [0u8; 7];
+        b.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let mut req = vec![0u8; len];
+        b.read_exact(&mut req).await.unwrap();
+        b
+    });
+    let mut conn = dial_reused(
+        client.clone(),
+        scope,
+        "snell-v6.example.test",
+        4412,
+        V6Target {
+            host: "example.test",
+            port: 443,
+            deadline: Duration::from_secs(5),
+        },
+        |_| None,
+        || async { Ok(AnyStream::new(a)) },
+    )
+    .await
+    .unwrap();
+    let mut b = read_connect.await.unwrap();
+
+    let original = vec![0x33u8; 64];
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        std::pin::Pin::new(&mut conn).poll_write(&mut cx, &original),
+        std::task::Poll::Pending
+    ));
+    let drain = tokio::spawn(async move {
+        let mut header = [0u8; 7];
+        b.read_exact(&mut header).await.unwrap();
+        let len = u16::from_be_bytes([header[5], header[6]]) as usize;
+        let mut body = vec![0u8; len];
+        b.read_exact(&mut body).await.unwrap();
+        body
+    });
+    let write_bad = std::future::poll_fn(|cx| std::pin::Pin::new(&mut conn).poll_write(cx, b"bad"));
+    let (drained, bad_result) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(drain, write_bad)
+    })
+    .await
+    .expect("draining pending write must not hang");
+    assert_eq!(drained.unwrap(), original);
+    let err = bad_result.expect_err("expected InvalidInput on changed buffer");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    conn.flush().await.unwrap();
+    drop(conn);
+    clear_scope(scope);
+}

@@ -18,7 +18,10 @@
 use super::Mode;
 use crate::runtime::outbound::AnyStream;
 use anyhow::{Context, Result};
-use spike_snell::v6::{RecordReader, RecordWriter, SnellV6Client, build_tcp_reader, parse_reply};
+use spike_snell::v6::{
+    RecordReader, RecordWriter, SnellV6Client, build_tcp_reader, parse_reply, reply_io_error,
+};
+use spike_transport::finish_pending_write;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -26,13 +29,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, split};
 use tracing::debug;
 
 const POOL_SIZE_PER_KEY: usize = 8;
 const MAX_POOL_KEYS: usize = 128;
 const POOLED_OPEN_TIMEOUT: Duration = Duration::from_secs(1);
+const IDLE_SESSION_TTL: Duration = Duration::from_secs(90);
 const ACTIVE: u8 = 0;
 const READY: u8 = 1;
 const CLOSED: u8 = 2;
@@ -46,15 +50,30 @@ pub(crate) struct V6PoolKey {
     scope: String,
     server: String,
     port: u16,
-    psk: String,
-    user_key: String,
+    psk: Vec<u8>,
+    user_key: Vec<u8>,
     mode: Mode,
     physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
 }
 
+struct PooledV6Session {
+    session: Arc<V6ReuseSession>,
+    idle_since: Instant,
+}
+
+#[cfg(test)]
+impl PooledV6Session {
+    fn new(session: Arc<V6ReuseSession>) -> Self {
+        Self {
+            session,
+            idle_since: Instant::now(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct V6ReusePool {
-    sessions: HashMap<V6PoolKey, Vec<Arc<V6ReuseSession>>>,
+    sessions: HashMap<V6PoolKey, Vec<PooledV6Session>>,
     scope_epochs: HashMap<String, u64>,
     active_leases: HashMap<String, usize>,
 }
@@ -95,12 +114,51 @@ impl V6ReusePool {
         reusable
     }
 
+    /// Hand off an active lease from the predicted lookup scope to the actual
+    /// stored scope. If the lookup scope was invalidated while dialing, the
+    /// lease stays inactive so the session cannot enter the pool.
+    fn transition_lease(&mut self, lease: &mut V6ScopeLease, stored_scope: &str) {
+        if lease.scope == stored_scope {
+            return;
+        }
+        if self.finish_lease(lease) {
+            *lease = self.begin_lease(stored_scope);
+        }
+    }
+
     fn cleanup_scope_epoch(&mut self, scope: &str) {
         if !self.active_leases.contains_key(scope)
             && !self.sessions.keys().any(|key| key.scope == scope)
         {
             self.scope_epochs.remove(scope);
         }
+    }
+
+    fn prune_expired(&mut self, now: Instant) -> Vec<Arc<V6ReuseSession>> {
+        let mut expired = Vec::new();
+        let mut emptied_scopes = Vec::new();
+        self.sessions.retain(|key, list| {
+            let mut idx = 0;
+            while idx < list.len() {
+                if now.saturating_duration_since(list[idx].idle_since) >= IDLE_SESSION_TTL {
+                    let entry = list.remove(idx);
+                    entry.session.close();
+                    expired.push(entry.session);
+                } else {
+                    idx += 1;
+                }
+            }
+            if list.is_empty() {
+                emptied_scopes.push(key.scope.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for scope in emptied_scopes {
+            self.cleanup_scope_epoch(&scope);
+        }
+        expired
     }
 }
 
@@ -162,7 +220,7 @@ pub(crate) async fn park_ready_session_for_test(
         .sessions
         .entry(key)
         .or_default()
-        .push(session);
+        .push(PooledV6Session::new(session));
 }
 
 #[cfg(test)]
@@ -193,41 +251,51 @@ fn pool_key(
         scope: scope.to_string(),
         server: server.to_string(),
         port,
-        psk: String::from_utf8_lossy(client.psk()).into_owned(),
-        user_key: String::from_utf8_lossy(client.user_key()).into_owned(),
+        psk: client.psk().to_vec(),
+        user_key: client.user_key().to_vec(),
         mode: client.mode(),
         physical_dial,
     }
 }
 
 fn take_session(key: &V6PoolKey) -> Option<(Arc<V6ReuseSession>, V6ScopeLease)> {
-    let mut pool = pool().lock().unwrap();
-    let session = {
-        let list = pool.sessions.entry(key.clone()).or_default();
-        let mut active = None;
-        for i in (0..list.len()).rev() {
-            if list[i]
-                .state
-                .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                active = Some(list.swap_remove(i));
-                break;
+    let now = Instant::now();
+    let (taken, expired) = {
+        let mut pool = pool().lock().unwrap();
+        let expired = pool.prune_expired(now);
+        let session = if let Some(list) = pool.sessions.get_mut(key) {
+            let mut active = None;
+            for i in (0..list.len()).rev() {
+                if list[i]
+                    .session
+                    .state
+                    .compare_exchange(READY, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    active = Some(list.swap_remove(i).session);
+                    break;
+                }
             }
+            active
+        } else {
+            None
+        };
+        if pool.sessions.get(key).is_some_and(Vec::is_empty) {
+            pool.sessions.remove(key);
+            pool.cleanup_scope_epoch(&key.scope);
         }
-        active
+        sync_pool_metrics(&pool);
+        if session.is_some() {
+            crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_reuse();
+        }
+        let taken = session.map(|session| {
+            let lease = pool.begin_lease(&key.scope);
+            (session, lease)
+        });
+        (taken, expired)
     };
-    if pool.sessions.get(key).is_some_and(Vec::is_empty) {
-        pool.sessions.remove(key);
-    }
-    sync_pool_metrics(&pool);
-    if session.is_some() {
-        crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_reuse();
-    }
-    session.map(|session| {
-        let lease = pool.begin_lease(&key.scope);
-        (session, lease)
-    })
+    drop(expired);
+    taken
 }
 
 /// Close every other READY session for a key after one pooled open proves the
@@ -247,8 +315,8 @@ fn invalidate_ready_sessions(key: &V6PoolKey) {
             crate::runtime::outbound::pool_metrics::telemetry("snell-v6")
                 .record_failure(crate::runtime::outbound::pool_metrics::PoolFailure::Stale);
         }
-        for session in &victims {
-            session.close();
+        for entry in &victims {
+            entry.session.close();
         }
         pool.cleanup_scope_epoch(&key.scope);
         sync_pool_metrics(&pool);
@@ -290,6 +358,10 @@ fn begin_scope_lease(scope: &str) -> V6ScopeLease {
     pool().lock().unwrap().begin_lease(scope)
 }
 
+fn transition_scope_lease(lease: &mut V6ScopeLease, stored_scope: &str) {
+    pool().lock().unwrap().transition_lease(lease, stored_scope);
+}
+
 fn release_session(
     key: V6PoolKey,
     session: &Arc<V6ReuseSession>,
@@ -298,9 +370,11 @@ fn release_session(
 ) {
     // Evicted sessions can own another `V6ReuseConn`. Dropping them while this
     // guard is alive re-enters `pool()` on the same thread and deadlocks.
+    let now = Instant::now();
     let mut evicted = Vec::new();
     {
         let mut pool = pool().lock().unwrap();
+        evicted.extend(pool.prune_expired(now));
         let scope_is_current = pool.finish_lease(&mut lease);
         if clean && scope_is_current && session.mark_ready() {
             if !pool.sessions.contains_key(&key)
@@ -308,20 +382,24 @@ fn release_session(
                 && let Some(evicted_key) = pool.sessions.keys().next().cloned()
                 && let Some(sessions) = pool.sessions.remove(&evicted_key)
             {
-                for session in &sessions {
-                    session.close();
+                for entry in &sessions {
+                    entry.session.close();
                 }
-                evicted.extend(sessions);
+                evicted.extend(sessions.into_iter().map(|entry| entry.session));
+                pool.cleanup_scope_epoch(&evicted_key.scope);
                 crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
             }
             let list = pool.sessions.entry(key).or_default();
             if list.len() >= POOL_SIZE_PER_KEY {
                 let removed = list.remove(0);
-                removed.close();
-                evicted.push(removed);
+                removed.session.close();
+                evicted.push(removed.session);
                 crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_eviction();
             }
-            list.push(Arc::clone(session));
+            list.push(PooledV6Session {
+                session: Arc::clone(session),
+                idle_since: now,
+            });
         } else {
             session.close();
         }
@@ -350,9 +428,9 @@ pub(crate) fn clear_scope(prefix: &str) {
         let mut victims = Vec::new();
         for key in keys {
             let list = pool.sessions.get_mut(&key).unwrap();
-            for session in list.drain(..) {
-                session.close();
-                victims.push(session);
+            for entry in list.drain(..) {
+                entry.session.close();
+                victims.push(entry.session);
             }
             pool.sessions.remove(&key);
         }
@@ -428,11 +506,14 @@ pub(crate) struct V6ReuseConn {
     lease: Option<V6ScopeLease>,
     reply_read: bool,
     read_closed: bool,
+    read_failed: bool,
     write_closed: bool,
     released: bool,
     reply_future: Option<BoxFuture<io::Result<Vec<u8>>>>,
     read_future: Option<BoxFuture<io::Result<Option<Vec<u8>>>>>,
     write_future: Option<BoxFuture<io::Result<usize>>>,
+    write_plain: Option<Vec<u8>>,
+    flush_future: Option<BoxFuture<io::Result<()>>>,
     shutdown_future: Option<BoxFuture<io::Result<()>>>,
     pending: Vec<u8>,
     pending_pos: usize,
@@ -452,11 +533,14 @@ impl V6ReuseConn {
             lease: Some(lease),
             reply_read,
             read_closed: false,
+            read_failed: false,
             write_closed: false,
             released: false,
             reply_future: None,
             read_future: None,
             write_future: None,
+            write_plain: None,
+            flush_future: None,
             shutdown_future: None,
             pending,
             pending_pos: 0,
@@ -481,7 +565,12 @@ impl V6ReuseConn {
             session.close();
             return;
         };
-        release_session(key, &session, lease, self.read_closed && self.write_closed);
+        release_session(
+            key,
+            &session,
+            lease,
+            self.read_closed && self.write_closed && !self.read_failed,
+        );
     }
 
     fn start_reply(&mut self) -> io::Result<()> {
@@ -508,13 +597,10 @@ impl V6ReuseConn {
                 .unwrap()
                 .read_record()
                 .await
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("snell v6 reply eof"))?;
+                .map_err(io::Error::other)?;
             // The reply record carries the tunnel opcode plus any data the
             // server sent in the same frame; keep that data for the stream.
-            Ok(parse_reply(Some(record))
-                .map_err(io::Error::other)?
-                .unwrap_or_default())
+            parse_reply(record).map_err(reply_io_error)
         }));
         Ok(())
     }
@@ -570,6 +656,37 @@ impl V6ReuseConn {
             }
         }
     }
+
+    fn start_flush(&mut self) {
+        if self.flush_future.is_some() {
+            return;
+        }
+        let session = Arc::clone(&self.session);
+        self.flush_future = Some(Box::pin(async move {
+            let mut writer = session.writer.lock().await;
+            writer
+                .as_mut()
+                .ok_or_else(|| io::Error::other("snell v6 writer unavailable"))?
+                .flush()
+                .await
+                .map_err(io::Error::other)
+        }));
+    }
+
+    fn poll_flush_operation(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let Some(future) = self.flush_future.as_mut() else {
+            return Poll::Ready(Err(io::Error::other(
+                "snell v6 flush operation unavailable",
+            )));
+        };
+        match Pin::new(future).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                self.flush_future = None;
+                Poll::Ready(result)
+            }
+        }
+    }
 }
 
 /// Write the CONNECT request on a session (first time builds the writer via
@@ -592,12 +709,15 @@ async fn write_request(session: &Arc<V6ReuseSession>, host: &str, port: u16) -> 
             .with_context(|| "snell v6 reuse request")?;
         *writer_guard = Some(writer);
     } else {
-        writer_guard
-            .as_mut()
-            .unwrap()
+        let writer = writer_guard.as_mut().unwrap();
+        writer
             .write_bytes(&request)
             .await
             .with_context(|| "snell v6 reuse request")?;
+        writer
+            .flush()
+            .await
+            .with_context(|| "snell v6 reuse request flush")?;
     }
     Ok(())
 }
@@ -623,9 +743,16 @@ async fn read_reply(session: &Arc<V6ReuseSession>) -> Result<Vec<u8>> {
         .read_record()
         .await
         .context("snell v6 reuse reply")?;
-    parse_reply(record)
-        .context("snell v6 reuse reply")?
-        .ok_or_else(|| anyhow::anyhow!("snell v6 reply eof"))
+    parse_reply(record).context("snell v6 reuse reply")
+}
+
+fn is_rejected_with_code(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<spike_snell::ReplyError>(),
+            Some(spike_snell::ReplyError::RejectedWithCode(_))
+        )
+    })
 }
 
 /// The server a pooled session reaches and the physical path it uses.
@@ -645,14 +772,16 @@ pub struct V6Target<'a> {
 }
 
 /// Open a logical CONNECT on a READY pooled session, bounded by `deadline`.
-/// Write failure, reply failure, or timeout closes the session and returns
-/// `None` so the caller can rebuild the physical transport once.
+/// Transport failure or timeout closes the session, invalidates sibling READY
+/// sessions, and returns `Ok(None)` so the caller can rebuild once. Explicit
+/// server rejections (`ReplyError::RejectedWithCode`) are surfaced immediately
+/// without invalidating sibling READY sessions or silently redialing.
 async fn try_open_pooled(
     client: &SnellV6Client,
     scope: &str,
     node: V6Node<'_>,
     target: V6Target<'_>,
-) -> Option<AnyStream> {
+) -> Result<Option<AnyStream>> {
     let V6Node {
         server,
         server_port,
@@ -666,7 +795,7 @@ async fn try_open_pooled(
     let key = pool_key(client, scope, server, server_port, physical_dial);
     let Some((session, lease)) = take_session(&key) else {
         crate::runtime::outbound::pool_metrics::telemetry("snell-v6").record_miss();
-        return None;
+        return Ok(None);
     };
     let pooled_deadline = deadline.min(POOLED_OPEN_TIMEOUT);
     let opened = tokio::time::timeout(pooled_deadline, async {
@@ -675,7 +804,11 @@ async fn try_open_pooled(
     })
     .await;
     match opened {
-        Ok(Ok(pending)) => Some(V6ReuseConn::wrap(session, key, lease, pending, true)),
+        Ok(Ok(pending)) => Ok(Some(V6ReuseConn::wrap(session, key, lease, pending, true))),
+        Ok(Err(error)) if is_rejected_with_code(&error) => {
+            session.close();
+            Err(error)
+        }
         Ok(Err(error)) => {
             session.close();
             invalidate_ready_sessions(&key);
@@ -685,7 +818,7 @@ async fn try_open_pooled(
                 server_port,
                 "snell v6 reuse session stale; rebuilding transport"
             );
-            None
+            Ok(None)
         }
         Err(_) => {
             session.close();
@@ -696,7 +829,7 @@ async fn try_open_pooled(
                 timeout_ms = pooled_deadline.as_millis() as u64,
                 "snell v6 reuse session timed out; rebuilding transport"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -779,16 +912,26 @@ where
     Fut: Future<Output = Result<AnyStream>> + Send,
     S: FnOnce(&[String]) -> Option<String> + Send,
 {
-    if let Some(conn) = try_open_pooled(&client, scope, node, target).await {
+    if let Some(conn) = try_open_pooled(&client, scope, node, target).await? {
         return Ok(conn);
     }
     // Register before dialing so a selection/reload clear that races an
     // in-flight transport cannot let the completed session enter the pool.
-    let lease = begin_scope_lease(scope);
+    let mut lease = begin_scope_lease(scope);
     let transport = connect().await.context("snell v6 reuse transport")?;
     let route_chain = transport.outbound_policy_chain();
-    let scope = store_scope(&route_chain).unwrap_or_else(|| scope.to_string());
-    open_on_transport(transport, client, lease, &scope, node, target, route_chain).await
+    let stored_scope = store_scope(&route_chain).unwrap_or_else(|| scope.to_string());
+    transition_scope_lease(&mut lease, &stored_scope);
+    open_on_transport(
+        transport,
+        client,
+        lease,
+        &stored_scope,
+        node,
+        target,
+        route_chain,
+    )
+    .await
 }
 
 impl AsyncRead for V6ReuseConn {
@@ -807,6 +950,9 @@ impl AsyncRead for V6ReuseConn {
                 self.pending_pos += n;
                 return Poll::Ready(Ok(()));
             }
+            if self.read_failed {
+                return Poll::Ready(Err(io::Error::other("snell v6 reader failed")));
+            }
             if self.read_closed {
                 return Poll::Ready(Ok(()));
             }
@@ -819,13 +965,21 @@ impl AsyncRead for V6ReuseConn {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(result) => {
                         self.reply_future = None;
-                        let data = result?;
-                        self.reply_read = true;
-                        if !data.is_empty() {
-                            self.pending = data;
-                            self.pending_pos = 0;
+                        match result {
+                            Ok(data) => {
+                                self.reply_read = true;
+                                if !data.is_empty() {
+                                    self.pending = data;
+                                    self.pending_pos = 0;
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                self.read_failed = true;
+                                self.session.close();
+                                return Poll::Ready(Err(error));
+                            }
                         }
-                        continue;
                     }
                 }
             }
@@ -837,8 +991,8 @@ impl AsyncRead for V6ReuseConn {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(result) => {
                     self.read_future = None;
-                    match result? {
-                        Some(record) if record.is_empty() => {
+                    match result {
+                        Ok(Some(record)) if record.is_empty() => {
                             // Zero chunk: server closed this logical connection.
                             self.read_closed = true;
                             if self.write_closed {
@@ -846,17 +1000,22 @@ impl AsyncRead for V6ReuseConn {
                             }
                             return Poll::Ready(Ok(()));
                         }
-                        Some(record) => {
+                        Ok(Some(record)) => {
                             self.pending = record;
                             self.pending_pos = 0;
                         }
-                        None => {
+                        Ok(None) => {
                             // Physical EOF is not the protocol zero chunk that
                             // completes one reusable logical connection.
                             self.session.close();
                             self.read_closed = true;
                             self.release();
                             return Poll::Ready(Ok(()));
+                        }
+                        Err(error) => {
+                            self.read_failed = true;
+                            self.session.close();
+                            return Poll::Ready(Err(error));
                         }
                     }
                 }
@@ -871,33 +1030,85 @@ impl AsyncWrite for V6ReuseConn {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if self.write_closed {
+        if self.write_closed || self.shutdown_future.is_some() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "snell v6 stream is shut down",
             )));
         }
         if self.write_future.is_some() {
-            return self.poll_write_operation(cx);
+            return match self.poll_write_operation(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(_)) => {
+                    Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell v6"))
+                }
+                Poll::Ready(Err(error)) => {
+                    self.write_plain = None;
+                    Poll::Ready(Err(error))
+                }
+            };
+        }
+        if self.write_plain.is_some() {
+            return Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell v6"));
+        }
+        if self.flush_future.is_some() {
+            match self.poll_flush_operation(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
         // The request was already written at dial time; data goes straight to
         // the session writer.
         self.start_write(buf);
-        self.poll_write_operation(cx)
+        match self.poll_write_operation(cx) {
+            Poll::Pending => {
+                self.write_plain = Some(buf.to_vec());
+                Poll::Pending
+            }
+            Poll::Ready(result) => Poll::Ready(result),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.write_closed {
+            return Poll::Ready(Ok(()));
+        }
         if self.write_future.is_some() {
-            return match self.poll_write_operation(cx) {
+            match self.poll_write_operation(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    self.write_plain = None;
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.write_plain = None;
+                }
+            }
+        }
+        self.write_plain = None;
+        if self.shutdown_future.is_some() {
+            let future = self.shutdown_future.as_mut().unwrap();
+            return match Pin::new(future).poll(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(result) => {
+                    self.shutdown_future = None;
+                    result?;
+                    self.write_closed = true;
+                    if self.read_closed {
+                        self.release();
+                    }
+                    Poll::Ready(Ok(()))
+                }
             };
         }
-        Poll::Ready(Ok(()))
+        if self.flush_future.is_none() {
+            self.start_flush();
+        }
+        self.poll_flush_operation(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -907,8 +1118,21 @@ impl AsyncWrite for V6ReuseConn {
         if self.write_future.is_some() {
             match self.poll_write_operation(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    self.write_plain = None;
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.write_plain = None;
+                }
+            }
+        }
+        self.write_plain = None;
+        if self.flush_future.is_some() {
+            match self.poll_flush_operation(cx) {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(())) => {}
             }
         }
         if self.shutdown_future.is_none() {
@@ -977,11 +1201,14 @@ mod tests {
             lease: Some(begin_scope_lease(scope)),
             reply_read: true,
             read_closed: false,
+            read_failed: false,
             write_closed: true,
             released: false,
             reply_future: None,
             read_future: None,
             write_future: None,
+            write_plain: None,
+            flush_future: None,
             shutdown_future: None,
             pending: Vec::new(),
             pending_pos: 0,
@@ -1119,7 +1346,7 @@ mod tests {
             .sessions
             .entry(key.clone())
             .or_default()
-            .push(Arc::clone(&sibling));
+            .push(PooledV6Session::new(Arc::clone(&sibling)));
         drop(sibling);
 
         invalidate_ready_sessions(&key);
@@ -1153,7 +1380,8 @@ mod tests {
             for key in &inserted {
                 let session = pooled_probe_session(client.clone(), &probe);
                 assert!(session.mark_ready());
-                pool.sessions.insert(key.clone(), vec![session]);
+                pool.sessions
+                    .insert(key.clone(), vec![PooledV6Session::new(session)]);
             }
         }
         let returning = pooled_probe_session(client, &probe);
@@ -1197,7 +1425,7 @@ mod tests {
             for _ in 0..POOL_SIZE_PER_KEY {
                 let session = pooled_probe_session(client.clone(), &probe);
                 assert!(session.mark_ready());
-                list.push(session);
+                list.push(PooledV6Session::new(session));
             }
         }
         let returning = pooled_probe_session(client, &probe);
@@ -1230,7 +1458,11 @@ mod tests {
         let probe = Arc::new(DropProbeState::default());
         let session = pooled_probe_session(client, &probe);
         assert!(session.mark_ready());
-        pool().lock().unwrap().sessions.insert(key, vec![session]);
+        pool()
+            .lock()
+            .unwrap()
+            .sessions
+            .insert(key, vec![PooledV6Session::new(session)]);
 
         clear_scope(prefix);
 

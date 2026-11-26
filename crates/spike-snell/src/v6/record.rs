@@ -51,6 +51,10 @@ impl RecordWriter {
         self.0.write_zero_chunk().await
     }
 
+    pub async fn flush(&mut self) -> Result<()> {
+        self.0.flush().await
+    }
+
     pub(crate) async fn write_packet(&mut self, data: &[u8]) -> Result<()> {
         self.0.write_packet(data).await
     }
@@ -95,16 +99,27 @@ impl Writer {
         }
     }
 
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        match self {
+            Writer::Raw(w) => w.flush().await,
+            Writer::Unshaped(w) => w.flush().await,
+            Writer::Shaped(w) => w.flush().await,
+        }
+    }
+
     pub(crate) async fn write_packet(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_PAYLOAD {
+            bail!("snell v6 packet too large");
+        }
         match self {
             Writer::Shaped(w) => w.write_packet(data).await,
             Writer::Raw(w) => {
                 w.write_bytes(data).await?;
-                Ok(())
+                w.flush().await
             }
             Writer::Unshaped(w) => {
                 w.write_bytes(data).await?;
-                Ok(())
+                w.flush().await
             }
         }
     }
@@ -192,7 +207,10 @@ impl RawReader {
         if read_header_or_eof(&mut self.upstream, &mut self.header, "raw header").await? == 0 {
             return Ok(None);
         }
-        let (_, payload_len) = parse_header(&self.header)?;
+        let (padding_len, payload_len) = parse_header(&self.header)?;
+        if padding_len != 0 {
+            bail!("snell v6 unexpected padding in raw mode");
+        }
         if payload_len == 0 {
             // Zero-chunk record: logical (reuse) EOF, not the TCP stream end.
             return Ok(Some(Vec::new()));
@@ -226,6 +244,12 @@ impl RawWriter {
         let mut header = [0u8; HEADER_PLAIN_LEN];
         put_header(&mut header, 0, 0);
         self.upstream.write_all(&header).await?;
+        self.upstream.flush().await?;
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> Result<()> {
+        self.upstream.flush().await?;
         Ok(())
     }
 
@@ -260,7 +284,10 @@ impl UnshapedReader {
             return Ok(None);
         }
         self.aead.open_in_place(&mut header_cipher, &[])?;
-        let (_padding_len, payload_len) = parse_header(&header_cipher)?;
+        let (padding_len, payload_len) = parse_header(&header_cipher)?;
+        if padding_len != 0 {
+            bail!("snell v6 unexpected padding in unshaped mode");
+        }
         if payload_len == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -308,6 +335,12 @@ impl UnshapedWriter {
     pub(crate) async fn write_zero_chunk(&mut self) -> Result<()> {
         let header = self.seal_header(0)?;
         self.upstream.write_all(&header).await?;
+        self.upstream.flush().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        self.upstream.flush().await?;
         Ok(())
     }
 }
@@ -519,6 +552,12 @@ impl ShapedWriter {
         let _ = self.payload_limit_for();
         let record = self.make_record(&[])?;
         self.upstream.write_all(&record).await?;
+        self.upstream.flush().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn flush(&mut self) -> Result<()> {
+        self.upstream.flush().await?;
         Ok(())
     }
 
@@ -529,6 +568,7 @@ impl ShapedWriter {
         let _ = self.payload_limit_for();
         let record = self.make_record(data)?;
         self.upstream.write_all(&record).await?;
+        self.upstream.flush().await?;
         Ok(())
     }
 }
