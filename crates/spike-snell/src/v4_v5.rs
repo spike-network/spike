@@ -12,7 +12,7 @@ use spike_transport::{AnyStream, finish_pending_write};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 pub(super) fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
@@ -298,6 +298,7 @@ pub struct SnellConn {
     reuse_shutdown: bool,
     write_closed: bool,
     shutdown_started: bool,
+    shutdown_failed: bool,
     reader: Option<SnellReader>,
     writer: Option<SnellWriter>,
     read_future: Option<ReadFrameFuture>,
@@ -316,6 +317,7 @@ impl SnellConn {
             reuse_shutdown: false,
             write_closed: false,
             shutdown_started: false,
+            shutdown_failed: false,
             reader: Some(SnellReader {
                 zero_received: false,
                 raw: read,
@@ -358,6 +360,7 @@ impl SnellConn {
 
     pub(super) fn ech_zero_received(&self) -> bool {
         self.read_eof
+            && self.r_plain_pos == self.r_plain.len()
             && self
                 .reader
                 .as_ref()
@@ -377,21 +380,27 @@ impl SnellConn {
         self.reader.as_mut().unwrap().zero_received = false;
         self.write_closed = false;
         self.shutdown_started = false;
+        self.shutdown_failed = false;
+        self.write_plain = None;
         self.write_connect_header(host, port, true).await?;
         self.flush().await?;
         Ok(())
     }
 
-    pub(super) async fn ech_input_ready(&mut self) -> bool {
+    pub(super) fn ech_input_ready_now(&mut self) -> bool {
         let Some(reader) = self.reader.as_mut() else {
             return true;
         };
-        std::future::poll_fn(|cx| {
-            let mut byte = [0];
-            let mut buf = ReadBuf::new(&mut byte);
-            Poll::Ready(Pin::new(&mut reader.raw).poll_read(cx, &mut buf).is_ready())
-        })
-        .await
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut byte = [0];
+        let mut buf = ReadBuf::new(&mut byte);
+        Pin::new(&mut reader.raw)
+            .poll_read(&mut cx, &mut buf)
+            .is_ready()
+    }
+
+    pub(super) async fn ech_input_ready(&mut self) -> bool {
+        self.ech_input_ready_now()
     }
 
     pub async fn write_udp_header(&mut self) -> Result<()> {
@@ -408,6 +417,9 @@ impl SnellConn {
         port: u16,
         reuse: bool,
     ) -> Result<()> {
+        if host.is_empty() {
+            bail!("snell host is empty");
+        }
         if host.len() > 255 {
             bail!("snell host too long");
         }
@@ -533,6 +545,12 @@ impl AsyncWrite for SnellConn {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.shutdown_started || self.write_closed || self.shutdown_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell write side is closed",
+            )));
+        }
         if self.write_future.is_none() && self.write_plain.is_some() {
             return Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell"));
         }
@@ -559,7 +577,11 @@ impl AsyncWrite for SnellConn {
             Poll::Ready(Ok(_)) => {
                 Poll::Ready(finish_pending_write(&mut self.write_plain, buf, "snell"))
             }
-            other => other,
+            Poll::Ready(Err(error)) => {
+                self.write_plain = None;
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -567,10 +589,22 @@ impl AsyncWrite for SnellConn {
         if self.write_future.is_some() {
             match self.poll_write_completion(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    self.write_plain = None;
+                    if self.shutdown_started {
+                        self.shutdown_failed = true;
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.write_plain = None;
+                    if self.shutdown_started {
+                        self.write_closed = true;
+                    }
+                }
             }
         }
+        self.write_plain = None;
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
         };
@@ -578,23 +612,41 @@ impl AsyncWrite for SnellConn {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_failed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "snell shutdown failed",
+            )));
+        }
         if self.write_closed {
             return Poll::Ready(Ok(()));
         }
         if self.write_future.is_some() {
             match self.poll_write_completion(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(error)) => {
+                    self.write_plain = None;
+                    if self.shutdown_started {
+                        self.shutdown_failed = true;
+                    }
+                    return Poll::Ready(Err(error));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.write_plain = None;
+                }
             }
         }
+        self.write_plain = None;
         if self.shutdown_started {
             self.write_closed = true;
             return Poll::Ready(Ok(()));
         }
         if self.reuse_shutdown {
             self.shutdown_started = true;
-            let mut writer = self.writer.take().unwrap();
+            let Some(mut writer) = self.writer.take() else {
+                self.shutdown_failed = true;
+                return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
+            };
             self.write_future = Some(Box::pin(async move {
                 let result = writer
                     .write_close_frame()
@@ -605,17 +657,27 @@ impl AsyncWrite for SnellConn {
             }));
             return match self.poll_write_completion(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(result) => {
-                    result?;
+                Poll::Ready(Ok(_)) => {
                     self.write_closed = true;
                     Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(error)) => {
+                    self.shutdown_failed = true;
+                    Poll::Ready(Err(error))
                 }
             };
         }
         let Some(writer) = self.writer.as_mut() else {
             return Poll::Ready(Err(io::Error::other("snell writer unavailable")));
         };
-        writer.poll_shutdown_raw(cx)
+        match writer.poll_shutdown_raw(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                self.write_closed = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
     }
 }
 
@@ -624,7 +686,6 @@ pub mod bench {
     use super::*;
     use crate::bench::MemoryIo;
     use std::sync::Arc;
-    use std::task::Waker;
 
     const KEY: [u8; 16] = [0x11; 16];
 
@@ -637,6 +698,7 @@ pub mod bench {
             reuse_shutdown: false,
             write_closed: false,
             shutdown_started: false,
+            shutdown_failed: false,
             reader: Some(SnellReader {
                 zero_received: false,
                 raw: read,

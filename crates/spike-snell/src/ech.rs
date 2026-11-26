@@ -5,16 +5,12 @@ use anyhow::{Result, ensure};
 use ring::{digest, hmac};
 use spike_transport::AnyStream;
 use std::{
-    future::Future,
     io,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
-    time::Sleep,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub fn identity(psk: &[u8], exporter: &[u8; 32], nonce: &[u8; 16]) -> Result<[u8; 56]> {
     ensure!(!psk.is_empty(), "Snell PSK cannot be empty");
@@ -39,7 +35,6 @@ pub struct EchConn {
     reply_done: bool,
     failed: bool,
     reusable: bool,
-    deadline: Option<Pin<Box<Sleep>>>,
 }
 
 impl EchConn {
@@ -83,7 +78,6 @@ impl EchConn {
             reply_done: false,
             failed: false,
             reusable: reuse,
-            deadline: None,
         })
     }
 
@@ -103,17 +97,37 @@ impl EchConn {
         self.inner.ech_begin_reuse(host, port).await?;
         self.reply.clear();
         self.reply_done = false;
-        self.deadline = None;
         Ok(())
+    }
+
+    /// Synchronously complete reuse when the connection is already known to be
+    /// unusable or has already observed both close markers. Returns `None` only
+    /// when an async wait for the peer's closing zero record is still required.
+    pub fn try_finish_reuse_now(&mut self) -> Option<Result<()>> {
+        if self.failed || !self.reusable || !self.inner.ech_write_closed() {
+            self.failed = true;
+            return Some(Err(anyhow::anyhow!("Snell session cannot be reused")));
+        }
+        if !self.inner.ech_zero_received() {
+            return None;
+        }
+        if !self.reply_done {
+            self.failed = true;
+            return Some(Err(anyhow::anyhow!("Snell session closed before reply")));
+        }
+        if self.inner.ech_input_ready_now() {
+            self.failed = true;
+            return Some(Err(anyhow::anyhow!("Snell session has trailing input")));
+        }
+        Some(Ok(()))
     }
 
     /// A caller may drop while waiting for the peer's zero. Resume the owned
     /// read state, but never discard application data to manufacture a clean end.
     pub async fn finish_reuse(&mut self) -> Result<()> {
-        ensure!(
-            !self.failed && self.reusable && self.inner.ech_write_closed(),
-            "Snell session cannot be reused"
-        );
+        if let Some(result) = self.try_finish_reuse_now() {
+            return result;
+        }
         let wait = async {
             let mut byte = [0];
             ensure!(
@@ -180,18 +194,6 @@ impl AsyncRead for EchConn {
         if self.failed {
             return Poll::Ready(Err(io::Error::other("Snell ECH session failed")));
         }
-        if !self.inner.ech_zero_received()
-            && self
-                .deadline
-                .as_mut()
-                .is_some_and(|deadline| deadline.as_mut().poll(cx).is_ready())
-        {
-            self.failed = true;
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Snell reuse close timed out",
-            )));
-        }
         let result = match self.poll_reply(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_read(cx, buf),
             other => other,
@@ -230,9 +232,6 @@ impl AsyncWrite for EchConn {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_shutdown(cx);
-        if matches!(result, Poll::Ready(Ok(()))) && self.reusable && self.deadline.is_none() {
-            self.deadline = Some(Box::pin(tokio::time::sleep(Duration::from_secs(2))));
-        }
         if matches!(result, Poll::Ready(Err(_))) {
             self.failed = true;
         }

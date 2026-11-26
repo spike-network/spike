@@ -6,7 +6,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit},
 };
 use chacha20poly1305::ChaCha20Poly1305;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 fn reference_cipher(psk: &[u8], salt: &[u8]) -> Aes128Gcm {
@@ -473,4 +473,283 @@ async fn partial_frame_header_is_error() {
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert!(error.to_string().contains("snell truncated frame header"));
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_rejects_empty_and_oversized_host() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for host in [String::new(), "a".repeat(256)] {
+            let (client, _server) = tokio::io::duplex(64);
+            let err = dial_snell_over(AnyStream::new(client), "mock-secret", 3, false, &host, 443)
+                .await
+                .err()
+                .expect("invalid legacy host must be rejected");
+            assert!(err.to_string().contains("host"), "{err:#}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_truncated_eof_returns_unexpected_eof() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Case 1: truncated salt before EOF.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let _ = read_legacy_client_frame(&mut server, b"mock-secret", 3).await;
+            server.write_all(&[0x11; 5]).await.unwrap();
+        });
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "mock-secret",
+            3,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let err = stream.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(!is_reply_error(&err));
+        server_task.await.unwrap();
+
+        // Case 2: complete first frame followed by truncated second frame payload.
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let _ = read_legacy_client_frame(&mut server, b"mock-secret", 3).await;
+            let salt = *b"server-test-salt";
+            let cipher = LegacyCipher::new(b"mock-secret", &salt, 3).unwrap();
+            let mut nonce = [0u8; NONCE_SIZE];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&salt);
+            let first_payload = [RESP_TUNNEL, b'O', b'K'];
+            wire.extend_from_slice(
+                &cipher
+                    .seal(&nonce, &(first_payload.len() as u16).to_be_bytes())
+                    .unwrap(),
+            );
+            incr_nonce(&mut nonce);
+            wire.extend_from_slice(&cipher.seal(&nonce, &first_payload).unwrap());
+            incr_nonce(&mut nonce);
+            // Send valid length header for a 10-byte second frame, then truncate body.
+            wire.extend_from_slice(&cipher.seal(&nonce, &10u16.to_be_bytes()).unwrap());
+            wire.extend_from_slice(&[0xAA; 4]);
+            server.write_all(&wire).await.unwrap();
+        });
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "mock-secret",
+            3,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let mut first = [0u8; 2];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"OK");
+        let err = stream.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_zero_chunk_before_status_returns_reply_closed() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let _ = read_legacy_client_frame(&mut server, b"mock-secret", 3).await;
+            let salt = *b"server-test-salt";
+            let cipher = LegacyCipher::new(b"mock-secret", &salt, 3).unwrap();
+            let nonce = [0u8; NONCE_SIZE];
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&salt);
+            wire.extend_from_slice(&cipher.seal(&nonce, &0u16.to_be_bytes()).unwrap());
+            server.write_all(&wire).await.unwrap();
+        });
+        let mut stream = dial_snell_over(
+            AnyStream::new(client),
+            "mock-secret",
+            3,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+        let err = stream.read_u8().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(is_reply_error(&err));
+        server_task.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone)]
+struct GatedIo {
+    state: std::sync::Arc<std::sync::Mutex<GatedIoState>>,
+}
+
+struct GatedIoState {
+    allow_writes: bool,
+    fail_writes: bool,
+    written: Vec<u8>,
+}
+
+impl GatedIo {
+    fn new(allow_writes: bool) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(GatedIoState {
+                allow_writes,
+                fail_writes: false,
+                written: Vec::new(),
+            })),
+        }
+    }
+    fn set_allow(&self, allow: bool) {
+        self.state.lock().unwrap().allow_writes = allow;
+    }
+    fn set_fail(&self, fail: bool) {
+        self.state.lock().unwrap().fail_writes = fail;
+    }
+}
+
+impl tokio::io::AsyncRead for GatedIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+impl tokio::io::AsyncWrite for GatedIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut state = self.state.lock().unwrap();
+        if state.fail_writes {
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mock gated failure",
+            )));
+        }
+        if !state.allow_writes {
+            return std::task::Poll::Pending;
+        }
+        state.written.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn legacy_zero_len_read_and_flush_clears_pending_write() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let gate = GatedIo::new(true);
+        let mut stream = dial_snell_over(
+            AnyStream::new(gate.clone()),
+            "mock-secret",
+            3,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut empty = [];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut empty);
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_read(&mut cx, &mut read_buf),
+            std::task::Poll::Ready(Ok(()))
+        ));
+
+        gate.set_allow(false);
+        assert!(
+            std::pin::Pin::new(&mut stream)
+                .poll_write(&mut cx, b"first")
+                .is_pending()
+        );
+        gate.set_allow(true);
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_flush(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"second"),
+            std::task::Poll::Ready(Ok(6))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn v4_flush_and_write_error_clear_pending_plaintext() {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let gate = GatedIo::new(true);
+        let mut stream = dial_snell_over(
+            AnyStream::new(gate.clone()),
+            "mock-secret",
+            4,
+            false,
+            "example.test",
+            443,
+        )
+        .await
+        .unwrap();
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        gate.set_allow(false);
+        assert!(
+            std::pin::Pin::new(&mut stream)
+                .poll_write(&mut cx, b"first")
+                .is_pending()
+        );
+        gate.set_allow(true);
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_flush(&mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"second"),
+            std::task::Poll::Ready(Ok(6))
+        ));
+
+        gate.set_fail(true);
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"fail"),
+            std::task::Poll::Ready(Err(_))
+        ));
+        gate.set_fail(false);
+        assert!(matches!(
+            std::pin::Pin::new(&mut stream).poll_write(&mut cx, b"after"),
+            std::task::Poll::Ready(Ok(5))
+        ));
+    })
+    .await
+    .unwrap();
 }

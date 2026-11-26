@@ -15,12 +15,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::Instant,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MAX_NODES: usize = 128;
 const MAX_IDLE: usize = 8;
@@ -50,6 +47,7 @@ struct Node {
     ech: EchClient,
     idle: Mutex<Vec<Idle>>,
     retired: AtomicBool,
+    reaper_running: AtomicBool,
 }
 type Nodes = HashMap<Key, Arc<Node>>;
 fn nodes() -> &'static Mutex<Nodes> {
@@ -63,23 +61,72 @@ impl Node {
         let old = std::mem::take(&mut *self.idle.lock().unwrap());
         drop(old);
     }
-    fn store(&self, idle: Idle) {
-        let mut list = self.idle.lock().unwrap();
-        if !self.retired.load(Ordering::Acquire) && list.len() < MAX_IDLE && idle.uses < MAX_USES {
+    fn store(self: &Arc<Self>, idle: Idle) {
+        let runtime = {
+            let mut list = self.idle.lock().unwrap();
+            if self.retired.load(Ordering::Acquire)
+                || list.len() >= MAX_IDLE
+                || idle.uses >= MAX_USES
+            {
+                drop(list);
+                drop(idle);
+                return;
+            }
             list.push(idle);
-            return;
+            if !self.reaper_running.load(Ordering::Acquire) {
+                match tokio::runtime::Handle::try_current() {
+                    Ok(runtime) => {
+                        self.reaper_running.store(true, Ordering::Release);
+                        Some(runtime)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(runtime) = runtime {
+            let weak = Arc::downgrade(self);
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let Some(node) = weak.upgrade() else {
+                        break;
+                    };
+                    let (expired, stop) = {
+                        let mut list = node.idle.lock().unwrap();
+                        let retired = node.retired.load(Ordering::Acquire);
+                        let (expired, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
+                            .into_iter()
+                            .partition(|idle| retired || idle.since.elapsed() >= IDLE_TIMEOUT);
+                        *list = live;
+                        let stop = list.is_empty() || retired;
+                        if stop {
+                            node.reaper_running.store(false, Ordering::Release);
+                        }
+                        (expired, stop)
+                    };
+                    drop(expired);
+                    if stop {
+                        break;
+                    }
+                }
+            });
         }
-        drop(list);
-        drop(idle);
     }
     fn take(&self) -> Option<Idle> {
+        self.take_at(Instant::now())
+    }
+    fn take_at(&self, now: Instant) -> Option<Idle> {
         let mut expired = vec![];
         let mut list = self.idle.lock().unwrap();
         let result = loop {
             let Some(idle) = list.pop() else {
                 break None;
             };
-            if !self.retired.load(Ordering::Acquire) && idle.since.elapsed() < IDLE_TIMEOUT {
+            if !self.retired.load(Ordering::Acquire)
+                && now.saturating_duration_since(idle.since) < IDLE_TIMEOUT
+            {
                 break Some(idle);
             }
             expired.push(idle);
@@ -99,6 +146,7 @@ fn node(key: Key, config: &Config) -> Result<Arc<Node>> {
         ech: EchClient::new(&config.encoded)?,
         idle: Mutex::new(vec![]),
         retired: false.into(),
+        reaper_running: false.into(),
     });
     let victim = if all.len() >= MAX_NODES {
         all.keys().next().cloned().and_then(|key| all.remove(&key))
@@ -110,23 +158,38 @@ fn node(key: Key, config: &Config) -> Result<Arc<Node>> {
     if let Some(victim) = victim {
         victim.retire();
     }
-    let weak = Arc::downgrade(&node);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let Some(node) = weak.upgrade() else {
-                break;
-            };
-            let mut list = node.idle.lock().unwrap();
-            let (expired, live): (Vec<_>, Vec<_>) = std::mem::take(&mut *list)
-                .into_iter()
-                .partition(|idle| idle.since.elapsed() >= IDLE_TIMEOUT);
-            *list = live;
-            drop(list);
-            drop(expired);
-        }
-    });
     Ok(node)
+}
+
+fn node_for_stored_scope(
+    lookup: &Arc<Node>,
+    key: Key,
+    config: &Config,
+) -> Result<Option<Arc<Node>>> {
+    let mut all = nodes().lock().unwrap();
+    if lookup.retired.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if let Some(existing) = all.get(&key) {
+        return Ok(Some(Arc::clone(existing)));
+    }
+    let created = Arc::new(Node {
+        ech: EchClient::new(&config.encoded)?,
+        idle: Mutex::new(vec![]),
+        retired: false.into(),
+        reaper_running: false.into(),
+    });
+    let victim = if all.len() >= MAX_NODES {
+        all.keys().next().cloned().and_then(|key| all.remove(&key))
+    } else {
+        None
+    };
+    all.insert(key, Arc::clone(&created));
+    drop(all);
+    if let Some(victim) = victim {
+        victim.retire();
+    }
+    Ok(Some(created))
 }
 
 pub(crate) fn clear_scope(prefix: &str) {
@@ -137,6 +200,9 @@ pub(crate) fn clear_scope(prefix: &str) {
         .cloned()
         .collect();
     let removed: Vec<_> = keys.iter().filter_map(|key| all.remove(key)).collect();
+    for node in &removed {
+        node.retired.store(true, Ordering::Release);
+    }
     drop(all);
     for node in removed {
         node.retire();
@@ -189,35 +255,17 @@ fn stream(idle: Idle, node: Arc<Node>, reusable: bool) -> AnyStream {
     stream
 }
 
-/// Consult the pool before invoking the factory; retry TLS only through that
-/// same factory, preserving binding and underlying routes on every attempt.
-pub(crate) async fn dial<F, Fut, S>(
-    options: Options<'_>,
-    host: &str,
-    port: u16,
-    store_scope: S,
+async fn ech_handshake<F, Fut>(
+    ech: &EchClient,
+    options: &Options<'_>,
     mut connect: F,
-) -> Result<AnyStream>
+) -> Result<(AnyStream, [u8; 32], Vec<String>)>
 where
     F: FnMut() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
-    S: FnOnce(&[String]) -> Option<String> + Send,
 {
-    let key = options.key();
-    let lookup = node(key.clone(), options.config)?;
-    if options.reuse {
-        while let Some(mut idle) = lookup.take() {
-            if tokio::time::timeout(options.timeout, idle.conn.begin_reuse(host, port))
-                .await
-                .is_ok_and(|result| result.is_ok())
-            {
-                idle.uses += 1;
-                return Ok(stream(idle, lookup, true));
-            }
-        }
-    }
     let route = Arc::new(Mutex::new(vec![]));
-    let handshake = lookup.ech.connect(
+    let handshake = ech.connect(
         options.sni,
         options.config.skip_verify,
         options.config.fingerprint,
@@ -235,25 +283,70 @@ where
         .await
         .context("Snell ECH-TLS handshake timed out")??;
     let route = route.lock().unwrap().clone();
+    Ok((raw, exporter, route))
+}
+
+/// Consult the pool before invoking the factory; retry TLS only through that
+/// same factory, preserving binding and underlying routes on every attempt.
+pub(crate) async fn dial<F, Fut, S>(
+    options: Options<'_>,
+    host: &str,
+    port: u16,
+    store_scope: S,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+    S: FnOnce(&[String]) -> Option<String> + Send,
+{
+    if !options.reuse {
+        let ech = EchClient::new(&options.config.encoded)?;
+        let (raw, exporter, route) = ech_handshake(&ech, &options, connect).await?;
+        let conn = tokio::time::timeout(
+            options.timeout,
+            EchConn::connect(raw, options.psk.as_bytes(), &exporter, host, port, false),
+        )
+        .await
+        .context("Snell ECH first flight timed out")??;
+        let mut stream = AnyStream::new(conn);
+        if let Some(name) = route.last() {
+            stream.set_outbound_route(route.clone(), name.clone());
+        }
+        return Ok(stream);
+    }
+    let key = options.key();
+    let lookup = node(key.clone(), options.config)?;
+    while let Some(mut idle) = lookup.take() {
+        if tokio::time::timeout(options.timeout, idle.conn.begin_reuse(host, port))
+            .await
+            .is_ok_and(|result| result.is_ok())
+        {
+            idle.uses += 1;
+            return Ok(stream(idle, lookup, true));
+        }
+    }
+    let (raw, exporter, route) = ech_handshake(&lookup.ech, &options, connect).await?;
     let conn = tokio::time::timeout(
         options.timeout,
-        EchConn::connect(
-            raw,
-            options.psk.as_bytes(),
-            &exporter,
-            host,
-            port,
-            options.reuse,
-        ),
+        EchConn::connect(raw, options.psk.as_bytes(), &exporter, host, port, true),
     )
     .await
     .context("Snell ECH first flight timed out")??;
-    let current = if let Some(scope) = store_scope(&route) {
-        node(Key { scope, ..key }, options.config)?
+    let (current, reusable) = if lookup.retired.load(Ordering::Acquire) {
+        (Arc::clone(&lookup), false)
+    } else if let Some(scope) = store_scope(&route) {
+        if scope == key.scope {
+            (Arc::clone(&lookup), !lookup.retired.load(Ordering::Acquire))
+        } else {
+            match node_for_stored_scope(&lookup, Key { scope, ..key }, options.config)? {
+                Some(stored) => (stored, true),
+                None => (Arc::clone(&lookup), false),
+            }
+        }
     } else {
-        Arc::clone(&lookup)
+        (Arc::clone(&lookup), !lookup.retired.load(Ordering::Acquire))
     };
-    let reusable = options.reuse && !lookup.retired.load(Ordering::Acquire);
     Ok(stream(
         Idle {
             conn,
@@ -271,10 +364,10 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<AnyStream>>,
 {
-    let node = node(options.key(), options.config)?;
+    let ech = EchClient::new(&options.config.encoded)?;
     let (raw, exporter) = tokio::time::timeout(
         options.timeout,
-        node.ech.connect(
+        ech.connect(
             options.sni,
             options.config.skip_verify,
             options.config.fingerprint,
@@ -345,14 +438,23 @@ impl Drop for Connection {
         let Some(mut idle) = self.idle.take() else {
             return;
         };
-        let node = Arc::clone(&self.node);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if idle.conn.finish_reuse().await.is_ok() {
-                    idle.since = Instant::now();
-                    node.store(idle);
+        match idle.conn.try_finish_reuse_now() {
+            Some(Ok(())) => {
+                idle.since = Instant::now();
+                self.node.store(idle);
+            }
+            Some(Err(_)) => {}
+            None => {
+                let node = Arc::clone(&self.node);
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        if idle.conn.finish_reuse().await.is_ok() {
+                            idle.since = Instant::now();
+                            node.store(idle);
+                        }
+                    });
                 }
-            });
+            }
         }
     }
 }

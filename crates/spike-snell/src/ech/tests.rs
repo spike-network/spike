@@ -419,3 +419,139 @@ async fn backpressure_preserves_first_flight_payload_and_exactly_one_shutdown_ze
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn server_response_after_client_shutdown_exceeding_two_seconds_succeeds() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, server) = tokio::io::duplex(8192);
+        let server_task = tokio::spawn(async move {
+            let mut peer = Peer::accept(server).await;
+            assert_eq!(peer.read().await[1], 5);
+            assert_eq!(peer.read().await, b"mock request");
+            assert!(peer.read().await.is_empty());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            peer.send(b"\0slow response").await;
+            peer.send(&[]).await;
+            std::future::pending::<()>().await;
+        });
+        let mut conn = EchConn::connect(
+            AnyStream::new(client),
+            PSK,
+            &EXPORTER,
+            "example.test",
+            443,
+            true,
+        )
+        .await
+        .unwrap();
+        conn.write_all(b"mock request").await.unwrap();
+        conn.shutdown().await.unwrap();
+        let mut payload = Vec::new();
+        conn.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"slow response");
+        assert!(conn.try_finish_reuse_now().unwrap().is_ok());
+        server_task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+struct ScriptedWrite {
+    writes_seen: usize,
+    mode: ScriptedWriteMode,
+}
+
+enum ScriptedWriteMode {
+    PendingAfterFirst,
+    FailAfterFirst,
+}
+
+impl AsyncRead for ScriptedWrite {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for ScriptedWrite {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.writes_seen += 1;
+        if self.writes_seen == 1 {
+            return Poll::Ready(Ok(buf.len()));
+        }
+        match self.mode {
+            ScriptedWriteMode::PendingAfterFirst => Poll::Pending,
+            ScriptedWriteMode::FailAfterFirst => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "mock write failure",
+            ))),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn write_during_reuse_shutdown_returns_broken_pipe_without_panic() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let io = ScriptedWrite {
+            writes_seen: 0,
+            mode: ScriptedWriteMode::PendingAfterFirst,
+        };
+        let mut conn = EchConn::connect(
+            AnyStream::new(io),
+            PSK,
+            &EXPORTER,
+            "example.test",
+            443,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut conn).poll_shutdown(&mut cx).is_pending());
+        let err = match Pin::new(&mut conn).poll_write(&mut cx, b"late") {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected BrokenPipe during shutdown, got {other:?}"),
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_reuse_shutdown_does_not_falsely_succeed_on_retry() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let io = ScriptedWrite {
+            writes_seen: 0,
+            mode: ScriptedWriteMode::FailAfterFirst,
+        };
+        let mut conn = EchConn::connect(
+            AnyStream::new(io),
+            PSK,
+            &EXPORTER,
+            "example.test",
+            443,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(conn.shutdown().await.is_err());
+        assert!(conn.shutdown().await.is_err());
+        assert!(conn.try_finish_reuse_now().unwrap().is_err());
+    })
+    .await
+    .unwrap();
+}

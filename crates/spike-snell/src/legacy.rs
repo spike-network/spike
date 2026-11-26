@@ -126,6 +126,9 @@ impl SnellLegacyConn {
         port: u16,
         version: u8,
     ) -> Result<()> {
+        if host.is_empty() || host.len() > u8::MAX as usize {
+            bail!("snell legacy target host length must be 1..=255 bytes");
+        }
         let mut hdr = Vec::with_capacity(5 + host.len() + 2);
         hdr.push(0x01); // header version
         hdr.push(if version == 2 {
@@ -231,6 +234,12 @@ impl SnellLegacyConn {
             }
             if payload_len == 0 {
                 self.read_eof = true;
+                if self.status_pending {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        ReplyError::Closed,
+                    ));
+                }
                 return Ok(());
             }
             self.pending_payload_len = Some(payload_len);
@@ -265,6 +274,9 @@ impl AsyncRead for SnellLegacyConn {
         cx: &mut TaskContext<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = &mut *self;
         loop {
             if this.rx_pos < this.rx_plain.len() {
@@ -292,6 +304,12 @@ impl AsyncRead for SnellLegacyConn {
             match Pin::new(&mut this.raw).poll_read(cx, &mut read_buf) {
                 Poll::Ready(Ok(())) if read_buf.filled().is_empty() => {
                     this.read_eof = true;
+                    if this.pending_payload_len.is_some() || !this.rx_raw.is_empty() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "snell legacy truncated frame",
+                        )));
+                    }
                     if this.status_pending {
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -325,7 +343,11 @@ impl AsyncWrite for SnellLegacyConn {
                     ));
                 }
             }
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            Poll::Ready(Err(error)) => {
+                this.pending_write_accepted = 0;
+                this.pending_write_plain = None;
+                return Poll::Ready(Err(error));
+            }
             Poll::Pending => return Poll::Pending,
         }
         if buf.is_empty() {
@@ -349,8 +371,17 @@ impl AsyncWrite for SnellLegacyConn {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         match self.poll_flush_pending(cx) {
-            Poll::Ready(Ok(())) => Pin::new(&mut self.raw).poll_flush(cx),
-            other => other,
+            Poll::Ready(Ok(())) => {
+                self.pending_write_accepted = 0;
+                self.pending_write_plain = None;
+                Pin::new(&mut self.raw).poll_flush(cx)
+            }
+            Poll::Ready(Err(error)) => {
+                self.pending_write_accepted = 0;
+                self.pending_write_plain = None;
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 

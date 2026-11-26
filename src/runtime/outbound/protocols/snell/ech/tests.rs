@@ -120,24 +120,95 @@ async fn idle_capacity_use_limit_and_retirement_are_enforced() {
     clear_scope("mock-ech-capacity");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn idle_expiry_and_scope_clear_never_reactivate_old_nodes() {
-    let config = config();
-    let opts = options("mock-ech-expiry:node", &config);
-    let old = node(opts.key(), &config).unwrap();
-    old.store(idle(1).await);
-    tokio::time::advance(Duration::from_secs(91)).await;
-    assert!(old.take().is_none());
-    let sibling = node(options("mock-ech-unrelated", &config).key(), &config).unwrap();
-    clear_scope("mock-ech-expiry:");
-    assert!(old.retired.load(Ordering::Acquire));
-    assert!(!sibling.retired.load(Ordering::Acquire));
-    let fresh = node(opts.key(), &config).unwrap();
-    assert!(!Arc::ptr_eq(&fresh, &old));
-    old.store(idle(1).await);
-    assert!(old.take().is_none());
-    fresh.store(idle(1).await);
-    assert!(fresh.take().is_some());
-    clear_scope("mock-ech-expiry:");
-    clear_scope("mock-ech-unrelated");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let config = config();
+        let opts = options("mock-ech-expiry:node", &config);
+        let old = node(opts.key(), &config).unwrap();
+        old.store(idle(1).await);
+        assert!(
+            old.take_at(Instant::now() + Duration::from_secs(91))
+                .is_none()
+        );
+        let sibling = node(options("mock-ech-unrelated", &config).key(), &config).unwrap();
+        clear_scope("mock-ech-expiry:");
+        assert!(old.retired.load(Ordering::Acquire));
+        assert!(!sibling.retired.load(Ordering::Acquire));
+        let fresh = node(opts.key(), &config).unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &old));
+        old.store(idle(1).await);
+        assert!(old.take().is_none());
+        fresh.store(idle(1).await);
+        assert!(fresh.take().is_some());
+        clear_scope("mock-ech-expiry:");
+        clear_scope("mock-ech-unrelated");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retired_lookup_does_not_insert_stored_scope_node() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let config = config();
+        let lookup_opts = options("mock-ech-retired:lookup", &config);
+        let stored_opts = options("mock-ech-retired:stored", &config);
+        let lookup = node(lookup_opts.key(), &config).unwrap();
+        clear_scope("mock-ech-retired:");
+        let stored_key = stored_opts.key();
+        assert!(
+            node_for_stored_scope(&lookup, stored_key.clone(), &config)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!nodes().lock().unwrap().contains_key(&stored_key));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn non_reuse_and_udp_do_not_register_nodes_and_drop_fast_paths() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let config = config();
+        let non_reuse_scope = "mock-ech-no-reuse";
+        let mut non_reuse_opts = options(non_reuse_scope, &config);
+        non_reuse_opts.reuse = false;
+        let non_reuse_key = non_reuse_opts.key();
+        let _ = dial(
+            non_reuse_opts,
+            "example.test",
+            443,
+            |_| None,
+            || async { Err(anyhow::anyhow!("mock dial failure")) },
+        )
+        .await;
+        assert!(!nodes().lock().unwrap().contains_key(&non_reuse_key));
+
+        let udp_scope = "mock-ech-udp-only";
+        let udp_opts = options(udp_scope, &config);
+        let udp_key = udp_opts.key();
+        let _ = udp(udp_opts, || async {
+            Err(anyhow::anyhow!("mock udp dial failure"))
+        })
+        .await;
+        assert!(!nodes().lock().unwrap().contains_key(&udp_key));
+
+        // Dropping a reusable connection that was never write-closed must not store it
+        // or spawn a reuse reaper.
+        let fast_opts = options("mock-ech-drop-fast", &config);
+        let pool_node = node(fast_opts.key(), &config).unwrap();
+        let unclosed = Connection {
+            idle: Some(idle(1).await),
+            node: Arc::clone(&pool_node),
+            reusable: true,
+        };
+        drop(unclosed);
+        assert!(pool_node.idle.lock().unwrap().is_empty());
+        assert!(!pool_node.reaper_running.load(Ordering::Acquire));
+        clear_scope("mock-ech-drop-fast");
+    })
+    .await
+    .unwrap();
 }
