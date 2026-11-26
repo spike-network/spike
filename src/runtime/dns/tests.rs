@@ -6994,3 +6994,174 @@ async fn truncated_udp_tcp_fallback_reuses_plain_tcp_pool_and_validates_response
     .await
     .unwrap();
 }
+
+fn large_txt_response(query: &[u8], record_count: u16, chunk_len: u8) -> Vec<u8> {
+    let mut response = empty_response(query);
+    response[6..8].copy_from_slice(&record_count.to_be_bytes());
+    let rdlength = u16::from(chunk_len) + 1;
+    for index in 0..record_count {
+        response.extend_from_slice(&[
+            0xc0, 0x0c, // question-name pointer
+            0x00, 0x10, // TXT
+            0x00, 0x01, // IN
+            0x00, 0x00, 0x00, 0x3c, // 60s TTL
+        ]);
+        response.extend_from_slice(&rdlength.to_be_bytes());
+        response.push(chunk_len);
+        let fill = b'a' + (index % 26) as u8;
+        response.extend(std::iter::repeat_n(fill, usize::from(chunk_len)));
+    }
+    response
+}
+
+#[tokio::test]
+async fn udp_relay_edns0_over_4096_receives_large_non_tc_reply() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let base_query = build_query("large-edns-relay.example.test", 16).unwrap();
+        assert_eq!(edns0_udp_payload_size(&base_query), None);
+        assert_eq!(edns0_udp_payload_size(&base_query[..8]), None);
+        assert_eq!(
+            edns0_udp_payload_size(&add_edns(base_query.clone(), 4096)),
+            Some(4096)
+        );
+        // OPT after a non-OPT additional record is still discovered.
+        let mut with_extra_ar = base_query.clone();
+        with_extra_ar[10..12].copy_from_slice(&2u16.to_be_bytes());
+        append_a_answer(&mut with_extra_ar, Ipv4Addr::new(192, 0, 2, 10), 60);
+        with_extra_ar.extend_from_slice(&[0, 0, 41, 0x20, 0x00, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(edns0_udp_payload_size(&with_extra_ar), Some(8192));
+
+        let query = add_edns(base_query, 8192);
+        assert_eq!(edns0_udp_payload_size(&query), Some(8192));
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = upstream.local_addr().unwrap();
+        let expected_query = query.clone();
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            let (len, peer) = upstream.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], expected_query.as_slice());
+            let reply = large_txt_response(&buf[..len], 24, 200);
+            assert!(reply.len() > 5000, "reply length was {}", reply.len());
+            assert_eq!(u16::from_be_bytes([reply[2], reply[3]]) & 0x0200, 0);
+            upstream.send_to(&reply, peer).await.unwrap();
+            reply
+        });
+
+        let response = udp_exchange_message(server_addr, &query, None)
+            .await
+            .unwrap();
+        let expected_reply = server_task.await.unwrap();
+        assert_eq!(response, expected_reply);
+        assert!(response.len() > 5000);
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 24);
+        assert!(!validate_dns_response_for_relay(&query, &response, false).unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn udp_relay_without_large_edns0_falls_back_to_tcp_on_truncated_4096_datagram() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut pair = None;
+        for _ in 0..32 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                pair = Some((tcp, udp));
+                break;
+            }
+        }
+        let (tcp, udp) = pair.expect("bind shared TCP/UDP loopback port");
+        let server_addr = tcp.local_addr().unwrap();
+        let tcp_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&tcp_accepts);
+
+        let plain_query = build_query("overflow-plain.example.test", 16).unwrap();
+        let edns_4096_query = add_edns(
+            build_query("truncated-4096.example.test", 16).unwrap(),
+            MAX_UDP_DNS_PAYLOAD as u16,
+        );
+        let short_malformed_query = build_query("short-malformed.example.test", 16).unwrap();
+
+        let expected_plain_reply = large_txt_response(&plain_query, 24, 200);
+        let expected_4096_reply = large_txt_response(&edns_4096_query, 24, 200);
+        assert!(expected_plain_reply.len() > 5000);
+        assert!(expected_4096_reply.len() > 5000);
+
+        let udp_plain_reply = expected_plain_reply.clone();
+        let udp_4096_reply = expected_4096_reply.clone();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            // 1. No OPT: upstream overflows >4096 B UDP without TC; kernel truncates at 4096 B.
+            let (len1, peer1) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(edns0_udp_payload_size(&buf[..len1]), None);
+            udp.send_to(&udp_plain_reply, peer1).await.unwrap();
+
+            // 2. OPT=4096: upstream sends a literal 4096 B truncated non-TC datagram.
+            let (len2, peer2) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(
+                edns0_udp_payload_size(&buf[..len2]),
+                Some(MAX_UDP_DNS_PAYLOAD as u16)
+            );
+            udp.send_to(&udp_4096_reply[..MAX_UDP_DNS_PAYLOAD], peer2)
+                .await
+                .unwrap();
+
+            // 3. No OPT + short (<4096 B) malformed datagram: must fail without TCP retry.
+            let (len3, peer3) = udp.recv_from(&mut buf).await.unwrap();
+            let short_corrupt = large_txt_response(&buf[..len3], 4, 40);
+            udp.send_to(&short_corrupt[..100], peer3).await.unwrap();
+        });
+
+        let tcp_plain_reply = expected_plain_reply.clone();
+        let tcp_4096_reply = expected_4096_reply.clone();
+        let tcp_plain_query = plain_query.clone();
+        let tcp_4096_query = edns_4096_query.clone();
+        let tcp_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let count = server_accepts.fetch_add(1, Ordering::SeqCst);
+                let wire_query = read_dot_query(&mut stream).await;
+                let reply = if count == 0 {
+                    assert_eq!(wire_query, tcp_plain_query);
+                    &tcp_plain_reply
+                } else {
+                    assert_eq!(wire_query, tcp_4096_query);
+                    &tcp_4096_reply
+                };
+                stream.write_u16(reply.len() as u16).await.unwrap();
+                stream.write_all(reply).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        let plain_response = udp_exchange_message(server_addr, &plain_query, None)
+            .await
+            .unwrap();
+        assert_eq!(plain_response, expected_plain_reply);
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+
+        let edns_4096_response = udp_exchange_message(server_addr, &edns_4096_query, None)
+            .await
+            .unwrap();
+        assert_eq!(edns_4096_response, expected_4096_reply);
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 2);
+
+        assert!(
+            udp_exchange_message(server_addr, &short_malformed_query, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tcp_accepts.load(Ordering::SeqCst),
+            2,
+            "short malformed UDP reply must not trigger TCP fallback"
+        );
+
+        udp_task.await.unwrap();
+        tcp_task.abort();
+    })
+    .await
+    .unwrap();
+}

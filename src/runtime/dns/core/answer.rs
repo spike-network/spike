@@ -541,6 +541,41 @@ pub(crate) fn append_edns0_opt(query: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns the EDNS0 requestor UDP payload size (OPT RR CLASS field) when
+/// `message` carries a well-formed OPT (TYPE=41) record in its Additional
+/// section.
+pub(in crate::runtime::dns) fn edns0_udp_payload_size(message: &[u8]) -> Option<u16> {
+    if message.len() < 12 {
+        return None;
+    }
+    let additional_count = usize::from(u16::from_be_bytes([message[10], message[11]]));
+    if additional_count == 0 {
+        return None;
+    }
+    let question_count = usize::from(u16::from_be_bytes([message[4], message[5]]));
+    let answer_count = usize::from(u16::from_be_bytes([message[6], message[7]]));
+    let authority_count = usize::from(u16::from_be_bytes([message[8], message[9]]));
+    let mut offset = 12;
+    for _ in 0..question_count {
+        offset = skip_name(message, offset).ok()?;
+        if offset + 4 > message.len() {
+            return None;
+        }
+        offset += 4;
+    }
+    for _ in 0..answer_count.checked_add(authority_count)? {
+        offset = skip_dns_record(message, offset).ok()?.0;
+    }
+    for _ in 0..additional_count {
+        let (next, record_type, class) = skip_dns_record(message, offset).ok()?;
+        if record_type == DNS_RECORD_TYPE_OPT {
+            return Some(class);
+        }
+        offset = next;
+    }
+    None
+}
+
 /// Computes the 12-bit extended RCODE per RFC 6891 §6.1.3 by combining the
 /// header's lower 4 bits with the upper 8 bits from any OPT record's TTL.
 pub(crate) fn dns_response_extended_rcode(message: &[u8]) -> u16 {
@@ -681,6 +716,11 @@ async fn udp_exchange(
     .context("dns query timeout")?
 }
 
+fn is_udp_recv_truncated_error(error: &std::io::Error) -> bool {
+    // WSAEMSGSIZE on Windows when a UDP datagram exceeds the receive buffer.
+    cfg!(windows) && error.raw_os_error() == Some(10040)
+}
+
 pub(crate) async fn udp_exchange_message(
     server: SocketAddr,
     query: &[u8],
@@ -692,13 +732,47 @@ pub(crate) async fn udp_exchange_message(
             socket.connect(server).await?;
             let traffic = spike_transport::UdpTrafficContext::capture();
             let socket = traffic.meter(&socket);
-            let mut buf = [0_u8; MAX_UDP_DNS_PAYLOAD];
-            let length = udp_send_awaiting_reply(&socket, query, &mut buf).await?;
-            let response = &buf[..length];
-            if validate_dns_response_for_relay(query, response, true)? {
-                None
+            if edns0_udp_payload_size(query)
+                .is_some_and(|size| usize::from(size) > MAX_UDP_DNS_PAYLOAD)
+            {
+                let mut response = vec![0_u8; MAX_DNS_MESSAGE_SIZE];
+                let length = udp_send_awaiting_reply(&socket, query, &mut response).await?;
+                response.truncate(length);
+                if validate_dns_response_for_relay(query, &response, true)? {
+                    None
+                } else {
+                    Some(response)
+                }
             } else {
-                Some(response.to_vec())
+                let mut buf = [0_u8; MAX_UDP_DNS_PAYLOAD];
+                match udp_send_awaiting_reply(&socket, query, &mut buf).await {
+                    Ok(length) => {
+                        let response = &buf[..length];
+                        match validate_dns_response_for_relay(query, response, true) {
+                            Ok(true) => None,
+                            Ok(false) => Some(response.to_vec()),
+                            Err(error) if length == buf.len() => {
+                                debug!(
+                                    %server,
+                                    %error,
+                                    bytes = length,
+                                    "UDP DNS relay reply filled receive buffer and failed validation; retrying over TCP"
+                                );
+                                None
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) if is_udp_recv_truncated_error(&error) => {
+                        debug!(
+                            %server,
+                            %error,
+                            "UDP DNS relay reply exceeded receive buffer; retrying over TCP"
+                        );
+                        None
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         };
         match maybe_response {
