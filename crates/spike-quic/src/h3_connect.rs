@@ -55,6 +55,9 @@ const MAX_CACHED_SESSIONS: usize = 128;
 const MAX_SESSIONS_PER_POOL: usize = 16;
 const DEFAULT_MAX_STREAMS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
+const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const STREAM_DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
@@ -1376,16 +1379,25 @@ fn make_client_config(
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|error| anyhow::anyhow!("HTTP/3 TLS config: {error}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
+    client.transport_config(Arc::new(make_transport_config(policy_transport)));
+    Ok(client)
+}
+
+fn make_transport_config(policy_transport: bool) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     crate::session::apply_liveness(&mut transport);
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
+        .max_concurrent_bidi_streams(0u32.into());
     if policy_transport {
         transport
             .initial_mtu(POLICY_QUIC_MTU)
             .min_mtu(POLICY_QUIC_MTU)
             .mtu_discovery_config(None);
     }
-    client.transport_config(Arc::new(transport));
-    Ok(client)
+    transport
 }
 
 async fn resolve_addr(

@@ -13,7 +13,6 @@
 //! initial QUIC dial. Salamander (`salamander-password`) and Gecko
 //! (`gecko-password`) obfuscation are supported.
 
-use crate::gecko::{self, GeckoReassembler};
 use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
@@ -23,6 +22,9 @@ use anyhow::{Context, Result, bail};
 use bytes::BufMut;
 use h3_quinn;
 use http::{Method, Request};
+#[cfg(test)]
+use obfs_udp::SALAMANDER_OVERHEAD;
+use obfs_udp::{ObfsUdp, obfs_mtu_overhead};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use rand::RngExt;
@@ -30,20 +32,27 @@ use spike_transport::{
     AnyStream, DialOptions, EcnMode, InterfaceBinding, IpVersion, PolicyDatagram,
     TlsClientIdentity, bind_udp_socket_std, cached_tls_config_alpn_with_identity, resolve_sni,
 };
-use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context as TaskContext, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+#[path = "hysteria2/obfs_udp.rs"]
+mod obfs_udp;
+
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
 const MAX_CACHED_SESSIONS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
 const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
+const HY2_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const HY2_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+const HY2_SEND_WINDOW: u64 = 32 * 1024 * 1024;
+const DEFAULT_MTUD_UPPER_BOUND: u16 = 1452;
 
 /// Dial options specific to Hysteria2.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -84,6 +93,8 @@ struct Hy2Session {
     conn: Connection,
     _endpoint: Endpoint,
     _auth: H3AuthGuard,
+    #[cfg(test)]
+    brutal_target_bps: Option<Arc<AtomicU64>>,
 }
 
 enum Hy2TcpOpen {
@@ -345,7 +356,8 @@ async fn connect_session(
         hopping.clone(),
         dial_opts,
     )?;
-    let client_cfg = make_client_config(
+    let obfs_overhead = obfs_mtu_overhead(cfg.salamander.as_deref(), cfg.gecko.as_deref());
+    let (client_cfg, brutal_target_bps) = make_client_config(
         cfg.skip_cert_verify,
         cfg.server_cert_fingerprint_sha256,
         &cfg.alpn,
@@ -354,6 +366,7 @@ async fn connect_session(
         cfg.server_cert_verify_name.as_deref(),
         cfg.client_identity.as_deref(),
         policy_transport,
+        obfs_overhead,
     )?;
     endpoint.set_default_client_config(client_cfg);
 
@@ -385,6 +398,9 @@ async fn connect_session(
             dial_opts.timeout.as_millis()
         )
     })??;
+    if let Some(target_bps) = &brutal_target_bps {
+        apply_server_cc_rx(target_bps, auth.info.server_cc_rx);
+    }
     if let Some(schedule) = &hopping {
         schedule.activate();
     }
@@ -393,6 +409,8 @@ async fn connect_session(
         conn,
         _endpoint: endpoint,
         _auth: auth,
+        #[cfg(test)]
+        brutal_target_bps,
     })
 }
 
@@ -411,6 +429,8 @@ struct Hy2UdpSession {
     conn: Connection,
     _endpoint: Endpoint,
     _auth: H3AuthGuard,
+    #[cfg(test)]
+    brutal_target_bps: Option<Arc<AtomicU64>>,
     router: Arc<Hy2UdpRouter>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -666,7 +686,8 @@ impl Hy2UdpSession {
             hopping.clone(),
             dial_opts,
         )?;
-        endpoint.set_default_client_config(make_client_config(
+        let obfs_overhead = obfs_mtu_overhead(cfg.salamander.as_deref(), cfg.gecko.as_deref());
+        let (client_cfg, brutal_target_bps) = make_client_config(
             cfg.skip_cert_verify,
             cfg.server_cert_fingerprint_sha256,
             &cfg.alpn,
@@ -675,7 +696,9 @@ impl Hy2UdpSession {
             cfg.server_cert_verify_name.as_deref(),
             cfg.client_identity.as_deref(),
             policy_transport,
-        )?);
+            obfs_overhead,
+        )?;
+        endpoint.set_default_client_config(client_cfg);
         let connecting = endpoint
             .connect(addr, server_name)
             .with_context(|| format!("hysteria2-udp connect setup {addr}"))?;
@@ -702,6 +725,12 @@ impl Hy2UdpSession {
                 dial_opts.timeout.as_millis()
             )
         })??;
+        if let Some(target_bps) = &brutal_target_bps {
+            apply_server_cc_rx(target_bps, auth.info.server_cc_rx);
+        }
+        if auth.info.udp_enabled == Some(false) {
+            bail!("hysteria2 server disabled UDP relay (Hysteria-UDP: false)");
+        }
         if let Some(schedule) = &hopping {
             schedule.activate();
         }
@@ -741,6 +770,8 @@ impl Hy2UdpSession {
             conn,
             _endpoint: endpoint,
             _auth: auth,
+            #[cfg(test)]
+            brutal_target_bps,
             router,
             reader,
         })
@@ -1006,342 +1037,35 @@ fn disable_udp_gro(sock: &std::net::UdpSocket) {
     }
 }
 
-/// Quinn UDP socket with optional Gecko framing + Salamander XOR.
-struct ObfsUdp {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    psk: Vec<u8>,
-    gecko: bool,
-    write_q: std::sync::Mutex<VecDeque<QueuedObfsTransmit>>,
-    reasm: std::sync::Mutex<GeckoReassembler>,
-    ready: std::sync::Mutex<VecDeque<(Vec<u8>, quinn::udp::RecvMeta)>>,
-}
-
-struct QueuedObfsTransmit {
-    destination: SocketAddr,
-    ecn: Option<quinn::udp::EcnCodepoint>,
-    src_ip: Option<std::net::IpAddr>,
-    wire: Vec<u8>,
-}
-
-struct ObfsUdpPoller {
-    socket: Arc<ObfsUdp>,
-    inner: Pin<Box<dyn quinn::UdpPoller>>,
-}
-
-impl std::fmt::Debug for ObfsUdpPoller {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ObfsUdpPoller").finish_non_exhaustive()
+fn build_transport_config(
+    upload_bps: Option<u64>,
+    policy_transport: bool,
+    obfs_overhead: u16,
+) -> (quinn::TransportConfig, Option<Arc<AtomicU64>>) {
+    let mut transport = quinn::TransportConfig::default();
+    crate::session::apply_liveness(&mut transport);
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(HY2_STREAM_RECEIVE_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(HY2_RECEIVE_WINDOW))
+        .send_window(HY2_SEND_WINDOW)
+        .max_concurrent_bidi_streams(0u32.into());
+    if policy_transport {
+        transport
+            .initial_mtu(POLICY_QUIC_MTU)
+            .min_mtu(POLICY_QUIC_MTU)
+            .mtu_discovery_config(None);
+    } else if obfs_overhead > 0 {
+        let mut mtud = quinn::MtuDiscoveryConfig::default();
+        mtud.upper_bound(DEFAULT_MTUD_UPPER_BOUND.saturating_sub(obfs_overhead));
+        transport.mtu_discovery_config(Some(mtud));
     }
-}
-
-impl quinn::UdpPoller for ObfsUdpPoller {
-    fn poll_writable(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        loop {
-            if !self.socket.has_queued_writes()? {
-                return self.inner.as_mut().poll_writable(cx);
-            }
-            match self.inner.as_mut().poll_writable(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => match self.socket.flush_write_q() {
-                    Ok(()) => return Poll::Ready(Ok(())),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(error) => return Poll::Ready(Err(error)),
-                },
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for ObfsUdp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ObfsUdp")
-            .field("gecko", &self.gecko)
-            .finish()
-    }
-}
-
-impl ObfsUdp {
-    fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, psk: Vec<u8>, gecko: bool) -> Self {
-        Self {
-            inner,
-            psk,
-            gecko,
-            write_q: std::sync::Mutex::new(VecDeque::new()),
-            reasm: std::sync::Mutex::new(GeckoReassembler::new()),
-            ready: std::sync::Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn has_queued_writes(&self) -> std::io::Result<bool> {
-        Ok(!self
-            .write_q
-            .lock()
-            .map_err(|_| std::io::Error::other("obfs q lock"))?
-            .is_empty())
-    }
-
-    fn flush_write_q(&self) -> std::io::Result<()> {
-        loop {
-            let next = {
-                let mut q = self
-                    .write_q
-                    .lock()
-                    .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                q.pop_front()
-            };
-            let Some(next) = next else {
-                break;
-            };
-            let t = quinn::udp::Transmit {
-                destination: next.destination,
-                ecn: next.ecn,
-                contents: next.wire.as_slice(),
-                segment_size: None,
-                src_ip: next.src_ip,
-            };
-            match self.inner.try_send(&t) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let mut q = self
-                        .write_q
-                        .lock()
-                        .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                    q.push_front(next);
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl quinn::AsyncUdpSocket for ObfsUdp {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        let inner = self.inner.clone().create_io_poller();
-        Box::pin(ObfsUdpPoller {
-            socket: self,
-            inner,
-        })
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
-        self.flush_write_q()?;
-
-        let segments: Vec<&[u8]> = match transmit.segment_size {
-            Some(size) if size > 0 && size < transmit.contents.len() => {
-                transmit.contents.chunks(size).collect()
-            }
-            _ => vec![transmit.contents],
-        };
-        let mut plains: Vec<Vec<u8>> = Vec::with_capacity(segments.len());
-        for segment in segments {
-            if self.gecko {
-                plains.extend(
-                    gecko::fragment(
-                        segment,
-                        gecko::default_min_size(),
-                        gecko::default_max_size(),
-                    )
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-                );
-            } else {
-                plains.push(segment.to_vec());
-            }
-        }
-
-        if plains.len() == 1 {
-            let wire = crate::salamander::obfuscate(&self.psk, &plains[0])
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let single = quinn::udp::Transmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                contents: wire.as_slice(),
-                segment_size: None,
-                src_ip: transmit.src_ip,
-            };
-            return self.inner.try_send(&single);
-        }
-
-        let mut queued = VecDeque::with_capacity(plains.len());
-        for plain in plains {
-            let wire = crate::salamander::obfuscate(&self.psk, &plain)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            queued.push_back(QueuedObfsTransmit {
-                destination: transmit.destination,
-                ecn: transmit.ecn,
-                src_ip: transmit.src_ip,
-                wire,
-            });
-        }
-        if let Some(first) = queued.pop_front() {
-            let first_transmit = quinn::udp::Transmit {
-                destination: first.destination,
-                ecn: first.ecn,
-                contents: first.wire.as_slice(),
-                segment_size: None,
-                src_ip: first.src_ip,
-            };
-            // If the first fragment/segment blocks, nothing has been transmitted
-            // yet, so propagate WouldBlock directly without buffering.
-            self.inner.try_send(&first_transmit)?;
-        }
-        if !queued.is_empty() {
-            self.write_q
-                .lock()
-                .map_err(|_| std::io::Error::other("obfs q lock"))?
-                .append(&mut queued);
-            // Segment/fragment 0 was already sent on the wire. Returning
-            // WouldBlock here would make Quinn duplicate-transmit segment 0;
-            // keep remaining fragments queued (or let QUIC recover) and swallow
-            // the trailing WouldBlock.
-            if let Err(e) = self.flush_write_q()
-                && e.kind() != std::io::ErrorKind::WouldBlock
-            {
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut std::task::Context,
-        bufs: &mut [std::io::IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<std::io::Result<usize>> {
-        let cap = bufs.len().min(meta.len());
-        if cap == 0 {
-            return Poll::Ready(Ok(0));
-        }
-        let mut delivered = 0usize;
-        {
-            let mut ready = self
-                .ready
-                .lock()
-                .map_err(|_| std::io::Error::other("obfs ready lock"))?;
-            while delivered < cap {
-                let Some((pkt, mut m)) = ready.pop_front() else {
-                    break;
-                };
-                let ncopy = pkt.len().min(bufs[delivered].len());
-                bufs[delivered][..ncopy].copy_from_slice(&pkt[..ncopy]);
-                m.len = ncopy;
-                m.stride = ncopy;
-                meta[delivered] = m;
-                delivered += 1;
-            }
-        }
-        if delivered > 0 {
-            return Poll::Ready(Ok(delivered));
-        }
-
-        let mut tmp_bufs: Vec<Vec<u8>> = bufs[..cap]
-            .iter()
-            .map(|b| vec![0u8; b.len() + 64])
-            .collect();
-        let mut inner_meta = vec![quinn::udp::RecvMeta::default(); cap];
-        const MAX_EMPTY_BATCHES: usize = 16;
-
-        for _ in 0..MAX_EMPTY_BATCHES {
-            let mut ios: Vec<std::io::IoSliceMut<'_>> = tmp_bufs
-                .iter_mut()
-                .map(|b| std::io::IoSliceMut::new(b.as_mut_slice()))
-                .collect();
-            for item in &mut inner_meta {
-                *item = quinn::udp::RecvMeta::default();
-            }
-            match self.inner.poll_recv(cx, &mut ios, &mut inner_meta) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(0)),
-                Poll::Ready(Ok(n)) => {
-                    let count = n.min(cap);
-                    for i in 0..count {
-                        let src_meta = inner_meta[i];
-                        let got = src_meta.len.min(tmp_bufs[i].len());
-                        if got == 0 {
-                            continue;
-                        }
-                        let stride = if src_meta.stride > 0 && src_meta.stride < got {
-                            src_meta.stride
-                        } else {
-                            got
-                        };
-                        for segment in tmp_bufs[i][..got].chunks(stride) {
-                            let mut plain_buf = vec![0u8; segment.len()];
-                            let plain_len = match crate::salamander::deobfuscate(
-                                &self.psk,
-                                segment,
-                                &mut plain_buf,
-                            ) {
-                                Ok(l) => l,
-                                Err(_) => continue,
-                            };
-                            plain_buf.truncate(plain_len);
-                            let complete = if self.gecko {
-                                let mut re = self
-                                    .reasm
-                                    .lock()
-                                    .map_err(|_| std::io::Error::other("obfs reasm lock"))?;
-                                match re.push(&plain_buf) {
-                                    Ok(gecko::GeckoIn::Complete(pkt)) => Some(pkt),
-                                    Ok(gecko::GeckoIn::Partial) | Err(_) => None,
-                                }
-                            } else {
-                                Some(plain_buf)
-                            };
-                            let Some(pkt) = complete else {
-                                continue;
-                            };
-                            if pkt.is_empty() {
-                                continue;
-                            }
-                            if delivered < cap {
-                                let ncopy = pkt.len().min(bufs[delivered].len());
-                                bufs[delivered][..ncopy].copy_from_slice(&pkt[..ncopy]);
-                                let mut m = src_meta;
-                                m.len = ncopy;
-                                m.stride = ncopy;
-                                meta[delivered] = m;
-                                delivered += 1;
-                            } else {
-                                let mut ready = self
-                                    .ready
-                                    .lock()
-                                    .map_err(|_| std::io::Error::other("obfs ready lock"))?;
-                                let mut m = src_meta;
-                                m.len = pkt.len();
-                                m.stride = pkt.len();
-                                ready.push_back((pkt, m));
-                            }
-                        }
-                    }
-                    if delivered > 0 {
-                        return Poll::Ready(Ok(delivered));
-                    }
-                }
-                other => return other,
-            }
-        }
-
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        1
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        1
-    }
+    let brutal_target_bps = upload_bps.map(|bps| {
+        let factory = crate::brutal::BrutalFactory::new(bps);
+        let handle = factory.target_bps_handle();
+        transport.congestion_controller_factory(Arc::new(factory));
+        handle
+    });
+    (transport, brutal_target_bps)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1354,7 +1078,8 @@ fn make_client_config(
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
     policy_transport: bool,
-) -> Result<ClientConfig> {
+    obfs_overhead: u16,
+) -> Result<(ClientConfig, Option<Arc<AtomicU64>>)> {
     let alpn = if configured_alpn.is_empty() {
         vec![b"h3".to_vec()]
     } else {
@@ -1375,25 +1100,85 @@ fn make_client_config(
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
     let mut client = ClientConfig::new(Arc::new(quic_tls));
-    let mut transport = quinn::TransportConfig::default();
-    crate::session::apply_liveness(&mut transport);
-    if policy_transport {
-        transport
-            .initial_mtu(POLICY_QUIC_MTU)
-            .min_mtu(POLICY_QUIC_MTU)
-            .mtu_discovery_config(None);
-    }
-    if let Some(bps) = upload_bps {
-        transport.congestion_controller_factory(Arc::new(crate::brutal::BrutalFactory { bps }));
-    }
+    let (transport, brutal_target_bps) =
+        build_transport_config(upload_bps, policy_transport, obfs_overhead);
     client.transport_config(Arc::new(transport));
-    Ok(client)
+    Ok((client, brutal_target_bps))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServerCcRx {
+    Auto,
+    Unlimited,
+    /// Server max receive rate in **bits per second** (decoded from bytes/s).
+    MaxBps(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Hy2AuthInfo {
+    server_cc_rx: Option<ServerCcRx>,
+    udp_enabled: Option<bool>,
+}
+
+fn parse_auth_response_headers(headers: &http::HeaderMap) -> Hy2AuthInfo {
+    let server_cc_rx = headers
+        .get("hysteria-cc-rx")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| {
+            if value.eq_ignore_ascii_case("auto") {
+                Some(ServerCcRx::Auto)
+            } else if let Ok(bytes_per_sec) = value.parse::<u64>() {
+                if bytes_per_sec == 0 {
+                    Some(ServerCcRx::Unlimited)
+                } else {
+                    Some(ServerCcRx::MaxBps(crate::brutal::bytes_per_sec_to_bps(
+                        bytes_per_sec,
+                    )))
+                }
+            } else {
+                debug!(header = %value, "hysteria2 ignored invalid Hysteria-CC-RX response header");
+                None
+            }
+        });
+    let udp_enabled = headers
+        .get("hysteria-udp")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .and_then(|value| {
+            if value.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if value.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                debug!(header = %value, "hysteria2 ignored invalid Hysteria-UDP response header");
+                None
+            }
+        });
+    Hy2AuthInfo {
+        server_cc_rx,
+        udp_enabled,
+    }
+}
+
+fn apply_server_cc_rx(target_bps: &AtomicU64, server_cc_rx: Option<ServerCcRx>) {
+    if let Some(ServerCcRx::MaxBps(server_rx_bps)) = server_cc_rx {
+        let clamped_rx = server_rx_bps.max(crate::brutal::MIN_BPS);
+        let prev = target_bps.fetch_min(clamped_rx, Ordering::AcqRel);
+        debug!(
+            client_tx_bps = prev,
+            server_rx_bps = clamped_rx,
+            effective_tx_bps = prev.min(clamped_rx),
+            "hysteria2 negotiated Brutal TX rate from Hysteria-CC-RX"
+        );
+    }
 }
 
 /// HTTP/3 POST /auth — status must be 233.
 struct H3AuthGuard {
     driver: tokio::task::JoinHandle<()>,
     request_keeper: Option<tokio::task::JoinHandle<()>>,
+    info: Hy2AuthInfo,
 }
 
 impl Drop for H3AuthGuard {
@@ -1424,6 +1209,7 @@ async fn auth_h3(
     let mut guard = H3AuthGuard {
         driver,
         request_keeper: None,
+        info: Hy2AuthInfo::default(),
     };
 
     let mut padding = [0u8; 16];
@@ -1455,6 +1241,7 @@ async fn auth_h3(
         .await
         .context("h3 recv auth response")?;
     let status = response.status();
+    let info = parse_auth_response_headers(response.headers());
     // Drain body
     while stream
         .recv_data()
@@ -1472,6 +1259,7 @@ async fn auth_h3(
             );
         }
     }
+    guard.info = info;
     // The h3 client closes the shared QUIC connection when its driver and last
     // request handle are dropped. Keep both alive for the Hysteria session;
     // the driver only owns HTTP/3 control state while Hysteria opens its data
@@ -1480,7 +1268,7 @@ async fn auth_h3(
         let _send_request = send_request;
         std::future::pending::<()>().await;
     }));
-    debug!(%status, "hysteria2 auth ok");
+    debug!(%status, ?info, "hysteria2 auth ok");
     Ok(guard)
 }
 

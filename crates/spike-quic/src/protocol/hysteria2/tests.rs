@@ -1,5 +1,7 @@
 use super::*;
+use crate::gecko::{self, GeckoReassembler};
 use quinn::AsyncUdpSocket as _;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Mutex;
 use std::task::{Context as StdContext, Waker};
@@ -8,6 +10,7 @@ use std::time::Duration;
 struct MockUdpState {
     send_budget: usize,
     writable: bool,
+    may_fragment: bool,
     waker: Option<Waker>,
     sent: Vec<Vec<u8>>,
     recv_batches: VecDeque<Vec<(Vec<u8>, quinn::udp::RecvMeta)>>,
@@ -24,11 +27,16 @@ impl MockUdpSocket {
             state: Arc::new(Mutex::new(MockUdpState {
                 send_budget,
                 writable: send_budget > 0,
+                may_fragment: true,
                 waker: None,
                 sent: Vec::new(),
                 recv_batches: VecDeque::new(),
             })),
         })
+    }
+
+    fn set_may_fragment(&self, may_fragment: bool) {
+        self.state.lock().unwrap().may_fragment = may_fragment;
     }
 
     fn set_writable(&self, send_budget: usize) {
@@ -128,6 +136,10 @@ impl quinn::AsyncUdpSocket for MockUdpSocket {
 
     fn max_receive_segments(&self) -> usize {
         1
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.state.lock().unwrap().may_fragment
     }
 }
 
@@ -491,9 +503,9 @@ fn obfs_gecko_poll_recv_sets_reassembled_stride_not_fragment_stride() {
 async fn a_silent_server_fails_the_handshake_after_three_seconds() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(
-        make_client_config(true, None, &[], None, false, None, None, false).unwrap(),
-    );
+    let (client_cfg, _) =
+        make_client_config(true, None, &[], None, false, None, None, false, 0).unwrap();
+    endpoint.set_default_client_config(client_cfg);
     let started = std::time::Instant::now();
     let error = endpoint
         .connect(silent.local_addr().unwrap(), "example.test")
@@ -906,4 +918,310 @@ async fn one_way_udp_lease_does_not_evict_shared_session_and_reuses_session_id()
     })
     .await
     .expect("hy2 one-way udp reuse test timed out");
+}
+
+#[test]
+fn transport_config_applies_high_bdp_windows_client_bidi_limit_and_obfs_mtud() {
+    let (plain, no_brutal) = build_transport_config(None, false, 0);
+    assert!(no_brutal.is_none());
+    let plain_dbg = format!("{plain:?}");
+    assert!(
+        plain_dbg.contains("stream_receive_window: 8388608"),
+        "{plain_dbg}"
+    );
+    assert!(
+        plain_dbg.contains("receive_window: 33554432"),
+        "{plain_dbg}"
+    );
+    assert!(plain_dbg.contains("send_window: 33554432"), "{plain_dbg}");
+    assert!(
+        plain_dbg.contains("max_concurrent_bidi_streams: 0"),
+        "{plain_dbg}"
+    );
+    assert!(
+        plain_dbg.contains("max_concurrent_uni_streams: 100"),
+        "{plain_dbg}"
+    );
+    assert!(plain_dbg.contains("upper_bound: 1452"), "{plain_dbg}");
+
+    let (sal, brutal_handle) = build_transport_config(
+        Some(100_000_000),
+        false,
+        obfs_mtu_overhead(Some("mock-psk"), None),
+    );
+    assert_eq!(brutal_handle.unwrap().load(Ordering::Relaxed), 100_000_000);
+    let sal_dbg = format!("{sal:?}");
+    assert!(sal_dbg.contains("upper_bound: 1444"), "{sal_dbg}");
+
+    let (gecko, _) =
+        build_transport_config(None, false, obfs_mtu_overhead(None, Some("mock-gecko")));
+    let gecko_dbg = format!("{gecko:?}");
+    assert!(gecko_dbg.contains("upper_bound: 1439"), "{gecko_dbg}");
+
+    let (policy, _) = build_transport_config(None, true, SALAMANDER_OVERHEAD);
+    let policy_dbg = format!("{policy:?}");
+    assert!(
+        policy_dbg.contains("mtu_discovery_config: None"),
+        "{policy_dbg}"
+    );
+}
+
+#[test]
+fn obfs_udp_forwards_may_fragment_and_reuses_recv_and_send_scratch() {
+    let mock = MockUdpSocket::new(4);
+    mock.set_may_fragment(false);
+    let psk = b"mock-scratch-psk".to_vec();
+    let obfs = ObfsUdp::new(mock.clone(), psk.clone(), false);
+    assert!(!obfs.may_fragment());
+    mock.set_may_fragment(true);
+    assert!(obfs.may_fragment());
+
+    // Repeated single-packet sends reuse send_scratch capacity without reallocating.
+    let transmit = quinn::udp::Transmit {
+        destination: "198.51.100.40:443".parse().unwrap(),
+        ecn: None,
+        contents: b"short-header-payload",
+        segment_size: None,
+        src_ip: None,
+    };
+    obfs.try_send(&transmit).unwrap();
+    let send_ptr = obfs.send_scratch.lock().unwrap().as_ptr();
+    obfs.try_send(&transmit).unwrap();
+    assert_eq!(obfs.send_scratch.lock().unwrap().as_ptr(), send_ptr);
+
+    // Verify wire packets produced by salamander_obfuscate_into decode identically.
+    for wire in mock.sent_packets() {
+        let mut plain = vec![0u8; wire.len()];
+        let n = crate::salamander::deobfuscate(&psk, &wire, &mut plain).unwrap();
+        assert_eq!(&plain[..n], b"short-header-payload");
+    }
+
+    // Repeated poll_recv calls (including Pending) reuse persistent scratch buffers.
+    let mut b0 = [0u8; 64];
+    let mut b1 = [0u8; 64];
+    let mut cx = StdContext::from_waker(Waker::noop());
+    {
+        let mut bufs = [io::IoSliceMut::new(&mut b0), io::IoSliceMut::new(&mut b1)];
+        let mut meta = [quinn::udp::RecvMeta::default(); 2];
+        assert!(obfs.poll_recv(&mut cx, &mut bufs, &mut meta).is_pending());
+    }
+    let recv_ptr0 = obfs.recv.lock().unwrap().scratch_bufs[0].as_ptr();
+    let recv_ptr1 = obfs.recv.lock().unwrap().scratch_bufs[1].as_ptr();
+
+    let pkt_a = crate::salamander::obfuscate(&psk, b"batch-alpha").unwrap();
+    let pkt_b = crate::salamander::obfuscate(&psk, b"batch-beta").unwrap();
+    let peer: SocketAddr = "198.51.100.41:443".parse().unwrap();
+    mock.push_recv_batch(vec![
+        (
+            pkt_a,
+            quinn::udp::RecvMeta {
+                addr: peer,
+                len: 0,
+                stride: 0,
+                ecn: None,
+                dst_ip: None,
+            },
+        ),
+        (
+            pkt_b,
+            quinn::udp::RecvMeta {
+                addr: peer,
+                len: 0,
+                stride: 0,
+                ecn: None,
+                dst_ip: None,
+            },
+        ),
+    ]);
+    {
+        let mut bufs = [io::IoSliceMut::new(&mut b0), io::IoSliceMut::new(&mut b1)];
+        let mut meta = [quinn::udp::RecvMeta::default(); 2];
+        let Poll::Ready(Ok(delivered)) = obfs.poll_recv(&mut cx, &mut bufs, &mut meta) else {
+            panic!("expected batched datagrams");
+        };
+        assert_eq!(delivered, 2);
+        assert_eq!(&bufs[0][..meta[0].len], b"batch-alpha");
+        assert_eq!(meta[0].stride, b"batch-alpha".len());
+        assert_eq!(&bufs[1][..meta[1].len], b"batch-beta");
+        assert_eq!(meta[1].stride, b"batch-beta".len());
+    }
+    assert_eq!(
+        obfs.recv.lock().unwrap().scratch_bufs[0].as_ptr(),
+        recv_ptr0
+    );
+    assert_eq!(
+        obfs.recv.lock().unwrap().scratch_bufs[1].as_ptr(),
+        recv_ptr1
+    );
+}
+
+#[test]
+fn parse_auth_headers_handles_cc_rx_and_udp_modes() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("6250000"));
+    headers.insert("Hysteria-UDP", http::HeaderValue::from_static("true"));
+    let info = parse_auth_response_headers(&headers);
+    assert_eq!(info.server_cc_rx, Some(ServerCcRx::MaxBps(50_000_000)));
+    assert_eq!(info.udp_enabled, Some(true));
+
+    let target = AtomicU64::new(100_000_000);
+    apply_server_cc_rx(&target, info.server_cc_rx);
+    assert_eq!(target.load(Ordering::Relaxed), 50_000_000);
+
+    // Higher server RX must not raise client TX above configured upload rate.
+    let lower_client = AtomicU64::new(20_000_000);
+    apply_server_cc_rx(&lower_client, info.server_cc_rx);
+    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
+
+    // "auto" and "0" keep the configured rate untouched.
+    headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("auto"));
+    headers.insert("Hysteria-UDP", http::HeaderValue::from_static("false"));
+    let auto_info = parse_auth_response_headers(&headers);
+    assert_eq!(auto_info.server_cc_rx, Some(ServerCcRx::Auto));
+    assert_eq!(auto_info.udp_enabled, Some(false));
+    apply_server_cc_rx(&lower_client, auto_info.server_cc_rx);
+    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
+
+    headers.insert("Hysteria-CC-RX", http::HeaderValue::from_static("0"));
+    headers.remove("Hysteria-UDP");
+    let unlimited = parse_auth_response_headers(&headers);
+    assert_eq!(unlimited.server_cc_rx, Some(ServerCcRx::Unlimited));
+    assert_eq!(unlimited.udp_enabled, None);
+    apply_server_cc_rx(&lower_client, unlimited.server_cc_rx);
+    assert_eq!(lower_client.load(Ordering::Relaxed), 20_000_000);
+}
+
+#[tokio::test]
+async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let server_ep = hy2_test_endpoint();
+        let addr = server_ep.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let mut guards = Vec::new();
+            for udp_flag in ["false", "false", "true"] {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                let h3_conn = conn.clone();
+                let h3_task = tokio::spawn(async move {
+                    let mut h3 = h3::server::Connection::<_, bytes::Bytes>::new(
+                        h3_quinn::Connection::new(h3_conn),
+                    )
+                    .await
+                    .unwrap();
+                    let resolver = h3.accept().await.unwrap().unwrap();
+                    let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                    stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(AUTH_STATUS_OK)
+                                .header("Hysteria-CC-RX", "6250000") // 50 Mbps in bytes/s
+                                .header("Hysteria-UDP", udp_flag)
+                                .body(())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    stream.finish().await.unwrap();
+                    h3
+                });
+                guards.push((conn, h3_task.await.unwrap()));
+            }
+            let _ = done_rx.await;
+            (server_ep, guards)
+        });
+
+        let client = hy2_test_client();
+        let mut cfg = hy2_test_config(addr.port());
+        cfg.upload_bandwidth_bps = Some(100_000_000); // 100 Mbps
+        let opts = DialOptions::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+
+        // TCP session handshake clamps Brutal target_bps from 100 Mbps -> 50 Mbps.
+        let session = connect_session(&cfg, opts, None, &client.resolver, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .brutal_target_bps
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            50_000_000
+        );
+        drop(session);
+
+        // UDP session fails fast when server advertises Hysteria-UDP: false.
+        let err = client
+            .lease_udp(&cfg, opts, "hy2-udp-disabled", None)
+            .await
+            .err()
+            .expect("Hysteria-UDP: false must reject UDP relay");
+        assert!(err.to_string().contains("Hysteria-UDP: false"), "{err:#}");
+
+        // UDP session succeeds when Hysteria-UDP: true and clamps Brutal rate.
+        let udp_session = Hy2UdpSession::connect(&cfg, opts, None, &client.resolver, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            udp_session
+                .brutal_target_bps
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Relaxed),
+            50_000_000
+        );
+        drop(udp_session);
+
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("hy2 auth header negotiation test timed out");
+}
+
+#[test]
+fn obfs_gecko_short_header_uses_fast_send_and_recv_paths() {
+    let mock = MockUdpSocket::new(4);
+    let psk = b"mock-gecko-short-psk".to_vec();
+    let obfs = ObfsUdp::new(mock.clone(), psk.clone(), true);
+
+    // Short-header QUIC packet (high bit 0) must pass through in 1 datagram and reuse scratch.
+    let short_pkt = [0x40, 0x01, 0x02, 0x03, 0x04, 0x05];
+    let transmit = quinn::udp::Transmit {
+        destination: "198.51.100.42:443".parse().unwrap(),
+        ecn: None,
+        contents: &short_pkt,
+        segment_size: None,
+        src_ip: None,
+    };
+    obfs.try_send(&transmit).unwrap();
+    let ptr = obfs.send_scratch.lock().unwrap().as_ptr();
+    obfs.try_send(&transmit).unwrap();
+    assert_eq!(obfs.send_scratch.lock().unwrap().as_ptr(), ptr);
+    let sent = mock.sent_packets();
+    assert_eq!(sent.len(), 2);
+
+    // Receive the obfuscated short-header packet back through Gecko ObfsUdp.
+    let peer: SocketAddr = "198.51.100.42:443".parse().unwrap();
+    mock.push_recv_batch(vec![(
+        sent[0].clone(),
+        quinn::udp::RecvMeta {
+            addr: peer,
+            len: 0,
+            stride: 0,
+            ecn: None,
+            dst_ip: None,
+        },
+    )]);
+    let mut dst = [0u8; 64];
+    let mut bufs = [io::IoSliceMut::new(&mut dst)];
+    let mut meta = [quinn::udp::RecvMeta::default()];
+    let mut cx = StdContext::from_waker(Waker::noop());
+    let Poll::Ready(Ok(delivered)) = obfs.poll_recv(&mut cx, &mut bufs, &mut meta) else {
+        panic!("expected short-header Gecko packet");
+    };
+    assert_eq!(delivered, 1);
+    assert_eq!(&bufs[0][..meta[0].len], &short_pkt);
+    assert_eq!(meta[0].stride, short_pkt.len());
 }

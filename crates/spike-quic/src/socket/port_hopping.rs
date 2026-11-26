@@ -31,7 +31,8 @@ impl PortHoppingConfig {
             if let Some((start, end)) = item.split_once('-') {
                 let start = parse_port(start)?;
                 let end = parse_port(end)?;
-                for port in start.min(end)..=start.max(end) {
+                let (lo, hi) = (start.min(end), start.max(end));
+                for port in lo..=hi {
                     if seen.insert(port) {
                         ports.push(port);
                     }
@@ -68,6 +69,7 @@ impl PortHoppingConfig {
     pub fn schedule(&self) -> PortHoppingSchedule {
         PortHoppingSchedule {
             ports: Arc::clone(&self.ports),
+            ranges: merge_ports_to_ranges(&self.ports),
             interval: self.interval,
             epoch: PortHoppingEpoch::Started(Instant::now()),
             initial_index: rand::rng().random_range(0..self.ports.len()),
@@ -77,6 +79,7 @@ impl PortHoppingConfig {
     pub fn paused_schedule(&self) -> PortHoppingSchedule {
         PortHoppingSchedule {
             ports: Arc::clone(&self.ports),
+            ranges: merge_ports_to_ranges(&self.ports),
             interval: self.interval,
             epoch: PortHoppingEpoch::Paused(Arc::new(OnceLock::new())),
             initial_index: rand::rng().random_range(0..self.ports.len()),
@@ -90,6 +93,22 @@ impl PortHoppingConfig {
     pub fn interval(&self) -> Duration {
         self.interval
     }
+}
+
+fn merge_ports_to_ranges(ports: &[u16]) -> Arc<[(u16, u16)]> {
+    let mut sorted = ports.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::new();
+    for port in sorted {
+        if let Some(last) = merged.last_mut()
+            && port <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(port);
+        } else {
+            merged.push((port, port));
+        }
+    }
+    merged.into()
 }
 
 fn parse_port(value: &str) -> Result<u16> {
@@ -106,6 +125,7 @@ fn parse_port(value: &str) -> Result<u16> {
 #[derive(Debug, Clone)]
 pub struct PortHoppingSchedule {
     ports: Arc<[u16]>,
+    ranges: Arc<[(u16, u16)]>,
     interval: Duration,
     epoch: PortHoppingEpoch,
     initial_index: usize,
@@ -143,7 +163,17 @@ impl PortHoppingSchedule {
     }
 
     fn contains(&self, port: u16) -> bool {
-        self.ports.contains(&port)
+        self.ranges
+            .binary_search_by(|&(start, end)| {
+                if port < start {
+                    std::cmp::Ordering::Greater
+                } else if port > end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
     }
 }
 
@@ -254,6 +284,7 @@ mod tests {
         let config = PortHoppingConfig::parse("1000;2000;3000", Some("10")).unwrap();
         let schedule = PortHoppingSchedule {
             ports: Arc::clone(&config.ports),
+            ranges: merge_ports_to_ranges(&config.ports),
             interval: config.interval,
             epoch: PortHoppingEpoch::Started(Instant::now()),
             initial_index: 1,
@@ -284,5 +315,102 @@ mod tests {
         let config = PortHoppingConfig::parse("1000;2000", Some("1")).unwrap();
         let schedule = config.schedule();
         assert!(matches!(schedule.epoch, PortHoppingEpoch::Started(_)));
+    }
+
+    #[test]
+    fn contains_handles_boundary_ports_including_1_and_65535() {
+        let endpoints = PortHoppingConfig::parse("1; 65535", None).unwrap();
+        let schedule = endpoints.schedule();
+        assert_eq!(schedule.ranges.as_ref(), &[(1, 1), (65535, 65535)]);
+        assert!(!schedule.contains(0));
+        assert!(schedule.contains(1));
+        assert!(!schedule.contains(2));
+        assert!(!schedule.contains(65534));
+        assert!(schedule.contains(65535));
+
+        let adjacent_max = PortHoppingConfig::parse("65530-65535; 65535; 65534", None).unwrap();
+        let schedule = adjacent_max.schedule();
+        assert_eq!(schedule.ranges.as_ref(), &[(65530, 65535)]);
+        assert!(!schedule.contains(65529));
+        for port in 65530..=65535 {
+            assert!(schedule.contains(port), "expected port {port}");
+        }
+
+        let full = PortHoppingConfig::parse("1-65535", None).unwrap();
+        let schedule = full.schedule();
+        assert_eq!(schedule.ranges.as_ref(), &[(1, 65535)]);
+        assert!(!schedule.contains(0));
+        assert!(schedule.contains(1));
+        assert!(schedule.contains(32768));
+        assert!(schedule.contains(65535));
+    }
+
+    #[test]
+    fn contains_handles_multi_range_and_non_members() {
+        let config =
+            PortHoppingConfig::parse("5000-5005; 100; 200-202; 1002-1000; 9000", None).unwrap();
+        let schedule = config.schedule();
+        assert_eq!(
+            schedule.ranges.as_ref(),
+            &[
+                (100, 100),
+                (200, 202),
+                (1000, 1002),
+                (5000, 5005),
+                (9000, 9000),
+            ]
+        );
+        let expected: HashSet<u16> = config.ports().iter().copied().collect();
+        for port in 0..=u16::MAX {
+            assert_eq!(
+                schedule.contains(port),
+                expected.contains(&port),
+                "membership mismatch at port {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_merges_overlapping_and_adjacent_ranges() {
+        let config = PortHoppingConfig::parse(
+            "100-120; 110-130; 131-140; 115-118; 105; 205-210; 200-205",
+            None,
+        )
+        .unwrap();
+        let schedule = config.schedule();
+        assert_eq!(schedule.ranges.as_ref(), &[(100, 140), (200, 210)]);
+        assert!(!schedule.contains(99));
+        assert!(schedule.contains(100));
+        assert!(schedule.contains(130));
+        assert!(schedule.contains(131));
+        assert!(schedule.contains(140));
+        assert!(!schedule.contains(141));
+        assert!(!schedule.contains(199));
+        assert!(schedule.contains(200));
+        assert!(schedule.contains(205));
+        assert!(schedule.contains(210));
+        assert!(!schedule.contains(211));
+
+        let expected: HashSet<u16> = config.ports().iter().copied().collect();
+        for port in 0..=u16::MAX {
+            assert_eq!(
+                schedule.contains(port),
+                expected.contains(&port),
+                "membership mismatch at port {port}"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_handles_large_contiguous_range_in_single_interval() {
+        let config = PortHoppingConfig::parse("20000-50000", None).unwrap();
+        let schedule = config.schedule();
+        assert_eq!(schedule.ranges.as_ref(), &[(20000, 50000)]);
+        assert!(!schedule.contains(0));
+        assert!(!schedule.contains(19999));
+        assert!(schedule.contains(20000));
+        assert!(schedule.contains(35000));
+        assert!(schedule.contains(50000));
+        assert!(!schedule.contains(50001));
     }
 }

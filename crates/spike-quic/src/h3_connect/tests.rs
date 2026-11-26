@@ -1537,3 +1537,121 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
     .await
     .expect("H3ConnectStream stalled send_data drop test timed out");
 }
+
+#[test]
+fn transport_config_sets_high_bdp_windows_and_disables_server_bidi_streams() {
+    let direct = format!("{:?}", make_transport_config(false));
+    assert!(
+        direct.contains(&format!(
+            "stream_receive_window: {:?},",
+            quinn::VarInt::from_u32(8 * 1024 * 1024)
+        )),
+        "{direct}"
+    );
+    assert!(
+        direct.contains(&format!(
+            "receive_window: {:?},",
+            quinn::VarInt::from_u32(32 * 1024 * 1024)
+        )),
+        "{direct}"
+    );
+    assert!(
+        direct.contains(&format!("send_window: {},", 32u64 * 1024 * 1024)),
+        "{direct}"
+    );
+    assert!(
+        direct.contains(&format!(
+            "max_concurrent_bidi_streams: {:?},",
+            quinn::VarInt::from_u32(0)
+        )),
+        "{direct}"
+    );
+    assert!(
+        !direct.contains(&format!(
+            "max_concurrent_uni_streams: {:?},",
+            quinn::VarInt::from_u32(0)
+        )),
+        "H3 control/QPACK uni streams must remain enabled: {direct}"
+    );
+    assert!(
+        direct.contains(&format!(
+            "keep_alive_interval: Some({:?}),",
+            crate::session::LIVENESS_KEEP_ALIVE_INTERVAL
+        )),
+        "{direct}"
+    );
+
+    let policy = format!("{:?}", make_transport_config(true));
+    assert!(
+        policy.contains(&format!("initial_mtu: {POLICY_QUIC_MTU},")),
+        "{policy}"
+    );
+    assert!(
+        policy.contains(&format!("min_mtu: {POLICY_QUIC_MTU},")),
+        "{policy}"
+    );
+    assert!(policy.contains("mtu_discovery_config: None,"), "{policy}");
+}
+
+#[tokio::test]
+async fn client_disables_server_bidi_streams_while_allowing_h3_uni_streams() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let endpoint = test_endpoint();
+        let address = endpoint.local_addr().unwrap();
+        let (checked_tx, checked_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("client did not connect");
+            let connection = incoming.await.expect("QUIC handshake failed");
+            let raw_connection = connection.clone();
+            let h3: h3::server::Connection<_, Bytes> =
+                h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+            assert!(
+                raw_connection.open_uni().await.is_ok(),
+                "H3 client must still allow server-initiated uni streams"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), raw_connection.open_bi())
+                    .await
+                    .is_err(),
+                "H3 client must advertise zero server-initiated bidi streams"
+            );
+            let _ = checked_tx.send(());
+            let _ = done_rx.await;
+            (endpoint, raw_connection, h3)
+        });
+
+        let config = H3ConnectConfig {
+            server: "127.0.0.1".into(),
+            port: address.port(),
+            username: None,
+            password: None,
+            sni: Some("proxy.example.test".into()),
+            skip_cert_verify: true,
+            server_cert_fingerprint_sha256: None,
+            client_identity: None,
+            server_cert_verify_name: None,
+            headers: None,
+            max_streams: 2,
+            alpn: Vec::new(),
+            port_hopping: None,
+        };
+        let _session = H3Session::connect_with(
+            &config,
+            DialOptions::default(),
+            None,
+            false,
+            test_telemetry(),
+            &test_resolver(),
+        )
+        .await
+        .unwrap();
+        checked_rx.await.unwrap();
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .expect("H3 stream limit test timed out");
+}

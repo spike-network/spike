@@ -42,6 +42,9 @@ const ADDR_NONE: u8 = 0xff;
 const V5_PACKET_HEADER_LEN: usize = 10;
 const MAX_CACHED_SESSIONS: usize = 128;
 const POLICY_QUIC_MTU: u16 = 1200;
+const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
+const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
 const UDP_DISSOCIATE_QUEUE_CAPACITY: usize = 256;
 
@@ -1171,10 +1174,20 @@ fn make_client_config(
     let quic_tls =
         QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config = ClientConfig::new(Arc::new(quic_tls));
+    config.transport_config(Arc::new(make_transport_config(policy_transport)));
+    Ok(config)
+}
+
+fn make_transport_config(policy_transport: bool) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     // TUIC v5 has no CONNECT acknowledgement, so transport liveness must
     // expire a cached session after a server or network restart.
     crate::session::apply_liveness(&mut transport);
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
+        .max_concurrent_bidi_streams(0u32.into());
     if policy_transport {
         // The abstract socket cannot discover the physical path after the
         // lower policy adds its own envelope, so advertise and retain QUIC's
@@ -1184,8 +1197,7 @@ fn make_client_config(
             .min_mtu(POLICY_QUIC_MTU)
             .mtu_discovery_config(None);
     }
-    config.transport_config(Arc::new(transport));
-    Ok(config)
+    transport
 }
 
 struct TuicStream {
@@ -1800,5 +1812,104 @@ mod tests {
         })
         .await
         .expect("tuic slow target test timed out");
+    }
+
+    #[test]
+    fn transport_config_sets_high_bdp_windows_and_disables_server_bidi_streams() {
+        let direct = format!("{:?}", make_transport_config(false));
+        assert!(
+            direct.contains(&format!(
+                "stream_receive_window: {:?},",
+                quinn::VarInt::from_u32(8 * 1024 * 1024)
+            )),
+            "{direct}"
+        );
+        assert!(
+            direct.contains(&format!(
+                "receive_window: {:?},",
+                quinn::VarInt::from_u32(32 * 1024 * 1024)
+            )),
+            "{direct}"
+        );
+        assert!(
+            direct.contains(&format!("send_window: {},", 32u64 * 1024 * 1024)),
+            "{direct}"
+        );
+        assert!(
+            direct.contains(&format!(
+                "max_concurrent_bidi_streams: {:?},",
+                quinn::VarInt::from_u32(0)
+            )),
+            "{direct}"
+        );
+        assert!(
+            !direct.contains(&format!(
+                "max_concurrent_uni_streams: {:?},",
+                quinn::VarInt::from_u32(0)
+            )),
+            "server-initiated uni streams must remain enabled: {direct}"
+        );
+        assert!(
+            direct.contains(&format!(
+                "keep_alive_interval: Some({:?}),",
+                crate::session::LIVENESS_KEEP_ALIVE_INTERVAL
+            )),
+            "{direct}"
+        );
+
+        let policy = format!("{:?}", make_transport_config(true));
+        assert!(
+            policy.contains(&format!("initial_mtu: {POLICY_QUIC_MTU},")),
+            "{policy}"
+        );
+        assert!(
+            policy.contains(&format!("min_mtu: {POLICY_QUIC_MTU},")),
+            "{policy}"
+        );
+        assert!(policy.contains("mtu_discovery_config: None,"), "{policy}");
+    }
+
+    #[tokio::test]
+    async fn client_disables_server_bidi_streams_while_allowing_server_uni_streams() {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server_ep = tuic_test_endpoint();
+            let addr = server_ep.local_addr().unwrap();
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                let _auth = conn.accept_uni().await.unwrap();
+                assert!(
+                    conn.open_uni().await.is_ok(),
+                    "TUIC client must still allow server-initiated uni streams"
+                );
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), conn.open_bi())
+                        .await
+                        .is_err(),
+                    "TUIC client must advertise zero server-initiated bidi streams"
+                );
+                let _ = done_rx.await;
+                (server_ep, conn)
+            });
+
+            let client = tuic_test_client();
+            let cfg = tuic_v4_test_config(addr.port());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let _session = connect_session(
+                &cfg,
+                DialOptions::default(),
+                None,
+                &client.resolver,
+                deadline,
+            )
+            .await
+            .unwrap();
+            let _ = done_tx.send(());
+            server.await.unwrap();
+        })
+        .await
+        .expect("tuic stream limit test timed out");
     }
 }

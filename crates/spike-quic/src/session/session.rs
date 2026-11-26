@@ -103,6 +103,7 @@ impl PoolTelemetry {
     }
 
     pub fn set_current(&self, keys: usize, sessions: usize, active: usize) {
+        let active = if self.active_supported { active } else { 0 };
         self.keys.store(keys, Ordering::Relaxed);
         self.sessions.store(sessions, Ordering::Relaxed);
         self.active.store(active, Ordering::Relaxed);
