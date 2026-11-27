@@ -497,17 +497,16 @@ async fn split_dns_route_without_plain_ip_resolver_is_left_to_the_daemon() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let custom: SocketAddr = "192.0.2.53:53".parse().unwrap();
         let session = session(listener.local_addr().unwrap(), vec![custom]);
-        *session.split_dns.write().unwrap() = vec![
-            SplitDnsRoute {
-                domain: "connector.example.test".into(),
-                resolvers: vec!["https://100.64.0.53/dns-query".into()],
-            },
-            SplitDnsRoute {
-                domain: "empty.example.test".into(),
-                resolvers: Vec::new(),
-            },
-        ];
-        for host in ["app.connector.example.test", "Empty.Example.Test."] {
+        // Routes reach the session through the daemon status parser, which
+        // keeps only routes with at least one resolver address.
+        let routes = split_dns_routes_from_status(&serde_json::json!({
+            "SplitDNSRoutes": {
+                "connector.example.test.": [{ "Addr": "https://100.64.0.53/dns-query" }],
+            }
+        }));
+        assert_eq!(routes.len(), 1);
+        *session.split_dns.write().unwrap() = routes;
+        for host in ["app.connector.example.test", "App.Connector.Example.Test."] {
             assert!(
                 session.resolve_target(host).await.unwrap().is_empty(),
                 "{host}"
