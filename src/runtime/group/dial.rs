@@ -137,7 +137,12 @@ impl AsyncRead for SmartObservedStream {
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
-                self.report_failure();
+                // Like EOF, an error on a connection the client never wrote to
+                // (for example an unused browser preconnection) says nothing
+                // about the member.
+                if self.first_write_at.is_some() {
+                    self.report_failure();
+                }
                 Poll::Ready(Err(error))
             }
             Poll::Pending => {

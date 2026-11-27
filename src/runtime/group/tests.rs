@@ -3373,6 +3373,101 @@ Adaptive = smart, A, B
     read_task.abort();
 }
 
+/// Accepts every write and fails every read with a connection reset.
+struct ResetOnReadStream;
+
+impl tokio::io::AsyncRead for ResetOnReadStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+impl tokio::io::AsyncWrite for ResetOnReadStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn smart_tcp_read_error_counts_only_after_the_client_wrote() {
+    let engine = engine_from_profile(
+        r#"
+[Proxy]
+A = http, 127.0.0.1, 8001
+B = http, 127.0.0.1, 8002
+[Proxy Group]
+Adaptive = smart, A, B
+"#,
+    );
+    let group = engine.table().find_group("Adaptive").unwrap();
+    let member_a = |report: &crate::runtime::ControlSmartGroup| {
+        report
+            .members
+            .iter()
+            .find(|member| member.member == "A")
+            .map(|member| (member.alive, member.fail_streak))
+            .unwrap()
+    };
+    let settle = || async {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    };
+
+    let mut unused = engine.observe_smart_stream(
+        AnyStream::new(ResetOnReadStream),
+        "Adaptive",
+        "A",
+        "preconnect.example",
+        "TCP",
+        TcpRetransmissionTelemetry::unavailable_for_test(),
+    );
+    let mut byte = [0_u8; 1];
+    assert!(unused.read(&mut byte).await.is_err());
+    drop(unused);
+    settle().await;
+    let report = engine.smart_group_report(group).await.unwrap();
+    assert_eq!(member_a(&report), (true, 0));
+    assert_eq!(report.site_records, 0);
+
+    let mut used = engine.observe_smart_stream(
+        AnyStream::new(ResetOnReadStream),
+        "Adaptive",
+        "A",
+        "request.example",
+        "TCP",
+        TcpRetransmissionTelemetry::unavailable_for_test(),
+    );
+    used.write_all(b"request").await.unwrap();
+    assert!(used.read(&mut byte).await.is_err());
+    settle().await;
+    let report = engine.smart_group_report(group).await.unwrap();
+    assert_eq!(member_a(&report), (false, 1));
+    assert_eq!(report.site_records, 1);
+}
+
 #[tokio::test]
 async fn smart_regular_probe_wave_is_sparse_for_large_groups() {
     let mut source = String::from("[Proxy]\n");
