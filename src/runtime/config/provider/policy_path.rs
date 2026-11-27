@@ -223,8 +223,10 @@ pub fn apply_external_modifiers(
 /// An empty / missing filter matches everything. `*` and `.*` remain explicit
 /// match-all shortcuts. Patterns that fail to compile match nothing (same as a
 /// non-matching filter), rather than silently falling back to substring rules.
+/// The profile parser already trims unquoted values, so whitespace kept inside
+/// a quoted filter is part of the pattern.
 pub fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
-    let Some(pattern) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(pattern) = filter.filter(|s| !s.is_empty()) else {
         return true;
     };
     if pattern == ".*" || pattern == "*" {
@@ -470,6 +472,16 @@ FINAL,A
         assert!(b.contains("tfo=true"));
         assert!(name_matches_filter("香港节点", Some("香港|HK")));
         assert!(!name_matches_filter("东京", Some("香港|HK")));
+    }
+
+    #[test]
+    fn quoted_filter_whitespace_is_part_of_the_pattern() {
+        assert!(name_matches_filter("Node HK", Some(" HK")));
+        assert!(!name_matches_filter("NodeHK", Some(" HK")));
+        assert!(!name_matches_filter("NodeHK", Some(" ")));
+        assert!(!name_matches_filter("NodeHK", Some(" .* ")));
+        assert!(name_matches_filter("NodeHK", Some("")));
+        assert!(name_matches_filter("NodeHK", None));
     }
 
     #[test]
