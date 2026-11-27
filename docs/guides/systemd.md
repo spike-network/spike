@@ -91,6 +91,23 @@ TimeoutStopSec=40s
 
 保存后执行 `sudo systemctl daemon-reload && sudo systemctl restart spike.service`。Profile 路径若改变，仍应位于 `ProtectHome=yes` 可见的系统配置位置，并保持只读及最小权限。
 
+### WireGuard TCP 内存预算
+
+WireGuard 用户态 TCP netstack 按 `effective_ram / 16` 自动推导进程级缓冲总预算，默认钳位在 `32 MiB`–`512 MiB`（无法读取内存时回退 `64 MiB`）。Spike 会取 `/proc/meminfo` `MemTotal` 与沿 `/proc/self/cgroup` 祖先链读取到的 cgroup 限额的较小值，同时支持 cgroup v2（`memory.max` 与 `memory.high`）和 cgroup v1（`memory.limit_in_bytes` 与 `memory.stat` 中的 `hierarchical_memory_limit`），因此在 drop-in 中设置 `MemoryMax=` 或仅设置 `MemoryHigh=` 都会自动收缩预算。
+
+各内存档位的缓冲与并发单调扩展：`< 2 GiB`（预算 `< 128 MiB`）使用 `128 KiB` outbound / `64 KiB` inbound 缓冲；`2`–`4 GiB`（`128`–`256 MiB`）在保持 `480` 条 outbound 并发不变的前提下将缓冲平滑放大至 `256 KiB` / `128 KiB`；`> 4 GiB` 在大缓冲下继续扩展 outbound 并发（`8 GiB` 及以上达 `992` 条）。因此在 `3`–`7 GiB` 区间内，先用新增预算提升单流吞吐，再提升并发上限。所有档位都为 inbound 固定保留 `64` 条保底连接（`8`–`16 MiB`），保底用满后最多非阻塞借用 outbound 池的 `25%`，避免 peer-access 流量耗尽 outbound 容量。
+
+需要显式覆写预算时，可在 drop-in 中设置 `SPIKE_WIREGUARD_TCP_BUFFER_BUDGET_MIB`（正整数 MiB，有效值钳位在 `32`–`1024` MiB；`0` 或非法值记录 `warn` 并回退自动探测）：
+
+```ini
+[Service]
+MemoryHigh=2G
+MemoryMax=2G
+Environment=SPIKE_WIREGUARD_TCP_BUFFER_BUDGET_MIB=256
+```
+
+常规部署仅设置 `MemoryHigh=`/`MemoryMax=` 即可依赖自动缩放，仅在高并发或大窗口调优时额外指定环境变量。首次初始化 WireGuard netstack 时，journald 会记录 `info` 日志 `initialized WireGuard TCP buffer budget`（包含 `source`、宿主与 cgroup 限额、`inbound_borrow_cap_bytes`、缓冲尺寸与 `max_outbound_streams` / `guaranteed_inbound_streams` / `max_inbound_streams`），可用 `journalctl --unit spike.service | grep 'initialized WireGuard TCP buffer budget'` 核对生效值。
+
 ## 安全边界与端口
 
 默认 unit 使用空的 capability bounding/ambient set、`NoNewPrivileges=yes`、`PrivateDevices=yes`、只读系统与 home 隔离、私有临时目录、受限 `/proc`、address-family allowlist 和 system-call allowlist。Spike 只能写 systemd 明确创建的三个目录。默认 mixed port 6152 不需要特权。

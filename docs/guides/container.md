@@ -159,6 +159,28 @@ docker run --rm \
 
 默认 bridge 容器只改变自己的 network namespace；它不会透明接管宿主或其他容器的流量。将 TPROXY 用作宿主网关通常需要经过审查的 host networking 或显式把 veth/转发流量送入该 namespace，这会扩大 nft 影响范围。必须追加 `--gateway-interface <IFACE>` 才会接纳 forwarded client；可用重复的双栈 `--gateway-client-cidr` 收窄来源，runtime 还按启用的 capture 地址族与 client CIDR 要求该 namespace 的 `net.ipv4.ip_forward=1` 和/或 `net.ipv6.conf.all.forwarding=1`。这些边界限制 Spike capture，不替代宿主 FORWARD firewall；不要为此使用 `--privileged`。
 
+## WireGuard TCP 内存预算
+
+WireGuard 用户态 TCP netstack 按 `effective_ram / 16` 自动推导进程级缓冲总预算，默认钳位在 `32 MiB`–`512 MiB`（无法读取内存时回退 `64 MiB`）。在 Linux 容器中，`effective_ram` 取宿主机 `/proc/meminfo` `MemTotal` 与沿 `/proc/self/cgroup` 祖先链读取到的 cgroup 限额的较小值，同时支持 cgroup v2（`memory.max`、`memory.high`）和 cgroup v1（`memory.limit_in_bytes` 与 `memory.stat` 中的 `hierarchical_memory_limit`），配置 Docker `--memory` 或 Kubernetes `resources.limits.memory` 后不会按宿主机总内存过分配。
+
+缓冲大小与并发数随有效内存单调扩展：
+
+- `< 2 GiB`（预算 `< 128 MiB`）：outbound/inbound 单连接收发缓冲分别为 `128 KiB` / `64 KiB`，inbound 固定保留 `64` 条保底连接（`8 MiB`），其余归 outbound 池（`512 MiB` 内存下 `96` 条，`1 GiB` 下 `224` 条）。
+- `2`–`4 GiB`（预算 `128`–`256 MiB`）：保持 `480` 条 outbound 与 `64` 条 inbound 保底并发不变，单连接缓冲按 `4 KiB` 对齐平滑放大至 `256 KiB` / `128 KiB`（inbound 保留池同步升至 `16 MiB`）。
+- `> 4 GiB`（预算 `> 256 MiB`）：维持 `256 KiB` / `128 KiB` 缓冲与 `64` 条 inbound 保底，并继续扩展 outbound 并发（`8 GiB` 及以上为 `992` 条）。在 `3`–`7 GiB` 区间内，`3`–`4 GiB` 优先换取更高单流窗口吞吐，`5`–`7 GiB` 再以大缓冲向上扩展并发。
+- 任一档位下，inbound 用满 `64` 条保底后最多非阻塞借用 outbound 池的 `25%`，确保 outbound 至少保留 `75%` 容量。
+
+如需针对特定并发或大带宽场景手动覆写预算，可注入环境变量 `SPIKE_WIREGUARD_TCP_BUFFER_BUDGET_MIB`（正整数 MiB，有效值钳位在 `32`–`1024` MiB；设为 `1024` 时 outbound 可达 `2016` 条并发；`0`、负数或非数字值会记录 `warn` 并回退自动探测）：
+
+```bash
+docker run --rm \
+  --env SPIKE_WIREGUARD_TCP_BUFFER_BUDGET_MIB=256 \
+  ... \
+  spike:local run --file /config/profile.conf
+```
+
+首次初始化 WireGuard netstack 时，Spike 会输出一条 `info` 日志 `initialized WireGuard TCP buffer budget`，记录来源（`auto`/`env`）、宿主机与 cgroup 内存探测值、各池字节数（含 `inbound_borrow_cap_bytes`）、单连接缓冲大小以及 `max_outbound_streams`、`guaranteed_inbound_streams`、`max_inbound_streams`，便于在容器启动日志中直接核对生效配额。
+
 ## 验证镜像合同
 
 CI 会构建镜像并验证：

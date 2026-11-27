@@ -811,7 +811,7 @@ fn tcp_buffer_size_and_default_rebind_policy_match_expectations() {
     );
     assert_eq!(
         derive_tcp_buffer_sizes(192 * 1024 * 1024),
-        (196 * 1024, 96 * 1024)
+        (192 * 1024, 96 * 1024)
     );
     assert_eq!(
         derive_tcp_buffer_sizes(MAX_WIREGUARD_TCP_BUFFER_BUDGET_BYTES),

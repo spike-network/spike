@@ -6,29 +6,35 @@
 //! By default, the total TCP buffer budget is derived as `effective_ram / 16`,
 //! clamped to `[32 MiB, 512 MiB]` (falling back to `64 MiB` when system memory
 //! cannot be determined). On Linux and Android, `effective_ram` is the minimum
-//! of `/proc/meminfo` `MemTotal` and any active cgroup v2 (`memory.max`) or
-//! cgroup v1 (`memory.limit_in_bytes` and `memory.stat`'s
-//! `hierarchical_memory_limit`) ancestor limit.
+//! of `/proc/meminfo` `MemTotal` and any active cgroup v2 (`memory.max` and
+//! `memory.high`) or cgroup v1 (`memory.limit_in_bytes` and `memory.stat`'s
+//! `hierarchical_memory_limit`, including `/dev/memcg` on Android) ancestor
+//! limit.
 //!
-//! A fixed `8 MiB` reserve is dedicated to inbound peer-access accepts so
-//! queued outbound FIFO waiters can never starve inbound connections. When the
-//! dedicated inbound reserve is full, inbound accepts opportunistically borrow
-//! non-blocking capacity from the outbound pool without blocking or
-//! deadlocking; dropping the permit returns it to whichever pool issued it.
+//! A dedicated inbound reserve guarantees `64` inbound peer-access streams
+//! (`8 MiB` at `64 KiB` buffers up to `16 MiB` at `128 KiB` buffers) across all
+//! RAM tiers so queued outbound FIFO waiters can never starve inbound
+//! connections. When the dedicated inbound reserve is full, inbound accepts
+//! opportunistically borrow non-blocking capacity from the outbound pool up to
+//! a `25%` borrow cap (preserving at least `75%` of the outbound pool for
+//! outbound traffic); dropping the permit returns both permits cleanly.
 //!
 //! Per-socket `rx`/`tx` buffer sizes ramp smoothly across
-//! `outbound_cap in [120 MiB, 240 MiB]` (holding `max_outbound_streams` flat
-//! at `480` while scaling `outbound_tcp_buffer_size` from `128 KiB` to
-//! `256 KiB` and `inbound_tcp_buffer_size` from `64 KiB` to `128 KiB`) so that
-//! both buffer sizes and maximum outbound concurrency are monotonically
-//! non-decreasing across all memory sizes.
+//! `total_budget in [128 MiB, 256 MiB]` using the `960 + 64 = 1024` scaling
+//! formula (holding `max_outbound_streams` flat at `480` and
+//! `guaranteed_inbound_streams` constant at `64` while scaling
+//! `outbound_tcp_buffer_size` from `128 KiB` to `256 KiB` and
+//! `inbound_tcp_buffer_size` from `64 KiB` to `128 KiB`) so that buffer sizes,
+//! maximum outbound concurrency, and guaranteed inbound concurrency are all
+//! monotonically non-decreasing across all memory sizes.
 //!
 //! ## Environment override
 //!
 //! Set `SPIKE_WIREGUARD_TCP_BUFFER_BUDGET_MIB` to a positive integer number of
-//! MiB to override auto-detection. Values are clamped to `[32, 1024]` MiB.
-//! Zero or unparseable values log a warning and fall back to the auto-detected
-//! budget.
+//! MiB to override auto-detection. Positive values (including integers above the
+//! upper bound) are clamped to `[32, 1024]` MiB with a warning when clamped.
+//! Zero, negative, empty, or non-digit values log a warning and fall back to
+//! the auto-detected budget.
 
 use anyhow::{Context, Result, bail};
 use std::fmt;
@@ -52,19 +58,23 @@ const MIN_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB: u64 = 32;
 const MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB: u64 = 1024;
 const BYTES_PER_MIB: usize = 1024 * 1024;
 const WIREGUARD_TCP_BUFFER_BUDGET_RAM_DIVISOR: u64 = 16;
+const INBOUND_BORROW_OUTBOUND_DIVISOR: usize = 4;
 const TCP_BUFFER_BUDGET_UNIT_BYTES: usize = 1024;
 const TCP_BUFFER_SIZE_ALIGNMENT_BYTES: usize = 4096;
 const TCP_BUFFER_BUDGET_WARN_INTERVAL: Duration = Duration::from_secs(60);
 
+pub(super) const GUARANTEED_INBOUND_STREAMS: usize = 64;
 pub(super) const LARGE_TIER_OUTBOUND_FLOOR_STREAMS: usize = 480;
 pub(super) const COMPACT_OUTBOUND_TCP_BUFFER_SIZE: usize = 128 * 1024;
 pub(super) const COMPACT_INBOUND_TCP_BUFFER_SIZE: usize = 64 * 1024;
 pub(super) const LARGE_OUTBOUND_TCP_BUFFER_SIZE: usize = 256 * 1024;
 pub(super) const LARGE_INBOUND_TCP_BUFFER_SIZE: usize = 128 * 1024;
-const RAMP_START_OUTBOUND_BUDGET_BYTES: usize =
-    LARGE_TIER_OUTBOUND_FLOOR_STREAMS * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE;
-const RAMP_END_OUTBOUND_BUDGET_BYTES: usize =
-    LARGE_TIER_OUTBOUND_FLOOR_STREAMS * 2 * LARGE_OUTBOUND_TCP_BUFFER_SIZE;
+const RAMP_OUTBOUND_BUF_DIVISOR: usize =
+    LARGE_TIER_OUTBOUND_FLOOR_STREAMS * 2 + GUARANTEED_INBOUND_STREAMS;
+const RAMP_START_TOTAL_BUDGET_BYTES: usize =
+    RAMP_OUTBOUND_BUF_DIVISOR * COMPACT_OUTBOUND_TCP_BUFFER_SIZE;
+const RAMP_END_TOTAL_BUDGET_BYTES: usize =
+    RAMP_OUTBOUND_BUF_DIVISOR * LARGE_OUTBOUND_TCP_BUFFER_SIZE;
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 const CGROUP_MEMORY_UNLIMITED_SENTINEL: u64 = 1u64 << 60;
@@ -108,9 +118,9 @@ pub(super) fn parse_proc_meminfo_total_bytes(contents: &str) -> Option<u64> {
     None
 }
 
-/// Parses a Linux cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`)
-/// memory limit, ignoring `"max"`, empty/invalid/zero values, and huge cgroup
-/// v1 unlimited sentinels (`>= 1u64 << 60`).
+/// Parses a Linux cgroup v2 (`memory.max` / `memory.high`) or v1
+/// (`memory.limit_in_bytes`) memory limit, ignoring `"max"`, empty/invalid/zero
+/// values, and huge cgroup v1 unlimited sentinels (`>= 1u64 << 60`).
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(super) fn parse_cgroup_memory_limit(contents: &str) -> Option<u64> {
     let trimmed = contents.trim();
@@ -218,8 +228,16 @@ fn detect_cgroup_v2_limit_in(root: &Path, rel_path: Option<&Path>) -> Option<u64
     let rel = rel_path.unwrap_or_else(|| Path::new(""));
     cgroup_ancestor_dirs(root, rel)
         .into_iter()
-        .filter_map(|dir| std::fs::read_to_string(dir.join("memory.max")).ok())
-        .filter_map(|contents| parse_cgroup_memory_limit(&contents))
+        .flat_map(|dir| {
+            let max_limit = std::fs::read_to_string(dir.join("memory.max"))
+                .ok()
+                .and_then(|contents| parse_cgroup_memory_limit(&contents));
+            let high_limit = std::fs::read_to_string(dir.join("memory.high"))
+                .ok()
+                .and_then(|contents| parse_cgroup_memory_limit(&contents));
+            [max_limit, high_limit]
+        })
+        .flatten()
         .min()
 }
 
@@ -242,17 +260,29 @@ fn detect_cgroup_v1_limit_in(root: &Path, rel_path: Option<&Path>) -> Option<u64
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", test))]
-fn detect_cgroup_memory_limit_in(
+fn detect_cgroup_memory_limit_in_roots(
     proc_self_cgroup_contents: Option<&str>,
     v2_root: &Path,
-    v1_memory_root: &Path,
+    v1_memory_roots: &[&Path],
 ) -> Option<u64> {
     let parsed = proc_self_cgroup_contents
         .map(parse_proc_self_cgroup)
         .unwrap_or_default();
     let v2_limit = detect_cgroup_v2_limit_in(v2_root, parsed.v2.as_deref());
-    let v1_limit = detect_cgroup_v1_limit_in(v1_memory_root, parsed.v1_memory.as_deref());
+    let v1_limit = v1_memory_roots
+        .iter()
+        .filter_map(|root| detect_cgroup_v1_limit_in(root, parsed.v1_memory.as_deref()))
+        .min();
     effective_memory_bytes(v2_limit, v1_limit)
+}
+
+#[cfg(test)]
+fn detect_cgroup_memory_limit_in(
+    proc_self_cgroup_contents: Option<&str>,
+    v2_root: &Path,
+    v1_memory_root: &Path,
+) -> Option<u64> {
+    detect_cgroup_memory_limit_in_roots(proc_self_cgroup_contents, v2_root, &[v1_memory_root])
 }
 
 pub(super) fn effective_memory_bytes(
@@ -270,10 +300,14 @@ pub(super) fn effective_memory_bytes(
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
     let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok();
-    detect_cgroup_memory_limit_in(
+    #[cfg(target_os = "android")]
+    let v1_roots: &[&Path] = &[Path::new("/sys/fs/cgroup/memory"), Path::new("/dev/memcg")];
+    #[cfg(not(target_os = "android"))]
+    let v1_roots: &[&Path] = &[Path::new("/sys/fs/cgroup/memory")];
+    detect_cgroup_memory_limit_in_roots(
         proc_cgroup.as_deref(),
         Path::new("/sys/fs/cgroup"),
-        Path::new("/sys/fs/cgroup/memory"),
+        v1_roots,
     )
 }
 
@@ -335,11 +369,36 @@ pub(super) fn derive_budget_bytes(total_memory_bytes: Option<u64>) -> usize {
 }
 
 fn parse_budget_env_override_mib(raw: &str) -> Option<usize> {
-    let mib = raw.trim().parse::<u64>().ok().filter(|&value| value > 0)?;
-    let clamped_mib = mib.clamp(
-        MIN_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB,
-        MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB,
-    ) as usize;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
+        || trimmed.bytes().all(|byte| byte == b'0')
+    {
+        return None;
+    }
+    let clamped_mib = match trimmed.parse::<u64>().ok() {
+        Some(mib) if mib < MIN_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB => {
+            tracing::warn!(
+                env = WIREGUARD_TCP_BUFFER_BUDGET_ENV,
+                value = trimmed,
+                min_mib = MIN_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB,
+                "WireGuard TCP buffer budget override below minimum; clamping"
+            );
+            MIN_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB
+        }
+        Some(mib) if mib <= MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB => mib,
+        // Either `mib > MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB` or `u64` overflow
+        // for a non-empty, all-ASCII-digit, non-zero string.
+        _ => {
+            tracing::warn!(
+                env = WIREGUARD_TCP_BUFFER_BUDGET_ENV,
+                value = trimmed,
+                max_mib = MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB,
+                "WireGuard TCP buffer budget override exceeds maximum; clamping"
+            );
+            MAX_WIREGUARD_TCP_BUFFER_BUDGET_ENV_MIB
+        }
+    } as usize;
     Some(clamped_mib * BYTES_PER_MIB)
 }
 
@@ -371,14 +430,24 @@ fn resolve_budget_bytes_with_override(
     }
 }
 
-fn derive_tcp_buffer_sizes_for_outbound_cap(outbound_cap: usize) -> (usize, usize) {
-    if outbound_cap < RAMP_START_OUTBOUND_BUDGET_BYTES {
+/// Derives `(outbound_tcp_buffer_size, inbound_tcp_buffer_size)` from a total
+/// WireGuard TCP buffer budget using the `960 + 64 = 1024` scaling formula.
+///
+/// Below `128 MiB` total, sockets use compact `128 KiB` outbound / `64 KiB`
+/// inbound buffers. Across `128 MiB..=256 MiB` total, buffers smoothly ramp in
+/// `4 KiB` steps up to `256 KiB` / `128 KiB` while holding
+/// `max_outbound_streams` flat at `480` and `guaranteed_inbound_streams`
+/// constant at `64`. Above `256 MiB` total, sockets keep `256 KiB` / `128 KiB`
+/// buffers, keep `64` guaranteed inbound streams (`16 MiB` reserve), and scale
+/// outbound concurrency upward.
+pub(super) fn derive_tcp_buffer_sizes(total_budget_bytes: usize) -> (usize, usize) {
+    if total_budget_bytes < RAMP_START_TOTAL_BUDGET_BYTES {
         (
             COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
             COMPACT_INBOUND_TCP_BUFFER_SIZE,
         )
-    } else if outbound_cap <= RAMP_END_OUTBOUND_BUDGET_BYTES {
-        let raw_outbound = outbound_cap / (2 * LARGE_TIER_OUTBOUND_FLOOR_STREAMS);
+    } else if total_budget_bytes <= RAMP_END_TOTAL_BUDGET_BYTES {
+        let raw_outbound = total_budget_bytes / RAMP_OUTBOUND_BUF_DIVISOR;
         let outbound_buf = ((raw_outbound / TCP_BUFFER_SIZE_ALIGNMENT_BYTES)
             * TCP_BUFFER_SIZE_ALIGNMENT_BYTES)
             .clamp(
@@ -400,37 +469,34 @@ fn derive_tcp_buffer_sizes_for_outbound_cap(outbound_cap: usize) -> (usize, usiz
     }
 }
 
-/// Derives `(outbound_tcp_buffer_size, inbound_tcp_buffer_size)` from a total
-/// WireGuard TCP buffer budget.
-///
-/// Below `128 MiB` total (`< 120 MiB` outbound cap), sockets use compact
-/// `128 KiB` outbound / `64 KiB` inbound buffers. Across `128 MiB..=248 MiB`
-/// total (`120 MiB..=240 MiB` outbound cap), buffers smoothly ramp in `4 KiB`
-/// steps up to `256 KiB` / `128 KiB` while holding `max_outbound_streams` flat
-/// at `480`. Above `248 MiB` total, sockets keep `256 KiB` / `128 KiB` buffers
-/// and scale concurrency upward.
-pub(super) fn derive_tcp_buffer_sizes(total_budget_bytes: usize) -> (usize, usize) {
-    let outbound_cap = total_budget_bytes.saturating_sub(MIN_INBOUND_TCP_BUFFER_BUDGET_BYTES);
-    derive_tcp_buffer_sizes_for_outbound_cap(outbound_cap)
-}
-
 /// Plans `(outbound_pool, inbound_reserve, outbound_tcp_buffer_size, inbound_tcp_buffer_size)`
-/// from a total WireGuard TCP buffer budget so both per-socket buffer sizes and
-/// maximum outbound stream concurrency are monotonically non-decreasing.
+/// from a total WireGuard TCP buffer budget so per-socket buffer sizes,
+/// maximum outbound stream concurrency, and guaranteed inbound concurrency
+/// (`64` streams) are all monotonically non-decreasing.
 fn plan_budget_layout(total_budget_bytes: usize) -> (usize, usize, usize, usize) {
     let total = total_budget_bytes
         .max(MIN_OUTBOUND_TCP_BUFFER_BUDGET_BYTES + MIN_INBOUND_TCP_BUFFER_BUDGET_BYTES);
-    let inbound_reserve = MIN_INBOUND_TCP_BUFFER_BUDGET_BYTES;
-    let outbound_cap = total - inbound_reserve;
     let (outbound_buf, inbound_buf) = derive_tcp_buffer_sizes(total);
-    let outbound_pool = if (RAMP_START_OUTBOUND_BUDGET_BYTES..=RAMP_END_OUTBOUND_BUDGET_BYTES)
-        .contains(&outbound_cap)
-    {
-        LARGE_TIER_OUTBOUND_FLOOR_STREAMS * 2 * outbound_buf
-    } else {
-        outbound_cap
-    };
+    let inbound_reserve = GUARANTEED_INBOUND_STREAMS * 2 * inbound_buf;
+    let outbound_pool =
+        if (RAMP_START_TOTAL_BUDGET_BYTES..=RAMP_END_TOTAL_BUDGET_BYTES).contains(&total) {
+            LARGE_TIER_OUTBOUND_FLOOR_STREAMS * 2 * outbound_buf
+        } else {
+            total - inbound_reserve
+        };
     (outbound_pool, inbound_reserve, outbound_buf, inbound_buf)
+}
+
+fn derive_inbound_borrow_cap_bytes(
+    outbound_budget_bytes: usize,
+    inbound_tcp_buffer_size: usize,
+) -> usize {
+    let per_stream_bytes = inbound_tcp_buffer_size.saturating_mul(2);
+    if per_stream_bytes == 0 {
+        return 0;
+    }
+    let quarter_outbound = outbound_budget_bytes / INBOUND_BORROW_OUTBOUND_DIVISOR;
+    (quarter_outbound / per_stream_bytes) * per_stream_bytes
 }
 
 pub(super) fn tcp_socket_budget_permits(tcp_buffer_size: usize) -> Result<u32> {
@@ -573,24 +639,57 @@ impl DirectionalBudget {
     }
 }
 
+/// Guard holding the active-stream buffer budget permit(s) for a single
+/// WireGuard netstack TCP stream.
+///
+/// Outbound streams and dedicated inbound-reserve streams hold only
+/// `_pool_permit`; inbound streams that opportunistically borrowed from the
+/// outbound pool also hold `_borrow_permit` so dropping the stream releases
+/// both permits cleanly.
+#[derive(Debug)]
+pub(super) struct WireGuardTcpBufferPermit {
+    _pool_permit: OwnedSemaphorePermit,
+    _borrow_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl WireGuardTcpBufferPermit {
+    fn borrowed(pool_permit: OwnedSemaphorePermit, borrow_permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _pool_permit: pool_permit,
+            _borrow_permit: Some(borrow_permit),
+        }
+    }
+}
+
+impl From<OwnedSemaphorePermit> for WireGuardTcpBufferPermit {
+    fn from(permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            _pool_permit: permit,
+            _borrow_permit: None,
+        }
+    }
+}
+
 /// Process-wide buffer budget for active open WireGuard TCP streams across all
 /// outbound and inbound netstacks.
 ///
 /// Outbound traffic draws from the main outbound pool while inbound peer-access
-/// accepts draw from a dedicated `8 MiB` reserve first (so outbound FIFO
-/// waiters can never starve inbound accepts) and opportunistically borrow
-/// non-blocking capacity from the outbound pool when the reserve is full. Each
-/// permit represents 1 KiB of `rx + tx` TCP socket buffer capacity held while a
-/// [`BudgetedWireGuardTcpStream`] is open. `geiserx_ts_netstack_smoltcp` does
-/// not expose a socket-reap callback or live socket count, so permits are
-/// released when the stream handle is dropped; closed sockets lingering in
-/// smoltcp teardown states (such as `FIN_WAIT` or `TIME_WAIT`) release their
-/// underlying netstack buffers asynchronously once smoltcp transitions them to
-/// `Closed`.
+/// accepts draw from a dedicated reserve (`64` guaranteed streams) first so
+/// outbound FIFO waiters can never starve inbound accepts, and opportunistically
+/// borrow non-blocking capacity from the outbound pool up to a `25%` borrow cap
+/// when the reserve is full. Each permit represents 1 KiB of `rx + tx` TCP
+/// socket buffer capacity held while a [`BudgetedWireGuardTcpStream`] is open.
+/// `geiserx_ts_netstack_smoltcp` does not expose a socket-reap callback or live
+/// socket count, so permits are released when the stream handle is dropped;
+/// closed sockets lingering in smoltcp teardown states (such as `FIN_WAIT` or
+/// `TIME_WAIT`) release their underlying netstack buffers asynchronously once
+/// smoltcp transitions them to `Closed`.
 #[derive(Clone, Debug)]
 pub(super) struct WireGuardTcpBufferBudget {
     outbound: DirectionalBudget,
     inbound: DirectionalBudget,
+    inbound_borrow_cap: Arc<Semaphore>,
+    inbound_borrow_cap_bytes: usize,
 }
 
 static WIREGUARD_TCP_BUFFER_BUDGET: OnceLock<WireGuardTcpBufferBudget> = OnceLock::new();
@@ -611,10 +710,12 @@ impl WireGuardTcpBufferBudget {
                 total_budget_bytes,
                 outbound_budget_bytes = budget.outbound_budget_bytes(),
                 inbound_reserve_bytes = budget.inbound_budget_bytes(),
+                inbound_borrow_cap_bytes = budget.inbound_borrow_cap_bytes(),
                 outbound_tcp_buffer_bytes = budget.outbound_tcp_buffer_size(),
                 inbound_tcp_buffer_bytes = budget.inbound_tcp_buffer_size(),
                 max_outbound_streams = budget.max_outbound_streams(),
                 guaranteed_inbound_streams = budget.guaranteed_inbound_streams(),
+                max_inbound_streams = budget.max_inbound_streams(),
                 "initialized WireGuard TCP buffer budget"
             );
             budget
@@ -642,9 +743,15 @@ impl WireGuardTcpBufferBudget {
         outbound_tcp_buffer_size: usize,
         inbound_tcp_buffer_size: usize,
     ) -> Self {
+        let inbound_borrow_cap_bytes =
+            derive_inbound_borrow_cap_bytes(outbound_budget_bytes, inbound_tcp_buffer_size);
         Self {
             outbound: DirectionalBudget::new(outbound_budget_bytes, outbound_tcp_buffer_size),
             inbound: DirectionalBudget::new(inbound_budget_bytes, inbound_tcp_buffer_size),
+            inbound_borrow_cap: Arc::new(Semaphore::new(
+                inbound_borrow_cap_bytes / TCP_BUFFER_BUDGET_UNIT_BYTES,
+            )),
+            inbound_borrow_cap_bytes,
         }
     }
 
@@ -679,6 +786,10 @@ impl WireGuardTcpBufferBudget {
         self.inbound.budget_bytes()
     }
 
+    pub(super) fn inbound_borrow_cap_bytes(&self) -> usize {
+        self.inbound_borrow_cap_bytes
+    }
+
     pub(super) fn max_outbound_streams(&self) -> usize {
         self.outbound.max_streams()
     }
@@ -687,20 +798,37 @@ impl WireGuardTcpBufferBudget {
         self.inbound.max_streams()
     }
 
+    pub(super) fn max_inbound_streams(&self) -> usize {
+        let per_stream = tcp_socket_budget_permits(self.inbound.tcp_buffer_size())
+            .map(|permits| permits as usize)
+            .unwrap_or(usize::MAX);
+        let borrow_streams =
+            (self.inbound_borrow_cap_bytes / TCP_BUFFER_BUDGET_UNIT_BYTES) / per_stream;
+        self.guaranteed_inbound_streams()
+            .saturating_add(borrow_streams)
+    }
+
     /// Non-blocking permit acquisition for inbound accepts.
     ///
-    /// Draws from the dedicated `8 MiB` inbound reserve first so outbound FIFO
-    /// waiters never starve inbound peer-access connections and the listener
-    /// loop never stalls. When the dedicated reserve is full, opportunistically
-    /// borrows non-blocking capacity from the outbound pool; dropping the
-    /// permit automatically returns it to whichever pool issued it.
-    pub(super) fn try_acquire_inbound(&self) -> Result<OwnedSemaphorePermit> {
+    /// Draws from the dedicated inbound reserve (`64` guaranteed streams) first
+    /// so outbound FIFO waiters never starve inbound peer-access connections
+    /// and the listener loop never stalls. When the dedicated reserve is full,
+    /// opportunistically borrows non-blocking capacity from the outbound pool
+    /// up to `inbound_borrow_cap_bytes` (`25%` of the outbound pool); dropping
+    /// the returned permit releases both permits cleanly.
+    pub(super) fn try_acquire_inbound(&self) -> Result<WireGuardTcpBufferPermit> {
         let permits = tcp_socket_budget_permits(self.inbound.tcp_buffer_size())?;
         if let Ok(permit) = self.inbound.try_acquire_permits(permits) {
-            return Ok(permit);
+            return Ok(WireGuardTcpBufferPermit::from(permit));
         }
-        if let Ok(permit) = self.outbound.try_acquire_permits(permits) {
-            return Ok(permit);
+        if let Ok(borrow_permit) =
+            Arc::clone(&self.inbound_borrow_cap).try_acquire_many_owned(permits)
+            && let Ok(pool_permit) = self.outbound.try_acquire_permits(permits)
+        {
+            return Ok(WireGuardTcpBufferPermit::borrowed(
+                pool_permit,
+                borrow_permit,
+            ));
         }
         self.inbound.warn_pressure("inbound");
         bail!("WireGuard active TCP stream buffer budget exhausted")
@@ -729,6 +857,11 @@ impl WireGuardTcpBufferBudget {
     pub(super) fn inbound_available_permits(&self) -> usize {
         self.inbound.available_permits()
     }
+
+    #[cfg(test)]
+    pub(super) fn inbound_borrow_available_permits(&self) -> usize {
+        self.inbound_borrow_cap.available_permits()
+    }
 }
 
 /// An active WireGuard netstack TCP stream holding its active-stream TCP buffer
@@ -738,14 +871,14 @@ impl WireGuardTcpBufferBudget {
 /// reaps the underlying socket buffers asynchronously once it reaches `Closed`.
 pub(crate) struct BudgetedWireGuardTcpStream<S = ts_netstack_smoltcp::netsock::TcpStream> {
     inner: S,
-    _budget_permit: OwnedSemaphorePermit,
+    _budget_permit: WireGuardTcpBufferPermit,
 }
 
 impl<S> BudgetedWireGuardTcpStream<S> {
-    pub(super) fn new(inner: S, budget_permit: OwnedSemaphorePermit) -> Self {
+    pub(super) fn new(inner: S, budget_permit: impl Into<WireGuardTcpBufferPermit>) -> Self {
         Self {
             inner,
-            _budget_permit: budget_permit,
+            _budget_permit: budget_permit.into(),
         }
     }
 }
@@ -1074,6 +1207,146 @@ hierarchical_memsw_limit 9223372036854771712
     }
 
     #[test]
+    fn detect_cgroup_v2_respects_memory_high_and_ignores_max() {
+        let temp = tempfile::tempdir().unwrap();
+        let v2_root = temp.path().join("v2");
+        let v1_root = temp.path().join("v1_memory");
+        let v2_slice = v2_root.join("system.slice");
+        let v2_leaf = v2_slice.join("spike.service");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+
+        // Systemd unit configured with `MemoryHigh=` only (`memory.max` unset/"max").
+        std::fs::write(v2_root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_root.join("memory.high"), "max\n").unwrap();
+        std::fs::write(v2_slice.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_slice.join("memory.high"), format!("{}\n", 768 * MIB)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.high"), format!("{}\n", 512 * MIB)).unwrap();
+
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/spike.service\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(512 * MIB)
+        );
+
+        // `memory.high` smaller than `memory.max` wins.
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", GIB)).unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/spike.service\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(512 * MIB)
+        );
+
+        // Tighter ancestor `memory.high` wins over child `memory.max` and `memory.high`.
+        std::fs::write(v2_slice.join("memory.high"), format!("{}\n", 384 * MIB)).unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/spike.service\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(384 * MIB)
+        );
+
+        // `memory.high = "max"`, `"0"`, or invalid is ignored without breaking `memory.max`.
+        std::fs::write(v2_slice.join("memory.high"), "max\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.high"), "max\n").unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/spike.service\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(GIB)
+        );
+
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.high"), "0\n").unwrap();
+        std::fs::write(v2_slice.join("memory.high"), "invalid\n").unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/spike.service\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_cgroup_missing_nested_dirs_and_extra_v1_roots_fall_back_gracefully() {
+        let temp = tempfile::tempdir().unwrap();
+        let v2_root = temp.path().join("v2");
+        let v1_root = temp.path().join("v1_memory");
+        let memcg_root = temp.path().join("dev_memcg");
+
+        // Create only root + `system.slice`, omitting intermediate + leaf dirs referenced by `/proc/self/cgroup`.
+        let v2_slice = v2_root.join("system.slice");
+        std::fs::create_dir_all(&v2_slice).unwrap();
+        std::fs::write(v2_root.join("memory.max"), format!("{}\n", 2 * GIB)).unwrap();
+        std::fs::write(v2_slice.join("memory.high"), format!("{}\n", 640 * MIB)).unwrap();
+
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/system.slice/missing-mid/missing-leaf\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(640 * MIB)
+        );
+
+        // When even the first path component is missing, walk still reaches mount root cleanly.
+        assert_eq!(
+            detect_cgroup_memory_limit_in(
+                Some("0::/nonexistent-slice/missing-leaf\n"),
+                &v2_root,
+                &v1_root,
+            ),
+            Some(2 * GIB)
+        );
+
+        // Same graceful ancestor fallback for cgroup v1 and extra v1 roots (such as Android `/dev/memcg`).
+        std::fs::write(v2_root.join("memory.max"), "max\n").unwrap();
+        let v1_parent = v1_root.join("kubepods");
+        std::fs::create_dir_all(&v1_parent).unwrap();
+        std::fs::write(
+            v1_parent.join("memory.limit_in_bytes"),
+            format!("{}\n", 768 * MIB),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in_roots(
+                Some("4:memory:/kubepods/missing-pod/missing-container\n"),
+                &v2_root,
+                &[&v1_root, &memcg_root],
+            ),
+            Some(768 * MIB)
+        );
+
+        // Tighter limit under a secondary v1 mount root (simulating Android `/dev/memcg`) wins.
+        std::fs::create_dir_all(&memcg_root).unwrap();
+        std::fs::write(
+            memcg_root.join("memory.limit_in_bytes"),
+            format!("{}\n", 384 * MIB),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_cgroup_memory_limit_in_roots(
+                Some("4:memory:/kubepods/missing-pod/missing-container\n"),
+                &v2_root,
+                &[&v1_root, &memcg_root],
+            ),
+            Some(384 * MIB)
+        );
+    }
+
+    #[test]
     fn effective_memory_selects_min_of_host_and_cgroup_before_dividing_by_sixteen() {
         let host_16_gib = Some(16 * GIB);
         let cgroup_256_mib = parse_cgroup_memory_limit("268435456\n");
@@ -1163,13 +1436,14 @@ hierarchical_memsw_limit 9223372036854771712
                      expected_total_mib: usize,
                      expected_out_buf_kib: usize,
                      expected_in_buf_kib: usize,
-                     expected_streams: usize| {
+                     expected_out_streams: usize,
+                     expected_in_streams: usize| {
             let total = derive_budget_bytes(Some(ram_bytes));
             assert_eq!(total, expected_total_mib * BYTES_PER_MIB);
             let budget = WireGuardTcpBufferBudget::new(total);
             assert_eq!(
                 budget.inbound_budget_bytes(),
-                MIN_INBOUND_TCP_BUFFER_BUDGET_BYTES
+                expected_in_streams * 2 * expected_in_buf_kib * 1024
             );
             assert!(
                 budget.outbound_budget_bytes() + budget.inbound_budget_bytes() <= total,
@@ -1180,49 +1454,70 @@ hierarchical_memsw_limit 9223372036854771712
                 expected_out_buf_kib * 1024
             );
             assert_eq!(budget.inbound_tcp_buffer_size(), expected_in_buf_kib * 1024);
-            assert_eq!(budget.max_outbound_streams(), expected_streams);
+            assert_eq!(budget.max_outbound_streams(), expected_out_streams);
+            assert_eq!(budget.guaranteed_inbound_streams(), expected_in_streams);
             budget
         };
 
-        let b_512m = check(512 * MIB, 32, 128, 64, 96);
+        let b_512m = check(512 * MIB, 32, 128, 64, 96, 64);
         assert_eq!(b_512m.outbound_budget_bytes(), 24 * BYTES_PER_MIB);
-        assert_eq!(b_512m.guaranteed_inbound_streams(), 64);
+        assert_eq!(b_512m.inbound_budget_bytes(), 8 * BYTES_PER_MIB);
+        assert_eq!(b_512m.inbound_borrow_cap_bytes(), 6 * BYTES_PER_MIB);
+        assert_eq!(b_512m.max_inbound_streams(), 112);
 
-        let b_1g = check(GIB, 64, 128, 64, 224);
+        let b_1g = check(GIB, 64, 128, 64, 224, 64);
         assert_eq!(b_1g.outbound_budget_bytes(), 56 * BYTES_PER_MIB);
+        assert_eq!(b_1g.inbound_budget_bytes(), 8 * BYTES_PER_MIB);
 
-        // 2032 MiB (~1.98 GiB) -> total = 127 MiB, out = 119 MiB, 476 streams.
-        let b_198g = check(2032 * MIB, 127, 128, 64, 476);
+        // 2032 MiB (~1.98 GiB) -> total = 127 MiB, out = 119 MiB, 476 outbound / 64 inbound.
+        let b_198g = check(2032 * MIB, 127, 128, 64, 476, 64);
         assert_eq!(b_198g.outbound_budget_bytes(), 119 * BYTES_PER_MIB);
 
-        // 2 GiB -> total = 128 MiB, out = 120 MiB, 480 streams (zero dip!).
-        let b_2g = check(2 * GIB, 128, 128, 64, 480);
+        // 2 GiB -> total = 128 MiB, out = 120 MiB, in = 8 MiB, 480/64 (zero dip!).
+        let b_2g = check(2 * GIB, 128, 128, 64, 480, 64);
         assert_eq!(b_2g.outbound_budget_bytes(), 120 * BYTES_PER_MIB);
+        assert_eq!(b_2g.inbound_budget_bytes(), 8 * BYTES_PER_MIB);
 
-        // 3 GiB -> total = 192 MiB, smoothly ramped to 196K/96K while holding 480 streams flat.
-        check(3 * GIB, 192, 196, 96, 480);
+        // 3 GiB -> total = 192 MiB, out = 180 MiB, in = 12 MiB, 192K/96K, 480/64.
+        let b_3g = check(3 * GIB, 192, 192, 96, 480, 64);
+        assert_eq!(b_3g.outbound_budget_bytes(), 180 * BYTES_PER_MIB);
+        assert_eq!(b_3g.inbound_budget_bytes(), 12 * BYTES_PER_MIB);
 
-        // 4 GiB -> total = 256 MiB, out = 248 MiB, 256K/128K, 496 streams.
-        let b_4g = check(4 * GIB, 256, 256, 128, 496);
-        assert_eq!(b_4g.outbound_budget_bytes(), 248 * BYTES_PER_MIB);
-        assert_eq!(b_4g.guaranteed_inbound_streams(), 32);
+        // 4 GiB -> total = 256 MiB, out = 240 MiB, in = 16 MiB, 256K/128K, 480/64.
+        let b_4g = check(4 * GIB, 256, 256, 128, 480, 64);
+        assert_eq!(b_4g.outbound_budget_bytes(), 240 * BYTES_PER_MIB);
+        assert_eq!(b_4g.inbound_budget_bytes(), 16 * BYTES_PER_MIB);
+        assert_eq!(b_4g.inbound_borrow_cap_bytes(), 60 * BYTES_PER_MIB);
+        assert_eq!(b_4g.max_inbound_streams(), 304);
 
-        // 8 GiB and 16 GiB -> 512 MiB cap, out = 504 MiB, 256K/128K, 1008 streams.
-        let b_8g = check(8 * GIB, 512, 256, 128, 1008);
-        assert_eq!(b_8g.outbound_budget_bytes(), 504 * BYTES_PER_MIB);
-        check(16 * GIB, 512, 256, 128, 1008);
+        // 8 GiB and 16 GiB -> 512 MiB cap, out = 496 MiB, in = 16 MiB, 256K/128K, 992/64.
+        let b_8g = check(8 * GIB, 512, 256, 128, 992, 64);
+        assert_eq!(b_8g.outbound_budget_bytes(), 496 * BYTES_PER_MIB);
+        assert_eq!(b_8g.inbound_budget_bytes(), 16 * BYTES_PER_MIB);
+        assert_eq!(b_8g.inbound_borrow_cap_bytes(), 124 * BYTES_PER_MIB);
+        assert_eq!(b_8g.max_inbound_streams(), 560);
+        check(16 * GIB, 512, 256, 128, 992, 64);
+
+        // 1024 MiB env override -> out = 1008 MiB, in = 16 MiB, 256K/128K, 2016/64.
+        let b_override = WireGuardTcpBufferBudget::new(1024 * BYTES_PER_MIB);
+        assert_eq!(b_override.outbound_budget_bytes(), 1008 * BYTES_PER_MIB);
+        assert_eq!(b_override.inbound_budget_bytes(), 16 * BYTES_PER_MIB);
+        assert_eq!(b_override.max_outbound_streams(), 2016);
+        assert_eq!(b_override.guaranteed_inbound_streams(), 64);
 
         // Sub-floor totals still guarantee the minimum 24 MiB outbound + 8 MiB inbound pools.
         let clamped = WireGuardTcpBufferBudget::new(16 * BYTES_PER_MIB);
         assert_eq!(clamped.outbound_budget_bytes(), 24 * BYTES_PER_MIB);
         assert_eq!(clamped.inbound_budget_bytes(), 8 * BYTES_PER_MIB);
+        assert_eq!(clamped.guaranteed_inbound_streams(), 64);
 
         // Sweep effective memory from 0 and 64 MiB..=32 GiB in 16 MiB steps plus u64::MAX:
-        // outbound_tcp_buffer_size, inbound_tcp_buffer_size, and max_outbound_streams must
-        // ALL be monotonically non-decreasing at EVERY step.
+        // outbound_tcp_buffer_size, inbound_tcp_buffer_size, max_outbound_streams, and
+        // guaranteed_inbound_streams (== 64) must ALL be monotonically non-decreasing.
         let mut prev_out_buf = 0usize;
         let mut prev_in_buf = 0usize;
-        let mut prev_streams = 0usize;
+        let mut prev_out_streams = 0usize;
+        let mut prev_in_streams = 0usize;
         let samples = std::iter::once(0u64)
             .chain((64 * MIB..=32 * GIB).step_by((16 * MIB) as usize))
             .chain(std::iter::once(u64::MAX));
@@ -1231,10 +1526,12 @@ hierarchical_memsw_limit 9223372036854771712
             let budget = WireGuardTcpBufferBudget::new(total);
             let out_buf = budget.outbound_tcp_buffer_size();
             let in_buf = budget.inbound_tcp_buffer_size();
-            let streams = budget.max_outbound_streams();
+            let out_streams = budget.max_outbound_streams();
+            let in_streams = budget.guaranteed_inbound_streams();
 
             assert_eq!(out_buf % TCP_BUFFER_SIZE_ALIGNMENT_BYTES, 0);
             assert_eq!(in_buf % TCP_BUFFER_SIZE_ALIGNMENT_BYTES, 0);
+            assert_eq!(in_streams, GUARANTEED_INBOUND_STREAMS);
             assert!(
                 out_buf >= prev_out_buf,
                 "outbound buffer size regressed at RAM={ram}: {out_buf} < {prev_out_buf}"
@@ -1244,26 +1541,54 @@ hierarchical_memsw_limit 9223372036854771712
                 "inbound buffer size regressed at RAM={ram}: {in_buf} < {prev_in_buf}"
             );
             assert!(
-                streams >= prev_streams,
-                "max_outbound_streams regressed at RAM={ram}: {streams} < {prev_streams}"
+                out_streams >= prev_out_streams,
+                "max_outbound_streams regressed at RAM={ram}: {out_streams} < {prev_out_streams}"
+            );
+            assert!(
+                in_streams >= prev_in_streams,
+                "guaranteed_inbound_streams regressed at RAM={ram}: {in_streams} < {prev_in_streams}"
             );
             assert!(
                 budget.outbound_budget_bytes() + budget.inbound_budget_bytes() <= total,
                 "pool sum exceeded total budget at RAM={ram}"
             );
+            assert!(
+                budget.inbound_borrow_cap_bytes()
+                    <= budget.outbound_budget_bytes() / INBOUND_BORROW_OUTBOUND_DIVISOR,
+                "borrow cap exceeded 25% of outbound pool at RAM={ram}"
+            );
+            assert_eq!(budget.inbound_borrow_cap_bytes() % (2 * in_buf), 0);
             prev_out_buf = out_buf;
             prev_in_buf = in_buf;
-            prev_streams = streams;
+            prev_out_streams = out_streams;
+            prev_in_streams = in_streams;
         }
         assert_eq!(prev_out_buf, LARGE_OUTBOUND_TCP_BUFFER_SIZE);
         assert_eq!(prev_in_buf, LARGE_INBOUND_TCP_BUFFER_SIZE);
-        assert_eq!(prev_streams, 1008);
+        assert_eq!(prev_out_streams, 992);
+        assert_eq!(prev_in_streams, GUARANTEED_INBOUND_STREAMS);
     }
 
     #[test]
     fn env_override_parses_clamps_and_falls_back_on_invalid_values() {
         let auto_ram = Some(4 * GIB);
         let auto_budget = 256 * BYTES_PER_MIB;
+
+        assert_eq!(
+            parse_budget_env_override_mib("99999999999999999999999999999"),
+            Some(1024 * BYTES_PER_MIB)
+        );
+        assert_eq!(
+            parse_budget_env_override_mib("2048"),
+            Some(1024 * BYTES_PER_MIB)
+        );
+        assert_eq!(
+            parse_budget_env_override_mib("16"),
+            Some(32 * BYTES_PER_MIB)
+        );
+        assert_eq!(parse_budget_env_override_mib("0"), None);
+        assert_eq!(parse_budget_env_override_mib("000"), None);
+        assert_eq!(parse_budget_env_override_mib("abc"), None);
 
         assert_eq!(
             resolve_budget_bytes_with_override(None, auto_ram),
@@ -1282,7 +1607,7 @@ hierarchical_memsw_limit 9223372036854771712
             ("env", 1024 * BYTES_PER_MIB)
         );
 
-        // Positive values outside [32, 1024] MiB are clamped cleanly.
+        // Positive values outside [32, 1024] MiB (including u64-overflowing all-digit strings) clamp cleanly.
         assert_eq!(
             resolve_budget_bytes_with_override(Some(Ok("1")), auto_ram),
             ("env", 32 * BYTES_PER_MIB)
@@ -1299,17 +1624,17 @@ hierarchical_memsw_limit 9223372036854771712
             resolve_budget_bytes_with_override(Some(Ok(&u64::MAX.to_string())), auto_ram),
             ("env", 1024 * BYTES_PER_MIB)
         );
+        assert_eq!(
+            resolve_budget_bytes_with_override(Some(Ok("99999999999999999999999999999")), auto_ram),
+            ("env", 1024 * BYTES_PER_MIB)
+        );
+        assert_eq!(
+            resolve_budget_bytes_with_override(Some(Ok("  999999999999999999999999 \n")), auto_ram),
+            ("env", 1024 * BYTES_PER_MIB)
+        );
 
-        // Zero, negative, empty, and unparseable values fall back to auto-detection.
-        for bad in [
-            "0",
-            "-64",
-            "",
-            "   ",
-            "256M",
-            "abc",
-            "999999999999999999999999",
-        ] {
+        // Zero, negative, empty, and non-digit values fall back to auto-detection.
+        for bad in ["0", "000", "-64", "+64", "", "   ", "256M", "abc"] {
             assert_eq!(
                 resolve_budget_bytes_with_override(Some(Ok(bad)), auto_ram),
                 ("auto", auto_budget),
@@ -1327,41 +1652,139 @@ hierarchical_memsw_limit 9223372036854771712
         );
     }
 
+    #[test]
+    fn inbound_borrow_cap_preserves_at_least_three_quarters_of_outbound_pool() {
+        let budget = WireGuardTcpBufferBudget::new(MIN_WIREGUARD_TCP_BUFFER_BUDGET_BYTES);
+        assert_eq!(budget.max_outbound_streams(), 96);
+        assert_eq!(budget.guaranteed_inbound_streams(), 64);
+        assert_eq!(budget.inbound_borrow_cap_bytes(), 6 * BYTES_PER_MIB);
+        assert_eq!(budget.max_inbound_streams(), 112);
+
+        // 1. Exhaust dedicated inbound reserve (64 streams) and full 25% borrow cap (48 streams).
+        let mut reserve_permits = Vec::with_capacity(64);
+        for _ in 0..64 {
+            reserve_permits.push(budget.try_acquire_inbound().unwrap());
+        }
+        assert_eq!(budget.inbound_available_permits(), 0);
+        assert_eq!(budget.inbound_borrow_available_permits(), 6 * 1024);
+
+        let mut borrowed_permits = Vec::with_capacity(48);
+        for _ in 0..48 {
+            borrowed_permits.push(budget.try_acquire_inbound().unwrap());
+        }
+        assert_eq!(budget.inbound_borrow_available_permits(), 0);
+        assert_eq!(budget.outbound_available_permits(), 18 * 1024);
+
+        // Next inbound accept must be rejected even though 75% of the outbound pool is idle.
+        assert!(
+            budget.try_acquire_inbound().is_err(),
+            "inbound must not borrow beyond the 25% borrow cap"
+        );
+
+        // Outbound can STILL immediately acquire at least 75% (72 of 96 streams) of its pool.
+        let mut outbound_permits = Vec::with_capacity(72);
+        for _ in 0..72 {
+            outbound_permits.push(
+                budget
+                    .try_acquire_outbound()
+                    .expect("outbound must retain at least 75% of its pool capacity"),
+            );
+        }
+        assert_eq!(budget.outbound_available_permits(), 0);
+        assert!(budget.try_acquire_outbound().is_err());
+
+        // Dropping one borrowed inbound stream releases both its outbound and borrow-cap permits.
+        borrowed_permits.pop();
+        assert_eq!(budget.inbound_borrow_available_permits(), 128);
+        assert_eq!(budget.outbound_available_permits(), 128);
+        let reborrowed = budget.try_acquire_inbound().unwrap();
+        assert_eq!(budget.inbound_borrow_available_permits(), 0);
+        assert_eq!(budget.outbound_available_permits(), 0);
+
+        drop(reborrowed);
+        drop(outbound_permits);
+        drop(borrowed_permits);
+        drop(reserve_permits);
+        assert_eq!(budget.inbound_available_permits(), 8 * 1024);
+        assert_eq!(budget.inbound_borrow_available_permits(), 6 * 1024);
+        assert_eq!(budget.outbound_available_permits(), 24 * 1024);
+
+        // When outbound is full and reserve is full, failed inbound borrow must not leak borrow_cap.
+        let mut all_outbound = (0..96)
+            .map(|_| budget.try_acquire_outbound().unwrap())
+            .collect::<Vec<_>>();
+        let mut all_reserve = (0..64)
+            .map(|_| budget.try_acquire_inbound().unwrap())
+            .collect::<Vec<_>>();
+        assert!(budget.try_acquire_inbound().is_err());
+        assert_eq!(
+            budget.inbound_borrow_available_permits(),
+            6 * 1024,
+            "failed borrow against saturated outbound must release borrow cap permit immediately"
+        );
+        all_outbound.clear();
+        all_reserve.clear();
+
+        // Outbound pool smaller than `4 * 2 * inbound_tcp_buffer_size` yields a zero borrow cap.
+        let tiny_outbound = WireGuardTcpBufferBudget::with_split_budgets(
+            3 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
+            2 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
+        );
+        assert_eq!(tiny_outbound.inbound_borrow_cap_bytes(), 0);
+        assert_eq!(tiny_outbound.max_inbound_streams(), 2);
+        let r1 = tiny_outbound.try_acquire_inbound().unwrap();
+        let r2 = tiny_outbound.try_acquire_inbound().unwrap();
+        assert!(tiny_outbound.try_acquire_inbound().is_err());
+        assert_eq!(tiny_outbound.outbound_available_permits(), 3 * 128);
+        drop(r1);
+        drop(r2);
+    }
+
     #[tokio::test]
     async fn inbound_try_acquire_borrows_from_outbound_and_never_starves_under_outbound_waiters() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            // Room for 2 compact outbound streams (512 KiB) and 2 compact inbound streams (256 KiB).
+            // Room for 4 compact outbound streams (1024 KiB, 25% borrow cap = 256 KiB = 2 inbound
+            // streams) and 2 compact inbound reserve streams (256 KiB).
             let budget = WireGuardTcpBufferBudget::with_split_budgets(
-                2 * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
+                4 * 2 * COMPACT_OUTBOUND_TCP_BUFFER_SIZE,
                 2 * 2 * COMPACT_INBOUND_TCP_BUFFER_SIZE,
             );
-            assert_eq!(budget.outbound_available_permits(), 512);
+            assert_eq!(budget.outbound_available_permits(), 1024);
             assert_eq!(budget.inbound_available_permits(), 256);
+            assert_eq!(budget.inbound_borrow_available_permits(), 256);
 
             // 1. Fill dedicated inbound reserve first (2 x 128 permits).
             let reserve_1 = budget.try_acquire_inbound().unwrap();
             let reserve_2 = budget.try_acquire_inbound().unwrap();
             assert_eq!(budget.inbound_available_permits(), 0);
-            assert_eq!(budget.outbound_available_permits(), 512);
+            assert_eq!(budget.outbound_available_permits(), 1024);
+            assert_eq!(budget.inbound_borrow_available_permits(), 256);
 
-            // 2. With reserve full, inbound opportunistically borrows from outbound (128 permits each)
-            //    without blocking, and returns permits to outbound when dropped.
+            // 2. With reserve full, inbound opportunistically borrows from outbound up to its
+            //    25% borrow cap (2 x 128 permits) without blocking.
             let borrowed_1 = budget
                 .try_acquire_inbound()
                 .expect("inbound must opportunistically borrow from spare outbound pool");
             assert_eq!(budget.inbound_available_permits(), 0);
-            assert_eq!(budget.outbound_available_permits(), 384);
+            assert_eq!(budget.outbound_available_permits(), 896);
+            assert_eq!(budget.inbound_borrow_available_permits(), 128);
 
             let borrowed_2 = budget.try_acquire_inbound().unwrap();
-            assert_eq!(budget.outbound_available_permits(), 256);
+            assert_eq!(budget.outbound_available_permits(), 768);
+            assert_eq!(budget.inbound_borrow_available_permits(), 0);
 
-            // Outbound can still claim its remaining 256-permit slot; then both pools are full.
-            let outbound_1 = budget.try_acquire_outbound().unwrap();
-            assert_eq!(budget.outbound_available_permits(), 0);
+            // Borrow cap is exhausted even while 75% of outbound remains free.
             assert!(
                 budget.try_acquire_inbound().is_err(),
-                "inbound must fail cleanly once both reserve and outbound are exhausted"
+                "inbound must fail cleanly once borrow cap is exhausted"
             );
+
+            // Outbound can still claim all 3 remaining 256-permit slots (75% of pool).
+            let outbound_1 = budget.try_acquire_outbound().unwrap();
+            let outbound_2 = budget.try_acquire_outbound().unwrap();
+            let outbound_3 = budget.try_acquire_outbound().unwrap();
+            assert_eq!(budget.outbound_available_permits(), 0);
+            assert!(budget.try_acquire_inbound().is_err());
 
             // Dropping borrowed permits while an outbound waiter is queued unblocks the waiter
             // once enough permits return to the outbound semaphore.
@@ -1376,6 +1799,7 @@ hierarchical_memsw_limit 9223372036854771712
 
             drop(borrowed_1);
             assert_eq!(budget.inbound_available_permits(), 0);
+            assert_eq!(budget.inbound_borrow_available_permits(), 128);
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(
                 !waiting_on_borrow.is_finished(),
@@ -1388,6 +1812,7 @@ hierarchical_memsw_limit 9223372036854771712
                 .unwrap()
                 .expect("returning both borrowed inbound permits must unblock the outbound waiter");
             assert_eq!(budget.inbound_available_permits(), 0);
+            assert_eq!(budget.inbound_borrow_available_permits(), 256);
             assert_eq!(budget.outbound_available_permits(), 0);
             drop(outbound_after_borrow);
             assert_eq!(budget.outbound_available_permits(), 256);
@@ -1398,7 +1823,7 @@ hierarchical_memsw_limit 9223372036854771712
             assert_eq!(budget.inbound_available_permits(), 256);
 
             // 3. Saturate outbound and queue an outbound FIFO waiter.
-            let outbound_2 = budget.try_acquire_outbound().unwrap();
+            let outbound_4 = budget.try_acquire_outbound().unwrap();
             assert_eq!(budget.outbound_available_permits(), 0);
 
             let waiting_budget = budget.clone();
@@ -1426,6 +1851,7 @@ hierarchical_memsw_limit 9223372036854771712
                 budget.try_acquire_inbound().is_err(),
                 "inbound must fail once reserve is full and outbound is saturated"
             );
+            assert_eq!(budget.inbound_borrow_available_permits(), 256);
 
             // Releasing an inbound reserve permit frees inbound capacity without waking outbound waiter.
             drop(inbound_1);
@@ -1436,7 +1862,7 @@ hierarchical_memsw_limit 9223372036854771712
 
             // Releasing an outbound permit immediately unblocks the queued outbound waiter.
             drop(outbound_1);
-            let outbound_3 = queued_outbound
+            let outbound_5 = queued_outbound
                 .await
                 .unwrap()
                 .expect("queued outbound waiter must succeed once an outbound permit drops");
@@ -1444,10 +1870,13 @@ hierarchical_memsw_limit 9223372036854771712
 
             drop(outbound_2);
             drop(outbound_3);
+            drop(outbound_4);
+            drop(outbound_5);
             drop(inbound_2);
             drop(inbound_3);
-            assert_eq!(budget.outbound_available_permits(), 512);
+            assert_eq!(budget.outbound_available_permits(), 1024);
             assert_eq!(budget.inbound_available_permits(), 256);
+            assert_eq!(budget.inbound_borrow_available_permits(), 256);
         })
         .await
         .unwrap();
