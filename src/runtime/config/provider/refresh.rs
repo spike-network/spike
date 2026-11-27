@@ -560,7 +560,8 @@ impl ProviderItemStates {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExternalProvider {
     pub(crate) id: String,
-    /// `policy-group`, `ruleset`, `include`, `script`, `geoip`, or `asn`
+    /// `policy-group`, `ruleset`, `include`, `script`, `map-local`, `geoip`,
+    /// or `asn`
     pub(crate) type_name: String,
     pub(crate) source: String,
     /// `remote` or `local`

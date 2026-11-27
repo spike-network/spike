@@ -1523,8 +1523,9 @@ older responses may omit the status field. A failed download or UTF-8 decode
 preserves the published script cache, including across offline restart.
 
 Remote Map Local `data=` files appear as `type = map-local` providers, once per
-URL, with `references` of `type = data` and the contributing `from_module`; local,
-text, and inline mappings do not create rows. They support individual, full, and
+URL, with `references` of `type = data` and null origins: modules do not
+contribute `[Map Local]` under the current loader contract. Local, text, and
+inline mappings do not create rows. They support individual, full, and
 scheduled refreshes through the same cache-generation pipeline as binary content
 bounded at 15 MiB. Repeated references share the shortest enabled
 `update-interval` (default 86400 seconds; zero uses the default and a negative
