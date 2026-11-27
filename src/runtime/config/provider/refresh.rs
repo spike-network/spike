@@ -906,6 +906,18 @@ pub(crate) fn list_map_local_providers(
         .collect()
 }
 
+/// Effective refresh period of each remote Map Local URL: the shortest
+/// enabled `update-interval` of the rules that share it, or `None` when every
+/// one of them disables automatic updates.
+pub(crate) fn map_local_update_intervals(
+    resources: &[MapLocalResource],
+) -> std::collections::BTreeMap<&str, Option<Duration>> {
+    map_local_resources(resources)
+        .into_iter()
+        .map(|(source, usage)| (source, usage.interval))
+        .collect()
+}
+
 struct MapLocalResourceUsage<'a> {
     /// Shortest enabled period; `None` only when every rule disables updates.
     interval: Option<Duration>,

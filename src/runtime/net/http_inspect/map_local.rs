@@ -1,10 +1,13 @@
 //! `[Map Local]` mock responses for the HTTP engine.
 
 use crate::profile::{Entry, Profile};
-use crate::runtime::provider::refresh::{DEFAULT_MAP_LOCAL_UPDATE_INTERVAL, MapLocalResource};
+use crate::runtime::provider::refresh::{
+    DEFAULT_MAP_LOCAL_UPDATE_INTERVAL, MapLocalResource, map_local_update_intervals,
+};
 use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -215,37 +218,48 @@ impl MapLocalRules {
     ) -> Result<()> {
         let mut opts = cache_opts.clone();
         opts.max_bytes = MAX_MAP_LOCAL_BYTES;
+        // Rules sharing a URL judge its cache by the same shortest enabled
+        // interval as the refresh plan, and one load reads or downloads it once,
+        // so every rule in a snapshot serves the same content.
+        let resources = self.remote_resources();
+        let intervals = map_local_update_intervals(&resources);
+        let mut loaded = HashMap::<String, Vec<u8>>::new();
         let mut total = 0usize;
         for rule in &mut self.rules {
             if let MapLocalData::RemoteUrl(url) = &rule.data {
-                let freshness = rule
-                    .remote
-                    .as_ref()
-                    .map_or(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL, |remote| {
-                        remote.update_interval.unwrap_or(DISABLED_UPDATE_FRESHNESS)
-                    });
-                let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
-                    url,
-                    Path::new("."),
-                    "map-local",
-                    "map-local",
-                    freshness,
-                    &opts,
-                    fetch_policy,
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "fetch Map Local {}",
-                        crate::runtime::display_remote_resource(url)
+                let body = if let Some(body) = loaded.get(url) {
+                    body.clone()
+                } else {
+                    let freshness = intervals
+                        .get(url.as_str())
+                        .copied()
+                        .unwrap_or(Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL))
+                        .unwrap_or(DISABLED_UPDATE_FRESHNESS);
+                    let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
+                        url,
+                        Path::new("."),
+                        "map-local",
+                        "map-local",
+                        freshness,
+                        &opts,
+                        fetch_policy,
                     )
-                })?;
-                if body.len() > MAX_MAP_LOCAL_BYTES {
-                    bail!(
-                        "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
-                        crate::runtime::display_remote_resource(url)
-                    );
-                }
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "fetch Map Local {}",
+                            crate::runtime::display_remote_resource(url)
+                        )
+                    })?;
+                    if body.len() > MAX_MAP_LOCAL_BYTES {
+                        bail!(
+                            "Map Local {} exceeds the {MAX_MAP_LOCAL_BYTES} byte limit",
+                            crate::runtime::display_remote_resource(url)
+                        );
+                    }
+                    loaded.insert(url.clone(), body.clone());
+                    body
+                };
                 let mime = url_mime(url).unwrap_or("application/octet-stream");
                 rule.data = MapLocalData::Remote {
                     body,
@@ -1015,6 +1029,89 @@ mod tests {
         assert_eq!(mapped.body, b"cached");
         // A positive interval treats the same cache as stale and refetches.
         assert!(load(" update-interval=3600").await.is_err());
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[tokio::test]
+    async fn shared_remote_url_loads_once_with_the_shortest_enabled_interval() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/shared.bin", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = std::sync::Arc::clone(&requests);
+        let origin = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = vec![0; 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let response =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew";
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+            }
+        });
+        let cache_dir = std::env::temp_dir().join(format!(
+            "spike-map-local-shared-{:032x}",
+            rand::random::<u128>()
+        ));
+        // Stale for the 600 s rule but fresh for the 3600 s rule declared first.
+        let cache =
+            crate::runtime::provider::remote_cache::cache_file(&cache_dir, "map-local", &url);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(1200))
+            .unwrap();
+        let rules = || MapLocalRules {
+            rules: ["a update-interval=3600", "b update-interval=600"]
+                .iter()
+                .map(|rule| {
+                    let (path, interval) = rule.split_once(' ').unwrap();
+                    parse_map_local(
+                        &format!("^http://mock.example.test/{path} data={url} {interval}"),
+                        Path::new("."),
+                        false,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        };
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+            cache_dir: cache_dir.clone(),
+            allow_stale_on_error: false,
+            ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+        };
+        let policy = crate::runtime::provider::remote_cache::RemoteFetchPolicy::default();
+        let mut loaded = rules();
+        loaded.fetch_remote_files(&opts, &policy).await.unwrap();
+        for path in ["a", "b"] {
+            let mapped = loaded
+                .resolve(&format!("http://mock.example.test/{path}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(mapped.body, b"new", "{path}");
+        }
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A forced load downloads the shared URL once, not once per rule.
+        let mut forced = rules();
+        forced
+            .fetch_remote_files(
+                &crate::runtime::provider::remote_cache::RemoteCacheOptions {
+                    force_refresh: true,
+                    ..opts.clone()
+                },
+                &policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        origin.abort();
         let _ = std::fs::remove_dir_all(cache_dir);
     }
 
