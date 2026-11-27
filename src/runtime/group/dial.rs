@@ -50,6 +50,10 @@ pub(super) struct SmartObservedStream {
     pub(super) target_host: String,
     pub(super) protocol: &'static str,
     pub(super) connected_at: Instant,
+    /// Set when the client first offers data, even if that write is still
+    /// pending (for example a deferred fast-open connect).
+    pub(super) client_wrote: bool,
+    /// When the first write was accepted; the base of the response delay.
     pub(super) first_write_at: Option<Instant>,
     pub(super) silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     pub(super) feedback_reported: bool,
@@ -131,7 +135,7 @@ impl AsyncRead for SmartObservedStream {
             Poll::Ready(Ok(())) => {
                 if buf.filled().len() > filled_before {
                     self.report_success();
-                } else if self.first_write_at.is_some() {
+                } else if self.client_wrote {
                     self.report_failure();
                 }
                 Poll::Ready(Ok(()))
@@ -140,7 +144,7 @@ impl AsyncRead for SmartObservedStream {
                 // Like EOF, an error on a connection the client never wrote to
                 // (for example an unused browser preconnection) says nothing
                 // about the member.
-                if self.first_write_at.is_some() {
+                if self.client_wrote {
                     self.report_failure();
                 }
                 Poll::Ready(Err(error))
@@ -164,12 +168,15 @@ impl AsyncWrite for SmartObservedStream {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if !buf.is_empty() && !self.client_wrote {
+            self.client_wrote = true;
+            self.silent_deadline =
+                Some(Box::pin(tokio::time::sleep(SMART_SILENT_RESPONSE_TIMEOUT)));
+        }
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(written)) => {
                 if written > 0 && self.first_write_at.is_none() {
                     self.first_write_at = Some(Instant::now());
-                    self.silent_deadline =
-                        Some(Box::pin(tokio::time::sleep(SMART_SILENT_RESPONSE_TIMEOUT)));
                 }
                 Poll::Ready(Ok(written))
             }

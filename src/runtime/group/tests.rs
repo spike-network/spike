@@ -3373,8 +3373,11 @@ Adaptive = smart, A, B
     read_task.abort();
 }
 
-/// Accepts every write and fails every read with a connection reset.
-struct ResetOnReadStream;
+/// Fails every read with a connection reset. Writes are accepted, or stay
+/// pending like a deferred fast-open connect when `write_pending` is set.
+struct ResetOnReadStream {
+    write_pending: bool,
+}
 
 impl tokio::io::AsyncRead for ResetOnReadStream {
     fn poll_read(
@@ -3392,7 +3395,11 @@ impl tokio::io::AsyncWrite for ResetOnReadStream {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(Ok(buf.len()))
+        if self.write_pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
     }
 
     fn poll_flush(
@@ -3437,7 +3444,9 @@ Adaptive = smart, A, B
     };
 
     let mut unused = engine.observe_smart_stream(
-        AnyStream::new(ResetOnReadStream),
+        AnyStream::new(ResetOnReadStream {
+            write_pending: false,
+        }),
         "Adaptive",
         "A",
         "preconnect.example",
@@ -3453,7 +3462,9 @@ Adaptive = smart, A, B
     assert_eq!(report.site_records, 0);
 
     let mut used = engine.observe_smart_stream(
-        AnyStream::new(ResetOnReadStream),
+        AnyStream::new(ResetOnReadStream {
+            write_pending: false,
+        }),
         "Adaptive",
         "A",
         "request.example",
@@ -3466,6 +3477,29 @@ Adaptive = smart, A, B
     let report = engine.smart_group_report(group).await.unwrap();
     assert_eq!(member_a(&report), (false, 1));
     assert_eq!(report.site_records, 1);
+
+    // A request still waiting on its first write was offered by the client,
+    // so the reset counts too.
+    let mut pending = engine.observe_smart_stream(
+        AnyStream::new(ResetOnReadStream {
+            write_pending: true,
+        }),
+        "Adaptive",
+        "A",
+        "pending.example",
+        "TCP",
+        TcpRetransmissionTelemetry::unavailable_for_test(),
+    );
+    let write = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut pending).poll_write(cx, b"request"))
+    })
+    .await;
+    assert!(write.is_pending());
+    assert!(pending.read(&mut byte).await.is_err());
+    settle().await;
+    let report = engine.smart_group_report(group).await.unwrap();
+    assert_eq!(member_a(&report).1, 2);
+    assert_eq!(report.site_records, 2);
 }
 
 #[tokio::test]

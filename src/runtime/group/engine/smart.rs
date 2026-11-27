@@ -394,6 +394,7 @@ impl PolicyEngine {
             target_host: target_host.to_string(),
             protocol,
             connected_at: Instant::now(),
+            client_wrote: false,
             first_write_at: None,
             silent_deadline: None,
             feedback_reported: false,
