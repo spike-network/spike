@@ -274,7 +274,7 @@ pub fn parse_rewrite_form_definition(section: &str, body: &str) -> Result<Rewrit
                 let normalized = key.to_ascii_lowercase();
                 set(
                     &normalized,
-                    if matches!(normalized.as_str(), "data" | "header") {
+                    if matches!(normalized.as_str(), "data" | "header" | "update-interval") {
                         super::map_local::unquote(value).into()
                     } else {
                         value.into()
@@ -401,7 +401,7 @@ pub fn serialize_rewrite_form_definition(
                     .rev()
                     .find(|pair| pair[0].eq_ignore_ascii_case(field.key))
                     .map(|pair| {
-                        if matches!(field.key, "data" | "header") {
+                        if matches!(field.key, "data" | "header" | "update-interval") {
                             super::map_local::unquote(&pair[1])
                         } else {
                             pair[1].as_str()
@@ -409,6 +409,12 @@ pub fn serialize_rewrite_form_definition(
                     })
                     .unwrap_or(field.default_value);
                 if previous == value(field.key) {
+                    continue;
+                }
+                // An emptied interval returns to the default instead of writing
+                // an invalid `update-interval=`.
+                if field.key == "update-interval" && value(field.key).is_empty() {
+                    parameters.retain(|pair| !pair[0].eq_ignore_ascii_case(field.key));
                     continue;
                 }
                 if let Some(pair) = parameters
@@ -615,6 +621,20 @@ mod tests {
         parsed.values.insert("status-code".into(), "201".into());
         let saved = serialize_rewrite_form_definition("Map Local", &parsed).unwrap();
         assert!(saved.contains("update-interval=3600"), "{saved}");
+        // Emptying the field drops every declaration and restores the default.
+        let mut cleared =
+            parse_rewrite_form_definition("Map Local", &format!("{saved} UPDATE-INTERVAL=\"-1\""))
+                .unwrap();
+        assert_eq!(cleared.values["update-interval"], "-1");
+        cleared
+            .values
+            .insert("update-interval".into(), String::new());
+        let restored = serialize_rewrite_form_definition("Map Local", &cleared).unwrap();
+        assert!(
+            !restored.to_ascii_lowercase().contains("update-interval"),
+            "{restored}"
+        );
+        assert!(restored.contains("status-code=201"), "{restored}");
         definition
             .values
             .insert("update-interval".into(), "soon".into());
