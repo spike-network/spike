@@ -244,6 +244,17 @@ pub(in crate::runtime::udp_relay) async fn session_vless(
     .await
 }
 
+const UDP_WRITE_SCRATCH_INIT: usize = 2048;
+const UDP_WRITE_SCRATCH_MAX_RETAIN: usize = 4096;
+
+fn shrink_udp_write_scratch(buf: &mut Vec<u8>) {
+    if buf.capacity() > UDP_WRITE_SCRATCH_MAX_RETAIN {
+        *buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+    } else {
+        buf.clear();
+    }
+}
+
 pub(super) async fn vless_udp_flow(
     config: Arc<crate::runtime::outbound::vless::VlessConfig>,
     shadow_tls: Option<ShadowTlsConfig>,
@@ -277,7 +288,7 @@ pub(super) async fn vless_udp_flow(
     .map_err(flow_open_failed)?;
     let (reader, mut writer) = tokio::io::split(tunnel);
     let mut reader = vless::VlessUdpReader::new(reader);
-    let mut write_buf = Vec::with_capacity(2048);
+    let mut write_buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
     // Reading and writing run concurrently while VlessUdpReader buffers coalesced frames.
     let read = async {
         while let Some(payload) = reader
@@ -298,6 +309,7 @@ pub(super) async fn vless_udp_flow(
             vless::write_vless_udp_packet_into(&mut writer, &mut write_buf, &payload)
                 .await
                 .context("write VLESS UDP datagram")?;
+            shrink_udp_write_scratch(&mut write_buf);
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -824,5 +836,35 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn shrink_udp_write_scratch_retains_small_buffers_and_shrinks_after_spike() {
+        let mut buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+        buf.extend_from_slice(&[0xAA; 1500]);
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+        shrink_udp_write_scratch(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+        assert!(buf.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+
+        let mut at_limit = Vec::with_capacity(UDP_WRITE_SCRATCH_MAX_RETAIN);
+        at_limit.extend_from_slice(&[0xBB; UDP_WRITE_SCRATCH_MAX_RETAIN]);
+        let limit_ptr = at_limit.as_ptr();
+        let limit_cap = at_limit.capacity();
+        shrink_udp_write_scratch(&mut at_limit);
+        assert!(at_limit.is_empty());
+        assert_eq!(at_limit.as_ptr(), limit_ptr);
+        assert_eq!(at_limit.capacity(), limit_cap);
+        assert!(at_limit.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+
+        buf.extend_from_slice(&[0xCC; 16 * 1024]);
+        assert!(buf.capacity() > UDP_WRITE_SCRATCH_MAX_RETAIN);
+        shrink_udp_write_scratch(&mut buf);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+        assert_eq!(buf.capacity(), UDP_WRITE_SCRATCH_INIT);
     }
 }
