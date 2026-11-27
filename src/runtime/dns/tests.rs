@@ -7165,3 +7165,83 @@ async fn udp_relay_without_large_edns0_falls_back_to_tcp_on_truncated_4096_datag
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn udp_relay_4096_mismatched_txid_or_query_bit_fails_without_tcp_fallback() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut pair = None;
+        for _ in 0..32 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                pair = Some((tcp, udp));
+                break;
+            }
+        }
+        let (tcp, udp) = pair.expect("bind shared TCP/UDP loopback port");
+        let server_addr = tcp.local_addr().unwrap();
+        let tcp_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_connections = Arc::clone(&tcp_connections);
+
+        let mismatched_txid_query = build_query("stale-txid-4096.example.test", 16).unwrap();
+        let qr_zero_query = build_query("qr-zero-4096.example.test", 16).unwrap();
+
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            // 1. 4096 B reply with QR=1 but mismatched TXID must not trigger TCP fallback.
+            let (len1, peer1) = udp.recv_from(&mut buf).await.unwrap();
+            let mut bad_txid_reply = large_txt_response(&buf[..len1], 24, 200);
+            bad_txid_reply.truncate(MAX_UDP_DNS_PAYLOAD);
+            bad_txid_reply[0] ^= 0xff;
+            assert_eq!(bad_txid_reply.len(), MAX_UDP_DNS_PAYLOAD);
+            udp.send_to(&bad_txid_reply, peer1).await.unwrap();
+
+            // 2. 4096 B packet with matching TXID but QR=0 must not trigger TCP fallback.
+            let (len2, peer2) = udp.recv_from(&mut buf).await.unwrap();
+            let mut qr_zero_reply = large_txt_response(&buf[..len2], 24, 200);
+            qr_zero_reply.truncate(MAX_UDP_DNS_PAYLOAD);
+            qr_zero_reply[2] &= !0x80;
+            assert_eq!(qr_zero_reply.len(), MAX_UDP_DNS_PAYLOAD);
+            udp.send_to(&qr_zero_reply, peer2).await.unwrap();
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = tcp.accept().await else {
+                    break;
+                };
+                server_connections.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let err1 = udp_exchange_message(server_addr, &mismatched_txid_query, None)
+            .await
+            .expect_err("4096 B reply with mismatched TXID must fail");
+        assert!(
+            err1.to_string().contains("transaction ID mismatch"),
+            "unexpected error for mismatched TXID: {err1:#}"
+        );
+        assert_eq!(
+            tcp_connections.load(Ordering::SeqCst),
+            0,
+            "mismatched-TXID 4096 B UDP reply must not trigger TCP fallback"
+        );
+
+        let err2 = udp_exchange_message(server_addr, &qr_zero_query, None)
+            .await
+            .expect_err("4096 B packet with QR=0 must fail");
+        assert!(
+            err2.to_string().contains("missing the response bit"),
+            "unexpected error for QR=0 packet: {err2:#}"
+        );
+        assert_eq!(
+            tcp_connections.load(Ordering::SeqCst),
+            0,
+            "QR=0 4096 B UDP packet must not trigger TCP fallback"
+        );
+
+        udp_task.await.unwrap();
+        tcp_task.abort();
+    })
+    .await
+    .unwrap();
+}

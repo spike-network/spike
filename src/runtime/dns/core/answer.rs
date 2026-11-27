@@ -721,6 +721,14 @@ fn is_udp_recv_truncated_error(error: &std::io::Error) -> bool {
     cfg!(windows) && error.raw_os_error() == Some(10040)
 }
 
+fn is_likely_truncated_relay_reply(query: &[u8], response: &[u8], buf_len: usize) -> bool {
+    response.len() == buf_len
+        && query.len() >= 12
+        && response.len() >= 12
+        && response[0..2] == query[0..2]
+        && (response[2] & 0x80) != 0
+}
+
 pub(crate) async fn udp_exchange_message(
     server: SocketAddr,
     query: &[u8],
@@ -751,7 +759,9 @@ pub(crate) async fn udp_exchange_message(
                         match validate_dns_response_for_relay(query, response, true) {
                             Ok(true) => None,
                             Ok(false) => Some(response.to_vec()),
-                            Err(error) if length == buf.len() => {
+                            Err(error)
+                                if is_likely_truncated_relay_reply(query, response, buf.len()) =>
+                            {
                                 debug!(
                                     %server,
                                     %error,
@@ -1422,5 +1432,44 @@ mod tests {
         let mut reply = response(&query);
         reply.splice(12..20, [7, b'o', b'n', b'e', b'.', b't', b'w', b'o']);
         assert!(parse_address_response(&query, &reply, false).is_err());
+    }
+
+    #[test]
+    fn likely_truncated_relay_reply_requires_full_buffer_matching_txid_and_qr() {
+        let query = build_query("origin.example.test", 1).unwrap();
+        let mut reply = response(&query);
+        reply.resize(MAX_UDP_DNS_PAYLOAD, 0);
+        assert!(is_likely_truncated_relay_reply(
+            &query,
+            &reply,
+            MAX_UDP_DNS_PAYLOAD
+        ));
+        assert!(!is_likely_truncated_relay_reply(
+            &query,
+            &reply[..MAX_UDP_DNS_PAYLOAD - 1],
+            MAX_UDP_DNS_PAYLOAD
+        ));
+        assert!(!is_likely_truncated_relay_reply(
+            &query[..11],
+            &reply,
+            MAX_UDP_DNS_PAYLOAD
+        ));
+        assert!(!is_likely_truncated_relay_reply(&query, &reply[..11], 11));
+
+        let mut wrong_txid = reply.clone();
+        wrong_txid[0] ^= 0xff;
+        assert!(!is_likely_truncated_relay_reply(
+            &query,
+            &wrong_txid,
+            MAX_UDP_DNS_PAYLOAD
+        ));
+
+        let mut qr_zero = reply;
+        qr_zero[2] &= !0x80;
+        assert!(!is_likely_truncated_relay_reply(
+            &query,
+            &qr_zero,
+            MAX_UDP_DNS_PAYLOAD
+        ));
     }
 }
