@@ -1522,6 +1522,18 @@ one URL share a row and use the shortest declared `script-update-interval` (defa
 older responses may omit the status field. A failed download or UTF-8 decode
 preserves the published script cache, including across offline restart.
 
+Remote Map Local `data=` files appear as `type = map-local` providers, once per
+URL, with `references` of `type = data` and the contributing `from_module`; local,
+text, and inline mappings do not create rows. They support individual, full, and
+scheduled refreshes through the same cache-generation pipeline as binary content
+bounded at 15 MiB. Repeated references share the shortest enabled
+`update-interval` (default 86400 seconds; zero uses the default and a negative
+value stops automatic refresh, so the row is fetched only while its cache is
+missing). `/status.provider_refresh.map_local_providers` and the
+`spike_provider_sources{kind="map-local"}` metric count unique remote Map Local
+sources; older responses may omit the status field. A failed download preserves
+the published cache.
+
 Script rows also supply `references` with `type = script` and `from_module`. The
 module instance name is retained when the actual declaration is loaded, including
 declarations expanded from local includes; null identifies the main profile.
@@ -1556,8 +1568,8 @@ causing additional downloads.
 `GET /v1/external_resources` (also `/external_resources`) returns
 `{ "defines": [...] }` from the same native inventory. Each reference becomes a
 row with `path`, `type`, `key`, `local`, `ready`, `updating`, and `fromModule`.
-Types are `ruleset`, `domainset`, `policy-group`, `script`, and `data` (includes
-and country/ASN databases). `key` is the existing native provider ID; multiple
+Types are `ruleset`, `domainset`, `policy-group`, `script`, and `data` (includes,
+remote Map Local files, and country/ASN databases). `key` is the existing native provider ID; multiple
 references to one provider retain their paired types/origins and share that key.
 `ready` describes available content independently of `updating`. Remote rows
 include `updatedAt` (last successful cache download, UNIX seconds, or zero);

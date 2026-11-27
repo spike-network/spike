@@ -1199,6 +1199,10 @@ impl ControlPlane {
             &snap.scripts.script_resources(),
             &snap.ruleset_source_references,
         );
+        providers.extend(crate::runtime::provider::refresh::list_map_local_providers(
+            &snap.http_inspect.map_local.remote_resources(),
+            &self.directories.cache_dir,
+        ));
         providers.extend(crate::runtime::provider::refresh::list_geodata_providers(
             &snap.general,
             &snap.geoip.provider_status(),

@@ -80,7 +80,7 @@ pub(super) fn section_classification(name: &str, kind: SectionKind) -> Classific
         ),
         "map local" => classified(
             CapabilityStatus::Active,
-            "returns text, tiny-gif, base64, local file, or cached remote file responses on the HTTP engine path",
+            "returns text, tiny-gif, base64, local file, or cached remote file responses on the HTTP engine path; remote files refresh by update-interval",
         ),
         "panel" => classified(
             CapabilityStatus::Partial,

@@ -1,13 +1,18 @@
 //! `[Map Local]` mock responses for the HTTP engine.
 
 use crate::profile::{Entry, Profile};
+use crate::runtime::provider::refresh::{DEFAULT_MAP_LOCAL_UPDATE_INTERVAL, MapLocalResource};
 use crate::runtime::url_pattern::UrlPattern;
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const MAX_REGEX_SIZE: usize = 64 * 1024;
-const MAX_MAP_LOCAL_BYTES: usize = 15 * 1024 * 1024;
+pub(crate) const MAX_MAP_LOCAL_BYTES: usize = 15 * 1024 * 1024;
+/// Cache freshness used when automatic updates are disabled: a cached file is
+/// kept, while a missing one is still downloaded once.
+const DISABLED_UPDATE_FRESHNESS: Duration = Duration::from_secs(u64::MAX / 4);
 
 const TINY_GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
@@ -41,6 +46,8 @@ struct MapLocalRule {
     data: MapLocalData,
     status: u16,
     headers: Vec<(String, String)>,
+    /// Source and refresh period of remote file data, kept after loading.
+    remote: Option<MapLocalResource>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,7 +168,11 @@ impl MapLocalRules {
                             &file.to_string_lossy(),
                         )
                     });
-                rules.push(parse_map_local(value, base_dir, confined)?);
+                let mut rule = parse_map_local(value, base_dir, confined)?;
+                if let Some(remote) = &mut rule.remote {
+                    remote.module = module.clone();
+                }
+                rules.push(rule);
             }
         }
         Ok(Self { rules })
@@ -207,12 +218,18 @@ impl MapLocalRules {
         let mut total = 0usize;
         for rule in &mut self.rules {
             if let MapLocalData::RemoteUrl(url) = &rule.data {
+                let freshness = rule
+                    .remote
+                    .as_ref()
+                    .map_or(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL, |remote| {
+                        remote.update_interval.unwrap_or(DISABLED_UPDATE_FRESHNESS)
+                    });
                 let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
                     url,
                     Path::new("."),
                     "map-local",
                     "map-local",
-                    std::time::Duration::from_secs(86_400),
+                    freshness,
                     &opts,
                     fetch_policy,
                 )
@@ -323,6 +340,15 @@ impl MapLocalRules {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// Remote file sources in declaration order, for refresh scheduling and
+    /// the provider inventory.
+    pub(crate) fn remote_resources(&self) -> Vec<MapLocalResource> {
+        self.rules
+            .iter()
+            .filter_map(|rule| rule.remote.clone())
+            .collect()
     }
 
     pub async fn resolve(&self, url: &str) -> Result<Option<MappedResponse>> {
@@ -463,6 +489,7 @@ fn parse_map_local(line: &str, base_dir: &Path, confined: bool) -> Result<MapLoc
     let mut data = None;
     let mut status = 200u16;
     let mut headers = Vec::new();
+    let mut update_interval = Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL);
     for token in &tokens[1..] {
         let Some((key, value)) = token.split_once('=') else {
             bail!("Map Local parameter `{token}` must be key=value");
@@ -478,6 +505,7 @@ fn parse_map_local(line: &str, base_dir: &Path, confined: bool) -> Result<MapLoc
                     .with_context(|| format!("invalid Map Local status-code `{value}`"))?;
             }
             "header" => headers = parse_mapped_headers(unquote(value))?,
+            "update-interval" => update_interval = parse_update_interval(unquote(value))?,
             other => bail!("unknown Map Local parameter `{other}`"),
         }
     }
@@ -523,11 +551,36 @@ fn parse_map_local(line: &str, base_dir: &Path, confined: bool) -> Result<MapLoc
         }
         other => bail!("unknown Map Local data-type `{other}`"),
     };
+    // Local and inline data are reread on reload, so the period only applies
+    // to remote files.
+    let remote = match &data {
+        MapLocalData::RemoteUrl(url) => Some(MapLocalResource {
+            source: url.clone(),
+            module: None,
+            update_interval,
+        }),
+        _ => None,
+    };
     Ok(MapLocalRule {
         url_pattern,
         data,
         status,
         headers,
+        remote,
+    })
+}
+
+/// `0` keeps the default period and a negative value disables automatic
+/// updates, matching rule set resources.
+fn parse_update_interval(value: &str) -> Result<Option<Duration>> {
+    let seconds: i64 = value
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid Map Local update-interval `{value}`"))?;
+    Ok(match seconds {
+        0 => Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL),
+        1.. => Some(Duration::from_secs(seconds.unsigned_abs())),
+        _ => None,
     })
 }
 
@@ -845,6 +898,124 @@ mod tests {
         let error = rule.render().await.unwrap_err().to_string();
         assert!(error.contains("was not fetched"), "{error}");
         assert!(error.contains("example.test/a.json"), "{error}");
+    }
+
+    #[test]
+    fn remote_update_interval_follows_rule_set_semantics() {
+        let rule = |suffix: &str| {
+            parse_map_local(
+                &format!(
+                    r#"^http://mock.example.test/ data-type=file data="https://example.test/a.json"{suffix}"#
+                ),
+                Path::new("."),
+                false,
+            )
+        };
+        let interval = |suffix: &str| rule(suffix).unwrap().remote.unwrap().update_interval;
+        assert_eq!(interval(""), Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL));
+        assert_eq!(
+            interval(" update-interval=0"),
+            Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL)
+        );
+        assert_eq!(
+            interval(" update-interval=600"),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(interval(r#" UPDATE-INTERVAL="-1""#), None);
+        let error = rule(" update-interval=daily").unwrap_err().to_string();
+        assert!(
+            error.contains("invalid Map Local update-interval"),
+            "{error}"
+        );
+        let text = parse_map_local(
+            "^http://mock.example.test/ data-type=text data=mock update-interval=60",
+            Path::new("."),
+            false,
+        )
+        .unwrap();
+        assert!(text.remote.is_none());
+    }
+
+    #[test]
+    fn remote_resources_keep_module_origin_and_declaration_order() {
+        let profile = crate::profile::parse_str(
+            "[General]\n[Map Local]\n^http://mock.example.test/a data=https://example.test/a.json update-interval=-1\n^http://mock.example.test/text data-type=text data=mock\n^http://mock.example.test/b data=https://example.test/b.json\n",
+            &crate::profile::ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let resources = MapLocalRules::from_profile(&profile, Path::new("."))
+            .unwrap()
+            .remote_resources();
+        assert_eq!(
+            resources,
+            [
+                MapLocalResource {
+                    source: "https://example.test/a.json".into(),
+                    module: None,
+                    update_interval: None,
+                },
+                MapLocalResource {
+                    source: "https://example.test/b.json".into(),
+                    module: None,
+                    update_interval: Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_update_interval_keeps_an_old_cache_without_fetching() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "spike-map-local-disabled-{:032x}",
+            rand::random::<u128>()
+        ));
+        // Nothing listens on the discard port, so any fetch attempt fails.
+        let url = "http://127.0.0.1:9/a.json";
+        let cache =
+            crate::runtime::provider::remote_cache::cache_file(&cache_dir, "map-local", url);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"cached").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+            cache_dir: cache_dir.clone(),
+            allow_stale_on_error: false,
+            ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
+        };
+        let load = |suffix: &str| {
+            let line = format!("^http://mock.example.test/ data={url}{suffix}");
+            let opts = opts.clone();
+            async move {
+                let mut rules = MapLocalRules {
+                    rules: vec![parse_map_local(&line, Path::new("."), false).unwrap()],
+                };
+                rules
+                    .fetch_remote_files(
+                        &opts,
+                        &crate::runtime::provider::remote_cache::RemoteFetchPolicy::default(),
+                    )
+                    .await
+                    .map(|()| rules)
+            }
+        };
+        let rules = load(" update-interval=-1").await.unwrap();
+        let mapped = rules
+            .resolve("http://mock.example.test/")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mapped.body, b"cached");
+        // A positive interval treats the same cache as stale and refetches.
+        assert!(load(" update-interval=3600").await.is_err());
+        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[tokio::test]

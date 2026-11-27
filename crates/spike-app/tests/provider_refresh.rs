@@ -27,6 +27,7 @@ struct ProviderResponse {
     country_body: Vec<u8>,
     asn_body: Vec<u8>,
     module_body: Vec<u8>,
+    map_local_body: Vec<u8>,
 }
 
 struct ProviderServer {
@@ -36,6 +37,7 @@ struct ProviderServer {
     rules_requests: Arc<AtomicU64>,
     include_requests: Arc<AtomicU64>,
     script_requests: Arc<AtomicU64>,
+    map_local_requests: Arc<AtomicU64>,
     country_requests: Arc<AtomicU64>,
     asn_requests: Arc<AtomicU64>,
     block_policy_fetches: Arc<AtomicBool>,
@@ -58,11 +60,13 @@ impl ProviderServer {
                 .to_vec(),
             asn_body: include_bytes!("../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb").to_vec(),
             module_body: Vec::new(),
+            map_local_body: vec![0, 0xff, b'm', b'a', b'p'],
         }));
         let policy_requests = Arc::new(AtomicU64::new(0));
         let rules_requests = Arc::new(AtomicU64::new(0));
         let include_requests = Arc::new(AtomicU64::new(0));
         let script_requests = Arc::new(AtomicU64::new(0));
+        let map_local_requests = Arc::new(AtomicU64::new(0));
         let country_requests = Arc::new(AtomicU64::new(0));
         let asn_requests = Arc::new(AtomicU64::new(0));
         let block_policy_fetches = Arc::new(AtomicBool::new(false));
@@ -74,6 +78,7 @@ impl ProviderServer {
         let thread_rules_requests = Arc::clone(&rules_requests);
         let thread_include_requests = Arc::clone(&include_requests);
         let thread_script_requests = Arc::clone(&script_requests);
+        let thread_map_local_requests = Arc::clone(&map_local_requests);
         let thread_country_requests = Arc::clone(&country_requests);
         let thread_asn_requests = Arc::clone(&asn_requests);
         let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
@@ -137,6 +142,14 @@ impl ProviderServer {
                                 "200 OK",
                                 thread_response.lock().unwrap().script_body.clone(),
                             )
+                        } else if path == "/map.bin" {
+                            thread_map_local_requests.fetch_add(1, Ordering::Relaxed);
+                            let body = thread_response.lock().unwrap().map_local_body.clone();
+                            if body.is_empty() {
+                                ("503 Service Unavailable", b"unavailable".to_vec())
+                            } else {
+                                ("200 OK", body)
+                            }
                         } else if path == "/country.mmdb" {
                             thread_country_requests.fetch_add(1, Ordering::Relaxed);
                             (
@@ -175,6 +188,7 @@ impl ProviderServer {
             rules_requests,
             include_requests,
             script_requests,
+            map_local_requests,
             country_requests,
             asn_requests,
             block_policy_fetches,
@@ -1742,6 +1756,71 @@ fn module_script_resources_keep_ownership_without_extra_downloads() {
     runtime.restart();
     assert_origins(&runtime.providers(), &expected, &included);
     assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+}
+
+#[test]
+fn remote_map_local_files_are_refreshable_providers() {
+    let _test_guard = lock_provider_refresh_test();
+    let server = ProviderServer::start("Node-A");
+    let url = server.url("/map.bin");
+    let mut runtime = RunningSpike::start_with_profile(format!(
+        "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
+         [Map Local]\n\
+         ^http://map\\.example\\.test/a data-type=file data=\"{url}\" update-interval=3600\n\
+         ^http://map\\.example\\.test/b data-type=file data=\"{url}\" update-interval=600\n\
+         [Rule]\nFINAL,DIRECT\n"
+    ));
+    assert_eq!(server.map_local_requests.load(Ordering::Relaxed), 1);
+    let row = runtime.provider("map-local");
+    assert_eq!(row["source"], url);
+    assert_eq!(row["source_kind"], "remote");
+    assert_eq!(row["status"], "ready");
+    assert_eq!(row["update_interval_seconds"], 600);
+    assert_eq!(
+        row["references"],
+        serde_json::json!([{ "type": "data", "from_module": null }])
+    );
+    assert_eq!(
+        runtime.status()["provider_refresh"]["map_local_providers"],
+        1
+    );
+    assert_eq!(
+        runtime.cached_resource("map-local"),
+        [0, 0xff, b'm', b'a', b'p']
+    );
+    let id = row["id"].as_str().unwrap().to_owned();
+
+    server.response.lock().unwrap().map_local_body = vec![0xfe, b'n', b'e', b'w'];
+    let refreshed = runtime.force_refresh_target(Some(&id));
+    assert!(
+        refreshed.status().is_success(),
+        "{}",
+        refreshed.text().unwrap()
+    );
+    assert_eq!(server.map_local_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        runtime.cached_resource("map-local"),
+        [0xfe, b'n', b'e', b'w']
+    );
+    assert_eq!(runtime.provider_id("map-local"), id);
+
+    let revision = runtime.status()["revision"].clone();
+    server.response.lock().unwrap().map_local_body = Vec::new();
+    let failed = runtime.force_refresh_target(Some(&id));
+    assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(runtime.status()["revision"], revision);
+    assert!(runtime.provider("map-local")["last_refresh_error"].is_string());
+    assert_eq!(
+        runtime.cached_resource("map-local"),
+        [0xfe, b'n', b'e', b'w']
+    );
+    drop(server);
+    runtime.restart();
+    assert_eq!(
+        runtime.cached_resource("map-local"),
+        [0xfe, b'n', b'e', b'w']
+    );
+    assert_eq!(runtime.provider("map-local")["status"], "ready");
 }
 
 #[cfg(feature = "scripting")]

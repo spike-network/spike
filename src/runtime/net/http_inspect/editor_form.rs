@@ -138,6 +138,15 @@ pub fn rewrite_form_schema(section: &str) -> Result<Vec<RewriteFormField>> {
                 ..field("status-code", "Status Code")
             },
             field("header", "Response Headers"),
+            // Applies to remote file data; empty keeps the 24-hour default.
+            when(
+                RewriteFormField {
+                    kind: "number",
+                    ..field("update-interval", "Update Interval")
+                },
+                "data-type",
+                &["file"],
+            ),
         ],
         "Port Forwarding" => vec![
             field("listen", "Listen Address"),
@@ -503,6 +512,10 @@ mod tests {
             ),
             ("Map Local", "^https://example.test data-type=tiny-gif"),
             (
+                "Map Local",
+                r#"^https://example.test data-type=file data="https://mock.example.test/a.json" update-interval=-1"#,
+            ),
+            (
                 "Port Forwarding",
                 "[::1]:12345 [2001:db8::1]:443 policy=Mock",
             ),
@@ -575,6 +588,37 @@ mod tests {
         let parsed = parse_rewrite_form_definition("Map Local", &encoded).unwrap();
         assert_eq!(parsed.parameters[1], ["data", "old"]);
         assert_eq!(parsed.values["data"], "new value");
+    }
+
+    #[test]
+    fn map_local_update_interval_is_a_form_field_and_survives_saves() {
+        let mut definition = parse_rewrite_form_definition(
+            "Map Local",
+            "^https://example.test data-type=file data=https://mock.example.test/a.json",
+        )
+        .unwrap();
+        assert_eq!(definition.values["update-interval"], "");
+        assert_eq!(
+            serialize_rewrite_form_definition("Map Local", &definition).unwrap(),
+            "^https://example.test data-type=file data=https://mock.example.test/a.json"
+        );
+        definition
+            .values
+            .insert("update-interval".into(), "3600".into());
+        let encoded = serialize_rewrite_form_definition("Map Local", &definition).unwrap();
+        assert_eq!(
+            encoded,
+            "^https://example.test data-type=file data=https://mock.example.test/a.json update-interval=3600"
+        );
+        let mut parsed = parse_rewrite_form_definition("Map Local", &encoded).unwrap();
+        assert_eq!(parsed.values["update-interval"], "3600");
+        parsed.values.insert("status-code".into(), "201".into());
+        let saved = serialize_rewrite_form_definition("Map Local", &parsed).unwrap();
+        assert!(saved.contains("update-interval=3600"), "{saved}");
+        definition
+            .values
+            .insert("update-interval".into(), "soon".into());
+        assert!(serialize_rewrite_form_definition("Map Local", &definition).is_err());
     }
 
     #[cfg(feature = "jq-rewrite")]

@@ -4134,6 +4134,13 @@
             "null"
           ]
         },
+        "map_local_providers": {
+          "default": 0,
+          "description": "Unique remote Map Local file sources.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "next_attempt_unix": {
           "format": "uint64",
           "minimum": 0,
@@ -4173,6 +4180,7 @@
         "ruleset_providers",
         "include_providers",
         "script_providers",
+        "map_local_providers",
         "refreshing",
         "attempts_total",
         "successes_total",

@@ -18,7 +18,8 @@ pub(super) enum SnapshotActivationReason {
 #[derive(Clone)]
 pub(super) struct FetchedProvider {
     pub(super) provider: ExternalProvider,
-    pub(super) text: Option<String>,
+    /// Downloaded cache bytes; text resources are already validated as UTF-8.
+    pub(super) body: Option<Vec<u8>>,
     pub(super) database: Option<Vec<u8>>,
 }
 
@@ -323,6 +324,7 @@ impl ControlPlane {
             "policy-group" => (self.directories.cache_dir.join("policy-path"), ""),
             "include" => (self.directories.cache_dir.clone(), "include"),
             "script" => (self.directories.cache_dir.clone(), "scripts"),
+            "map-local" => (self.directories.cache_dir.clone(), "map-local"),
             _ => (self.directories.cache_dir.clone(), "ruleset"),
         };
         let _ = crate::runtime::provider::remote_cache::touch_cache_mtime(
@@ -341,7 +343,7 @@ impl ControlPlane {
     ) -> Result<FetchedProvider> {
         let mut fetched = FetchedProvider {
             provider: provider.clone(),
-            text: None,
+            body: None,
             database: None,
         };
         if let Some(database) = provider.geodata_database() {
@@ -385,7 +387,7 @@ impl ControlPlane {
         let interval = Duration::from_secs(provider.update_interval_seconds.max(1));
         let (cache_dir, namespace, resource_kind) =
             Self::provider_cache_location(provider, &self.directories.cache_dir);
-        let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
+        let mut opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
             // Nothing is written here; the path only keys concurrent fetches.
             cache_dir,
             force_refresh: true,
@@ -394,6 +396,32 @@ impl ControlPlane {
             cache_writes: false,
             ..Default::default()
         };
+        if provider.type_name == "map-local" {
+            // Mapped responses may be binary and use their own size bound.
+            opts.max_bytes = crate::runtime::http_inspect::map_local::MAX_MAP_LOCAL_BYTES;
+            let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
+                &provider.source,
+                &base_dir,
+                namespace,
+                resource_kind,
+                interval,
+                &opts,
+                &fetch_policy,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "force-fetch {} provider {} from {}",
+                    provider.type_name,
+                    provider.id,
+                    crate::runtime::provider::remote_cache::display_remote_resource(
+                        &provider.source
+                    )
+                )
+            })?;
+            fetched.body = Some(body);
+            return Ok(fetched);
+        }
         let (text, _) = crate::runtime::provider::remote_cache::load_text_with_policy(
             &provider.source,
             &base_dir,
@@ -421,7 +449,7 @@ impl ControlPlane {
                 crate::runtime::provider::remote_cache::display_remote_resource(&provider.source)
             );
         }
-        fetched.text = Some(text);
+        fetched.body = Some(text.into_bytes());
         Ok(fetched)
     }
 
@@ -433,6 +461,7 @@ impl ControlPlane {
             "policy-group" => (cache_root.join("policy-path"), "", "policy-path"),
             "include" => (cache_root.to_path_buf(), "include", "include"),
             "script" => (cache_root.to_path_buf(), "scripts", "script"),
+            "map-local" => (cache_root.to_path_buf(), "map-local", "map-local"),
             _ => (cache_root.to_path_buf(), "ruleset", "ruleset"),
         }
     }
@@ -442,7 +471,7 @@ impl ControlPlane {
         cache_generation: &Arc<crate::runtime::provider::cache_generation::CacheGeneration>,
     ) -> Result<()> {
         for fetched in fetched {
-            let Some(text) = fetched.text.as_deref() else {
+            let Some(body) = fetched.body.as_deref() else {
                 continue;
             };
             let (cache_dir, namespace, _) =
@@ -452,7 +481,7 @@ impl ControlPlane {
                 &cache_dir,
                 namespace,
                 &fetched.provider.source,
-                text.as_bytes(),
+                body,
             )
             .await?;
         }
@@ -698,7 +727,11 @@ impl ControlPlane {
                 !prepared.general.disable_geoip_db_auto_update,
             )
             .with_remote_includes(&prepared.remote_include_resources, cache_view)
-            .with_scripts(&prepared.scripts.script_resources(), cache_view);
+            .with_scripts(&prepared.scripts.script_resources(), cache_view)
+            .with_map_local(
+                &prepared.http_inspect.map_local.remote_resources(),
+                cache_view,
+            );
         }
         let crate::runtime::control::reload::SnapshotActivationPlan {
             reload,

@@ -914,7 +914,9 @@ async fn load_snapshot_inner(
     } else {
         scripts
     };
-    let provider_refresh = provider_refresh.with_scripts(&scripts.script_resources(), cache_root);
+    let provider_refresh = provider_refresh
+        .with_scripts(&scripts.script_resources(), cache_root)
+        .with_map_local(&http_inspect.map_local.remote_resources(), cache_root);
     router.attach_scripts(
         Arc::clone(&scripts) as Arc<dyn crate::runtime::router::RuleScriptEvaluator>
     );

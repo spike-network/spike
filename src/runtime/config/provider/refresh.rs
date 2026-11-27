@@ -75,6 +75,19 @@ pub(crate) struct ScriptResource {
     pub module: Option<String>,
     pub update_interval: Duration,
 }
+
+/// Refresh period of remote Map Local data without an `update-interval`, or with `0`.
+pub(crate) const DEFAULT_MAP_LOCAL_UPDATE_INTERVAL: Duration = Duration::from_secs(86_400);
+
+/// Remote file data of one Map Local rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MapLocalResource {
+    pub source: String,
+    pub module: Option<String>,
+    /// `None` disables automatic updates; a missing cache is still fetched once.
+    pub update_interval: Option<Duration>,
+}
+
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_REFRESH_SLEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 const MAX_JITTER: Duration = Duration::from_secs(60);
@@ -87,6 +100,7 @@ pub struct ProviderRefreshPlan {
     pub(crate) ruleset_providers: usize,
     pub(crate) include_providers: usize,
     pub(crate) script_providers: usize,
+    pub(crate) map_local_providers: usize,
     pub(crate) geoip_provider: bool,
     pub next_refresh_after: Option<Duration>,
     pub(crate) interval: Option<Duration>,
@@ -200,6 +214,36 @@ impl ProviderRefreshPlan {
                 remote_cache::next_refresh_after(cache_root, "scripts", source, usage.interval),
                 usage.interval,
             );
+        }
+        self
+    }
+
+    pub(crate) fn with_map_local(
+        mut self,
+        resources: &[MapLocalResource],
+        cache_root: &Path,
+    ) -> Self {
+        for (source, usage) in map_local_resources(resources) {
+            self.map_local_providers += 1;
+            match usage.interval {
+                Some(interval) => self.consider(
+                    remote_cache::next_refresh_after(cache_root, "map-local", source, interval),
+                    interval,
+                ),
+                // Automatic updates are off, but a missing cache is still fetched
+                // once. The default period only paces that fetch and its retries.
+                None if remote_cache::next_refresh_after(
+                    cache_root,
+                    "map-local",
+                    source,
+                    Duration::MAX,
+                )
+                .is_zero() =>
+                {
+                    self.consider(Duration::ZERO, DEFAULT_MAP_LOCAL_UPDATE_INTERVAL);
+                }
+                None => {}
+            }
         }
         self
     }
@@ -358,6 +402,7 @@ impl ProviderRefreshState {
             ruleset_providers: state.plan.ruleset_providers,
             include_providers: state.plan.include_providers,
             script_providers: state.plan.script_providers,
+            map_local_providers: state.plan.map_local_providers,
             interval_seconds: state.plan.interval_seconds(),
             next_attempt_unix: state.next_attempt_unix,
             refreshing: state.refreshing,
@@ -824,6 +869,70 @@ pub(crate) fn list_geodata_providers(
     .collect()
 }
 
+/// Remote Map Local files, one row per URL shared by all rules that use it.
+pub(crate) fn list_map_local_providers(
+    resources: &[MapLocalResource],
+    cache_root: &Path,
+) -> Vec<ExternalProvider> {
+    map_local_resources(resources)
+        .into_iter()
+        .map(|(source, usage)| {
+            let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "map-local", source);
+            ExternalProvider {
+                id: provider_id("map-local", "", source),
+                type_name: "map-local".into(),
+                source: source.to_owned(),
+                source_kind: "remote".into(),
+                ruleset_types: Vec::new(),
+                references: usage
+                    .modules
+                    .into_iter()
+                    .map(|module| ControlProviderReference {
+                        type_name: "data".into(),
+                        from_module: module.map(str::to_owned),
+                    })
+                    .collect(),
+                group: None,
+                status: if last_updated_unix.is_some() {
+                    "ready"
+                } else {
+                    "missing"
+                }
+                .into(),
+                last_updated_unix,
+                update_interval_seconds: usage.interval.map_or(0, |interval| interval.as_secs()),
+            }
+        })
+        .collect()
+}
+
+struct MapLocalResourceUsage<'a> {
+    /// Shortest enabled period; `None` only when every rule disables updates.
+    interval: Option<Duration>,
+    modules: BTreeSet<Option<&'a str>>,
+}
+
+fn map_local_resources(
+    resources: &[MapLocalResource],
+) -> std::collections::BTreeMap<&str, MapLocalResourceUsage<'_>> {
+    let mut usage = std::collections::BTreeMap::<&str, MapLocalResourceUsage<'_>>::new();
+    for resource in resources {
+        let interval = resource.update_interval.map(normalize_interval);
+        let entry = usage
+            .entry(&resource.source)
+            .or_insert_with(|| MapLocalResourceUsage {
+                interval,
+                modules: BTreeSet::new(),
+            });
+        entry.interval = match (entry.interval, interval) {
+            (Some(current), Some(interval)) => Some(current.min(interval)),
+            (current, interval) => current.or(interval),
+        };
+        entry.modules.insert(resource.module.as_deref());
+    }
+    usage
+}
+
 struct ScriptResourceUsage<'a> {
     interval: Duration,
     modules: BTreeSet<Option<&'a str>>,
@@ -1078,6 +1187,84 @@ mod tests {
         let local_only = ProviderRefreshPlan::default().with_scripts(&scripts[2..], &root);
         assert!(!local_only.enabled());
         assert_eq!(local_only.script_providers, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn map_local_inventory_and_schedule_share_the_shortest_enabled_interval() {
+        let root =
+            std::env::temp_dir().join(format!("spike-map-local-plan-{:x}", rand::random::<u64>()));
+        let shared = "https://mock.example.test/shared.json";
+        let disabled = "https://mock.example.test/disabled.json";
+        let resource =
+            |source: &str, module: Option<&str>, interval: Option<u64>| MapLocalResource {
+                source: source.into(),
+                module: module.map(str::to_owned),
+                update_interval: interval.map(Duration::from_secs),
+            };
+        let resources = vec![
+            resource(shared, Some("Alpha"), None),
+            resource(shared, None, Some(3600)),
+            resource(shared, None, Some(60)),
+            resource(disabled, None, None),
+        ];
+        let cache = remote_cache::cache_file(&root, "map-local", shared);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, b"\0mapped").unwrap();
+
+        let list = list_map_local_providers(&resources, &root);
+        assert_eq!(list.len(), 2);
+        let row = |source: &str| list.iter().find(|p| p.source == source).unwrap();
+        assert_eq!(row(shared).type_name, "map-local");
+        assert_eq!(row(shared).id, provider_id("map-local", "", shared));
+        assert_eq!(row(shared).update_interval_seconds, 60);
+        assert_eq!(row(shared).status, "ready");
+        assert_eq!(
+            row(shared).references,
+            [
+                ControlProviderReference {
+                    type_name: "data".into(),
+                    from_module: None
+                },
+                ControlProviderReference {
+                    type_name: "data".into(),
+                    from_module: Some("Alpha".into())
+                },
+            ]
+        );
+        assert_eq!(row(disabled).update_interval_seconds, 0);
+        assert_eq!(row(disabled).status, "missing");
+        // Only the missing disabled source is due; the fresh shared cache is not.
+        let due = due_external_providers(list.clone());
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].source, disabled);
+
+        let plan = ProviderRefreshPlan::default().with_map_local(&resources, &root);
+        assert_eq!(plan.map_local_providers, 2);
+        assert_eq!(plan.next_refresh_after, Some(Duration::ZERO));
+        assert_eq!(plan.interval, Some(DEFAULT_MAP_LOCAL_UPDATE_INTERVAL));
+        assert_eq!(
+            ProviderRefreshState::new(plan)
+                .snapshot()
+                .map_local_providers,
+            2
+        );
+
+        let cached = remote_cache::cache_file(&root, "map-local", disabled);
+        std::fs::write(&cached, b"old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cached)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60))
+            .unwrap();
+        let plan = ProviderRefreshPlan::default().with_map_local(&resources, &root);
+        assert_eq!(plan.interval, Some(Duration::from_secs(60)));
+        assert!(plan.next_refresh_after.unwrap() > Duration::from_secs(55));
+        assert!(due_external_providers(list_map_local_providers(&resources, &root)).is_empty());
+        let disabled_only = ProviderRefreshPlan::default().with_map_local(&resources[3..], &root);
+        assert_eq!(disabled_only.map_local_providers, 1);
+        assert!(!disabled_only.enabled());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1414,6 +1601,7 @@ mod tests {
             ruleset_providers: 0,
             include_providers: 0,
             script_providers: 0,
+            map_local_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(10)),
             interval: Some(Duration::from_secs(10)),
@@ -1440,6 +1628,7 @@ mod tests {
                 ruleset_providers: 0,
                 include_providers: 0,
                 script_providers: 0,
+                map_local_providers: 0,
                 geoip_provider: false,
                 next_refresh_after: Some(Duration::MAX),
                 interval: Some(Duration::MAX),
@@ -1456,6 +1645,7 @@ mod tests {
             ruleset_providers: 0,
             include_providers: 0,
             script_providers: 0,
+            map_local_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::ZERO),
             interval: Some(Duration::from_secs(24 * 60 * 60)),
@@ -1499,6 +1689,7 @@ mod tests {
             ruleset_providers: 1,
             include_providers: 0,
             script_providers: 0,
+            map_local_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(600)),
             interval: Some(Duration::from_secs(3_600)),
@@ -1533,6 +1724,7 @@ mod tests {
             ruleset_providers: 1,
             include_providers: 0,
             script_providers: 0,
+            map_local_providers: 0,
             geoip_provider: false,
             next_refresh_after: Some(Duration::from_secs(5)),
             interval: Some(Duration::from_secs(5)),

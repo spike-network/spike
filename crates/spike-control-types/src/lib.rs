@@ -656,6 +656,9 @@ pub struct ControlProviderRefresh {
     pub include_providers: usize,
     #[serde(default)]
     pub script_providers: usize,
+    /// Unique remote Map Local file sources.
+    #[serde(default)]
+    pub map_local_providers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

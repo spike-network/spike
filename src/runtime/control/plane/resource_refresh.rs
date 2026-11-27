@@ -112,8 +112,8 @@ impl ControlPlane {
         self.submit_provider_request(request, false, true)
     }
 
-    /// Re-downloads the remote rule sets and scripts an installed module
-    /// references, so installing a module again from its URL also renews
+    /// Re-downloads the remote rule sets, scripts and Map Local files an
+    /// installed module references, so installing a module again from its URL also renews
     /// its resources. Resources fetched while the install activated (at or
     /// after `installed_at`) are skipped. Runs in the background: a failed
     /// download is reported on the resource and never undoes the install.
@@ -123,7 +123,10 @@ impl ControlPlane {
             .into_iter()
             .filter(|provider| {
                 provider.source_kind == "remote"
-                    && matches!(provider.type_name.as_str(), "ruleset" | "script")
+                    && matches!(
+                        provider.type_name.as_str(),
+                        "ruleset" | "script" | "map-local"
+                    )
                     && provider
                         .references
                         .iter()
