@@ -490,6 +490,43 @@ async fn split_dns_route_resolves_through_its_restricted_nameserver() {
 }
 
 #[tokio::test]
+async fn split_dns_route_without_plain_ip_resolver_is_left_to_the_daemon() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Nothing answers on this listener, so any query through the policy
+        // (split route or dns-server) would hang until the timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let custom: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let session = session(listener.local_addr().unwrap(), vec![custom]);
+        *session.split_dns.write().unwrap() = vec![
+            SplitDnsRoute {
+                domain: "connector.example.test".into(),
+                resolvers: vec!["https://100.64.0.53/dns-query".into()],
+            },
+            SplitDnsRoute {
+                domain: "empty.example.test".into(),
+                resolvers: Vec::new(),
+            },
+        ];
+        for host in ["app.connector.example.test", "Empty.Example.Test."] {
+            assert!(
+                session.resolve_target(host).await.unwrap().is_empty(),
+                "{host}"
+            );
+        }
+        session.host_resolver.store(Some(host_resolver(
+            "alias.example.test = app.connector.example.test",
+        )));
+        assert_eq!(
+            session.resolve_target("alias.example.test").await.unwrap(),
+            vec!["app.connector.example.test".to_string()]
+        );
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn invalid_custom_dns_datagram_retains_consumed_wire_bytes() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

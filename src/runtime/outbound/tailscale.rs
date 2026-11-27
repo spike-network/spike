@@ -1260,8 +1260,15 @@ impl TailscaleSession {
             &normalized,
         )
         .cloned();
-        if split_route.is_none() && self.custom_dns.is_empty() {
-            // The daemon resolves the name; an alias hands it the target.
+        // The daemon resolves the name; an alias hands it the target. That
+        // includes split DNS routes whose resolvers are not plain IP
+        // nameservers (for example DoH resolvers of app connectors), which only
+        // the daemon can reach.
+        let daemon_resolves = match &split_route {
+            Some(route) => route.socket_resolvers().is_empty(),
+            None => self.custom_dns.is_empty(),
+        };
+        if daemon_resolves {
             return Ok(if aliased {
                 vec![normalized]
             } else {
@@ -1282,11 +1289,6 @@ impl TailscaleSession {
         let (addresses, ttl) = match &split_route {
             Some(route) => {
                 let servers = route.socket_resolvers();
-                ensure!(
-                    !servers.is_empty(),
-                    "Tailscale split DNS route `{}` has no plain IP resolver for `{normalized}`",
-                    route.domain
-                );
                 let resolved = self
                     .resolve_with_servers(&servers, &normalized, "split DNS")
                     .await?;
