@@ -93,7 +93,7 @@ TimeoutStopSec=40s
 
 ### WireGuard TCP 内存预算
 
-WireGuard 用户态 TCP netstack 按 `effective_ram / 16` 自动推导进程级缓冲总预算，默认钳位在 `32 MiB`–`512 MiB`（无法读取内存时回退 `64 MiB`）。Spike 会取 `/proc/meminfo` `MemTotal` 与沿 `/proc/self/cgroup` 祖先链读取到的 cgroup 限额的较小值，同时支持 cgroup v2（`memory.max` 与 `memory.high`）和 cgroup v1（`memory.limit_in_bytes` 与 `memory.stat` 中的 `hierarchical_memory_limit`），因此在 drop-in 中设置 `MemoryMax=` 或仅设置 `MemoryHigh=` 都会自动收缩预算。
+WireGuard 用户态 TCP netstack 按 `effective_ram / 16` 自动推导进程级缓冲总预算，默认钳位在 `32 MiB`–`512 MiB`（无法读取内存时回退 `64 MiB`）。Spike 探测宿主内存时优先读取 `/proc/meminfo` `MemTotal`；虽然默认 unit 启用了 `ProcSubset=pid`（会隐藏 `/proc/meminfo`），Spike 会自动回退到 `sysinfo(2)`（已由 `SystemCallFilter=@system-service` 允许）获取宿主总内存，同时仍通过 `/proc/self/cgroup` 与 `/sys/fs/cgroup` 沿祖先链读取 cgroup 限额并取两者较小值。cgroup 探测同时支持 cgroup v2（`memory.max` 与 `memory.high`）和 cgroup v1（`memory.limit_in_bytes` 与 `memory.stat` 中的 `hierarchical_memory_limit`），因此在 drop-in 中设置 `MemoryMax=` 或仅设置 `MemoryHigh=` 都会自动收缩预算。
 
 各内存档位的缓冲与并发单调扩展：`< 2 GiB`（预算 `< 128 MiB`）使用 `128 KiB` outbound / `64 KiB` inbound 缓冲；`2`–`4 GiB`（`128`–`256 MiB`）在保持 `480` 条 outbound 并发不变的前提下将缓冲平滑放大至 `256 KiB` / `128 KiB`；`> 4 GiB` 在大缓冲下继续扩展 outbound 并发（`8 GiB` 及以上达 `992` 条）。因此在 `3`–`7 GiB` 区间内，先用新增预算提升单流吞吐，再提升并发上限。所有档位都为 inbound 固定保留 `64` 条保底连接（`8`–`16 MiB`），保底用满后最多非阻塞借用 outbound 池的 `25%`，避免 peer-access 流量耗尽 outbound 容量。
 

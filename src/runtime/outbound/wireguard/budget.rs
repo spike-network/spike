@@ -6,10 +6,11 @@
 //! By default, the total TCP buffer budget is derived as `effective_ram / 16`,
 //! clamped to `[32 MiB, 512 MiB]` (falling back to `64 MiB` when system memory
 //! cannot be determined). On Linux and Android, `effective_ram` is the minimum
-//! of `/proc/meminfo` `MemTotal` and any active cgroup v2 (`memory.max` and
-//! `memory.high`) or cgroup v1 (`memory.limit_in_bytes` and `memory.stat`'s
-//! `hierarchical_memory_limit`, including `/dev/memcg` on Android) ancestor
-//! limit.
+//! of host RAM (from `/proc/meminfo` `MemTotal`, falling back to `sysinfo(2)`
+//! when `/proc/meminfo` is unavailable such as under systemd `ProcSubset=pid`)
+//! and any active cgroup v2 (`memory.max` and `memory.high`) or cgroup v1
+//! (`memory.limit_in_bytes` and `memory.stat`'s `hierarchical_memory_limit`,
+//! including `/dev/memcg` on Android) ancestor limit.
 //!
 //! A dedicated inbound reserve guarantees `64` inbound peer-access streams
 //! (`8 MiB` at `64 KiB` buffers up to `16 MiB` at `128 KiB` buffers) across all
@@ -311,11 +312,48 @@ fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn detect_host_memory_with_fallback(
+    read_meminfo: impl FnOnce() -> Option<u64>,
+    read_sysinfo: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    read_meminfo().or_else(read_sysinfo)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn sysinfo_total_memory_bytes(totalram: u64, mem_unit: u64) -> Option<u64> {
+    if totalram == 0 {
+        return None;
+    }
+    let unit = if mem_unit == 0 { 1 } else { mem_unit };
+    totalram.checked_mul(unit)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_proc_meminfo_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| parse_proc_meminfo_total_bytes(&contents))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn detect_host_memory_via_sysinfo() -> Option<u64> {
+    // SAFETY: `libc::sysinfo` is a plain C struct of integer fields where zero-initialization is valid.
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, properly aligned `libc::sysinfo` out-parameter.
+    if unsafe { libc::sysinfo(&mut info) } != 0 {
+        return None;
+    }
+    // `totalram` is `u64` on 64-bit glibc and `c_ulong` (`u32`/`u64`) on 32-bit/musl/Android.
+    #[allow(clippy::unnecessary_cast)]
+    let totalram = info.totalram as u64;
+    sysinfo_total_memory_bytes(totalram, u64::from(info.mem_unit))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn detect_memory_limits() -> MemoryLimits {
-    let host_mem_bytes = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|contents| parse_proc_meminfo_total_bytes(&contents));
+    let host_mem_bytes =
+        detect_host_memory_with_fallback(read_proc_meminfo_bytes, detect_host_memory_via_sysinfo);
     let cgroup_limit_bytes = detect_cgroup_memory_limit_bytes();
     MemoryLimits {
         host_mem_bytes,
@@ -1428,6 +1466,43 @@ hierarchical_memsw_limit 9223372036854771712
             derive_budget_bytes(effective_memory_bytes(None, None)),
             DEFAULT_WIREGUARD_TCP_BUFFER_BUDGET_BYTES
         );
+    }
+
+    #[test]
+    fn detect_host_memory_with_fallback_uses_meminfo_first_and_falls_back_to_sysinfo() {
+        let mut fallback_called = false;
+        let from_meminfo = detect_host_memory_with_fallback(
+            || Some(8 * GIB),
+            || {
+                fallback_called = true;
+                Some(4 * GIB)
+            },
+        );
+        assert_eq!(from_meminfo, Some(8 * GIB));
+        assert!(!fallback_called);
+        // Simulates systemd `ProcSubset=pid` hiding `/proc/meminfo` while `sysinfo(2)` succeeds.
+        let from_sysinfo = detect_host_memory_with_fallback(|| None, || Some(4 * GIB));
+        assert_eq!(from_sysinfo, Some(4 * GIB));
+        assert_eq!(
+            derive_budget_bytes(effective_memory_bytes(from_sysinfo, None)),
+            256 * BYTES_PER_MIB
+        );
+        assert_eq!(detect_host_memory_with_fallback(|| None, || None), None);
+    }
+
+    #[test]
+    fn sysinfo_total_memory_bytes_handles_zero_unit_scaling_and_overflow() {
+        for unit in [0, 1, 4096] {
+            assert_eq!(sysinfo_total_memory_bytes(0, unit), None);
+        }
+        // Per Linux `sysinfo(2)`, `mem_unit == 0` means a 1-byte unit on older kernels.
+        assert_eq!(sysinfo_total_memory_bytes(4 * GIB, 0), Some(4 * GIB));
+        assert_eq!(sysinfo_total_memory_bytes(u64::MAX, 0), Some(u64::MAX));
+        assert_eq!(sysinfo_total_memory_bytes(4 * GIB, 1), Some(4 * GIB));
+        assert_eq!(sysinfo_total_memory_bytes(1 << 20, 4096), Some(4 * GIB));
+        assert_eq!(sysinfo_total_memory_bytes(1 << 21, 4096), Some(8 * GIB));
+        assert_eq!(sysinfo_total_memory_bytes(u64::MAX, 2), None);
+        assert_eq!(sysinfo_total_memory_bytes(u64::MAX / 4096 + 1, 4096), None);
     }
 
     #[test]
