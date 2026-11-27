@@ -39,6 +39,7 @@ pub(super) struct TypedCachedRoute {
     wire_host: String,
     refresh_failures: u8,
     next_refresh_at: Option<Instant>,
+    failed_at_generation: Option<u64>,
 }
 
 impl TypedCachedRoute {
@@ -49,6 +50,7 @@ impl TypedCachedRoute {
             wire_host,
             refresh_failures: 0,
             next_refresh_at: None,
+            failed_at_generation: None,
         }
     }
 
@@ -208,22 +210,35 @@ impl TypedCachedRoute {
         )
     }
 
-    pub(super) fn can_spawn_refresh(&self, now: Instant) -> bool {
-        self.next_refresh_at.is_none_or(|at| now >= at)
+    pub(super) fn can_spawn_refresh(&self, now: Instant, current_generation: u64) -> bool {
+        self.failed_at_generation
+            .is_some_and(|failed_gen| failed_gen != current_generation)
+            || self.next_refresh_at.is_none_or(|at| now >= at)
     }
 
-    pub(super) fn record_refresh_failure(&mut self, now: Instant) -> Duration {
+    pub(super) fn record_refresh_failure(
+        &mut self,
+        now: Instant,
+        engine_generation: Option<u64>,
+    ) -> Duration {
+        if let (Some(prev), Some(current)) = (self.failed_at_generation, engine_generation)
+            && prev != current
+        {
+            self.refresh_failures = 0;
+        }
         let delay = REFRESH_BACKOFF_INITIAL
             .saturating_mul(1_u32 << self.refresh_failures.min(4))
             .min(REFRESH_BACKOFF_MAX);
         self.refresh_failures = self.refresh_failures.saturating_add(1);
         self.next_refresh_at = Some(now + delay);
+        self.failed_at_generation = engine_generation;
         delay
     }
 
     pub(super) fn clear_refresh_backoff(&mut self) {
         self.refresh_failures = 0;
         self.next_refresh_at = None;
+        self.failed_at_generation = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1004,13 +1019,20 @@ impl PendingPolicyReconciles {
     }
 }
 
+pub(super) type CompletedRouteRefresh = (UdpDestination, u64, Result<RouteResolutionOutcome>);
+
+struct PendingRouteRefresh {
+    task: tokio::task::Id,
+    spawn_generation: u64,
+}
+
 /// Bounded, deduplicated, packetless background route refreshes and leaf
 /// revalidations for already-cached destinations so established flows keep
 /// forwarding immediately while refreshes run asynchronously.
 /// Dropping this container aborts every in-flight refresh task immediately.
 #[derive(Default)]
 pub(super) struct PendingRouteRefreshes {
-    in_flight: HashMap<UdpDestination, tokio::task::Id>,
+    in_flight: HashMap<UdpDestination, PendingRouteRefresh>,
     tasks: JoinSet<CompletedRouteResolution>,
 }
 
@@ -1028,7 +1050,12 @@ impl PendingRouteRefreshes {
         self.in_flight.contains_key(destination)
     }
 
-    pub(super) fn spawn<F>(&mut self, destination: UdpDestination, refresh: F) -> Result<()>
+    pub(super) fn spawn<F>(
+        &mut self,
+        destination: UdpDestination,
+        spawn_generation: u64,
+        refresh: F,
+    ) -> Result<()>
     where
         F: Future<Output = Result<RouteResolutionOutcome>> + Send + 'static,
     {
@@ -1055,7 +1082,13 @@ impl PendingRouteRefreshes {
                 }
             })
             .id();
-        self.in_flight.insert(destination, task);
+        self.in_flight.insert(
+            destination,
+            PendingRouteRefresh {
+                task,
+                spawn_generation,
+            },
+        );
         Ok(())
     }
 
@@ -1071,7 +1104,7 @@ impl PendingRouteRefreshes {
     pub(super) fn take_completed(
         &mut self,
         joined: Result<CompletedRouteResolution, tokio::task::JoinError>,
-    ) -> Option<(UdpDestination, Result<RouteResolutionOutcome>)> {
+    ) -> Option<CompletedRouteRefresh> {
         let completed = match joined {
             Ok(completed) => completed,
             Err(error) => {
@@ -1079,17 +1112,26 @@ impl PendingRouteRefreshes {
                 let destination = self
                     .in_flight
                     .iter()
-                    .find_map(|(dest, id)| (*id == task_id).then(|| dest.clone()));
-                if let Some(destination) = destination {
-                    self.in_flight.remove(&destination);
-                    return Some((destination, Err(anyhow::Error::from(error))));
+                    .find_map(|(dest, pending)| (pending.task == task_id).then(|| dest.clone()));
+                if let Some(destination) = destination
+                    && let Some(pending) = self.in_flight.remove(&destination)
+                {
+                    return Some((
+                        destination,
+                        pending.spawn_generation,
+                        Err(anyhow::Error::from(error)),
+                    ));
                 }
                 debug!(error = %error, "socks5 udp route refresh task failed");
                 return None;
             }
         };
-        self.in_flight.remove(&completed.destination)?;
-        Some((completed.destination, completed.outcome))
+        let pending = self.in_flight.remove(&completed.destination)?;
+        Some((
+            completed.destination,
+            pending.spawn_generation,
+            completed.outcome,
+        ))
     }
 }
 
@@ -1229,7 +1271,7 @@ mod tests {
                     53,
                 );
                 refreshes
-                    .spawn(dest, async move {
+                    .spawn(dest, 1, async move {
                         let _notify = notify;
                         std::future::pending::<Result<RouteResolutionOutcome>>().await
                     })
@@ -1243,7 +1285,7 @@ mod tests {
                 53,
             );
             refreshes
-                .spawn(first_dest, async {
+                .spawn(first_dest, 1, async {
                     std::future::pending::<Result<RouteResolutionOutcome>>().await
                 })
                 .unwrap();
@@ -1256,7 +1298,7 @@ mod tests {
             );
             assert!(
                 refreshes
-                    .spawn(overflow, async {
+                    .spawn(overflow, 1, async {
                         std::future::pending::<Result<RouteResolutionOutcome>>().await
                     })
                     .is_err()
@@ -1351,29 +1393,33 @@ mod tests {
         );
         let mut entry = dummy_typed_route(&destination, "GroupA", 1, "LeafA", 10);
         let base = Instant::now();
-        assert!(entry.can_spawn_refresh(base));
+        assert!(entry.can_spawn_refresh(base, 1));
 
         let expected_secs = [1, 2, 4, 8, 15, 15];
         let mut cursor = base;
         for secs in expected_secs {
-            let delay = entry.record_refresh_failure(cursor);
+            let delay = entry.record_refresh_failure(cursor, Some(1));
             assert_eq!(delay, Duration::from_secs(secs));
-            assert!(!entry.can_spawn_refresh(cursor));
+            assert!(!entry.can_spawn_refresh(cursor, 1));
             assert!(
-                !entry.can_spawn_refresh(cursor + delay - Duration::from_millis(1)),
+                !entry.can_spawn_refresh(cursor + delay - Duration::from_millis(1), 1),
                 "refresh must remain gated before backoff deadline"
             );
             assert!(
-                entry.can_spawn_refresh(cursor + delay),
+                entry.can_spawn_refresh(cursor + delay, 1),
                 "refresh must reopen at backoff deadline"
             );
             cursor += delay;
         }
 
-        // Clearing backoff resets both failure count and next_refresh_at.
+        // Clearing backoff resets failure count, next_refresh_at, and failed_at_generation.
         entry.clear_refresh_backoff();
-        assert!(entry.can_spawn_refresh(base));
-        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+        assert!(entry.failed_at_generation.is_none());
+        assert!(entry.can_spawn_refresh(base, 1));
+        assert_eq!(
+            entry.record_refresh_failure(base, Some(1)),
+            Duration::from_secs(1)
+        );
 
         // Applying refreshed metadata or a revalidated leaf also clears backoff.
         RefreshedRouteMetadata::new(
@@ -1392,8 +1438,12 @@ mod tests {
             base + Duration::from_secs(5),
         )
         .apply_to(&destination, &mut entry);
-        assert!(entry.can_spawn_refresh(base));
-        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+        assert!(entry.failed_at_generation.is_none());
+        assert!(entry.can_spawn_refresh(base, 1));
+        assert_eq!(
+            entry.record_refresh_failure(base, Some(1)),
+            Duration::from_secs(1)
+        );
 
         assert!(
             RevalidatedLeafResult::new(
@@ -1410,8 +1460,55 @@ mod tests {
             .apply_to(&destination, &mut entry)
             .is_some()
         );
-        assert!(entry.can_spawn_refresh(base));
-        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+        assert!(entry.failed_at_generation.is_none());
+        assert!(entry.can_spawn_refresh(base, 2));
+        assert_eq!(
+            entry.record_refresh_failure(base, Some(2)),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn refresh_failure_backoff_bypasses_immediately_when_generation_advances() {
+        let destination = (
+            UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21))),
+            443,
+        );
+        let mut entry = dummy_typed_route(&destination, "GroupA", 1, "LeafA", 10);
+        let base = Instant::now();
+
+        // Fail twice at G1 so backoff escalates to 2s.
+        assert_eq!(
+            entry.record_refresh_failure(base, Some(1)),
+            Duration::from_secs(1)
+        );
+        assert!(!entry.can_spawn_refresh(base, 1));
+        assert!(
+            entry.can_spawn_refresh(base, 2),
+            "advancing generation from G1 to G2 must bypass active backoff immediately"
+        );
+
+        let t1 = base + Duration::from_secs(1);
+        assert_eq!(
+            entry.record_refresh_failure(t1, Some(1)),
+            Duration::from_secs(2)
+        );
+        assert!(!entry.can_spawn_refresh(t1, 1));
+        assert!(entry.can_spawn_refresh(t1, 2));
+
+        // If G2 also fails, backoff starts fresh at 1s and gates G2 until timeout or G3.
+        assert_eq!(
+            entry.record_refresh_failure(t1, Some(2)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(entry.failed_at_generation, Some(2));
+        assert!(!entry.can_spawn_refresh(t1, 2));
+        assert!(!entry.can_spawn_refresh(t1 + Duration::from_millis(999), 2));
+        assert!(entry.can_spawn_refresh(t1 + Duration::from_secs(1), 2));
+        assert!(
+            entry.can_spawn_refresh(t1, 3),
+            "advancing generation from G2 to G3 must bypass G2 backoff immediately"
+        );
     }
 
     #[tokio::test]
@@ -1445,6 +1542,7 @@ mod tests {
                 .cached_route_for_test("warmup.example.test", 443)
                 .unwrap()
                 .clone();
+            let generation = seeded.root_generation;
             state.insert_cached_route_for_test("backoff.example.test", 443, seeded);
             state.expire_cached_route_for_test(
                 "backoff.example.test",
@@ -1461,7 +1559,13 @@ mod tests {
             env.drain(&mut state).await;
             assert!(state.refreshing.is_empty());
             let dest = (UdpTargetHost::Domain(Arc::from("backoff.example.test")), 443);
-            assert!(!state.route_cache.get(&dest).unwrap().can_spawn_refresh(Instant::now()));
+            assert!(
+                !state
+                    .route_cache
+                    .get(&dest)
+                    .unwrap()
+                    .can_spawn_refresh(Instant::now(), generation)
+            );
 
             // 4. Subsequent burst continues forwarding without spawning new refreshes.
             for seq in 2..=12u32 {
@@ -1484,13 +1588,17 @@ mod tests {
             assert!(state.refreshing.is_empty());
             let entry = state.route_cache.get(&dest).unwrap();
             assert_eq!(entry.refresh_failures, 2);
-            assert!(!entry.can_spawn_refresh(Instant::now() + Duration::from_secs(1)));
+            assert!(!entry.can_spawn_refresh(Instant::now() + Duration::from_secs(1), generation));
 
             // 6. Panicking refresh tasks (`JoinError`) also attribute and record backoff.
-            state.route_cache.get_mut(&dest).unwrap().clear_refresh_backoff();
+            state
+                .route_cache
+                .get_mut(&dest)
+                .unwrap()
+                .clear_refresh_backoff();
             state
                 .refreshing
-                .spawn(dest.clone(), async move {
+                .spawn(dest.clone(), generation, async move {
                     panic!("simulated refresh panic");
                 })
                 .unwrap();
@@ -1499,10 +1607,167 @@ mod tests {
             assert!(state.refreshing.is_empty());
             let entry = state.route_cache.get(&dest).unwrap();
             assert_eq!(entry.refresh_failures, 1);
-            assert!(!entry.can_spawn_refresh(Instant::now()));
+            assert_eq!(entry.failed_at_generation, Some(generation));
+            assert!(!entry.can_spawn_refresh(Instant::now(), generation));
 
             state.shutdown().await;
             relay_a_task.abort();
+            env.cleanup().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_advance_bypasses_active_refresh_backoff_immediately() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (relay_a_port, mut relay_a_rx, relay_a_task) =
+                super::super::tests::spawn_ss_none_sink().await;
+            let (relay_b_port, mut relay_b_rx, relay_b_task) =
+                super::super::tests::spawn_ss_none_sink().await;
+            let env = super::super::tests::TestInboundEnv::load(
+                "spike-socks5-udp-gen-bypass-backoff",
+                &format!(
+                    "[General]\n\
+                     udp-policy-not-supported-behaviour = REJECT\n\
+                     [Proxy]\n\
+                     RelayA = ss, 127.0.0.1, {relay_a_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     RelayB = ss, 127.0.0.1, {relay_b_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     NoUdp = http, 127.0.0.1, 18080\n\
+                     [Proxy Group]\n\
+                     Select = select, RelayA, NoUdp, RelayB\n\
+                     [Rule]\n\
+                     FINAL,Select\n"
+                ),
+            )
+            .await;
+            env.engine().select_member("Select", "RelayA").await.unwrap();
+            let mut state = AssociationRuntimeState::default();
+            let dest = (UdpTargetHost::Domain(Arc::from("switch.example.test")), 443);
+            let select_key = policy_identity_key("Select");
+
+            // 1. Establish the flow on RelayA via Select.
+            env.dispatch(&mut state, "switch.example.test", 443, b"init");
+            env.drain(&mut state).await;
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"init");
+
+            // 2. Switch Select to NoUdp (G1): leaf revalidation fails and arms 1s backoff at G1.
+            env.engine().select_member("Select", "NoUdp").await.unwrap();
+            let gen_no_udp = env
+                .engine()
+                .policy_generation_by_key(&select_key)
+                .unwrap();
+            env.dispatch(&mut state, "switch.example.test", 443, b"fail-g1");
+            assert_eq!(state.refreshing.len(), 1);
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"fail-g1");
+            env.drain(&mut state).await;
+            assert!(state.refreshing.is_empty());
+            let entry = state.route_cache.get(&dest).unwrap();
+            assert_eq!(entry.failed_at_generation, Some(gen_no_udp));
+            assert!(!entry.can_spawn_refresh(Instant::now(), gen_no_udp));
+
+            // While generation stays at G1, packets keep forwarding without respawning.
+            env.dispatch(&mut state, "switch.example.test", 443, b"backed-off");
+            assert!(state.refreshing.is_empty());
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"backed-off");
+
+            // 3. User switches Select to RelayB (G2) while backoff is still active:
+            //    the very next packet must immediately spawn leaf revalidation.
+            env.engine().select_member("Select", "RelayB").await.unwrap();
+            let gen_relay_b = env
+                .engine()
+                .policy_generation_by_key(&select_key)
+                .unwrap();
+            assert_ne!(gen_relay_b, gen_no_udp);
+            env.dispatch(&mut state, "switch.example.test", 443, b"trigger-g2");
+            assert_eq!(
+                state.refreshing.len(),
+                1,
+                "generation advance must bypass active backoff on the very next packet"
+            );
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"trigger-g2");
+            env.drain(&mut state).await;
+            assert_eq!(
+                state
+                    .cached_route_for_test("switch.example.test", 443)
+                    .unwrap()
+                    .leaf_name,
+                "RelayB"
+            );
+            assert!(
+                state
+                    .route_cache
+                    .get(&dest)
+                    .unwrap()
+                    .failed_at_generation
+                    .is_none()
+            );
+
+            env.dispatch(&mut state, "switch.example.test", 443, b"on-relay-b");
+            env.drain(&mut state).await;
+            assert_eq!(relay_b_rx.recv().await.unwrap(), b"on-relay-b");
+
+            // 4. In-flight generation race on TTL-expired route: a slow failing refresh
+            //    spawned at G3 completes AFTER Select advances to G4 (RelayA). Because
+            //    backoff records spawn_generation (G3), the very next packet at G4 retries
+            //    immediately instead of waiting for G3's backoff window.
+            state.expire_cached_route_for_test(
+                "switch.example.test",
+                443,
+                UDP_ROUTE_CACHE_TTL + Duration::from_secs(1),
+            );
+            env.engine().select_member("Select", "NoUdp").await.unwrap();
+            let gen_in_flight = env
+                .engine()
+                .policy_generation_by_key(&select_key)
+                .unwrap();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            state
+                .refreshing
+                .spawn(dest.clone(), gen_in_flight, async move {
+                    let _ = release_rx.await;
+                    bail!("simulated slow refresh failure at stale generation")
+                })
+                .unwrap();
+
+            // Advance to RelayA (G4) while the doomed G3 refresh is still in flight.
+            env.engine().select_member("Select", "RelayA").await.unwrap();
+            let gen_relay_a = env
+                .engine()
+                .policy_generation_by_key(&select_key)
+                .unwrap();
+            assert_ne!(gen_relay_a, gen_in_flight);
+
+            release_tx.send(()).unwrap();
+            env.drain(&mut state).await;
+            assert!(state.refreshing.is_empty());
+            let entry = state.route_cache.get(&dest).unwrap();
+            assert_eq!(entry.failed_at_generation, Some(gen_in_flight));
+            assert!(entry.can_spawn_refresh(Instant::now(), gen_relay_a));
+
+            env.dispatch(&mut state, "switch.example.test", 443, b"trigger-g4");
+            assert_eq!(
+                state.refreshing.len(),
+                1,
+                "stale in-flight failure from G3 must not block TTL refresh at G4"
+            );
+            assert_eq!(relay_b_rx.recv().await.unwrap(), b"trigger-g4");
+            env.drain(&mut state).await;
+            assert_eq!(
+                state
+                    .cached_route_for_test("switch.example.test", 443)
+                    .unwrap()
+                    .leaf_name,
+                "RelayA"
+            );
+
+            env.dispatch(&mut state, "switch.example.test", 443, b"back-on-relay-a");
+            env.drain(&mut state).await;
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"back-on-relay-a");
+
+            state.shutdown().await;
+            relay_a_task.abort();
+            relay_b_task.abort();
             env.cleanup().await;
         })
         .await

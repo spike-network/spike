@@ -345,25 +345,28 @@ impl AssociationRuntimeState {
         {
             if !cached.is_fresh() {
                 if !self.refreshing.contains(&destination)
-                    && cached.can_spawn_refresh(Instant::now())
+                    && cached.can_spawn_refresh(Instant::now(), root_generation)
                 {
                     let existing = cached.refresh_existing_state();
                     let protocol = existing.3;
                     let task_ctx = ctx.clone();
                     let task_engine = Arc::clone(engine);
                     let task_host = destination.0.clone();
-                    if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
-                        resolve_route_async(
-                            task_ctx,
-                            task_engine,
-                            from,
-                            task_host,
-                            port,
-                            protocol,
-                            Some(existing),
-                        )
-                        .await
-                    }) {
+                    if let Err(error) =
+                        self.refreshing
+                            .spawn(destination.clone(), root_generation, async move {
+                                resolve_route_async(
+                                    task_ctx,
+                                    task_engine,
+                                    from,
+                                    task_host,
+                                    port,
+                                    protocol,
+                                    Some(existing),
+                                )
+                                .await
+                            })
+                    {
                         debug!(error = %error, "defer socks5 udp background route refresh");
                     }
                 }
@@ -423,39 +426,42 @@ impl AssociationRuntimeState {
         if self.refreshing.contains(destination) {
             return true;
         }
-        if !cached.can_spawn_refresh(Instant::now()) {
+        if !cached.can_spawn_refresh(Instant::now(), root_generation) {
             return false;
         }
         let policy_key = cached.policy_key().to_owned();
         let (policy, expected_root_generation, group_choices) = cached.revalidation_inputs();
         let task_engine = Arc::clone(engine);
         let task_host = destination.0.clone();
-        if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
-            let host_str = task_host.to_string();
-            let resolved = task_engine
-                .revalidate_datagram_leaf(&policy, &host_str, &group_choices)
-                .await?;
-            let leaf_generation = task_engine
-                .policy_generation(&resolved.leaf_name)
-                .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
-            let smart_target_host = resolved
-                .smart_group
-                .as_ref()
-                .map(|_| task_host.smart_target_host());
-            Ok(RouteResolutionOutcome::RevalidatedLeaf(Box::new(
-                RevalidatedLeafResult::new(
-                    policy_key,
-                    expected_root_generation,
-                    root_generation,
-                    resolved.leaf_name,
-                    resolved.leaf,
-                    leaf_generation,
-                    resolved.smart_group,
-                    smart_target_host,
-                    resolved.group_choices,
-                ),
-            )))
-        }) {
+        if let Err(error) =
+            self.refreshing
+                .spawn(destination.clone(), root_generation, async move {
+                    let host_str = task_host.to_string();
+                    let resolved = task_engine
+                        .revalidate_datagram_leaf(&policy, &host_str, &group_choices)
+                        .await?;
+                    let leaf_generation = task_engine
+                        .policy_generation(&resolved.leaf_name)
+                        .with_context(|| format!("unknown UDP leaf `{}`", resolved.leaf_name))?;
+                    let smart_target_host = resolved
+                        .smart_group
+                        .as_ref()
+                        .map(|_| task_host.smart_target_host());
+                    Ok(RouteResolutionOutcome::RevalidatedLeaf(Box::new(
+                        RevalidatedLeafResult::new(
+                            policy_key,
+                            expected_root_generation,
+                            root_generation,
+                            resolved.leaf_name,
+                            resolved.leaf,
+                            leaf_generation,
+                            resolved.smart_group,
+                            smart_target_host,
+                            resolved.group_choices,
+                        ),
+                    )))
+                })
+        {
             debug!(error = %error, "defer socks5 udp background leaf revalidation");
             return false;
         }
@@ -572,16 +578,16 @@ impl AssociationRuntimeState {
         joined: Result<opening::CompletedRouteResolution, tokio::task::JoinError>,
         engine: &Arc<PolicyEngine>,
     ) {
-        let Some((destination, outcome)) = self.refreshing.take_completed(joined) else {
+        let Some((destination, spawn_generation, outcome)) = self.refreshing.take_completed(joined)
+        else {
             return;
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                let backoff = self
-                    .route_cache
-                    .get_mut(&destination)
-                    .map(|entry| entry.record_refresh_failure(Instant::now()));
+                let backoff = self.route_cache.get_mut(&destination).map(|entry| {
+                    entry.record_refresh_failure(Instant::now(), Some(spawn_generation))
+                });
                 debug!(
                     error = %error,
                     backoff = ?backoff,
