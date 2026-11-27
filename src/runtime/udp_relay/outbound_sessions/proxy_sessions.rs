@@ -1612,15 +1612,6 @@ pub(super) fn parse_snell_udp_reply(packet: &[u8]) -> Result<(String, u16, Vec<u
     }
 }
 
-const UDP_WRITE_SCRATCH_INIT: usize = 2048;
-const UDP_WRITE_SCRATCH_MAX_RETAIN: usize = 4096;
-
-fn shrink_udp_write_scratch(write_buf: &mut Vec<u8>) {
-    if write_buf.capacity() > UDP_WRITE_SCRATCH_MAX_RETAIN {
-        *write_buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
-    }
-}
-
 pub(super) async fn session_trojan(
     reply_sink: UdpReplySink,
     endpoint: &crate::runtime::outbound::trojan::TrojanEndpoint<'_>,
@@ -1629,6 +1620,8 @@ pub(super) async fn session_trojan(
     mut rx: mpsc::Receiver<UdpSessionPacket>,
     idle_timeout: Duration,
 ) -> Result<()> {
+    use super::stream_sessions::{UDP_WRITE_SCRATCH_INIT, maintain_udp_write_scratch};
+
     let stream = match transport {
         Some(transport) => {
             crate::runtime::outbound::trojan::open_udp_tunnel_over(transport, endpoint).await?
@@ -1638,6 +1631,7 @@ pub(super) async fn session_trojan(
     let (rd, mut wr) = tokio::io::split(stream);
     let mut reader = crate::runtime::outbound::trojan::TrojanUdpReader::new(rd);
     let mut write_buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+    let mut write_small_streak = 0u8;
 
     let mut idle = IdleTimer::new(idle_timeout);
     loop {
@@ -1653,7 +1647,7 @@ pub(super) async fn session_trojan(
                 )
                 .await
                 .context("trojan udp write")?;
-                shrink_udp_write_scratch(&mut write_buf);
+                maintain_udp_write_scratch(&mut write_buf, &mut write_small_streak);
             }
             r = reader.read_packet() => {
                 match r.context("trojan udp read")? {
@@ -1983,15 +1977,5 @@ mod snell_v5_quic_proxy_tests {
         assert!(!super::is_transient_udp_recv_error(&std::io::Error::from(
             std::io::ErrorKind::BrokenPipe
         )));
-    }
-
-    #[test]
-    fn udp_write_scratch_shrinks_only_above_retain_cap() {
-        let mut buf = Vec::with_capacity(super::UDP_WRITE_SCRATCH_MAX_RETAIN);
-        super::shrink_udp_write_scratch(&mut buf);
-        assert_eq!(buf.capacity(), super::UDP_WRITE_SCRATCH_MAX_RETAIN);
-        buf.resize(65_535, 0);
-        super::shrink_udp_write_scratch(&mut buf);
-        assert!(buf.is_empty() && buf.capacity() == super::UDP_WRITE_SCRATCH_INIT);
     }
 }

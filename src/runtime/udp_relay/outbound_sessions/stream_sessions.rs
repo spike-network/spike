@@ -244,12 +244,21 @@ pub(in crate::runtime::udp_relay) async fn session_vless(
     .await
 }
 
-const UDP_WRITE_SCRATCH_INIT: usize = 2048;
+pub(super) const UDP_WRITE_SCRATCH_INIT: usize = 2048;
 const UDP_WRITE_SCRATCH_MAX_RETAIN: usize = 4096;
+const UDP_WRITE_SCRATCH_SHRINK_AFTER_SMALL: u8 = 16;
 
-fn shrink_udp_write_scratch(buf: &mut Vec<u8>) {
-    if buf.capacity() > UDP_WRITE_SCRATCH_MAX_RETAIN {
+pub(super) fn maintain_udp_write_scratch(buf: &mut Vec<u8>, small_streak: &mut u8) {
+    let last_len = buf.len();
+    if buf.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN || last_len > UDP_WRITE_SCRATCH_MAX_RETAIN {
+        *small_streak = 0;
+        buf.clear();
+        return;
+    }
+    *small_streak = small_streak.saturating_add(1);
+    if *small_streak >= UDP_WRITE_SCRATCH_SHRINK_AFTER_SMALL {
         *buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+        *small_streak = 0;
     } else {
         buf.clear();
     }
@@ -289,6 +298,7 @@ pub(super) async fn vless_udp_flow(
     let (reader, mut writer) = tokio::io::split(tunnel);
     let mut reader = vless::VlessUdpReader::new(reader);
     let mut write_buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+    let mut write_small_streak = 0u8;
     // Reading and writing run concurrently while VlessUdpReader buffers coalesced frames.
     let read = async {
         while let Some(payload) = reader
@@ -309,7 +319,7 @@ pub(super) async fn vless_udp_flow(
             vless::write_vless_udp_packet_into(&mut writer, &mut write_buf, &payload)
                 .await
                 .context("write VLESS UDP datagram")?;
-            shrink_udp_write_scratch(&mut write_buf);
+            maintain_udp_write_scratch(&mut write_buf, &mut write_small_streak);
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -839,32 +849,103 @@ mod tests {
     }
 
     #[test]
-    fn shrink_udp_write_scratch_retains_small_buffers_and_shrinks_after_spike() {
+    fn maintain_udp_write_scratch_reuses_normal_and_sustained_jumbo_buffers() {
         let mut buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+        let mut streak = 0u8;
         buf.extend_from_slice(&[0xAA; 1500]);
         let ptr_before = buf.as_ptr();
         let cap_before = buf.capacity();
-        shrink_udp_write_scratch(&mut buf);
+        maintain_udp_write_scratch(&mut buf, &mut streak);
         assert!(buf.is_empty());
         assert_eq!(buf.as_ptr(), ptr_before);
         assert_eq!(buf.capacity(), cap_before);
-        assert!(buf.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+        assert_eq!(streak, 0);
 
         let mut at_limit = Vec::with_capacity(UDP_WRITE_SCRATCH_MAX_RETAIN);
+        let mut limit_streak = 0u8;
         at_limit.extend_from_slice(&[0xBB; UDP_WRITE_SCRATCH_MAX_RETAIN]);
         let limit_ptr = at_limit.as_ptr();
         let limit_cap = at_limit.capacity();
-        shrink_udp_write_scratch(&mut at_limit);
+        maintain_udp_write_scratch(&mut at_limit, &mut limit_streak);
         assert!(at_limit.is_empty());
         assert_eq!(at_limit.as_ptr(), limit_ptr);
         assert_eq!(at_limit.capacity(), limit_cap);
-        assert!(at_limit.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+        assert_eq!(limit_streak, 0);
 
+        // Sustained jumbo (> 4 KiB) traffic keeps its allocation without reallocating per packet.
         buf.extend_from_slice(&[0xCC; 16 * 1024]);
         assert!(buf.capacity() > UDP_WRITE_SCRATCH_MAX_RETAIN);
-        shrink_udp_write_scratch(&mut buf);
+        let jumbo_ptr = buf.as_ptr();
+        let jumbo_cap = buf.capacity();
+        maintain_udp_write_scratch(&mut buf, &mut streak);
         assert!(buf.is_empty());
-        assert!(buf.capacity() <= UDP_WRITE_SCRATCH_MAX_RETAIN);
+        assert_eq!(buf.as_ptr(), jumbo_ptr);
+        assert_eq!(buf.capacity(), jumbo_cap);
+        assert_eq!(streak, 0);
+
+        for idx in 0..(UDP_WRITE_SCRATCH_SHRINK_AFTER_SMALL * 2) {
+            let len = if idx % 2 == 0 {
+                16 * 1024
+            } else {
+                UDP_WRITE_SCRATCH_MAX_RETAIN + 1
+            };
+            buf.resize(len, 0xDD);
+            maintain_udp_write_scratch(&mut buf, &mut streak);
+            assert!(buf.is_empty());
+            assert_eq!(buf.as_ptr(), jumbo_ptr);
+            assert_eq!(buf.capacity(), jumbo_cap);
+            assert_eq!(streak, 0);
+        }
+
+        // Sporadic small packets below the hysteresis threshold do not trigger a shrink,
+        // and the next jumbo packet resets the streak.
+        for expected in 1..UDP_WRITE_SCRATCH_SHRINK_AFTER_SMALL {
+            buf.extend_from_slice(&[0xEE; 1200]);
+            maintain_udp_write_scratch(&mut buf, &mut streak);
+            assert!(buf.is_empty());
+            assert_eq!(buf.as_ptr(), jumbo_ptr);
+            assert_eq!(buf.capacity(), jumbo_cap);
+            assert_eq!(streak, expected);
+        }
+        buf.resize(UDP_WRITE_SCRATCH_MAX_RETAIN + 1, 0xEF);
+        maintain_udp_write_scratch(&mut buf, &mut streak);
+        assert!(buf.is_empty());
+        assert_eq!(buf.as_ptr(), jumbo_ptr);
+        assert_eq!(buf.capacity(), jumbo_cap);
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn maintain_udp_write_scratch_shrinks_on_sixteenth_consecutive_small_packet() {
+        let mut buf = Vec::with_capacity(UDP_WRITE_SCRATCH_INIT);
+        let mut streak = 0u8;
+        buf.extend_from_slice(&[0xCC; 16 * 1024]);
+        let jumbo_ptr = buf.as_ptr();
+        let jumbo_cap = buf.capacity();
+        maintain_udp_write_scratch(&mut buf, &mut streak);
+        assert!(buf.is_empty());
+        assert_eq!(buf.as_ptr(), jumbo_ptr);
+        assert_eq!(buf.capacity(), jumbo_cap);
+        assert_eq!(streak, 0);
+
+        for expected in 1..UDP_WRITE_SCRATCH_SHRINK_AFTER_SMALL {
+            let len = if expected == 1 {
+                UDP_WRITE_SCRATCH_MAX_RETAIN
+            } else {
+                1200
+            };
+            buf.resize(len, 0xAA);
+            maintain_udp_write_scratch(&mut buf, &mut streak);
+            assert!(buf.is_empty());
+            assert_eq!(buf.as_ptr(), jumbo_ptr);
+            assert_eq!(buf.capacity(), jumbo_cap);
+            assert_eq!(streak, expected);
+        }
+
+        buf.resize(1200, 0xBB);
+        maintain_udp_write_scratch(&mut buf, &mut streak);
+        assert!(buf.is_empty());
         assert_eq!(buf.capacity(), UDP_WRITE_SCRATCH_INIT);
+        assert_eq!(streak, 0);
     }
 }
