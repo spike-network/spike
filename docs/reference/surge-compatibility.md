@@ -607,6 +607,7 @@ Smart 的候选与重试顺序见 [Smart 选路与失败恢复](smart-selection.
 | 类型或参数 | 状态 | 当前行为与限制 |
 |------------|------|----------------|
 | 嵌套 group | ✅ 生效 | 支持递归解析，并限制最大深度 |
+| 参数值引号 | ✅ 生效 | 参数值两侧的空白不计入值；用一对双引号包裹时保留引号内的首尾空格，例如 `external-policy-name-prefix="[Remote] "`。引号不成对时按旧规则去掉引号和空白。成员名仍去掉首尾空白 |
 | `include-all-proxies` | ✅ 生效 | 展开叶子策略 |
 | `include-other-group` | ✅ 生效 | 仅展开被引用组的成员，支持前向引用与多级传递展开；被引用组为空或 provider 尚未就绪时不注入组名占位 |
 | group `url` | 🟠 仅解析 | **历史兼容**：保留旧 Profile 语法但不参与测速；使用每个 policy 的 `test-url`，未设置时回退到 `[General] proxy-test-url` / `internet-test-url` |

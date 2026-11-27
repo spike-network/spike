@@ -125,7 +125,7 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
             }
         } else if let Some((k, v)) = part.split_once('=') {
             let key = k.trim().to_string();
-            let val = v.trim().trim_matches('"').trim().to_string();
+            let val = group_param_value(v);
             if key.is_empty() {
                 return Err(format!("empty parameter name in `{part}`"));
             }
@@ -146,6 +146,20 @@ pub fn parse_group_body(body: &str) -> Result<ParsedGroup, String> {
         params,
         ordered_params,
     })
+}
+
+/// Normalize a group parameter value.
+///
+/// Whitespace around the value is insignificant, but a value wrapped in one
+/// pair of double quotes keeps its inner content verbatim so that
+/// `external-policy-name-prefix="[Remote] "` retains the trailing space.
+/// Unbalanced quotes keep the legacy lenient behaviour.
+fn group_param_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.trim_matches('"').trim().to_string()
 }
 
 /// Split group body on commas, respecting double-quoted segments.
@@ -705,6 +719,35 @@ mod tests {
     }
 
     #[test]
+    fn quoted_group_parameter_values_keep_inner_whitespace() {
+        let g = parse_group_body(
+            r#"select, policy-path=https://provider.example.test/list, external-policy-name-prefix="[Remote] " , policy-regex-filter=" HK", hidden = true , icon-url=  "  ""#,
+        )
+        .unwrap();
+        assert_eq!(
+            g.params
+                .get("external-policy-name-prefix")
+                .map(String::as_str),
+            Some("[Remote] ")
+        );
+        assert_eq!(
+            g.params.get("policy-regex-filter").map(String::as_str),
+            Some(" HK")
+        );
+        assert_eq!(g.params.get("hidden").map(String::as_str), Some("true"));
+        assert_eq!(g.params.get("icon-url").map(String::as_str), Some("  "));
+        let unbalanced =
+            parse_group_body(r#"select, DIRECT, external-policy-name-prefix="Edge "#).unwrap();
+        assert_eq!(
+            unbalanced
+                .params
+                .get("external-policy-name-prefix")
+                .map(String::as_str),
+            Some("Edge")
+        );
+    }
+
+    #[test]
     fn parse_quoted_include_other_group() {
         let g = parse_group_body(
             r#"url-test, include-other-group="A 组,B 组,C 组 ", url = http://probe.example.test/generate_204"#,
@@ -714,7 +757,7 @@ mod tests {
         assert!(g.members.is_empty());
         assert_eq!(
             g.params.get("include-other-group").map(String::as_str),
-            Some("A 组,B 组,C 组")
+            Some("A 组,B 组,C 组 ")
         );
         assert_eq!(
             g.params.get("url").map(String::as_str),

@@ -658,6 +658,30 @@ mod tests {
     }
 
     #[test]
+    fn codec_round_trips_quoted_parameter_whitespace() {
+        let definition = parse_group_definition(
+            r#"select, DIRECT, external-policy-name-prefix="[Remote] ", policy-regex-filter=" HK""#,
+        )
+        .unwrap();
+        assert_eq!(
+            definition.parameters,
+            [
+                (
+                    "external-policy-name-prefix".to_string(),
+                    "[Remote] ".to_string()
+                ),
+                ("policy-regex-filter".to_string(), " HK".to_string()),
+            ]
+        );
+        let body = serialize_group_definition(&definition).unwrap();
+        assert_eq!(
+            body,
+            r#"select, DIRECT, external-policy-name-prefix="[Remote] ", policy-regex-filter=" HK""#
+        );
+        assert_eq!(parse_group_definition(&body).unwrap(), definition);
+    }
+
+    #[test]
     fn source_updates_preserve_conditions_comments_and_physical_duplicates() {
         let source = "[Proxy Group]\r\nGroup = select, DIRECT # keep\r\nGroup = fallback, DIRECT #!MACOS-ONLY\r\n#!REQUIREMENT CORE_VERSION>=22 Other = select, DIRECT\r\n[Rule]\r\nFINAL,Group\r\n";
         let rows = group_profile_entries(source).unwrap();
