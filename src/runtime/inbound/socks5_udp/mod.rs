@@ -23,8 +23,8 @@ use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use opening::{
     PendingPolicyReconciles, PendingRouteRefreshes, PendingRouteResolutions, QueuedDatagram,
-    RevalidatedLeafResult, RouteResolutionOutcome, TypedOpeningSessions, resolve_route_async,
-    revalidate_policy_routes_async,
+    RevalidatedLeafResult, RouteResolutionOutcome, TypedCachedRoute, TypedOpeningSessions,
+    resolve_route_async, revalidate_policy_routes_async,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -225,19 +225,6 @@ fn parse_socks5_udp_target(packet: &[u8]) -> Result<(UdpTargetHost, u16, &[u8])>
     }
 }
 
-fn compute_wire_host(
-    host: &UdpTargetHost,
-    proxy_target: Option<&LocalProxyTarget>,
-    outbound: &Outbound,
-) -> String {
-    if !matches!(outbound, Outbound::Direct | Outbound::Reject(_))
-        && let Some(target) = proxy_target
-    {
-        return target.to_string();
-    }
-    host.to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SessionKey {
     pub(crate) client: SocketAddr,
@@ -276,183 +263,6 @@ pub(crate) struct CachedUdpRoute {
     pub(crate) protocol: &'static str,
     pub(crate) resolved_at: Instant,
     pub(crate) transport_identity: Arc<UdpTransportIdentity>,
-}
-
-/// Cached route plus its pre-formatted `udp_relay` wire host so established
-/// datagrams do not re-format `IpAddr` to `String` on every packet.
-pub(super) struct TypedCachedRoute {
-    route: CachedUdpRoute,
-    wire_host: String,
-}
-
-impl TypedCachedRoute {
-    pub(super) fn new(host: &UdpTargetHost, route: CachedUdpRoute) -> Self {
-        let wire_host = compute_wire_host(host, route.proxy_target.as_ref(), &route.leaf.outbound);
-        Self { route, wire_host }
-    }
-
-    pub(super) fn route(&self) -> &CachedUdpRoute {
-        &self.route
-    }
-
-    #[cfg(test)]
-    fn set_resolved_at_for_test(&mut self, resolved_at: Instant) {
-        self.route.resolved_at = resolved_at;
-    }
-
-    fn wire_host(&self) -> &str {
-        &self.wire_host
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_refreshed_metadata(
-        &mut self,
-        destination: &UdpDestination,
-        policy: String,
-        policy_key: String,
-        rule: String,
-        rule_value: Option<String>,
-        matched_sub_rules: Vec<String>,
-        group: String,
-        proxy_target: Option<LocalProxyTarget>,
-        dns: crate::runtime::ControlConnectionDnsDecision,
-        pre_matching: bool,
-        resolved_at: Instant,
-    ) {
-        self.route.policy = policy;
-        self.route.policy_key = policy_key;
-        self.route.rule = rule;
-        self.route.rule_value = rule_value;
-        self.route.matched_sub_rules = matched_sub_rules;
-        self.route.group = group;
-        self.route.proxy_target = (!matches!(
-            self.route.leaf.outbound,
-            Outbound::Direct | Outbound::Reject(_)
-        ))
-        .then_some(proxy_target)
-        .flatten();
-        self.route.dns = dns;
-        self.route.pre_matching = pre_matching;
-        self.route.resolved_at = resolved_at;
-        self.wire_host = compute_wire_host(
-            &destination.0,
-            self.route.proxy_target.as_ref(),
-            &self.route.leaf.outbound,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_revalidated_leaf(
-        &mut self,
-        destination: &UdpDestination,
-        root_generation: u64,
-        leaf_name: String,
-        leaf: LeafPolicy,
-        leaf_generation: u64,
-        smart_group: Option<String>,
-        smart_target_host: Option<String>,
-        group_choices: Vec<UdpGroupChoice>,
-    ) {
-        apply_leaf_update_to_route(
-            &mut self.route,
-            root_generation,
-            leaf_name,
-            leaf,
-            leaf_generation,
-            smart_group,
-            smart_target_host,
-            group_choices,
-        );
-        self.wire_host = compute_wire_host(
-            &destination.0,
-            self.route.proxy_target.as_ref(),
-            &self.route.leaf.outbound,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_leaf_update_to_route(
-    route: &mut CachedUdpRoute,
-    root_generation: u64,
-    leaf_name: String,
-    leaf: LeafPolicy,
-    leaf_generation: u64,
-    smart_group: Option<String>,
-    smart_target_host: Option<String>,
-    group_choices: Vec<UdpGroupChoice>,
-) {
-    route.leaf_name = leaf_name;
-    route.leaf = leaf;
-    route.smart_group = smart_group;
-    route.smart_target_host = smart_target_host;
-    route.group_choices = group_choices;
-    route.root_generation = root_generation;
-    route.leaf_generation = leaf_generation;
-    let identity = UdpTransportIdentity {
-        policy_key: route.policy_key.clone(),
-        leaf_name: route.leaf_name.clone(),
-        leaf_generation: route.leaf_generation,
-        smart_group: route.smart_group.clone(),
-        smart_target_host: route.smart_target_host.clone(),
-    };
-    if route.transport_identity.as_ref() != &identity {
-        route.transport_identity = Arc::new(identity);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_socks5_udp_session(
-    sock: &Arc<UdpSocket>,
-    from: SocketAddr,
-    host: String,
-    port: u16,
-    route: &CachedUdpRoute,
-    ctx: &InboundCtx,
-    engine: &Arc<PolicyEngine>,
-    conn_log: &Arc<ConnectionLog>,
-) -> impl std::future::Future<Output = Result<UdpSessionHandle>> + Send + 'static {
-    open_udp_session(
-        UdpReplySink::Socks5 {
-            socket: Arc::clone(sock),
-            client: from,
-            metrics: engine.runtime_metrics(),
-            activity: ctx.activity.clone(),
-        },
-        // The session may later carry other destinations of the same
-        // transport; its record names the datagram that opened it, matching
-        // the rule, protocol and DNS decision recorded with it.
-        UdpSessionLog {
-            peer: from.to_string(),
-            host: host.clone(),
-            port,
-            kind: "socks5-udp-session",
-            protocol: route.protocol,
-            process: ctx.process.clone(),
-            client: None,
-        },
-        UdpSessionRoute {
-            preferred_source_port: None,
-            engine: Arc::clone(engine),
-            resolver: Arc::clone(&ctx.dns),
-            policy: route.policy.clone(),
-            group: route.group.clone(),
-            rule: route.rule.clone(),
-            rule_value: route.rule_value.clone(),
-            matched_sub_rules: route.matched_sub_rules.clone(),
-            leaf_name: route.leaf_name.clone(),
-            leaf: route.leaf.clone(),
-            smart_group: route.smart_group.clone(),
-            smart_target_host: host,
-            group_choices: route.group_choices.clone(),
-            dns: route.dns.clone(),
-            pre_matching: route.pre_matching,
-        },
-        conn_log.clone(),
-        ctx.udp_session_idle_timeout,
-        engine.dial_options(),
-        None,
-    )
 }
 
 pub(crate) const MAX_SESSIONS_PER_ASSOCIATE: usize = 256;
@@ -530,54 +340,49 @@ impl AssociationRuntimeState {
             return;
         }
 
-        if let Some(cached) = self.route_cache.get(&destination) {
-            let route = cached.route();
-            if let Some(root_generation) = engine.policy_generation_by_key(&route.policy_key) {
-                let fresh = route.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL;
-                if !fresh {
-                    if !self.refreshing.contains(&destination) {
-                        let existing = Some((
-                            route.policy.clone(),
-                            route.root_generation,
-                            route.group_choices.clone(),
-                            route.protocol,
-                        ));
-                        let protocol = route.protocol;
-                        let task_ctx = ctx.clone();
-                        let task_engine = Arc::clone(engine);
-                        let task_host = destination.0.clone();
-                        if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
-                            resolve_route_async(
-                                task_ctx,
-                                task_engine,
-                                from,
-                                task_host,
-                                port,
-                                protocol,
-                                existing,
-                            )
-                            .await
-                        }) {
-                            debug!(error = %error, "defer socks5 udp background route refresh");
-                        }
+        if let Some(cached) = self.route_cache.get(&destination)
+            && let Some(root_generation) = engine.policy_generation_by_key(cached.policy_key())
+        {
+            if !cached.is_fresh() {
+                if !self.refreshing.contains(&destination)
+                    && cached.can_spawn_refresh(Instant::now())
+                {
+                    let existing = cached.refresh_existing_state();
+                    let protocol = existing.3;
+                    let task_ctx = ctx.clone();
+                    let task_engine = Arc::clone(engine);
+                    let task_host = destination.0.clone();
+                    if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
+                        resolve_route_async(
+                            task_ctx,
+                            task_engine,
+                            from,
+                            task_host,
+                            port,
+                            protocol,
+                            Some(existing),
+                        )
+                        .await
+                    }) {
+                        debug!(error = %error, "defer socks5 udp background route refresh");
                     }
-                } else if route.root_generation != root_generation {
-                    self.maybe_spawn_leaf_revalidation(&destination, engine);
                 }
-                if !self.pending_policy_sweeps.is_empty() {
-                    self.schedule_pending_policy_reconciles(engine);
-                }
-                self.dispatch_with_cached_route(
-                    &destination,
-                    from,
-                    payload,
-                    sock,
-                    ctx,
-                    engine,
-                    conn_log,
-                );
-                return;
+            } else if cached.root_generation() != root_generation {
+                self.maybe_spawn_leaf_revalidation(&destination, engine);
             }
+            if !self.pending_policy_sweeps.is_empty() {
+                self.schedule_pending_policy_reconciles(engine);
+            }
+            self.dispatch_with_cached_route(
+                &destination,
+                from,
+                payload,
+                sock,
+                ctx,
+                engine,
+                conn_log,
+            );
+            return;
         }
 
         // Cold cache miss (or cached policy no longer exists in engine): offload
@@ -585,7 +390,7 @@ impl AssociationRuntimeState {
         // association never stall.
         let protocol = self.route_cache.get(&destination).map_or_else(
             || classify_udp_protocol(&payload, port),
-            |e| e.route().protocol,
+            TypedCachedRoute::protocol,
         );
         let task_ctx = ctx.clone();
         let task_engine = Arc::clone(engine);
@@ -609,20 +414,20 @@ impl AssociationRuntimeState {
         let Some(cached) = self.route_cache.get(destination) else {
             return false;
         };
-        let route = cached.route();
-        let Some(root_generation) = engine.policy_generation_by_key(&route.policy_key) else {
+        let Some(root_generation) = engine.policy_generation_by_key(cached.policy_key()) else {
             return false;
         };
-        if route.root_generation == root_generation {
+        if cached.root_generation() == root_generation {
             return false;
         }
         if self.refreshing.contains(destination) {
             return true;
         }
-        let policy = route.policy.clone();
-        let policy_key = route.policy_key.clone();
-        let expected_root_generation = route.root_generation;
-        let group_choices = route.group_choices.clone();
+        if !cached.can_spawn_refresh(Instant::now()) {
+            return false;
+        }
+        let policy_key = cached.policy_key().to_owned();
+        let (policy, expected_root_generation, group_choices) = cached.revalidation_inputs();
         let task_engine = Arc::clone(engine);
         let task_host = destination.0.clone();
         if let Err(error) = self.refreshing.spawn(destination.clone(), async move {
@@ -674,31 +479,18 @@ impl AssociationRuntimeState {
                 }
             }
             RouteResolutionOutcome::Install(entry) => {
-                let new_policy_key = entry.route().policy_key.clone();
+                let new_policy_key = entry.policy_key().to_owned();
                 if let Some(previous) = self.route_cache.get_mut(destination)
-                    && previous.route().policy_key == new_policy_key
-                    && previous.route().root_generation > entry.route().root_generation
+                    && previous.matches_policy_key(&new_policy_key)
+                    && previous.root_generation() > entry.root_generation()
                 {
-                    let route = entry.route;
-                    previous.apply_refreshed_metadata(
-                        destination,
-                        route.policy,
-                        route.policy_key,
-                        route.rule,
-                        route.rule_value,
-                        route.matched_sub_rules,
-                        route.group,
-                        route.proxy_target,
-                        route.dns,
-                        route.pre_matching,
-                        route.resolved_at,
-                    );
+                    previous.apply_metadata_from(destination, *entry);
                 } else {
                     if let Some(previous) = self.route_cache.get(destination)
-                        && previous.route().policy_key != new_policy_key
+                        && !previous.matches_policy_key(&new_policy_key)
                     {
                         self.pending_policy_sweeps
-                            .insert(previous.route().policy_key.clone());
+                            .insert(previous.policy_key().to_owned());
                         sweep_association_sessions = true;
                     }
                     if !self.route_cache.contains_key(destination)
@@ -706,7 +498,7 @@ impl AssociationRuntimeState {
                     {
                         if let Some(evicted) = evict_oldest_typed_route(&mut self.route_cache) {
                             self.pending_policy_sweeps
-                                .insert(evicted.route().policy_key.clone());
+                                .insert(evicted.policy_key().to_owned());
                         }
                         sweep_association_sessions = true;
                     }
@@ -786,7 +578,15 @@ impl AssociationRuntimeState {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                debug!(error = %error, "socks5 udp background route refresh failed");
+                let backoff = self
+                    .route_cache
+                    .get_mut(&destination)
+                    .map(|entry| entry.record_refresh_failure(Instant::now()));
+                debug!(
+                    error = %error,
+                    backoff = ?backoff,
+                    "socks5 udp background route refresh failed"
+                );
                 return;
             }
         };
@@ -824,10 +624,10 @@ impl AssociationRuntimeState {
         for update in updates {
             update.apply_if_matching(&policy_key, &mut self.route_cache);
         }
-        let has_remaining_stale = self.route_cache.values().any(|entry| {
-            entry.route().policy_key == policy_key
-                && entry.route().root_generation != target_generation
-        });
+        let has_remaining_stale = self
+            .route_cache
+            .values()
+            .any(|entry| entry.is_stale_for_policy(&policy_key, target_generation));
         if !has_remaining_stale
             && engine.policy_generation_by_key(&policy_key) == Some(target_generation)
         {
@@ -855,7 +655,7 @@ impl AssociationRuntimeState {
             let has_routes = self
                 .route_cache
                 .values()
-                .any(|entry| entry.route().policy_key == policy_key);
+                .any(|entry| entry.matches_policy_key(&policy_key));
             if !has_routes {
                 self.retire_unreferenced_sessions_nonblocking(Some(&policy_key));
                 self.pending_policy_sweeps.remove(&policy_key);
@@ -868,18 +668,10 @@ impl AssociationRuntimeState {
             let stale = self
                 .route_cache
                 .iter()
-                .filter(|(_, entry)| {
-                    entry.route().policy_key == policy_key
-                        && entry.route().root_generation != generation
-                })
+                .filter(|(_, entry)| entry.is_stale_for_policy(&policy_key, generation))
                 .map(|(dest, entry)| {
-                    let route = entry.route();
-                    (
-                        dest.clone(),
-                        route.policy.clone(),
-                        route.root_generation,
-                        route.group_choices.clone(),
-                    )
+                    let (policy, root_generation, group_choices) = entry.revalidation_inputs();
+                    (dest.clone(), policy, root_generation, group_choices)
                 })
                 .collect::<Vec<_>>();
             if stale.is_empty() {
@@ -900,11 +692,8 @@ impl AssociationRuntimeState {
         let referenced = self
             .route_cache
             .values()
-            .filter(|entry| policy_key.is_none_or(|key| entry.route().policy_key == key))
-            .map(|entry| {
-                let route = entry.route();
-                (route.protocol, route.transport_identity.as_ref())
-            })
+            .filter(|entry| policy_key.is_none_or(|key| entry.matches_policy_key(key)))
+            .map(TypedCachedRoute::session_identity)
             .collect::<HashSet<_>>();
         let stale = self
             .sessions
@@ -936,9 +725,8 @@ impl AssociationRuntimeState {
         let Some(entry) = self.route_cache.get(destination) else {
             return;
         };
-        let route = entry.route();
         let port = destination.1;
-        let key = udp_session_key(from, route);
+        let key = entry.session_key(from);
         let wire_host = entry.wire_host().to_owned();
 
         if let Some(handle) = active_udp_session(&self.sessions, &key) {
@@ -965,7 +753,7 @@ impl AssociationRuntimeState {
             }
             return;
         }
-        if let Outbound::Reject(reject) = &route.leaf.outbound {
+        if let Some(reject) = entry.reject_policy() {
             debug!(%from, host = %destination.0, port, %reject, "socks5 udp packet drop");
             return;
         }
@@ -988,12 +776,11 @@ impl AssociationRuntimeState {
             return;
         }
 
-        let open = open_socks5_udp_session(
+        let open = entry.open_session(
             sock,
             from,
             destination.0.to_string(),
             port,
-            route,
             ctx,
             engine,
             conn_log,
@@ -1062,215 +849,12 @@ impl AssociationRuntimeState {
     }
 }
 
-#[cfg(test)]
-impl AssociationRuntimeState {
-    pub(crate) fn dispatch_encoded_datagram_for_test(
-        &mut self,
-        sock: &Arc<UdpSocket>,
-        packet: &[u8],
-        from: SocketAddr,
-        ctx: &InboundCtx,
-        engine: &Arc<PolicyEngine>,
-        conn_log: &Arc<ConnectionLog>,
-    ) -> Result<()> {
-        let datagram = ParsedSocks5Datagram::parse_slice(packet)?;
-        self.dispatch_datagram(sock, from, datagram, ctx, engine, conn_log);
-        Ok(())
-    }
-
-    pub(crate) async fn drain_background_for_test(
-        &mut self,
-        sock: &Arc<UdpSocket>,
-        ctx: &InboundCtx,
-        engine: &Arc<PolicyEngine>,
-        conn_log: &Arc<ConnectionLog>,
-    ) {
-        while self.has_background_work() {
-            self.step_background(sock, ctx, engine, conn_log).await;
-        }
-    }
-
-    async fn drain_refresh_and_reconcile_for_test(&mut self, engine: &Arc<PolicyEngine>) {
-        while !self.refreshing.is_empty() || !self.reconciling.is_empty() {
-            tokio::select! {
-                refreshed = self.refreshing.join_next(), if !self.refreshing.is_empty() => {
-                    self.complete_refresh(refreshed, engine);
-                }
-                reconciled = self.reconciling.join_next(), if !self.reconciling.is_empty() => {
-                    self.complete_reconcile(reconciled, engine);
-                }
-            }
-        }
-    }
-
-    pub(crate) async fn revalidate_cached_route_for_test(
-        &mut self,
-        host: &str,
-        port: u16,
-        engine: &Arc<PolicyEngine>,
-    ) -> bool {
-        let destination = (UdpTargetHost::from_host_str(host), port);
-        let spawned = self.maybe_spawn_leaf_revalidation(&destination, engine);
-        self.drain_refresh_and_reconcile_for_test(engine).await;
-        spawned
-    }
-
-    pub(crate) async fn reconcile_policies_for_test(
-        &mut self,
-        engine: &Arc<PolicyEngine>,
-        policy_keys: impl IntoIterator<Item = String>,
-    ) {
-        self.pending_policy_sweeps.extend(policy_keys);
-        self.schedule_pending_policy_reconciles(engine);
-        self.drain_refresh_and_reconcile_for_test(engine).await;
-    }
-
-    pub(crate) async fn install_route_for_test(
-        &mut self,
-        engine: &Arc<PolicyEngine>,
-        host: &str,
-        port: u16,
-        route: CachedUdpRoute,
-    ) {
-        let destination = (UdpTargetHost::from_host_str(host), port);
-        let entry = TypedCachedRoute::new(&destination.0, route);
-        let _ = self.apply_route_resolution_outcome(
-            &destination,
-            RouteResolutionOutcome::Install(Box::new(entry)),
-            engine,
-        );
-        self.drain_refresh_and_reconcile_for_test(engine).await;
-    }
-
-    pub(crate) fn retire_unreferenced_sessions_for_test(&mut self, policy_key: Option<&str>) {
-        self.retire_unreferenced_sessions_nonblocking(policy_key);
-    }
-
-    pub(crate) fn reap_closed_session_for_test(&mut self, key: &SessionKey) -> bool {
-        reap_closed_session_nonblocking(&mut self.sessions, &mut self.reapers, key)
-    }
-
-    pub(crate) fn reap_closed_at_capacity_for_test(&mut self) -> bool {
-        reap_closed_sessions_at_capacity_nonblocking(
-            &mut self.sessions,
-            self.opening.len(),
-            &mut self.reapers,
-        )
-    }
-
-    pub(crate) fn insert_cached_route_for_test(
-        &mut self,
-        host: &str,
-        port: u16,
-        route: CachedUdpRoute,
-    ) {
-        let destination = (UdpTargetHost::from_host_str(host), port);
-        let entry = TypedCachedRoute::new(&destination.0, route);
-        self.route_cache.insert(destination, entry);
-    }
-
-    pub(crate) fn cached_route_for_test(&self, host: &str, port: u16) -> Option<&CachedUdpRoute> {
-        let destination = (UdpTargetHost::from_host_str(host), port);
-        self.route_cache
-            .get(&destination)
-            .map(TypedCachedRoute::route)
-    }
-
-    pub(crate) fn expire_cached_route_for_test(&mut self, host: &str, port: u16, age: Duration) {
-        let destination = (UdpTargetHost::from_host_str(host), port);
-        if let Some(entry) = self.route_cache.get_mut(&destination) {
-            entry.set_resolved_at_for_test(Instant::now() - age);
-        }
-    }
-
-    pub(crate) fn route_cache_len_for_test(&self) -> usize {
-        self.route_cache.len()
-    }
-
-    pub(crate) fn route_cache_has_policy_for_test(&self, policy: &str) -> bool {
-        self.route_cache
-            .values()
-            .any(|entry| entry.route().policy == policy)
-    }
-
-    pub(crate) fn insert_session_for_test(&mut self, key: SessionKey, handle: UdpSessionHandle) {
-        self.sessions.insert(key, handle);
-    }
-
-    pub(crate) fn contains_session_for_test(&self, key: &SessionKey) -> bool {
-        self.sessions.contains_key(key)
-    }
-
-    pub(crate) fn active_session_for_test(&self, key: &SessionKey) -> Option<&UdpSessionHandle> {
-        active_udp_session(&self.sessions, key)
-    }
-
-    pub(crate) fn session_is_closed_for_test(&self, key: &SessionKey) -> bool {
-        self.sessions
-            .get(key)
-            .is_some_and(UdpSessionHandle::is_closed)
-    }
-
-    pub(crate) fn session_count_for_test(&self) -> usize {
-        self.sessions.len()
-    }
-
-    pub(crate) fn pending_policy_sweeps_for_test(&self) -> &HashSet<String> {
-        &self.pending_policy_sweeps
-    }
-
-    pub(crate) fn spawn_opening_for_test<F>(
-        &mut self,
-        key: SessionKey,
-        host: String,
-        port: u16,
-        payload: Vec<u8>,
-        open: F,
-    ) where
-        F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
-    {
-        self.opening.spawn(
-            key,
-            QueuedDatagram::new(host, port, Bytes::from(payload)),
-            open,
-        );
-    }
-
-    pub(crate) fn queue_opening_for_test(
-        &mut self,
-        key: &SessionKey,
-        host: String,
-        port: u16,
-        payload: Vec<u8>,
-    ) -> Result<()> {
-        self.opening
-            .queue(key, QueuedDatagram::new(host, port, Bytes::from(payload)))
-    }
-
-    pub(crate) fn is_opening_for_test(&self, key: &SessionKey) -> bool {
-        self.opening.contains(key)
-    }
-
-    pub(crate) fn opening_len_for_test(&self) -> usize {
-        self.opening.len()
-    }
-
-    pub(crate) async fn step_opening_for_test(&mut self) {
-        let opened = self.opening.join_next().await;
-        self.complete_opening(opened);
-    }
-
-    pub(crate) fn has_background_work_for_test(&self) -> bool {
-        self.has_background_work()
-    }
-}
-
 fn evict_oldest_typed_route(
     route_cache: &mut HashMap<UdpDestination, TypedCachedRoute>,
 ) -> Option<TypedCachedRoute> {
     let oldest = route_cache
         .iter()
-        .min_by_key(|(_, entry)| entry.route().resolved_at)
+        .min_by_key(|(_, entry)| entry.resolved_at())
         .map(|(destination, _)| destination.clone())?;
     route_cache.remove(&oldest)
 }
@@ -1429,7 +1013,225 @@ mod tests {
     use std::path::PathBuf;
     use tokio::sync::{mpsc, oneshot};
 
-    struct TestInboundEnv {
+    impl AssociationRuntimeState {
+        pub(crate) fn dispatch_encoded_datagram_for_test(
+            &mut self,
+            sock: &Arc<UdpSocket>,
+            packet: &[u8],
+            from: SocketAddr,
+            ctx: &InboundCtx,
+            engine: &Arc<PolicyEngine>,
+            conn_log: &Arc<ConnectionLog>,
+        ) -> Result<()> {
+            let datagram = ParsedSocks5Datagram::parse_slice(packet)?;
+            self.dispatch_datagram(sock, from, datagram, ctx, engine, conn_log);
+            Ok(())
+        }
+
+        pub(crate) async fn drain_background_for_test(
+            &mut self,
+            sock: &Arc<UdpSocket>,
+            ctx: &InboundCtx,
+            engine: &Arc<PolicyEngine>,
+            conn_log: &Arc<ConnectionLog>,
+        ) {
+            while self.has_background_work() {
+                self.step_background(sock, ctx, engine, conn_log).await;
+            }
+        }
+
+        async fn drain_refresh_and_reconcile_for_test(&mut self, engine: &Arc<PolicyEngine>) {
+            while !self.refreshing.is_empty() || !self.reconciling.is_empty() {
+                tokio::select! {
+                    refreshed = self.refreshing.join_next(), if !self.refreshing.is_empty() => {
+                        self.complete_refresh(refreshed, engine);
+                    }
+                    reconciled = self.reconciling.join_next(), if !self.reconciling.is_empty() => {
+                        self.complete_reconcile(reconciled, engine);
+                    }
+                }
+            }
+        }
+
+        pub(crate) async fn revalidate_cached_route_for_test(
+            &mut self,
+            host: &str,
+            port: u16,
+            engine: &Arc<PolicyEngine>,
+        ) -> bool {
+            let destination = (UdpTargetHost::from_host_str(host), port);
+            let spawned = self.maybe_spawn_leaf_revalidation(&destination, engine);
+            self.drain_refresh_and_reconcile_for_test(engine).await;
+            spawned
+        }
+
+        pub(crate) async fn reconcile_policies_for_test(
+            &mut self,
+            engine: &Arc<PolicyEngine>,
+            policy_keys: impl IntoIterator<Item = String>,
+        ) {
+            self.pending_policy_sweeps.extend(policy_keys);
+            self.schedule_pending_policy_reconciles(engine);
+            self.drain_refresh_and_reconcile_for_test(engine).await;
+        }
+
+        pub(crate) async fn install_route_for_test(
+            &mut self,
+            engine: &Arc<PolicyEngine>,
+            host: &str,
+            port: u16,
+            route: CachedUdpRoute,
+        ) {
+            let destination = (UdpTargetHost::from_host_str(host), port);
+            let entry = TypedCachedRoute::new(&destination.0, route);
+            let _ = self.apply_route_resolution_outcome(
+                &destination,
+                RouteResolutionOutcome::Install(Box::new(entry)),
+                engine,
+            );
+            self.drain_refresh_and_reconcile_for_test(engine).await;
+        }
+
+        pub(crate) fn retire_unreferenced_sessions_for_test(&mut self, policy_key: Option<&str>) {
+            self.retire_unreferenced_sessions_nonblocking(policy_key);
+        }
+
+        pub(crate) fn reap_closed_session_for_test(&mut self, key: &SessionKey) -> bool {
+            reap_closed_session_nonblocking(&mut self.sessions, &mut self.reapers, key)
+        }
+
+        pub(crate) fn reap_closed_at_capacity_for_test(&mut self) -> bool {
+            reap_closed_sessions_at_capacity_nonblocking(
+                &mut self.sessions,
+                self.opening.len(),
+                &mut self.reapers,
+            )
+        }
+
+        pub(crate) fn insert_cached_route_for_test(
+            &mut self,
+            host: &str,
+            port: u16,
+            route: CachedUdpRoute,
+        ) {
+            let destination = (UdpTargetHost::from_host_str(host), port);
+            let entry = TypedCachedRoute::new(&destination.0, route);
+            self.route_cache.insert(destination, entry);
+        }
+
+        pub(crate) fn cached_route_for_test(
+            &self,
+            host: &str,
+            port: u16,
+        ) -> Option<&CachedUdpRoute> {
+            let destination = (UdpTargetHost::from_host_str(host), port);
+            self.route_cache
+                .get(&destination)
+                .map(TypedCachedRoute::route_for_test)
+        }
+
+        pub(crate) fn expire_cached_route_for_test(
+            &mut self,
+            host: &str,
+            port: u16,
+            age: Duration,
+        ) {
+            let destination = (UdpTargetHost::from_host_str(host), port);
+            if let Some(entry) = self.route_cache.get_mut(&destination) {
+                entry.set_resolved_at_for_test(Instant::now() - age);
+            }
+        }
+
+        pub(crate) fn route_cache_len_for_test(&self) -> usize {
+            self.route_cache.len()
+        }
+
+        pub(crate) fn route_cache_has_policy_for_test(&self, policy: &str) -> bool {
+            self.route_cache
+                .values()
+                .any(|entry| entry.matches_policy_for_test(policy))
+        }
+
+        pub(crate) fn insert_session_for_test(
+            &mut self,
+            key: SessionKey,
+            handle: UdpSessionHandle,
+        ) {
+            self.sessions.insert(key, handle);
+        }
+
+        pub(crate) fn contains_session_for_test(&self, key: &SessionKey) -> bool {
+            self.sessions.contains_key(key)
+        }
+
+        pub(crate) fn active_session_for_test(
+            &self,
+            key: &SessionKey,
+        ) -> Option<&UdpSessionHandle> {
+            active_udp_session(&self.sessions, key)
+        }
+
+        pub(crate) fn session_is_closed_for_test(&self, key: &SessionKey) -> bool {
+            self.sessions
+                .get(key)
+                .is_some_and(UdpSessionHandle::is_closed)
+        }
+
+        pub(crate) fn session_count_for_test(&self) -> usize {
+            self.sessions.len()
+        }
+
+        pub(crate) fn pending_policy_sweeps_for_test(&self) -> &HashSet<String> {
+            &self.pending_policy_sweeps
+        }
+
+        pub(crate) fn spawn_opening_for_test<F>(
+            &mut self,
+            key: SessionKey,
+            host: String,
+            port: u16,
+            payload: Vec<u8>,
+            open: F,
+        ) where
+            F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
+        {
+            self.opening.spawn(
+                key,
+                QueuedDatagram::new(host, port, Bytes::from(payload)),
+                open,
+            );
+        }
+
+        pub(crate) fn queue_opening_for_test(
+            &mut self,
+            key: &SessionKey,
+            host: String,
+            port: u16,
+            payload: Vec<u8>,
+        ) -> Result<()> {
+            self.opening
+                .queue(key, QueuedDatagram::new(host, port, Bytes::from(payload)))
+        }
+
+        pub(crate) fn is_opening_for_test(&self, key: &SessionKey) -> bool {
+            self.opening.contains(key)
+        }
+
+        pub(crate) fn opening_len_for_test(&self) -> usize {
+            self.opening.len()
+        }
+
+        pub(crate) async fn step_opening_for_test(&mut self) {
+            let opened = self.opening.join_next().await;
+            self.complete_opening(opened);
+        }
+
+        pub(crate) fn has_background_work_for_test(&self) -> bool {
+            self.has_background_work()
+        }
+    }
+
+    pub(super) struct TestInboundEnv {
         root: PathBuf,
         stores: RuntimeStores,
         engine: Arc<PolicyEngine>,
@@ -1440,7 +1242,7 @@ mod tests {
     }
 
     impl TestInboundEnv {
-        async fn load(prefix: &str, profile_body: &str) -> Self {
+        pub(super) async fn load(prefix: &str, profile_body: &str) -> Self {
             let root = std::env::temp_dir().join(format!("{prefix}-{:x}", rand::random::<u64>()));
             let directories = crate::runtime::RuntimeDirectories {
                 cache_dir: root.join("cache"),
@@ -1491,7 +1293,7 @@ mod tests {
             }
         }
 
-        fn dispatch(
+        pub(super) fn dispatch(
             &self,
             state: &mut AssociationRuntimeState,
             host: &str,
@@ -1511,13 +1313,17 @@ mod tests {
                 .unwrap();
         }
 
-        async fn drain(&self, state: &mut AssociationRuntimeState) {
+        pub(super) async fn drain(&self, state: &mut AssociationRuntimeState) {
             state
                 .drain_background_for_test(&self.sock, &self.ctx, &self.engine, &self.conn_log)
                 .await;
         }
 
-        async fn cleanup(self) {
+        pub(super) fn engine(&self) -> &Arc<PolicyEngine> {
+            &self.engine
+        }
+
+        pub(super) async fn cleanup(self) {
             self.stores.fake_ip.prepare_retirement().await.commit();
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -1569,7 +1375,8 @@ mod tests {
         Some(reply)
     }
 
-    async fn spawn_ss_none_sink() -> (u16, mpsc::UnboundedReceiver<Vec<u8>>, JoinHandle<()>) {
+    pub(super) async fn spawn_ss_none_sink()
+    -> (u16, mpsc::UnboundedReceiver<Vec<u8>>, JoinHandle<()>) {
         let sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
         let port = sock.local_addr().unwrap().port();
         let (tx, rx) = mpsc::unbounded_channel();

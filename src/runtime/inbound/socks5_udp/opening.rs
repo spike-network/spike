@@ -14,8 +14,316 @@ pub(crate) const MAX_PENDING_RESOLUTIONS: usize = 64;
 /// a stuck lookup or handshake cannot keep its queue and slot for the life of
 /// the association.
 const OPENING_MAX_AGE: Duration = Duration::from_secs(30);
+const REFRESH_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const REFRESH_BACKOFF_MAX: Duration = Duration::from_secs(15);
 
 type OpenedUdpSession = (SessionKey, Result<UdpSessionHandle>);
+
+fn compute_wire_host(
+    host: &UdpTargetHost,
+    proxy_target: Option<&LocalProxyTarget>,
+    outbound: &Outbound,
+) -> String {
+    if !matches!(outbound, Outbound::Direct | Outbound::Reject(_))
+        && let Some(target) = proxy_target
+    {
+        return target.to_string();
+    }
+    host.to_string()
+}
+
+/// Cached route plus its pre-formatted `udp_relay` wire host so established
+/// datagrams do not re-format `IpAddr` to `String` on every packet.
+pub(super) struct TypedCachedRoute {
+    route: CachedUdpRoute,
+    wire_host: String,
+    refresh_failures: u8,
+    next_refresh_at: Option<Instant>,
+}
+
+impl TypedCachedRoute {
+    pub(super) fn new(host: &UdpTargetHost, route: CachedUdpRoute) -> Self {
+        let wire_host = compute_wire_host(host, route.proxy_target.as_ref(), &route.leaf.outbound);
+        Self {
+            route,
+            wire_host,
+            refresh_failures: 0,
+            next_refresh_at: None,
+        }
+    }
+
+    pub(super) fn policy_key(&self) -> &str {
+        &self.route.policy_key
+    }
+
+    pub(super) fn matches_policy_key(&self, policy_key: &str) -> bool {
+        self.route.policy_key == policy_key
+    }
+
+    pub(super) fn is_stale_for_policy(&self, policy_key: &str, generation: u64) -> bool {
+        self.route.policy_key == policy_key && self.route.root_generation != generation
+    }
+
+    pub(super) fn root_generation(&self) -> u64 {
+        self.route.root_generation
+    }
+
+    pub(super) fn protocol(&self) -> &'static str {
+        self.route.protocol
+    }
+
+    pub(super) fn resolved_at(&self) -> Instant {
+        self.route.resolved_at
+    }
+
+    pub(super) fn is_fresh(&self) -> bool {
+        self.route.resolved_at.elapsed() < UDP_ROUTE_CACHE_TTL
+    }
+
+    #[cfg(test)]
+    pub(super) fn route_for_test(&self) -> &CachedUdpRoute {
+        &self.route
+    }
+
+    #[cfg(test)]
+    pub(super) fn matches_policy_for_test(&self, policy: &str) -> bool {
+        self.route.policy == policy
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_resolved_at_for_test(&mut self, resolved_at: Instant) {
+        self.route.resolved_at = resolved_at;
+    }
+
+    pub(super) fn wire_host(&self) -> &str {
+        &self.wire_host
+    }
+
+    pub(super) fn session_key(&self, client: SocketAddr) -> SessionKey {
+        udp_session_key(client, &self.route)
+    }
+
+    pub(super) fn matches_session_key(&self, key: &SessionKey) -> bool {
+        udp_session_key(key.client, &self.route) == *key
+    }
+
+    pub(super) fn session_identity(&self) -> (&'static str, &UdpTransportIdentity) {
+        (self.route.protocol, self.route.transport_identity.as_ref())
+    }
+
+    pub(super) fn reject_policy(&self) -> Option<crate::runtime::reject::RejectPolicy> {
+        match &self.route.leaf.outbound {
+            Outbound::Reject(reject) => Some(*reject),
+            _ => None,
+        }
+    }
+
+    pub(super) fn refresh_existing_state(
+        &self,
+    ) -> (String, u64, Vec<UdpGroupChoice>, &'static str) {
+        (
+            self.route.policy.clone(),
+            self.route.root_generation,
+            self.route.group_choices.clone(),
+            self.route.protocol,
+        )
+    }
+
+    pub(super) fn revalidation_inputs(&self) -> (String, u64, Vec<UdpGroupChoice>) {
+        (
+            self.route.policy.clone(),
+            self.route.root_generation,
+            self.route.group_choices.clone(),
+        )
+    }
+
+    pub(super) fn apply_metadata_from(&mut self, destination: &UdpDestination, newer: Self) {
+        let route = newer.route;
+        self.apply_refreshed_metadata(
+            destination,
+            route.policy,
+            route.policy_key,
+            route.rule,
+            route.rule_value,
+            route.matched_sub_rules,
+            route.group,
+            route.proxy_target,
+            route.dns,
+            route.pre_matching,
+            route.resolved_at,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_session(
+        &self,
+        sock: &Arc<UdpSocket>,
+        from: SocketAddr,
+        host: String,
+        port: u16,
+        ctx: &InboundCtx,
+        engine: &Arc<PolicyEngine>,
+        conn_log: &Arc<ConnectionLog>,
+    ) -> impl std::future::Future<Output = Result<UdpSessionHandle>> + Send + 'static {
+        open_udp_session(
+            UdpReplySink::Socks5 {
+                socket: Arc::clone(sock),
+                client: from,
+                metrics: engine.runtime_metrics(),
+                activity: ctx.activity.clone(),
+            },
+            // The session may later carry other destinations of the same
+            // transport; its record names the datagram that opened it, matching
+            // the rule, protocol and DNS decision recorded with it.
+            UdpSessionLog {
+                peer: from.to_string(),
+                host: host.clone(),
+                port,
+                kind: "socks5-udp-session",
+                protocol: self.route.protocol,
+                process: ctx.process.clone(),
+                client: None,
+            },
+            UdpSessionRoute {
+                preferred_source_port: None,
+                engine: Arc::clone(engine),
+                resolver: Arc::clone(&ctx.dns),
+                policy: self.route.policy.clone(),
+                group: self.route.group.clone(),
+                rule: self.route.rule.clone(),
+                rule_value: self.route.rule_value.clone(),
+                matched_sub_rules: self.route.matched_sub_rules.clone(),
+                leaf_name: self.route.leaf_name.clone(),
+                leaf: self.route.leaf.clone(),
+                smart_group: self.route.smart_group.clone(),
+                smart_target_host: host,
+                group_choices: self.route.group_choices.clone(),
+                dns: self.route.dns.clone(),
+                pre_matching: self.route.pre_matching,
+            },
+            conn_log.clone(),
+            ctx.udp_session_idle_timeout,
+            engine.dial_options(),
+            None,
+        )
+    }
+
+    pub(super) fn can_spawn_refresh(&self, now: Instant) -> bool {
+        self.next_refresh_at.is_none_or(|at| now >= at)
+    }
+
+    pub(super) fn record_refresh_failure(&mut self, now: Instant) -> Duration {
+        let delay = REFRESH_BACKOFF_INITIAL
+            .saturating_mul(1_u32 << self.refresh_failures.min(4))
+            .min(REFRESH_BACKOFF_MAX);
+        self.refresh_failures = self.refresh_failures.saturating_add(1);
+        self.next_refresh_at = Some(now + delay);
+        delay
+    }
+
+    pub(super) fn clear_refresh_backoff(&mut self) {
+        self.refresh_failures = 0;
+        self.next_refresh_at = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_refreshed_metadata(
+        &mut self,
+        destination: &UdpDestination,
+        policy: String,
+        policy_key: String,
+        rule: String,
+        rule_value: Option<String>,
+        matched_sub_rules: Vec<String>,
+        group: String,
+        proxy_target: Option<LocalProxyTarget>,
+        dns: crate::runtime::ControlConnectionDnsDecision,
+        pre_matching: bool,
+        resolved_at: Instant,
+    ) {
+        self.route.policy = policy;
+        self.route.policy_key = policy_key;
+        self.route.rule = rule;
+        self.route.rule_value = rule_value;
+        self.route.matched_sub_rules = matched_sub_rules;
+        self.route.group = group;
+        self.route.proxy_target = (!matches!(
+            self.route.leaf.outbound,
+            Outbound::Direct | Outbound::Reject(_)
+        ))
+        .then_some(proxy_target)
+        .flatten();
+        self.route.dns = dns;
+        self.route.pre_matching = pre_matching;
+        self.route.resolved_at = resolved_at;
+        self.wire_host = compute_wire_host(
+            &destination.0,
+            self.route.proxy_target.as_ref(),
+            &self.route.leaf.outbound,
+        );
+        self.clear_refresh_backoff();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_revalidated_leaf(
+        &mut self,
+        destination: &UdpDestination,
+        root_generation: u64,
+        leaf_name: String,
+        leaf: LeafPolicy,
+        leaf_generation: u64,
+        smart_group: Option<String>,
+        smart_target_host: Option<String>,
+        group_choices: Vec<UdpGroupChoice>,
+    ) {
+        apply_leaf_update_to_route(
+            &mut self.route,
+            root_generation,
+            leaf_name,
+            leaf,
+            leaf_generation,
+            smart_group,
+            smart_target_host,
+            group_choices,
+        );
+        self.wire_host = compute_wire_host(
+            &destination.0,
+            self.route.proxy_target.as_ref(),
+            &self.route.leaf.outbound,
+        );
+        self.clear_refresh_backoff();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_leaf_update_to_route(
+    route: &mut CachedUdpRoute,
+    root_generation: u64,
+    leaf_name: String,
+    leaf: LeafPolicy,
+    leaf_generation: u64,
+    smart_group: Option<String>,
+    smart_target_host: Option<String>,
+    group_choices: Vec<UdpGroupChoice>,
+) {
+    route.leaf_name = leaf_name;
+    route.leaf = leaf;
+    route.smart_group = smart_group;
+    route.smart_target_host = smart_target_host;
+    route.group_choices = group_choices;
+    route.root_generation = root_generation;
+    route.leaf_generation = leaf_generation;
+    let identity = UdpTransportIdentity {
+        policy_key: route.policy_key.clone(),
+        leaf_name: route.leaf_name.clone(),
+        leaf_generation: route.leaf_generation,
+        smart_group: route.smart_group.clone(),
+        smart_target_host: route.smart_target_host.clone(),
+    };
+    if route.transport_identity.as_ref() != &identity {
+        route.transport_identity = Arc::new(identity);
+    }
+}
 
 pub(super) struct QueuedDatagram {
     host: String,
@@ -147,7 +455,7 @@ impl TypedOpeningSessions {
         };
         if !route_cache
             .values()
-            .any(|entry| udp_session_key(key.client, entry.route()) == key)
+            .any(|entry| entry.matches_session_key(&key))
         {
             debug!(
                 dropped = opening.packets.len(),
@@ -217,7 +525,7 @@ impl RefreshedRouteMetadata {
     }
 
     pub(super) fn apply_to(self, destination: &UdpDestination, entry: &mut TypedCachedRoute) {
-        if entry.route().policy_key != self.policy_key {
+        if !entry.matches_policy_key(&self.policy_key) {
             return;
         }
         entry.apply_refreshed_metadata(
@@ -411,8 +719,8 @@ impl RevalidatedLeafResult {
         destination: &UdpDestination,
         entry: &mut TypedCachedRoute,
     ) -> Option<String> {
-        if entry.route().policy_key != self.expected_policy_key
-            || entry.route().root_generation != self.expected_root_generation
+        if !entry.matches_policy_key(&self.expected_policy_key)
+            || entry.root_generation() != self.expected_root_generation
         {
             return None;
         }
@@ -598,8 +906,8 @@ impl RevalidatedRouteUpdate {
         let Some(entry) = route_cache.get_mut(&self.destination) else {
             return;
         };
-        if entry.route().policy_key != policy_key
-            || entry.route().root_generation != self.expected_root_generation
+        if !entry.matches_policy_key(policy_key)
+            || entry.root_generation() != self.expected_root_generation
         {
             return;
         }
@@ -767,7 +1075,15 @@ impl PendingRouteRefreshes {
         let completed = match joined {
             Ok(completed) => completed,
             Err(error) => {
-                self.in_flight.retain(|_, id| *id != error.id());
+                let task_id = error.id();
+                let destination = self
+                    .in_flight
+                    .iter()
+                    .find_map(|(dest, id)| (*id == task_id).then(|| dest.clone()));
+                if let Some(destination) = destination {
+                    self.in_flight.remove(&destination);
+                    return Some((destination, Err(anyhow::Error::from(error))));
+                }
                 debug!(error = %error, "socks5 udp route refresh task failed");
                 return None;
             }
@@ -848,9 +1164,9 @@ mod tests {
             Vec::new(),
         );
         assert!(stale.apply_to(&destination, &mut entry).is_none());
-        assert_eq!(entry.route().root_generation, 2);
-        assert_eq!(entry.route().leaf_name, "LeafG2");
-        assert_eq!(entry.route().leaf_generation, 20);
+        assert_eq!(entry.route_for_test().root_generation, 2);
+        assert_eq!(entry.route_for_test().leaf_name, "LeafG2");
+        assert_eq!(entry.route_for_test().leaf_generation, 20);
 
         // Mismatched policy_key must NOT overwrite even when expected_root_generation matches.
         let wrong_policy = RevalidatedLeafResult::new(
@@ -865,8 +1181,8 @@ mod tests {
             Vec::new(),
         );
         assert!(wrong_policy.apply_to(&destination, &mut entry).is_none());
-        assert_eq!(entry.route().root_generation, 2);
-        assert_eq!(entry.route().leaf_name, "LeafG2");
+        assert_eq!(entry.route_for_test().root_generation, 2);
+        assert_eq!(entry.route_for_test().leaf_name, "LeafG2");
 
         // Matching policy_key and expected_root_generation (G2 -> G3) applies cleanly.
         let current = RevalidatedLeafResult::new(
@@ -884,9 +1200,9 @@ mod tests {
             current.apply_to(&destination, &mut entry),
             Some(policy_identity_key("GroupA"))
         );
-        assert_eq!(entry.route().root_generation, 3);
-        assert_eq!(entry.route().leaf_name, "LeafG3");
-        assert_eq!(entry.route().leaf_generation, 30);
+        assert_eq!(entry.route_for_test().root_generation, 3);
+        assert_eq!(entry.route_for_test().leaf_name, "LeafG3");
+        assert_eq!(entry.route_for_test().leaf_generation, 30);
     }
 
     #[tokio::test]
@@ -1022,6 +1338,172 @@ mod tests {
             for rx in drop_receivers {
                 rx.await.unwrap();
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn refresh_failure_backoff_follows_exponential_schedule_and_resets_on_clear() {
+        let destination = (
+            UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))),
+            443,
+        );
+        let mut entry = dummy_typed_route(&destination, "GroupA", 1, "LeafA", 10);
+        let base = Instant::now();
+        assert!(entry.can_spawn_refresh(base));
+
+        let expected_secs = [1, 2, 4, 8, 15, 15];
+        let mut cursor = base;
+        for secs in expected_secs {
+            let delay = entry.record_refresh_failure(cursor);
+            assert_eq!(delay, Duration::from_secs(secs));
+            assert!(!entry.can_spawn_refresh(cursor));
+            assert!(
+                !entry.can_spawn_refresh(cursor + delay - Duration::from_millis(1)),
+                "refresh must remain gated before backoff deadline"
+            );
+            assert!(
+                entry.can_spawn_refresh(cursor + delay),
+                "refresh must reopen at backoff deadline"
+            );
+            cursor += delay;
+        }
+
+        // Clearing backoff resets both failure count and next_refresh_at.
+        entry.clear_refresh_backoff();
+        assert!(entry.can_spawn_refresh(base));
+        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+
+        // Applying refreshed metadata or a revalidated leaf also clears backoff.
+        RefreshedRouteMetadata::new(
+            "GroupA".to_string(),
+            policy_identity_key("GroupA"),
+            "FINAL#0".to_string(),
+            None,
+            Vec::new(),
+            "GroupA".to_string(),
+            None,
+            crate::runtime::ControlConnectionDnsDecision {
+                mode: "not_required".into(),
+                addresses: Vec::new(),
+            },
+            false,
+            base + Duration::from_secs(5),
+        )
+        .apply_to(&destination, &mut entry);
+        assert!(entry.can_spawn_refresh(base));
+        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+
+        assert!(
+            RevalidatedLeafResult::new(
+                policy_identity_key("GroupA"),
+                1,
+                2,
+                "LeafB".to_string(),
+                LeafPolicy::from(Outbound::Direct),
+                20,
+                None,
+                None,
+                Vec::new(),
+            )
+            .apply_to(&destination, &mut entry)
+            .is_some()
+        );
+        assert!(entry.can_spawn_refresh(base));
+        assert_eq!(entry.record_refresh_failure(base), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn failing_background_refresh_backs_off_without_blocking_forwarding() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (relay_a_port, mut relay_a_rx, relay_a_task) =
+                super::super::tests::spawn_ss_none_sink().await;
+            let env = super::super::tests::TestInboundEnv::load(
+                "spike-socks5-udp-refresh-backoff",
+                &format!(
+                    "[General]\n\
+                     udp-policy-not-supported-behaviour = REJECT\n\
+                     [Proxy]\n\
+                     RelayA = ss, 127.0.0.1, {relay_a_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+                     NoUdp = http, 127.0.0.1, 18080\n\
+                     [Rule]\n\
+                     DOMAIN,backoff.example.test,NoUdp\n\
+                     FINAL,RelayA\n"
+                ),
+            )
+            .await;
+            let mut state = AssociationRuntimeState::default();
+
+            // 1. Warm up a real RelayA route & session, then seed an expired cached route
+            //    for `backoff.example.test` whose rule now fails UDP resolution (`NoUdp`).
+            env.dispatch(&mut state, "warmup.example.test", 443, b"warm");
+            env.drain(&mut state).await;
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"warm");
+
+            let seeded = state
+                .cached_route_for_test("warmup.example.test", 443)
+                .unwrap()
+                .clone();
+            state.insert_cached_route_for_test("backoff.example.test", 443, seeded);
+            state.expire_cached_route_for_test(
+                "backoff.example.test",
+                443,
+                UDP_ROUTE_CACHE_TTL + Duration::from_secs(1),
+            );
+
+            // 2. First packet spawns one refresh and forwards immediately.
+            env.dispatch(&mut state, "backoff.example.test", 443, b"pkt-1");
+            assert_eq!(state.refreshing.len(), 1);
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"pkt-1");
+
+            // 3. Draining completes the failing refresh and arms the 1s backoff.
+            env.drain(&mut state).await;
+            assert!(state.refreshing.is_empty());
+            let dest = (UdpTargetHost::Domain(Arc::from("backoff.example.test")), 443);
+            assert!(!state.route_cache.get(&dest).unwrap().can_spawn_refresh(Instant::now()));
+
+            // 4. Subsequent burst continues forwarding without spawning new refreshes.
+            for seq in 2..=12u32 {
+                env.dispatch(&mut state, "backoff.example.test", 443, &seq.to_be_bytes());
+                assert!(
+                    state.refreshing.is_empty(),
+                    "backed-off destination must not respawn refresh on packet {seq}"
+                );
+                assert_eq!(relay_a_rx.recv().await.unwrap(), seq.to_be_bytes());
+            }
+
+            // 5. After backoff expires, next packet spawns another attempt, fails, and
+            //    doubles backoff to 2s without dropping traffic.
+            state.route_cache.get_mut(&dest).unwrap().next_refresh_at =
+                Some(Instant::now() - Duration::from_millis(1));
+            env.dispatch(&mut state, "backoff.example.test", 443, b"pkt-retry");
+            assert_eq!(state.refreshing.len(), 1);
+            assert_eq!(relay_a_rx.recv().await.unwrap(), b"pkt-retry");
+            env.drain(&mut state).await;
+            assert!(state.refreshing.is_empty());
+            let entry = state.route_cache.get(&dest).unwrap();
+            assert_eq!(entry.refresh_failures, 2);
+            assert!(!entry.can_spawn_refresh(Instant::now() + Duration::from_secs(1)));
+
+            // 6. Panicking refresh tasks (`JoinError`) also attribute and record backoff.
+            state.route_cache.get_mut(&dest).unwrap().clear_refresh_backoff();
+            state
+                .refreshing
+                .spawn(dest.clone(), async move {
+                    panic!("simulated refresh panic");
+                })
+                .unwrap();
+            let joined = state.refreshing.join_next().await;
+            state.complete_refresh(joined, env.engine());
+            assert!(state.refreshing.is_empty());
+            let entry = state.route_cache.get(&dest).unwrap();
+            assert_eq!(entry.refresh_failures, 1);
+            assert!(!entry.can_spawn_refresh(Instant::now()));
+
+            state.shutdown().await;
+            relay_a_task.abort();
+            env.cleanup().await;
         })
         .await
         .unwrap();

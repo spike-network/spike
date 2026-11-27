@@ -86,11 +86,13 @@ struct Held {
     hello: QuicHelloAssembler,
     packets: Vec<(SocketAddr, ParsedSocks5Datagram)>,
     started: Instant,
+    order: u64,
 }
 
 #[derive(Default)]
 pub(super) struct QuicHelloGate {
     held: HashMap<UdpDestination, Held>,
+    next_order: u64,
 }
 
 impl QuicHelloGate {
@@ -108,15 +110,27 @@ impl QuicHelloGate {
             return Vec::new();
         }
         let now = Instant::now();
-        let mut flushed = Vec::new();
+        let mut expired: Vec<(u64, Vec<(SocketAddr, ParsedSocks5Datagram)>)> = Vec::new();
         self.held.retain(|_, held| {
             if now.saturating_duration_since(held.started) >= MAX_HOLD {
-                flushed.append(&mut held.packets);
+                expired.push((held.order, std::mem::take(&mut held.packets)));
                 false
             } else {
                 true
             }
         });
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        if expired.len() == 1 {
+            return expired.pop().map_or_else(Vec::new, |(_, packets)| packets);
+        }
+        expired.sort_unstable_by_key(|(order, _)| *order);
+        let total = expired.iter().map(|(_, packets)| packets.len()).sum();
+        let mut flushed = Vec::with_capacity(total);
+        for (_, mut packets) in expired {
+            flushed.append(&mut packets);
+        }
         flushed
     }
 
@@ -198,12 +212,15 @@ impl QuicHelloGate {
         let hello = assembler.push(datagram.payload());
         match hello {
             QuicHello::Incomplete if self.held.len() < MAX_HELLOS => {
+                let order = self.next_order;
+                self.next_order = self.next_order.wrapping_add(1);
                 self.held.insert(
                     key,
                     Held {
                         hello: assembler,
                         packets: vec![(from, datagram)],
                         started: Instant::now(),
+                        order,
                     },
                 );
                 QuicHelloGateOutput::Empty
@@ -424,5 +441,64 @@ mod tests {
         );
         assert!(gate.held.is_empty());
         assert!(gate.next_expiry().is_none());
+    }
+
+    #[test]
+    fn expired_partial_hellos_flush_in_deterministic_arrival_order() {
+        let from = client_addr();
+        let (first_payload, _) = quic_test_packets::split_initials(1);
+        let inspect = HttpInspectConfig::with_mitm(sample_mitm_runtime("other.example.test", true));
+
+        for round in 0..16u8 {
+            let pkt_a = datagram(
+                UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, round * 3 + 1))),
+                443,
+                first_payload.clone(),
+            );
+            let pkt_b = datagram(
+                UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, round * 3 + 2))),
+                8443,
+                first_payload.clone(),
+            );
+            let pkt_c = datagram(
+                UdpTargetHost::Domain(std::sync::Arc::from(format!("c-{round}.example.test"))),
+                443,
+                first_payload.clone(),
+            );
+
+            let mut gate = QuicHelloGate::default();
+            assert!(gate.admit(&inspect, from, pkt_a.clone()).is_empty());
+            assert!(gate.admit(&inspect, from, pkt_b.clone()).is_empty());
+            assert!(gate.admit(&inspect, from, pkt_c.clone()).is_empty());
+
+            gate.held.values_mut().for_each(|held| {
+                held.started -= MAX_HOLD;
+            });
+
+            if round % 2 == 0 {
+                assert_eq!(
+                    gate.flush_expired(),
+                    vec![(from, pkt_a), (from, pkt_b), (from, pkt_c)],
+                    "flush_expired must preserve FIFO arrival order on round {round}"
+                );
+            } else {
+                let trailing = datagram(
+                    UdpTargetHost::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, round + 1))),
+                    53,
+                    b"dns-query".to_vec(),
+                );
+                assert_eq!(
+                    gate.admit(&inspect, from, trailing.clone()),
+                    QuicHelloGateOutput::Batch(vec![
+                        (from, pkt_a),
+                        (from, pkt_b),
+                        (from, pkt_c),
+                        (from, trailing),
+                    ]),
+                    "admit must flush expired hellos in FIFO arrival order on round {round}"
+                );
+            }
+            assert!(gate.held.is_empty());
+        }
     }
 }
