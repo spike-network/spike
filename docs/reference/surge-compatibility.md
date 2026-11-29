@@ -124,8 +124,7 @@ spike effective -f profile.conf --select PROXY=HK
 | proxy `no-error-alert` | 🟠 仅解析 | 产品形态不适用 | CLI/API 通过日志与事件报告错误，不产生客户端弹窗；编辑器提供 `true` / `false` 选项，未编辑的旧拼写保持原文，不改变运行能力 |
 | proxy `hybrid` | 🟠 仅解析 | 平台不适用 | iOS 同时使用 Wi-Fi/蜂窝的连接模式在 Linux 没有等价合同 |
 | TLS/credential/obfs/WebSocket/UDP/port-hopping 参数用于不匹配的 proxy 组合 | 🟠 仅解析 | 条件性无效 | `check --compat` 按每个实际 proxy definition 给出原因；应修正协议或配套开关 |
-| rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 旧 fake-IP 路由 modifier 不属于当前官方行为 |
-| rule `extended-routing` | 🟠 仅解析 | 未知扩展 | 非现行 modifier，仅保留解析数据 |
+| rule `force-remote-dns` | 🟠 仅解析 | 历史兼容 | 早期版本用于把 fake IP 限定在标记的主机名，现已移除 |
 | rule `notification-text` / `notification-interval` | ✅ 生效 | 当前范围 | 实际使用规则时发布 `rule.notification` 并触发 `notification` 脚本事件；默认同一规则每 300 秒最多一次，0 不节流。RULE-SET / DOMAIN-SET 的展开成员共用声明的节流状态。Linux 提供事件，Spike Mac 在系统通知权限允许时投递通知；诊断和编辑器测试不投递 |
 | rule `always-capture=<session-name>` | ✅ 生效 | 当前范围 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
@@ -661,9 +660,9 @@ Smart 的候选与重试顺序见 [Smart 选路与失败恢复](smart-selection.
 | `notification-text`, `notification-interval` | ✅ 生效 | 实际命中发布规则通知及通知脚本事件，包含 FINAL、pre-matching 和临时规则；默认 300 秒，非负整数秒，0 不节流。当前快照内同一规则共享间隔，重载或重启重置，不持久化。Mac 投递系统通知，Linux 消费 events；未知参数仍保持原有诊断行为 |
 | `always-capture=<session-name>` | ✅ 生效 | 命中规则的 HTTP 请求即使在全局捕获关闭时也会写入命名会话；会话名随记录通过 Control API 返回 |
 
-规则字段支持双引号和单引号保护逗号；双引号内的 `\"` 与 `\\` 按 Profile 转义规则还原，因此带逗号的 `URL-REGEX`、policy 名和 `key=value` 参数不会改变字段边界。未闭合引号在 check/启动阶段报错，不会静默编译成另一条规则。
+规则字段按位置解析：TYPE 之后依次是 VALUE 和 POLICY（`FINAL` 只有 POLICY），其后的字段都是参数；`RULE-SET` / `DOMAIN-SET` 的成员行没有 POLICY，从第三个字段起都是参数，引用行的 POLICY 填入 VALUE 之后。未加引号的逗号总会切分字段，参数不会并入 VALUE 或 POLICY。规则字段支持双引号和单引号保护逗号；双引号内的 `\"` 与 `\\` 按 Profile 转义规则还原，因此带逗号的 `URL-REGEX`、policy 名和 `key=value` 参数不会改变字段边界。未闭合引号在 check/启动阶段报错，不会静默编译成另一条规则。
 
-规则修饰符中，`no-resolve`、`dns-failed`，以及 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-WILDCARD` / `URL-REGEX` 的 `extended-matching` 会影响运行时。该修饰符保持各规则自身的 exact、suffix、keyword、wildcard 或 regex 语义，同时增加已观察到的 TLS SNI 与 HTTP Host/`:authority` 候选；在 `RULE-SET` / `DOMAIN-SET` 引用行上会传播到兼容的子规则，并递归进入逻辑条件，set 内任一 domain rule 显式启用时也会对该 set 的所有 domain rule 生效。`SCRIPT` 的 `requires-resolve` 会在执行脚本前触发一次普通 DNS 求值并填充 `$request.dnsResult`。远程 `RULE-SET` / `DOMAIN-SET` 引用行的 `update-interval=<秒>` 会同时控制缓存新鲜度与后台刷新；`0` 视为未设置并使用默认周期，负数关闭自动刷新，同一 URL 被多次引用时采用最短的已启用周期。`pre-matching` 会把允许的 domain/IP/source/port/subnet/logical/set rule 抽取为保持原顺序的最高优先级 REJECT 列表，在 DNS responder 与 TCP 建连前仅用当时已有元数据求值；逻辑表达式会使用已知分支短路，未知的目标 IP 分支不会触发 DNS，也不会掩盖其他已命中分支。DNS listener、TUN 与 TPROXY 会同时提供真实来源 IP/端口；规则不在普通 rule pass 中重复求值。`force-remote-dns` 属于**历史兼容**，`extended-routing` 属于**未知扩展**；其他未注册 `key=value` 参数会报告 unsupported，不会被描述为已生效。
+规则修饰符中，`no-resolve`、`dns-failed`，以及 `DOMAIN` / `DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `DOMAIN-WILDCARD` / `URL-REGEX` 的 `extended-matching` 会影响运行时。该修饰符保持各规则自身的 exact、suffix、keyword、wildcard 或 regex 语义，同时增加已观察到的 TLS SNI 与 HTTP Host/`:authority` 候选；在 `RULE-SET` / `DOMAIN-SET` 引用行上会传播到兼容的子规则，并递归进入逻辑条件，set 内任一 domain rule 显式启用时也会对该 set 的所有 domain rule 生效。`SCRIPT` 的 `requires-resolve` 会在执行脚本前触发一次普通 DNS 求值并填充 `$request.dnsResult`。远程 `RULE-SET` / `DOMAIN-SET` 引用行的 `update-interval=<秒>` 会同时控制缓存新鲜度与后台刷新；`0` 视为未设置并使用默认周期，负数关闭自动刷新，同一 URL 被多次引用时采用最短的已启用周期。`pre-matching` 会把允许的 domain/IP/source/port/subnet/logical/set rule 抽取为保持原顺序的最高优先级 REJECT 列表，在 DNS responder 与 TCP 建连前仅用当时已有元数据求值；逻辑表达式会使用已知分支短路，未知的目标 IP 分支不会触发 DNS，也不会掩盖其他已命中分支。DNS listener、TUN 与 TPROXY 会同时提供真实来源 IP/端口；规则不在普通 rule pass 中重复求值。`force-remote-dns` 属于**历史兼容**。其他未注册的修饰符和 `key=value` 参数会被忽略：校验给出 warning，`check --compat` 报告 unsupported，不会被描述为已生效。
 
 内建 `LAN` 按当前公开清单展开为 `.local`、私网、loopback、CGNAT、link-local、协议特殊用途/文档地址、IPv4 multicast，以及 IPv6 ULA/link-local 规则；除非引用行带 `no-resolve`，IP 子规则会触发 DNS 求值。内建 `SYSTEM` 按当前公开清单展开为 Apple 域名和 `trustd` / `netbiosd` 进程规则，其中域名规则可完整运行，进程规则在 Linux/macOS 同机流量（含显式代理与透明 capture）能提供进程元数据时生效，远程或转发客户端不命中。因此 `check --compat` 将 `LAN` 报告为 `active`，将 `SYSTEM` 报告为 `partial`，不会再把任一内建集静默编译为 no-op。
 

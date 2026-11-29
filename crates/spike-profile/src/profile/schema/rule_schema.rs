@@ -38,7 +38,6 @@ pub const FLAG_MODIFIERS: &[&str] = &[
     "requires-resolve",
     "force-remote-dns", // community / occasional
     "dns-failed",       // FINAL,POLICY,dns-failed — permit FINAL after DNS failure
-    "extended-routing", // occasional
     "pre-matching",     // evaluate before DNS / early in the rule pipeline
     "include-children", // PROCESS-NAME: also match processes working for the app
 ];
@@ -367,67 +366,32 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
         }
     }
 
-    let (value, policy) = match schema.map(|s| s.arity).unwrap_or(RuleArity::ValuePolicy) {
-        RuleArity::Final => {
-            // FINAL[,POLICY][,dns-failed|flags…]
-            // Flags already stripped into `flags`; only policy remains in core.
-            let policy = core.first().map(|s| unquote_token(s));
-            if core.len() > 1 {
-                // Extra non-flag tokens: treat trailing flags we missed as flags
-                let mut policy = None;
-                for (i, tok) in core.iter().enumerate() {
-                    if i == 0 {
-                        policy = Some(unquote_token(tok));
-                    } else if is_flag_modifier(tok) {
-                        flags.push((*tok).to_string());
-                    } else {
-                        return Err(format!(
-                            "FINAL accepts at most one policy, got extra `{tok}`"
-                        ));
-                    }
-                }
-                (None, policy)
-            } else {
-                (None, policy)
-            }
-        }
-        RuleArity::ValuePolicy | RuleArity::SetRef => {
-            if core.is_empty() {
-                return Err(format!("{rtype} requires VALUE and POLICY"));
-            }
-            if core.len() == 1 {
-                // Could be missing policy — report later
-                (Some(unquote_token(core[0])), None)
-            } else {
-                // value may contain commas only inside parens (already handled);
-                // policy is last core token; value is join of rest? Usually value is single token.
-                // For URL-REGEX value might be complex — use first as value, last as policy,
-                // middle joined if any.
-                if core.len() == 2 {
-                    (Some(unquote_token(core[0])), Some(unquote_token(core[1])))
+    // Fields are positional: VALUE and POLICY (or just POLICY for FINAL) come first and every
+    // later field is a parameter. Unrecognized parameters are kept as flags so validation and the
+    // compatibility report can show them, without shifting the value or policy.
+    let arity = schema.map(|s| s.arity).unwrap_or(RuleArity::ValuePolicy);
+    let positional = match arity {
+        RuleArity::Final | RuleArity::PolicyOnly => 1,
+        RuleArity::ValuePolicy | RuleArity::SetRef | RuleArity::Logical => 2,
+    };
+    if core.len() > positional {
+        flags.extend(core.drain(positional..).map(str::to_string));
+    }
+    let (value, policy) = match arity {
+        RuleArity::Final | RuleArity::PolicyOnly => (None, core.first().map(|s| unquote_token(s))),
+        RuleArity::ValuePolicy | RuleArity::SetRef | RuleArity::Logical => {
+            let Some(value) = core.first() else {
+                return Err(if arity == RuleArity::Logical {
+                    format!("{rtype} requires expression and POLICY")
                 } else {
-                    let policy = core.last().map(|s| unquote_token(s));
-                    let value = unquote_token(&core[..core.len() - 1].join(","));
-                    (Some(value), policy)
-                }
-            }
-        }
-        RuleArity::Logical => {
-            // AND,((...)),POLICY
-            if core.is_empty() {
-                return Err(format!("{rtype} requires expression and POLICY"));
-            }
-            if core.len() == 1 {
-                (Some(unquote_token(core[0])), None)
-            } else {
-                let policy = core.last().map(|s| unquote_token(s));
-                let value = unquote_token(&core[..core.len() - 1].join(","));
-                (Some(value), policy)
-            }
-        }
-        RuleArity::PolicyOnly => {
-            let policy = core.first().map(|s| unquote_token(s));
-            (None, policy)
+                    format!("{rtype} requires VALUE and POLICY")
+                });
+            };
+            // A missing policy is reported by validation.
+            (
+                Some(unquote_token(value)),
+                core.get(1).map(|s| unquote_token(s)),
+            )
         }
     };
 
@@ -742,9 +706,10 @@ fn validate_parsed_rule(
             .iter()
             .any(|m| m.eq_ignore_ascii_case(flag));
         if !known_global {
+            // Unknown parameters are ignored, like unknown `key=value` parameters.
             diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: format!("unknown rule modifier `{flag}`"),
+                severity: Severity::Warning,
+                message: format!("unknown rule modifier `{flag}` is ignored"),
                 line: Some(line),
                 file: file.clone(),
                 section: Some("Rule".into()),
@@ -1381,6 +1346,54 @@ mod tests {
         let r = parse_rule_line("FINAL,Proxy,dns-failed").unwrap();
         assert_eq!(r.policy.as_deref(), Some("Proxy"));
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("dns-failed")));
+    }
+
+    #[test]
+    fn fields_after_the_policy_are_parameters() {
+        let rule =
+            parse_rule_line("DOMAIN,a.example.test,Proxy,extended-routing,no-resolve").unwrap();
+        assert_eq!(rule.value.as_deref(), Some("a.example.test"));
+        assert_eq!(rule.policy.as_deref(), Some("Proxy"));
+        assert_eq!(rule.flags, ["no-resolve", "extended-routing"]);
+
+        let logical =
+            parse_rule_line("AND,((DOMAIN,a.example.test),(DEST-PORT,443)),Proxy,mock-unknown")
+                .unwrap();
+        assert_eq!(
+            logical.value.as_deref(),
+            Some("((DOMAIN,a.example.test),(DEST-PORT,443))")
+        );
+        assert_eq!(logical.policy.as_deref(), Some("Proxy"));
+        assert_eq!(logical.flags, ["mock-unknown"]);
+
+        let last = parse_rule_line("FINAL,Proxy,mock-unknown,dns-failed").unwrap();
+        assert_eq!(last.policy.as_deref(), Some("Proxy"));
+        assert_eq!(last.flags, ["dns-failed", "mock-unknown"]);
+
+        // Unknown parameters are ignored with a warning, even under strict schema checks.
+        let policies = BTreeSet::from(["Proxy".to_string()]);
+        let rule =
+            validate_rule_line("DOMAIN,a.example.test,Proxy,extended-routing", &policies).unwrap();
+        assert_eq!(rule.policy.as_deref(), Some("Proxy"));
+        let mut diagnostics = Vec::new();
+        validate_parsed_rule(
+            &rule,
+            DiagnosticSite {
+                line: 1,
+                file: &None,
+            },
+            &policies,
+            true,
+            SchemaStrictness {
+                unknown_type_as_error: true,
+                schema_as_error: true,
+            },
+            &mut diagnostics,
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == Severity::Warning
+                && diagnostic.message.contains("`extended-routing` is ignored")
+        }));
     }
 
     #[test]

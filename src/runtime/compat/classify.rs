@@ -1504,10 +1504,6 @@ pub(super) fn rule_modifier_classification(rule_type: &str, name: &str) -> Class
             CapabilityStatus::ParseOnly,
             "legacy fake-IP routing modifier is preserved but is not a current compatibility target",
         ),
-        "extended-routing" => classified(
-            CapabilityStatus::ParseOnly,
-            "non-current extension is preserved but has no registered routing semantics",
-        ),
         _ => classified(
             CapabilityStatus::ParseOnly,
             "modifier is accepted on this rule line but has no runtime effect in this context",

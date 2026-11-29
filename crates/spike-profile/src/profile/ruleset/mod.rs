@@ -10,7 +10,7 @@ use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
-    ParsedRule, parse_rule_line, validate_expanded_pre_matching_rule,
+    ParsedRule, parse_rule_line, split_rule_csv, validate_expanded_pre_matching_rule,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1035,17 +1035,22 @@ fn expand_set_body_line(
     }
 }
 
+/// Builds a member rule from a `TYPE,VALUE[,parameters…]` set line. The set's policy takes the
+/// POLICY position, so every later field of the member stays a parameter.
 fn format_set_body_line(body: &str, policy: &str) -> String {
     let body = body.trim();
-    // If the body already looks like it has a policy (3+ CSV parts for simple rules),
-    // still append only when it's clearly TYPE,VALUE form.
-    // Heuristic: if parse succeeds with policy missing, we already attach.
-    // Always append policy as last segment if not present.
     if body.to_ascii_uppercase().starts_with("FINAL") {
         return body.to_string();
     }
-    // Don't double-append if body already ends with same policy — rare in set files.
-    format!("{body},{policy}")
+    match split_rule_csv(body) {
+        Ok(fields) if fields.len() > 2 => {
+            let mut line = fields[..2].to_vec();
+            line.push(policy);
+            line.extend_from_slice(&fields[2..]);
+            line.join(",")
+        }
+        _ => format!("{body},{policy}"),
+    }
 }
 
 /// DOMAIN-SET line → rule TYPE,VALUE (without policy).

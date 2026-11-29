@@ -446,14 +446,26 @@ fn parameter_and_modifier_capabilities_are_reported_per_occurrence() {
         "pre-matching",
         CapabilityStatus::Active,
     );
-    for modifier in ["force-remote-dns", "extended-routing"] {
-        assert_finding_status(
-            &findings,
-            CapabilityCategory::RuleModifier,
-            modifier,
-            CapabilityStatus::ParseOnly,
-        );
-    }
+    assert_finding_status(
+        &findings,
+        CapabilityCategory::RuleModifier,
+        "force-remote-dns",
+        CapabilityStatus::ParseOnly,
+    );
+    // An unregistered trailing parameter is ignored and reported, not part of the policy.
+    assert_finding_status(
+        &findings,
+        CapabilityCategory::RuleModifier,
+        "extended-routing",
+        CapabilityStatus::Unsupported,
+    );
+    let rule = crate::profile::collect_rules(&profile)
+        .into_iter()
+        .map(|(rule, _, _)| rule)
+        .find(|rule| rule.rtype == "IP-CIDR")
+        .unwrap();
+    assert_eq!(rule.value.as_deref(), Some("10.0.0.0/8"));
+    assert_eq!(rule.policy.as_deref(), Some("Auto"));
     for modifier in ["no-resolve", "dns-failed"] {
         assert_finding_status(
             &findings,

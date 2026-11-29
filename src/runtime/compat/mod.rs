@@ -405,7 +405,6 @@ const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("requires-resolve", CapabilityStatus::Partial),
     registered("force-remote-dns", CapabilityStatus::ParseOnly),
     registered("dns-failed", CapabilityStatus::Active),
-    registered("extended-routing", CapabilityStatus::ParseOnly),
     registered("pre-matching", CapabilityStatus::Active),
     // Processes working for an app are known on macOS and Linux, not Windows.
     registered("include-children", CapabilityStatus::Partial),

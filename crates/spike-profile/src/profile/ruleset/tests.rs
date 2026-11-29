@@ -43,6 +43,56 @@ fn failed_sources_keep_local_and_remote_resource_identities() {
 }
 
 #[test]
+fn set_members_take_the_reference_policy_before_their_own_parameters() {
+    let url = "https://sets.example.test/members.list";
+    let profile = crate::profile::parse_str(
+        &format!("[Rule]\nRULE-SET,{url},Proxy,no-resolve\n"),
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            remote_texts: HashMap::from([(
+                url.into(),
+                "DOMAIN,a.example.test,mock-unknown\n\
+                 IP-CIDR,192.0.2.0/24,no-resolve\n\
+                 DOMAIN-SUFFIX,b.example.test,Other\n"
+                    .into(),
+            )]),
+            ..Default::default()
+        },
+    );
+    let members: Vec<_> = report
+        .rules
+        .iter()
+        .map(|entry| {
+            (
+                entry.rule.value.as_deref().unwrap(),
+                entry.rule.policy.as_deref().unwrap(),
+                entry.rule.flags.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        members,
+        [
+            (
+                "a.example.test",
+                "Proxy",
+                vec!["mock-unknown".to_string(), "no-resolve".to_string()]
+            ),
+            ("192.0.2.0/24", "Proxy", vec!["no-resolve".to_string()]),
+            (
+                "b.example.test",
+                "Proxy",
+                vec!["Other".to_string(), "no-resolve".to_string()]
+            ),
+        ]
+    );
+}
+
+#[test]
 fn resource_references_pair_module_ownership_with_format_through_nested_sources() {
     let parent = "https://sets.example.test/parent.list";
     let shared = "https://sets.example.test/shared.list";
