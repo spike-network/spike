@@ -672,7 +672,7 @@ no-op。release workflow 仍构建默认 feature，最小构建不改变官方�
 
 | 依赖面 | 结论 | 依据 |
 |--------|------|------|
-| SSH 密码学 | 移除 DSA，保留 RSA 和上游固定启用的 P-256/P-384/P-521 | 运行时 KEX 固定为 Curve25519，reference key 为 Ed25519；DSA 没有实现或 interop 需求。三条 NIST 曲线是 SSH 库的非可选依赖，单独裁剪需要长期维护 fork；RSA 仍用于现有 OpenSSH 私钥认证 |
+| SSH 密码学 | 移除 DSA，保留 RSA 和上游固定启用的 P-256/P-384/P-521 | 运行时 KEX 优先 ML-KEM-768 + X25519 混合，回退 Curve25519，reference key 为 Ed25519；DSA 没有实现或 interop 需求。三条 NIST 曲线是 SSH 库的非可选依赖，单独裁剪需要长期维护 fork；RSA 仍用于现有 OpenSSH 私钥认证 |
 | jaq / jiff | 默认保留，最小构建整体排除 | `jaq-std::funs()` 只有 format/log/math/regex/time 全部启用时才提供；直接关闭 time 会同时丢失已支持的 native jq 函数。最小构建通过排除完整 jq 能力安全移除 `jiff` |
 | QuickJS | 默认保留，最小构建整体排除 | JavaScript runtime 是已经接线的可选扩展能力。单独替换引擎没有明确收益；feature 边界可以在不改变默认行为的前提下跳过 C runtime 构建 |
 | reqwest blocking | 只留在 client | blocking transport 在独立的 `spike-control-client` package 中，core 不再依赖它，库和 FFI 的依赖图不含 blocking feature。CLI 直接使用该 client，并继续复用现有 TLS/HTTP 栈，不引入第二套实现 |

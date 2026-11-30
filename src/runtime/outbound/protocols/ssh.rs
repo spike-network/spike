@@ -28,7 +28,10 @@ const SSH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const SSH_KEEPALIVE_MAX: usize = 2;
 const SSH_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 const LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Post-quantum hybrid first, as OpenSSH 10 does; servers without it fall
+/// back to Curve25519.
 const SSH_KEX: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
     russh::kex::CURVE25519,
     russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
     russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
@@ -812,12 +815,23 @@ mod tests {
         SshConfig,
         tokio::task::JoinHandle<std::result::Result<(), russh::Error>>,
     ) {
+        start_mock_server_with_kex(peer, russh::Preferred::DEFAULT.kex)
+    }
+
+    fn start_mock_server_with_kex(
+        peer: tokio::io::DuplexStream,
+        kex: Cow<'static, [russh::kex::Name]>,
+    ) -> (
+        SshConfig,
+        tokio::task::JoinHandle<std::result::Result<(), russh::Error>>,
+    ) {
         let key = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
         let mut config = mock_config();
         config.server_fingerprints = vec![canonical_public_key(key.public_key())];
         let server_config = Arc::new(russh::server::Config {
             keys: vec![key],
             preferred: russh::Preferred {
+                kex,
                 cipher: Cow::Borrowed(SSH_CIPHERS),
                 ..Default::default()
             },
@@ -841,6 +855,33 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn key_exchange_prefers_mlkem_and_falls_back_to_curve25519() {
+        assert_eq!(SSH_KEX[0], russh::kex::MLKEM768X25519_SHA256);
+        for only in [
+            russh::kex::MLKEM768X25519_SHA256,
+            russh::kex::CURVE25519,
+        ] {
+            let context = ConnectorDnsContext::new(None);
+            let (stream, peer, _) = observed_pair();
+            let (config, server) = start_mock_server_with_kex(
+                peer,
+                Cow::Owned(vec![only, russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER]),
+            );
+            let session = context
+                .scope(SshSession::connect(stream, &config, Duration::from_secs(5)))
+                .await
+                .unwrap_or_else(|error| panic!("{} handshake: {error:#}", only.as_ref()));
+            let mut channel = session
+                .open_channel("target.example.test", 443, Duration::from_secs(1))
+                .await
+                .unwrap();
+            echo_mock_payload(&mut channel).await;
+            context.retire_tasks(Duration::from_secs(1)).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+        }
     }
 
     #[tokio::test]
