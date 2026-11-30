@@ -860,15 +860,15 @@ mod tests {
     #[tokio::test]
     async fn key_exchange_prefers_mlkem_and_falls_back_to_curve25519() {
         assert_eq!(SSH_KEX[0], russh::kex::MLKEM768X25519_SHA256);
-        for only in [
-            russh::kex::MLKEM768X25519_SHA256,
-            russh::kex::CURVE25519,
-        ] {
+        for only in [russh::kex::MLKEM768X25519_SHA256, russh::kex::CURVE25519] {
             let context = ConnectorDnsContext::new(None);
             let (stream, peer, _) = observed_pair();
             let (config, server) = start_mock_server_with_kex(
                 peer,
-                Cow::Owned(vec![only, russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER]),
+                Cow::Owned(vec![
+                    only,
+                    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+                ]),
             );
             let session = context
                 .scope(SshSession::connect(stream, &config, Duration::from_secs(5)))
