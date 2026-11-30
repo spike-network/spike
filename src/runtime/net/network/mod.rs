@@ -20,6 +20,8 @@ pub const WINDOWS_TUN_ADAPTER: &str = "Spike";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DynamicPolicyRoutes {
     pub domain_suffixes: Vec<String>,
+    /// Names matched exactly, without their subdomains.
+    pub domains: Vec<String>,
     pub addresses: Vec<IpAddr>,
 }
 

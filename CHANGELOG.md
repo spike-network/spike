@@ -203,6 +203,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Tailscale sections accept `allow-peer-access` (also read as `accept-incoming`),
   `advertise-exit-node`, and `advertise-routes`. Any of them lets tailnet peers connect to this node
   and keeps the session running from profile load.
+- Tailscale sections accept `magic-dns-short-name` (off by default). When on, bare node names such
+  as `nas` resolve to the node's tailnet addresses and route through the policy like full MagicDNS
+  names. It stays off by default because a node's name takes over the same bare name on the LAN.
 - WireGuard sections accept `allow-peer-access` (also read as `accept-incoming`). Peers can then
   open TCP and UDP connections through the tunnel: traffic to the node's tunnel addresses reaches
   local services on any port and the DNS server, and other destinations are matched against the

@@ -794,13 +794,18 @@ impl Router {
     ) {
         routes.domain_suffixes.sort();
         routes.domain_suffixes.dedup();
+        routes.domains.sort();
+        routes.domains.dedup();
         routes.addresses.sort();
         routes.addresses.dedup();
         let mut dynamic = self
             .dynamic_routes
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if routes.domain_suffixes.is_empty() && routes.addresses.is_empty() {
+        if routes.domain_suffixes.is_empty()
+            && routes.domains.is_empty()
+            && routes.addresses.is_empty()
+        {
             if dynamic
                 .get(policy)
                 .is_some_and(|routes| routes.owner == owner)
@@ -847,6 +852,11 @@ impl Router {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         routes.iter().find_map(|(policy, owned)| {
             (ip.is_some_and(|ip| owned.routes.addresses.binary_search(&ip).is_ok())
+                || owned
+                    .routes
+                    .domains
+                    .binary_search_by(|domain| domain.as_str().cmp(host))
+                    .is_ok()
                 || owned
                     .routes
                     .domain_suffixes

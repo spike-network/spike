@@ -176,6 +176,7 @@ fn editor_router_fork_keeps_loaded_rules_and_isolates_mutable_state() {
         DynamicPolicyRoutes {
             domain_suffixes: vec!["tailnet.example.test".into()],
             addresses: vec!["192.0.2.9".parse().unwrap()],
+            ..Default::default()
         },
     );
     source.set_outbound_mode(OutboundMode::Global, Some("Tailnet".into()));
@@ -1062,12 +1063,30 @@ fn dynamic_policy_routes_precede_profile_rules_but_follow_outbound_mode() {
     let router = router("[Rule]\nFINAL,REJECT\n");
     let routes = DynamicPolicyRoutes {
         domain_suffixes: vec!["tailnet.example.test".into()],
+        domains: vec!["mock-peer".into()],
         addresses: vec![
             "100.64.0.9".parse().unwrap(),
             "fd7a:115c:a1e0::9".parse().unwrap(),
         ],
     };
     router.replace_dynamic_policy_routes("Tailnet", 7, routes);
+    // Exact names match without their subdomains.
+    for (host, policy) in [
+        ("mock-peer", "Tailnet"),
+        ("MOCK-PEER.", "Tailnet"),
+        ("www.mock-peer", "REJECT"),
+        ("mock-peer2", "REJECT"),
+    ] {
+        assert_eq!(
+            router.match_policy(&RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            }),
+            policy,
+            "{host}"
+        );
+    }
 
     let domain = router.match_detail(
         &RequestMeta {

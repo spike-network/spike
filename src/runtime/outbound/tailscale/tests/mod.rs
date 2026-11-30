@@ -322,6 +322,23 @@ fn peer_access_fields_keep_existing_digests_when_unset() {
 }
 
 #[test]
+fn magic_dns_short_name_is_off_by_default_and_restarts_the_session_when_set() {
+    let plain = parse_config("auth-key = mock-auth-key").unwrap();
+    let off = parse_config("auth-key = mock-auth-key\nmagic-dns-short-name = false").unwrap();
+    let on = parse_config("auth-key = mock-auth-key\nmagic-dns-short-name = true").unwrap();
+    assert!(!plain.magic_dns_short_name && !off.magic_dns_short_name);
+    assert!(on.magic_dns_short_name);
+    assert_eq!(plain.config_digest, off.config_digest);
+    assert_ne!(plain.config_digest, on.config_digest);
+    assert_eq!(plain.history_fingerprint(), on.history_fingerprint());
+    let error = parse_config("auth-key = mock-auth-key\nmagic-dns-short-name = maybe").unwrap_err();
+    assert!(
+        format!("{error:#}").contains("magic-dns-short-name"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn login_methods_are_exclusive_and_required() {
     let both = parse_config("auth-key = mock-auth-key\ninteractive-login = true")
         .unwrap_err()
@@ -678,8 +695,9 @@ fn extracts_only_magic_dns_suffix_and_visible_peer_addresses() {
             "nodekey:bad": { "TailscaleIPs": ["not-an-ip"] }
         }
     });
-    let routes = dynamic_routes_from_status(&status);
+    let routes = dynamic_routes_from_status(&status, false);
     assert_eq!(routes.domain_suffixes, ["example-tailnet.ts.net"]);
+    assert!(routes.domains.is_empty());
     assert_eq!(routes.addresses.len(), 2);
     assert!(routes.addresses.contains(&"100.64.0.9".parse().unwrap()));
     assert!(
@@ -703,8 +721,9 @@ fn extracts_magic_dns_records_and_honors_family_preference() {
             }
         }
     });
-    let records = magic_dns_from_status(&status);
+    let records = magic_dns_from_status(&status, false);
     let addresses = records.hosts.get("peer.tailnet.example.test").unwrap();
+    assert!(!records.hosts.contains_key("peer"));
     assert_eq!(order_addresses(addresses.clone(), false)[0], "100.64.0.9");
     assert_eq!(
         order_addresses(addresses.clone(), true)[0],
@@ -717,12 +736,78 @@ fn extracts_magic_dns_records_and_honors_family_preference() {
 }
 
 #[test]
+fn short_names_resolve_and_route_bare_node_names_of_the_tailnet() {
+    let status = serde_json::json!({
+        "CurrentTailnet": { "MagicDNSSuffix": "Tailnet.Example.Test." },
+        "Self": {
+            "DNSName": "mock-client.tailnet.example.test.",
+            "TailscaleIPs": ["100.64.0.1"]
+        },
+        "Peer": {
+            "nodekey:nas": {
+                "DNSName": "Mock-NAS.tailnet.example.test.",
+                "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"]
+            },
+            "nodekey:shared": {
+                "DNSName": "mock-shared.other.example.test.",
+                "TailscaleIPs": ["100.64.0.10"]
+            },
+            "nodekey:collide": {
+                "DNSName": "mock-nas.",
+                "TailscaleIPs": ["100.64.0.11"]
+            },
+            "nodekey:nameless": { "TailscaleIPs": ["100.64.0.12"] }
+        }
+    });
+    let records = magic_dns_from_status(&status, true);
+    let nas: Vec<IpAddr> = vec![
+        "100.64.0.9".parse().unwrap(),
+        "fd7a:115c:a1e0::9".parse().unwrap(),
+    ];
+    assert_eq!(records.hosts["mock-nas.tailnet.example.test"], nas);
+    assert_eq!(
+        records.hosts["mock-client"],
+        ["100.64.0.1".parse::<IpAddr>().unwrap()]
+    );
+    // A full name that is the same as a bare name keeps its own addresses.
+    assert_eq!(
+        records.hosts["mock-nas"],
+        ["100.64.0.11".parse::<IpAddr>().unwrap()]
+    );
+    // Only names in this tailnet's suffix have a bare name.
+    assert!(!records.hosts.contains_key("mock-shared"));
+
+    let mut routes = dynamic_routes_from_status(&status, true);
+    routes.domains.sort();
+    assert_eq!(routes.domain_suffixes, ["tailnet.example.test"]);
+    assert_eq!(routes.domains, ["mock-client", "mock-nas"]);
+    assert!(
+        dynamic_routes_from_status(&status, false)
+            .domains
+            .is_empty()
+    );
+
+    // Without a MagicDNS suffix there are no bare names.
+    let mut status = status;
+    status.as_object_mut().unwrap().remove("CurrentTailnet");
+    assert!(
+        !magic_dns_from_status(&status, true)
+            .hosts
+            .contains_key("mock-client")
+    );
+    assert!(dynamic_routes_from_status(&status, true).domains.is_empty());
+}
+
+#[test]
 fn live_sessions_report_their_own_tailnet_addresses() {
     let own: IpAddr = "100.64.0.77".parse().unwrap();
     assert!(!is_session_self_address(own));
-    let records = Arc::new(RwLock::new(magic_dns_from_status(&serde_json::json!({
-        "TailscaleIPs": ["100.64.0.77", "fd7a:115c:a1e0::77"]
-    }))));
+    let records = Arc::new(RwLock::new(magic_dns_from_status(
+        &serde_json::json!({
+            "TailscaleIPs": ["100.64.0.77", "fd7a:115c:a1e0::77"]
+        }),
+        false,
+    )));
     register_session_records(&records);
     assert!(is_session_self_address(own));
     assert!(is_session_self_address(
@@ -953,6 +1038,7 @@ fn dynamic_route_sink_moves_published_routes_to_a_new_router() {
     assert!(sink.replace(DynamicPolicyRoutes {
         domain_suffixes: vec!["tailnet.example.test".into()],
         addresses: vec!["100.64.0.9".parse().unwrap()],
+        ..Default::default()
     }));
     assert_eq!(current.match_policy(&peer), "REJECT");
 

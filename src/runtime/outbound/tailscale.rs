@@ -181,6 +181,9 @@ pub struct TailscaleConfig {
     hostname: Option<String>,
     derp_only: bool,
     auto_add_magic_dns_rule: bool,
+    /// Bare node names such as `nas` resolve and route like their MagicDNS
+    /// names.
+    magic_dns_short_name: bool,
     exit_node: ExitNodeSelector,
     idle_keepalive: Option<Duration>,
     prefer_ipv6: bool,
@@ -219,6 +222,7 @@ impl fmt::Debug for TailscaleConfig {
             .field("hostname", &self.hostname)
             .field("derp_only", &self.derp_only)
             .field("auto_add_magic_dns_rule", &self.auto_add_magic_dns_rule)
+            .field("magic_dns_short_name", &self.magic_dns_short_name)
             .field("exit_node", &self.exit_node)
             .field("idle_keepalive", &self.idle_keepalive)
             .field("prefer_ipv6", &self.prefer_ipv6)
@@ -241,6 +245,7 @@ impl TailscaleConfig {
             hostname,
             derp_only,
             auto_add_magic_dns_rule,
+            magic_dns_short_name: _,
             exit_node,
             idle_keepalive,
             prefer_ipv6,
@@ -385,6 +390,7 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
     let mut hostname = None;
     let mut derp_only = false;
     let mut auto_add_magic_dns_rule = true;
+    let mut magic_dns_short_name = false;
     let mut exit_node = ExitNodeSelector::None;
     let mut idle_keepalive = None;
     let mut prefer_ipv6 = false;
@@ -429,6 +435,9 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
             "derp-only" => derp_only = parse_bool(value, "derp-only")?,
             "auto-add-magic-dns-rule" => {
                 auto_add_magic_dns_rule = parse_bool(value, "auto-add-magic-dns-rule")?
+            }
+            "magic-dns-short-name" => {
+                magic_dns_short_name = parse_bool(value, "magic-dns-short-name")?
             }
             "exit-node" => {
                 let value = value.trim();
@@ -479,6 +488,7 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
         hostname,
         derp_only,
         auto_add_magic_dns_rule,
+        magic_dns_short_name,
         exit_node,
         idle_keepalive,
         prefer_ipv6,
@@ -638,6 +648,7 @@ fn config_digest(config: &TailscaleConfig) -> [u8; 32] {
         hostname,
         derp_only,
         auto_add_magic_dns_rule,
+        magic_dns_short_name,
         exit_node,
         idle_keepalive,
         prefer_ipv6,
@@ -692,6 +703,10 @@ fn config_digest(config: &TailscaleConfig) -> [u8; 32] {
             digest.update(route.as_bytes());
             digest.update(&[0]);
         }
+    }
+    // Joins only when set, so sections without it keep their digest.
+    if *magic_dns_short_name {
+        digest.update(b"magic-dns-short-name\0");
     }
     *digest.finalize().as_bytes()
 }
@@ -1027,10 +1042,13 @@ impl TailscaleSession {
         refresh_dynamic_routes(
             binaries,
             &socket_path,
-            session._dynamic_route_sink.as_deref(),
-            &session.magic_dns,
-            &session.split_dns,
-            &session.dns_reachability,
+            StatusTargets {
+                sink: session._dynamic_route_sink.as_deref(),
+                magic_dns: &session.magic_dns,
+                split_dns: &session.split_dns,
+                dns_reachability: &session.dns_reachability,
+                short_names: config.magic_dns_short_name,
+            },
             timeout,
         )
         .await?;
@@ -1038,6 +1056,7 @@ impl TailscaleSession {
             binaries.clone(),
             socket_path,
             session._dynamic_route_sink.clone(),
+            config.magic_dns_short_name,
             timeout,
             Arc::downgrade(&session),
         );
@@ -1808,6 +1827,7 @@ fn spawn_dynamic_route_monitor(
     binaries: Binaries,
     socket_path: PathBuf,
     sink: Option<Arc<DynamicRouteSink>>,
+    short_names: bool,
     timeout: Duration,
     session: Weak<TailscaleSession>,
 ) {
@@ -1834,10 +1854,13 @@ fn spawn_dynamic_route_monitor(
                 if let Err(error) = refresh_dynamic_routes(
                     &binaries,
                     &socket_path,
-                    sink.as_deref(),
-                    &magic_dns,
-                    &split_dns,
-                    &dns_reachability,
+                    StatusTargets {
+                        sink: sink.as_deref(),
+                        magic_dns: &magic_dns,
+                        split_dns: &split_dns,
+                        dns_reachability: &dns_reachability,
+                        short_names,
+                    },
                     timeout,
                 )
                 .await

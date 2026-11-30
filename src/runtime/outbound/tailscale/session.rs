@@ -815,19 +815,34 @@ pub(super) fn automatic_exit_node(value: &serde_json::Value) -> Result<String> {
     Ok(candidates.remove(0))
 }
 
+/// What a daemon status refresh updates for one session.
+pub(super) struct StatusTargets<'a> {
+    pub(super) sink: Option<&'a DynamicRouteSink>,
+    pub(super) magic_dns: &'a RwLock<MagicDnsRecords>,
+    pub(super) split_dns: &'a RwLock<Vec<SplitDnsRoute>>,
+    pub(super) dns_reachability: &'a dns_reachability::DnsReachability,
+    /// Bare node names join the MagicDNS records and the routes.
+    pub(super) short_names: bool,
+}
+
 pub(super) async fn refresh_dynamic_routes(
     binaries: &Binaries,
     socket_path: &Path,
-    sink: Option<&DynamicRouteSink>,
-    magic_dns: &RwLock<MagicDnsRecords>,
-    split_dns: &RwLock<Vec<SplitDnsRoute>>,
-    dns_reachability: &dns_reachability::DnsReachability,
+    targets: StatusTargets<'_>,
     timeout: Duration,
 ) -> Result<()> {
+    let StatusTargets {
+        sink,
+        magic_dns,
+        split_dns,
+        dns_reachability,
+        short_names,
+    } = targets;
     let value = query_daemon_status(binaries, socket_path, timeout, "dynamic routes").await?;
     *magic_dns
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = magic_dns_from_status(&value);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        magic_dns_from_status(&value, short_names);
     // DNS routes come from a separate daemon query; a daemon that cannot
     // report them keeps the previous routes instead of failing the session.
     match tokio::time::timeout(timeout, status::query_dns(binaries, socket_path)).await {
@@ -850,7 +865,7 @@ pub(super) async fn refresh_dynamic_routes(
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
     if let Some(sink) = sink {
-        let routes = dynamic_routes_from_status(&value);
+        let routes = dynamic_routes_from_status(&value, short_names);
         let route_count = routes.addresses.len();
         let suffix_count = routes.domain_suffixes.len();
         ensure!(sink.replace(routes), "Tailscale route consumer stopped");
@@ -864,17 +879,58 @@ pub(super) async fn refresh_dynamic_routes(
     Ok(())
 }
 
-pub(super) fn dynamic_routes_from_status(
-    value: &serde_json::Value,
-) -> crate::runtime::network::DynamicPolicyRoutes {
-    let mut routes = crate::runtime::network::DynamicPolicyRoutes::default();
-    if let Some(suffix) = value
+/// The tailnet's MagicDNS suffix, lowercased and without its trailing dot.
+fn status_magic_dns_suffix(value: &serde_json::Value) -> Option<String> {
+    value
         .get("CurrentTailnet")
         .and_then(|tailnet| tailnet.get("MagicDNSSuffix"))
         .and_then(serde_json::Value::as_str)
         .map(|suffix| suffix.trim().trim_end_matches('.').to_ascii_lowercase())
         .filter(|suffix| !suffix.is_empty())
-    {
+}
+
+/// A node's MagicDNS name, lowercased and without its trailing dot.
+fn status_dns_name(node: &serde_json::Value) -> Option<String> {
+    node.get("DNSName")
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+}
+
+/// The bare node name of a MagicDNS name in the tailnet: `nas` for
+/// `nas.<suffix>`. Names outside the suffix have none.
+fn magic_dns_short_name<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let short = name.strip_suffix(suffix)?.strip_suffix('.')?;
+    (!short.is_empty() && !short.contains('.')).then_some(short)
+}
+
+/// This node and its peers, in status order.
+fn status_nodes(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    value.get("Self").into_iter().chain(
+        value
+            .get("Peer")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flat_map(|peers| peers.values()),
+    )
+}
+
+/// Routes for the tailnet: its MagicDNS suffix, peer addresses and, with
+/// `short_names`, the bare names of its nodes.
+pub(super) fn dynamic_routes_from_status(
+    value: &serde_json::Value,
+    short_names: bool,
+) -> crate::runtime::network::DynamicPolicyRoutes {
+    let mut routes = crate::runtime::network::DynamicPolicyRoutes::default();
+    if let Some(suffix) = status_magic_dns_suffix(value) {
+        if short_names {
+            routes
+                .domains
+                .extend(status_nodes(value).filter_map(|node| {
+                    let name = status_dns_name(node)?;
+                    magic_dns_short_name(&name, &suffix).map(str::to_string)
+                }));
+        }
         routes.domain_suffixes.push(suffix);
     }
     if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
@@ -923,16 +979,21 @@ pub(super) fn split_dns_routes_from_status(value: &serde_json::Value) -> Vec<Spl
     routes
 }
 
-pub(super) fn magic_dns_from_status(value: &serde_json::Value) -> MagicDnsRecords {
+/// MagicDNS records of this node and its peers. With `short_names`, the
+/// bare name of each node in the tailnet resolves too, unless a full name
+/// is the same.
+pub(super) fn magic_dns_from_status(
+    value: &serde_json::Value,
+    short_names: bool,
+) -> MagicDnsRecords {
     let mut records = MagicDnsRecords::default();
-    let mut insert = |node: &serde_json::Value| {
-        let Some(name) = node
-            .get("DNSName")
-            .and_then(serde_json::Value::as_str)
-            .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
-            .filter(|name| !name.is_empty())
-        else {
-            return;
+    let suffix = short_names
+        .then(|| status_magic_dns_suffix(value))
+        .flatten();
+    let mut short_hosts = Vec::new();
+    for node in status_nodes(value) {
+        let Some(name) = status_dns_name(node) else {
+            continue;
         };
         let addresses = node
             .get("TailscaleIPs")
@@ -942,17 +1003,19 @@ pub(super) fn magic_dns_from_status(value: &serde_json::Value) -> MagicDnsRecord
             .filter_map(serde_json::Value::as_str)
             .filter_map(|address| address.parse::<IpAddr>().ok())
             .collect::<Vec<_>>();
-        if !addresses.is_empty() {
-            records.hosts.insert(name, addresses);
+        if addresses.is_empty() {
+            continue;
         }
-    };
-    if let Some(self_node) = value.get("Self") {
-        insert(self_node);
+        if let Some(short) = suffix
+            .as_deref()
+            .and_then(|suffix| magic_dns_short_name(&name, suffix))
+        {
+            short_hosts.push((short.to_string(), addresses.clone()));
+        }
+        records.hosts.insert(name, addresses);
     }
-    if let Some(peers) = value.get("Peer").and_then(serde_json::Value::as_object) {
-        for peer in peers.values() {
-            insert(peer);
-        }
+    for (short, addresses) in short_hosts {
+        records.hosts.entry(short).or_insert(addresses);
     }
     let mut self_addresses = status_strings(value.get("TailscaleIPs"));
     if self_addresses.is_empty() {

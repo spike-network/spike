@@ -140,6 +140,11 @@ pub const TAILSCALE_EDITOR_KEYS: &[TailscaleEditorKeySpec] = &[
         sensitive: false,
     },
     TailscaleEditorKeySpec {
+        key: "magic-dns-short-name",
+        kind: "bool",
+        sensitive: false,
+    },
+    TailscaleEditorKeySpec {
         key: "exit-node",
         kind: "string",
         sensitive: false,
