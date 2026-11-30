@@ -2709,3 +2709,164 @@ async fn mitm_origin_setup_times_out_when_the_tls_handshake_never_answers() {
     assert!(second.is_err(), "the waiting request must not hang");
     held.abort();
 }
+
+#[tokio::test]
+async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
+    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
+    use std::time::Duration;
+
+    // A DNS server that never answers keeps rule evaluation pending.
+    let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_address = dns.local_addr().unwrap();
+    let (query_tx, mut query_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _dns = AbortOnDrop(tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        while dns.recv_from(&mut buffer).await.is_ok() {
+            let _ = query_tx.send(());
+        }
+    }));
+    // An origin that never answers the TLS handshake keeps the origin setup pending.
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_address = origin.local_addr().unwrap();
+    let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _origin = AbortOnDrop(tokio::spawn(async move {
+        while let Ok((stream, _)) = origin.accept().await {
+            let _ = accepted_tx.send(stream);
+        }
+    }));
+
+    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
+        "spike-mitm-h2-client-gone-{:032x}",
+        rand::random::<u128>()
+    )));
+    let directories = crate::runtime::RuntimeDirectories {
+        cache_dir: fixture.0.join("cache"),
+        state_dir: fixture.0.join("state"),
+        runtime_dir: fixture.0.join("run"),
+    };
+    directories.prepare().unwrap();
+    let profile = fixture.0.join("Profile.conf");
+    std::fs::write(
+        &profile,
+        format!(
+            "[General]\ndns-server={dns_address}\n\
+             [Rule]\nIP-CIDR,198.51.100.0/24,DIRECT\nFINAL,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
+    let snapshot = load_snapshot(
+        &profile,
+        Vec::new(),
+        &stores,
+        &directories,
+        crate::runtime::snapshot::StartupSnapshotOptions::new(
+            &Default::default(),
+            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
+            &crate::runtime::stats::RuntimeMetrics::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
+        fixture.0.join("capture"),
+    ));
+    capture
+        .configure(crate::runtime::ControlHttpCaptureSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ctx = InboundCtx {
+        router: Arc::clone(&snapshot.router),
+        general: Arc::clone(&snapshot.general),
+        dns: Arc::clone(&snapshot.dns),
+        geoip: Arc::clone(&snapshot.geoip),
+        proxy_auth: None,
+        in_port: 0,
+        activity: ConnectionActivity::channel().0,
+        udp_session_idle_timeout: Duration::from_secs(60),
+        http_inspect: Arc::clone(&snapshot.http_inspect),
+        http_capture: Arc::clone(&capture),
+        process: Default::default(),
+    };
+    let engine = Arc::clone(&snapshot.engine);
+    let (client_io, server_io) = tokio::io::duplex(1 << 16);
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _server = AbortOnDrop(tokio::spawn(async move {
+        let origin_pool = MitmOriginPool::new();
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        serve_mitm_h2_streams(&mut connection, |request, respond| {
+            let (ctx, engine, origin_pool) = (&ctx, &engine, &origin_pool);
+            let done_tx = done_tx.clone();
+            async move {
+                let result = with_exchange_scope(handle_h2_stream(
+                    ctx,
+                    engine,
+                    origin_pool,
+                    request,
+                    respond,
+                    "127.0.0.1:1000".parse().unwrap(),
+                    ("example.test", 443),
+                ))
+                .await;
+                done_tx
+                    .send(result.map_err(|error| format!("{error:#}")))
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }));
+    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+    let _driver = AbortOnDrop(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+
+    // The client resets while its rule waits for a DNS answer.
+    let request = http::Request::get("https://mock-rules.example.test/")
+        .body(())
+        .unwrap();
+    let (_response, mut stream) = sender.send_request(request, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), query_rx.recv())
+        .await
+        .expect("the rule's DNS query timed out");
+    stream.send_reset(h2::Reason::CANCEL);
+    let result = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .expect("dropping the request timed out");
+    assert_eq!(result, Some(Ok(())));
+    assert!(
+        capture.records().await.records.is_empty(),
+        "a request dropped during rule evaluation never starts"
+    );
+
+    // The client resets while the origin setup is pending.
+    sender = sender.ready().await.unwrap();
+    let request = http::Request::get(format!("https://{origin_address}/mock"))
+        .body(())
+        .unwrap();
+    let (_response, mut stream) = sender.send_request(request, true).unwrap();
+    let mut upstream = tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+        .await
+        .expect("the origin connection timed out")
+        .unwrap();
+    stream.send_reset(h2::Reason::CANCEL);
+    let result = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .expect("dropping the request timed out");
+    assert_eq!(result, Some(Ok(())));
+    let records = capture.records().await.records;
+    assert_eq!(records.len(), 1);
+    let error = records[0].error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("reset the HTTP/2 stream (CANCEL)"),
+        "{error}"
+    );
+    let mut handshake = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), upstream.read_to_end(&mut handshake))
+        .await
+        .expect("closing the origin setup timed out")
+        .unwrap();
+}

@@ -371,7 +371,14 @@ pub(super) async fn handle_h2_stream(
         .first_value("host")
         .and_then(|value| split_host_port(value, dest_port).ok())
         .map(|(host, _)| host);
-    let route = ctx.resolve_policy(meta).await;
+    // A client that went away while rules were evaluated gets no upstream request.
+    let route = match unless_h2_client_gone(&mut respond, ctx.resolve_policy(meta)).await {
+        Ok(route) => route,
+        Err(gone) => {
+            tracing::debug!(%peer, url = %request_url, "MITM HTTP/2 request dropped: {gone}");
+            return Ok(());
+        }
+    };
     let capture_id = ctx
         .http_capture
         .begin(crate::runtime::http_capture::HttpCaptureBegin {
@@ -421,16 +428,27 @@ pub(super) async fn handle_h2_stream(
     };
     let request =
         build_hyper_origin_request(&method, &dest_host, dest_port, &path, &headers, body, true)?;
-    let origin_response = match origin_pool
-        .send(ctx, engine, origin_key, route.resolved_addresses, request)
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
+    // The origin setup can outlast the client too; dropping the send cancels
+    // the setup or the upstream stream.
+    let sent = unless_h2_client_gone(
+        &mut respond,
+        origin_pool.send(ctx, engine, origin_key, route.resolved_addresses, request),
+    )
+    .await;
+    let origin_response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
             if let Some(id) = capture_id {
                 ctx.http_capture.fail(id, format_error_chain(&error)).await;
             }
             return Err(error);
+        }
+        Err(gone) => {
+            tracing::debug!(%peer, url = %request_url, "MITM HTTP/2 request dropped: {gone}");
+            if let Some(id) = capture_id {
+                ctx.http_capture.fail(id, gone).await;
+            }
+            return Ok(());
         }
     };
     forward_mitm_h2_origin_response(
@@ -911,6 +929,22 @@ pub(super) async fn capture_discarded_h2_body(
     }
     captured.finish().await;
     Ok(())
+}
+
+/// Runs `work` unless the client resets the stream or its connection closes
+/// first; then `work` is dropped and the error says why.
+pub(super) async fn unless_h2_client_gone<T>(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    work: impl Future<Output = T>,
+) -> std::result::Result<T, String> {
+    tokio::select! {
+        biased;
+        gone = std::future::poll_fn(|cx| respond.poll_reset(cx)) => Err(match gone {
+            Ok(reason) => format!("client reset the HTTP/2 stream ({reason:?})"),
+            Err(error) => format!("client HTTP/2 connection closed: {error}"),
+        }),
+        value = work => Ok(value),
+    }
 }
 
 pub(super) async fn send_h2_early(

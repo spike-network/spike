@@ -1,4 +1,4 @@
-use super::{MAX_MITM_H2_STREAMS, serve_mitm_h2_streams};
+use super::{MAX_MITM_H2_STREAMS, serve_mitm_h2_streams, unless_h2_client_gone};
 use bytes::Bytes;
 use http::{Request, Response};
 use std::time::Duration;
@@ -208,4 +208,78 @@ async fn aborted_request_bodies_return_their_connection_window() {
 
     server.abort();
     client.abort();
+}
+
+#[derive(Clone, Copy)]
+enum ClientAction {
+    Wait,
+    Reset,
+    Disconnect,
+}
+
+/// Runs 200 ms of server work for one request while the client does `action`.
+async fn h2_work_outcome(action: ClientAction) -> Result<&'static str, String> {
+    let (client_io, server_io) = duplex(16 * 1024);
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server_io).await.unwrap();
+        serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
+            let (started_tx, outcome_tx) = (started_tx.clone(), outcome_tx.clone());
+            async move {
+                let outcome = unless_h2_client_gone(&mut respond, async {
+                    started_tx.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "mock-done"
+                })
+                .await;
+                if outcome.is_ok() {
+                    super::send_h2_response(&mut respond, 200, &[], Vec::new())
+                        .await
+                        .unwrap();
+                }
+                outcome_tx.send(outcome).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::get("https://example.test/mock-slow")
+        .body(())
+        .unwrap();
+    let (response, mut stream) = sender.send_request(request, true).unwrap();
+    started_rx.recv().await.unwrap();
+    match action {
+        ClientAction::Wait => assert_eq!(response.await.unwrap().status(), 200),
+        ClientAction::Reset => stream.send_reset(h2::Reason::CANCEL),
+        ClientAction::Disconnect => driver.abort(),
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(2), outcome_rx.recv())
+        .await
+        .expect("the server work finishes or stops")
+        .unwrap();
+    driver.abort();
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("the server ends with the client connection")
+        .unwrap();
+    outcome
+}
+
+#[tokio::test]
+async fn h2_work_stops_once_the_client_resets_or_disconnects() {
+    // A request body already ended by the client does not count as the client leaving.
+    assert_eq!(h2_work_outcome(ClientAction::Wait).await, Ok("mock-done"));
+    let reset = h2_work_outcome(ClientAction::Reset).await.unwrap_err();
+    assert!(
+        reset.contains("reset the HTTP/2 stream (CANCEL)"),
+        "{reset}"
+    );
+    let closed = h2_work_outcome(ClientAction::Disconnect).await.unwrap_err();
+    assert!(closed.contains("connection closed"), "{closed}");
 }
