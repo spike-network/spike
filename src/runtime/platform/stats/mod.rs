@@ -68,7 +68,46 @@ struct TrafficRateWindow {
     sampled_at: Instant,
 }
 
+/// Per-second rates of the last minute, oldest first. It starts as a minute
+/// of zeros, so readers always get a full window.
+#[derive(Debug)]
+struct TrafficSpeedHistory {
+    upload: VecDeque<u64>,
+    download: VecDeque<u64>,
+}
+
+impl Default for TrafficSpeedHistory {
+    fn default() -> Self {
+        Self {
+            upload: VecDeque::from(vec![0; TRAFFIC_SPEED_HISTORY_SAMPLES]),
+            download: VecDeque::from(vec![0; TRAFFIC_SPEED_HISTORY_SAMPLES]),
+        }
+    }
+}
+
+impl TrafficSpeedHistory {
+    fn push(&mut self, upload: u64, download: u64) {
+        for (samples, value) in [(&mut self.upload, upload), (&mut self.download, download)] {
+            if samples.len() >= TRAFFIC_SPEED_HISTORY_SAMPLES {
+                samples.pop_front();
+            }
+            samples.push_back(value);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrafficSpeedSnapshot {
+    pub upload_bytes_per_second: u64,
+    pub download_bytes_per_second: u64,
+    /// One rate per sample, oldest first.
+    pub upload_history: Vec<u64>,
+    pub download_history: Vec<u64>,
+}
+
 pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// One minute of samples at `TRAFFIC_RATE_SAMPLE_INTERVAL`.
+pub(crate) const TRAFFIC_SPEED_HISTORY_SAMPLES: usize = 60;
 const MIN_RATE_WINDOW_MS: u128 = 200;
 const TRAFFIC_HISTORY_SCHEMA_VERSION: u32 = 1;
 const TRAFFIC_HISTORY_BUCKET_SECONDS: u64 = 60;
@@ -731,6 +770,7 @@ pub struct RuntimeMetrics {
     download_bytes_per_second: AtomicU64,
     sampled_at_unix_ms: AtomicU64,
     rate_window: StdMutex<Option<TrafficRateWindow>>,
+    speed_history: StdMutex<TrafficSpeedHistory>,
     traffic_history: TrafficHistory,
 }
 
@@ -888,6 +928,20 @@ impl RuntimeMetrics {
         }
     }
 
+    /// Current rates and the per-second rates of the last minute.
+    pub(crate) fn traffic_speed_snapshot(&self) -> TrafficSpeedSnapshot {
+        let history = self
+            .speed_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        TrafficSpeedSnapshot {
+            upload_bytes_per_second: self.upload_bytes_per_second.load(Ordering::Relaxed),
+            download_bytes_per_second: self.download_bytes_per_second.load(Ordering::Relaxed),
+            upload_history: history.upload.iter().copied().collect(),
+            download_history: history.download.iter().copied().collect(),
+        }
+    }
+
     pub(crate) fn traffic_overview(&self) -> crate::runtime::ControlTrafficOverview {
         self.traffic_history.snapshot(self.traffic_snapshot())
     }
@@ -928,14 +982,16 @@ impl RuntimeMetrics {
         if elapsed_ms < MIN_RATE_WINDOW_MS {
             return;
         }
-        self.upload_bytes_per_second.store(
-            bytes_per_second(upload_total, previous.upload_total, elapsed_ms),
-            Ordering::Relaxed,
-        );
-        self.download_bytes_per_second.store(
-            bytes_per_second(download_total, previous.download_total, elapsed_ms),
-            Ordering::Relaxed,
-        );
+        let upload_rate = bytes_per_second(upload_total, previous.upload_total, elapsed_ms);
+        let download_rate = bytes_per_second(download_total, previous.download_total, elapsed_ms);
+        self.upload_bytes_per_second
+            .store(upload_rate, Ordering::Relaxed);
+        self.download_bytes_per_second
+            .store(download_rate, Ordering::Relaxed);
+        self.speed_history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(upload_rate, download_rate);
         self.sampled_at_unix_ms
             .store(sampled_at_unix_ms, Ordering::Relaxed);
         *window = Some(TrafficRateWindow {

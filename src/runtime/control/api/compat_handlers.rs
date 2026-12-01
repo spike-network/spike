@@ -322,6 +322,10 @@ pub(super) async fn surge_traffic(State(state): State<ControlApiState>) -> Respo
     control_json(StatusCode::OK, state.plane.surge_traffic().await)
 }
 
+pub(super) async fn surge_traffic_speed(State(state): State<ControlApiState>) -> Response {
+    control_json(StatusCode::OK, state.plane.surge_traffic_speed())
+}
+
 pub(super) async fn surge_log_level(State(state): State<ControlApiState>, body: Bytes) -> Response {
     let request = match parse_json_value(&body) {
         Ok(value) => value,

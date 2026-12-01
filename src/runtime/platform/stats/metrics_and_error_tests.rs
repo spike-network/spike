@@ -756,6 +756,44 @@ fn traffic_rate_uses_windowed_byte_delta() {
 }
 
 #[test]
+fn traffic_speed_history_keeps_the_last_minute_of_rates_oldest_first() {
+    let metrics = RuntimeMetrics::new();
+    let initial = metrics.traffic_speed_snapshot();
+    assert_eq!(
+        initial.upload_history,
+        vec![0; TRAFFIC_SPEED_HISTORY_SAMPLES]
+    );
+    assert_eq!(
+        initial.download_history,
+        vec![0; TRAFFIC_SPEED_HISTORY_SAMPLES]
+    );
+
+    let start = Instant::now();
+    metrics.sample_traffic_rate(start, 0);
+    let samples = TRAFFIC_SPEED_HISTORY_SAMPLES as u64 + 5;
+    for second in 1..=samples {
+        metrics.add_upload_bytes(second);
+        metrics.add_download_bytes(second * 10);
+        metrics.sample_traffic_rate(start + Duration::from_secs(second), second * 1_000);
+    }
+    // A sample inside the minimum window publishes no rate and adds nothing.
+    metrics.sample_traffic_rate(
+        start + Duration::from_secs(samples) + Duration::from_millis(50),
+        samples * 1_000 + 50,
+    );
+
+    let speed = metrics.traffic_speed_snapshot();
+    let oldest = samples - TRAFFIC_SPEED_HISTORY_SAMPLES as u64 + 1;
+    assert_eq!(speed.upload_history, (oldest..=samples).collect::<Vec<_>>());
+    assert_eq!(
+        speed.download_history,
+        (oldest..=samples).map(|rate| rate * 10).collect::<Vec<_>>()
+    );
+    assert_eq!(speed.upload_bytes_per_second, samples);
+    assert_eq!(speed.download_bytes_per_second, samples * 10);
+}
+
+#[test]
 fn traffic_history_aggregates_periods_routes_and_rankings() {
     let history = TrafficHistory::default();
     history.observe_totals(TrafficMetricsSnapshot {

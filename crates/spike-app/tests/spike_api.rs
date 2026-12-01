@@ -1542,6 +1542,21 @@ fn http_api_separates_spike_native_and_surge_compat_routes() {
     assert!(traffic["upload"].is_number());
     assert!(traffic["download"].is_number());
 
+    let speed = response_json(
+        client
+            .get(format!("{}/v1/traffic/speed", runtime.base_url))
+            .header("X-Key", CONTROL_PASSWORD)
+            .send()
+            .unwrap(),
+    );
+    assert!(speed["in"].is_u64());
+    assert!(speed["out"].is_u64());
+    for key in ["downloadSpeedHistory", "uploadSpeedHistory"] {
+        let history = speed[key].as_array().unwrap();
+        assert_eq!(history.len(), 60, "{key} holds one minute of samples");
+        assert!(history.iter().all(serde_json::Value::is_u64));
+    }
+
     let test_results = response_json(
         client
             .get(format!(

@@ -255,6 +255,7 @@ impl ControlPlane {
             ("GET", "/events") => Ok(self.surge_events(&query)),
             ("GET", "/rules") => Ok(self.surge_rules()),
             ("GET", "/traffic") => Ok(self.surge_traffic().await),
+            ("GET", "/traffic/speed") => Ok(self.surge_traffic_speed()),
             ("POST", "/log/level") => {
                 let Some(level) = body.get("level").and_then(Value::as_str) else {
                     return Ok(control_error_value("level is required"));
@@ -402,6 +403,18 @@ impl ControlPlane {
             "downloadSpeed": metrics.traffic.download_bytes_per_second,
             "activeUpload": metrics.traffic.active_upload_bytes,
             "activeDownload": metrics.traffic.active_download_bytes,
+        })
+    }
+
+    /// Current rates as `in`/`out` and one rate per second for the last
+    /// minute, oldest first, in bytes per second.
+    pub(in crate::runtime::control) fn surge_traffic_speed(&self) -> Value {
+        let speed = self.conn_log.runtime_metrics().traffic_speed_snapshot();
+        serde_json::json!({
+            "in": speed.download_bytes_per_second,
+            "out": speed.upload_bytes_per_second,
+            "downloadSpeedHistory": speed.download_history,
+            "uploadSpeedHistory": speed.upload_history,
         })
     }
 

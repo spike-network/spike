@@ -530,6 +530,7 @@ fn surge_compat_routes() -> AxumRouter<ControlApiState> {
             .route(&format!("{prefix}/events"), get(surge_events))
             .route(&format!("{prefix}/rules"), get(surge_rules))
             .route(&format!("{prefix}/traffic"), get(surge_traffic))
+            .route(&format!("{prefix}/traffic/speed"), get(surge_traffic_speed))
             .route(&format!("{prefix}/log/level"), post(surge_log_level))
             .route(&format!("{prefix}/mitm/ca"), get(surge_unsupported))
     }
