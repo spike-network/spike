@@ -1,6 +1,7 @@
 //! Shared client TLS configuration, identities and stream wrapping.
 
 use super::stream::AnyStream;
+use crate::fingerprint::ClientFingerprint;
 use crate::hpke::SUITES;
 use anyhow::{Context, Result, bail, ensure};
 use rustls::ClientConfig;
@@ -124,6 +125,7 @@ pub async fn wrap_tls_stream_proxy_configured(
             alpn,
             verify_name,
             client_identity: None,
+            client_fingerprint: ClientFingerprint::None,
         },
     )
     .await
@@ -142,6 +144,8 @@ pub struct TlsSettings<'a> {
     /// Name the certificate must be valid for, when it differs from the SNI.
     pub verify_name: Option<&'a str>,
     pub client_identity: Option<&'a TlsClientIdentity>,
+    /// ClientHello template (`client-fingerprint`); the default is native.
+    pub client_fingerprint: ClientFingerprint,
 }
 
 /// TLS-wrap a stream and optionally present a client certificate.
@@ -183,21 +187,30 @@ async fn wrap_tls_stream_alpn_inner(
         .iter()
         .map(|value| value.as_bytes().to_vec())
         .collect();
-    let config = cached_tls_config_alpn_with_identity(
-        settings.skip_cert_verify,
-        settings.fingerprint,
-        &alpn,
-        settings.verify_name,
+    let key = TlsConfigKey {
+        ech: None,
+        verifier: verifier_key(
+            settings.skip_cert_verify,
+            settings.fingerprint,
+            settings.verify_name,
+        ),
+        alpn,
         disable_sni,
-        settings.client_identity,
-    )?;
+        client_identity: settings.client_identity.map(TlsClientIdentity::cache_key),
+        client_fingerprint: settings.client_fingerprint,
+    };
+    let config = get_tls_config(key, settings.client_identity)?;
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
-    let tls = connector
-        .connect(name, stream)
-        .await
-        .with_context(|| format!("TLS handshake to {server_name}"))?;
+    let tls = connector.connect(name, stream).await.with_context(|| {
+        match settings.client_fingerprint {
+            ClientFingerprint::None => format!("TLS handshake to {server_name}"),
+            fingerprint => {
+                format!("TLS handshake to {server_name} (client-fingerprint {fingerprint})")
+            }
+        }
+    })?;
     let negotiated = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     Ok((AnyStream::new(tls), negotiated))
 }
@@ -226,6 +239,7 @@ struct TlsConfigKey {
     alpn: Vec<Vec<u8>>,
     disable_sni: bool,
     client_identity: Option<[u8; 32]>,
+    client_fingerprint: ClientFingerprint,
 }
 
 static TLS_CONFIG_CACHE: OnceLock<Mutex<HashMap<TlsConfigKey, Arc<ClientConfig>>>> =
@@ -274,7 +288,23 @@ pub fn cached_tls_config_alpn_with_identity(
     disable_sni: bool,
     client_identity: Option<&TlsClientIdentity>,
 ) -> Result<Arc<ClientConfig>> {
-    let verifier = if let Some(expected) = fingerprint {
+    let key = TlsConfigKey {
+        ech: None,
+        verifier: verifier_key(skip_cert_verify, fingerprint, verify_name),
+        alpn: alpn.to_vec(),
+        disable_sni,
+        client_identity: client_identity.map(TlsClientIdentity::cache_key),
+        client_fingerprint: ClientFingerprint::None,
+    };
+    get_tls_config(key, client_identity)
+}
+
+fn verifier_key(
+    skip_cert_verify: bool,
+    fingerprint: Option<[u8; 32]>,
+    verify_name: Option<&str>,
+) -> TlsVerifierKey {
+    if let Some(expected) = fingerprint {
         TlsVerifierKey::Fingerprint(expected)
     } else if skip_cert_verify {
         TlsVerifierKey::Skip
@@ -282,15 +312,7 @@ pub fn cached_tls_config_alpn_with_identity(
         TlsVerifierKey::VerifyName(verify_name.to_string())
     } else {
         TlsVerifierKey::WebPki
-    };
-    let key = TlsConfigKey {
-        ech: None,
-        verifier,
-        alpn: alpn.to_vec(),
-        disable_sni,
-        client_identity: client_identity.map(TlsClientIdentity::cache_key),
-    };
-    get_tls_config(key, client_identity)
+    }
 }
 
 /// Largest ECH config list accepted from a profile or a server retry.
@@ -329,6 +351,7 @@ pub(super) fn cached_ech_config(
         alpn: vec![alpn.to_vec()],
         disable_sni: false,
         client_identity: None,
+        client_fingerprint: ClientFingerprint::None,
     };
     get_tls_config(key, None)
 }
@@ -365,7 +388,12 @@ fn build_tls_config(
     key: &TlsConfigKey,
     client_identity: Option<&TlsClientIdentity>,
 ) -> Result<ClientConfig> {
-    let provider = tls_provider();
+    // Templates replace the ClientHello that ECH would have to encrypt.
+    ensure!(
+        key.ech.is_none() || key.client_fingerprint == ClientFingerprint::None,
+        "ECH cannot be combined with a client fingerprint"
+    );
+    let provider = key.client_fingerprint.provider(tls_provider());
     let builder = if let Some(bytes) = &key.ech {
         ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_ech(rustls::client::EchMode::Enable(parse_ech_config_list(
@@ -419,6 +447,7 @@ fn build_tls_config(
     if !key.alpn.is_empty() {
         config.alpn_protocols = key.alpn.clone();
     }
+    key.client_fingerprint.configure(&mut config)?;
     Ok(config)
 }
 

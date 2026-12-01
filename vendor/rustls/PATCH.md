@@ -24,24 +24,38 @@ the retained files at LF line endings on Windows for byte-for-byte verification.
 - `src/client/builder.rs`: both fields default to `None`.
 - `src/client/hello.rs`: bounded, strict upstream ClientHello decoding, callback
   execution, immutable-field checks and authenticated session-id insertion.
-- `src/client/hs.rs`: stream TLS 1.3 integration before transcript hashing and
-  record output; use actual offered cipher suites/extensions and preserve the
+- `src/client/hs.rs`: stream integration before transcript hashing and record
+  output; use actual offered cipher suites/extensions, record which
+  certificate entry extensions the custom hello offered, and preserve the
   authenticated session id across HelloRetryRequest.
+- `src/client/tls13.rs`: accept SCT and trust-anchor certificate entry
+  extensions only when offered; answer a negotiated ALPS extension.
+- `src/msgs/handshake.rs`: decode SCT and trust-anchor certificate entry
+  extensions as opaque fields instead of failing to parse them.
+- `src/msgs/handshake_test.rs`: the upstream fixture fills the new fields.
 - `src/lib.rs`: expose the callback traits and register the private helper.
 - `Cargo.toml`: remove only the omitted example and benchmark targets.
 
-Only REALITY opts in. Configurations with hooks reject ECH, QUIC, TLS 1.2 and
-resumption; hook rejection or invalid output aborts before sending a hello.
+REALITY and proxy client fingerprints opt in. Configurations with hooks reject
+ECH, QUIC and resumption; a session-id hook (REALITY) also rejects TLS 1.2.
+Hook rejection or invalid output aborts before sending a hello.
 Rewriting preserves random, session id, SNI, ALPN, compression and real key
 shares; extra GREASE key shares are permitted. Rewritten bytes enter the TLS
 transcript. PSK/early-data insertion and malformed, duplicate or trailing
 extensions are rejected. Handshake buffers are limited to 65535 bytes here.
 
-Certificate/CertificateVerify parsing and verification, supported algorithms,
-default crypto providers, TLS 1.2, ECH and QUIC code are otherwise exactly the
-official release. There is no blanket acceptance of SCT or trust-anchor
-certificate extensions. No optional crypto features or dependency versions
-are changed by the local patch.
+TLS 1.2 and 1.3 check server extensions and the chosen cipher suite against
+the hello actually sent. A TLS 1.3 certificate entry may carry SCT (18) or
+trust-anchor (0xca34) extensions only if the custom hello offered them; their
+contents are ignored, and anything else fails with the stock decode error. A
+server receiving these entries in a client certificate now rejects them as
+unsolicited instead of as undecodable. When EncryptedExtensions confirms an
+offered ALPS (0x44cd), the client sends its own EncryptedExtensions with empty
+ALPS settings before its certificate and Finished. Certificate signature
+verification, CertificateVerify, supported algorithms, default crypto
+providers, ECH and QUIC code are otherwise exactly the official release. No
+optional crypto features or dependency versions are changed by the local
+patch.
 
 ## Verification and upgrades
 
@@ -61,8 +75,8 @@ After reviewing an intentional source change, regenerate the artifact with
 Format only changed vendored Rust files with edition 2021,
 `style_edition=2024,chain_width=40,skip_children=true`; do not reformat stock files.
 
-Run the related transport/TLS/QUIC and profile/core tests, the pinned local
-REALITY reference, workspace fmt/check/clippy, and Linux/Windows transport
+Run the related transport/TLS/QUIC and profile/core tests (including the local
+TLS 1.2/1.3 fingerprint handshakes), the pinned local REALITY reference, workspace fmt/check/clippy, and Linux/Windows transport
 cross-checks. `spike-transport` tests exercise the public hook API rather than
 claiming to run the unavailable upstream fixture suite.
 

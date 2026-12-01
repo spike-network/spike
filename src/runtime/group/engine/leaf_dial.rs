@@ -305,6 +305,7 @@ impl PolicyEngine {
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             reuse: true,
         } = &leaf.outbound
             && (leaf.underlying.is_some() || leaf.shadow_tls.is_some())
@@ -331,6 +332,7 @@ impl PolicyEngine {
                     alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint: *client_fingerprint,
                 },
             };
             return finish_outbound_route(

@@ -68,6 +68,67 @@ fn vless_reality_requires_complete_authentication_and_preserves_plain_tls() {
 }
 
 #[test]
+fn client_fingerprint_defaults_to_apple_26_only_for_tcp_tls() {
+    use crate::runtime::outbound::ClientFingerprint as Fp;
+    fn fingerprint(body: &str) -> Fp {
+        match outbound_from_proxy_body(body).unwrap() {
+            Outbound::Http {
+                client_fingerprint, ..
+            }
+            | Outbound::Socks5 {
+                client_fingerprint, ..
+            }
+            | Outbound::Trojan {
+                client_fingerprint, ..
+            }
+            | Outbound::AnyTls {
+                client_fingerprint, ..
+            }
+            | Outbound::H2Connect {
+                client_fingerprint, ..
+            }
+            | Outbound::Vmess {
+                client_fingerprint, ..
+            } => client_fingerprint,
+            Outbound::Vless(config) => match config.reality {
+                Some(reality) => reality.fingerprint(),
+                None => config.client_fingerprint,
+            },
+            other => panic!("unexpected outbound {other:?}"),
+        }
+    }
+    let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
+    let reality = format!(
+        "vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key={key}"
+    );
+    for (body, expected) in [
+        ("https, 192.0.2.1, 443".to_owned(), Fp::Apple26),
+        ("http, 192.0.2.1, 80".to_owned(), Fp::None),
+        ("socks5-tls, 192.0.2.1, 443".to_owned(), Fp::Apple26),
+        ("socks5, 192.0.2.1, 1080, client-fingerprint=chromium-155".to_owned(), Fp::None),
+        ("trojan, 192.0.2.1, 443, password=mock-password, client-fingerprint=NONE".to_owned(), Fp::None),
+        ("trojan, 192.0.2.1, 443, password=mock-password, client-fingerprint=chrome133".to_owned(), Fp::Chromium155),
+        ("anytls, 192.0.2.1, 443, password=mock-password".to_owned(), Fp::Apple26),
+        ("h2-connect, 192.0.2.1, 443".to_owned(), Fp::Apple26),
+        ("trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-password, h3=true, client-fingerprint=chromium-155".to_owned(), Fp::None),
+        ("vmess, 192.0.2.1, 443, username=00000000-0000-4000-8000-000000000001".to_owned(), Fp::None),
+        ("vmess, 192.0.2.1, 443, username=00000000-0000-4000-8000-000000000001, tls=true".to_owned(), Fp::Apple26),
+        ("vless, 192.0.2.1, 443, username=00000000-0000-4000-8000-000000000001, tls=true, client-fingerprint=chromium-155".to_owned(), Fp::Chromium155),
+        (reality.replace("mock-user", "00000000-0000-4000-8000-000000000001"), Fp::Apple26),
+        (format!("{}, client-fingerprint=none", reality.replace("mock-user", "00000000-0000-4000-8000-000000000001")), Fp::Apple26),
+        (format!("{}, client-fingerprint=chrome", reality.replace("mock-user", "00000000-0000-4000-8000-000000000001")), Fp::Chromium155),
+    ] {
+        assert_eq!(fingerprint(&body), expected, "{body}");
+    }
+    for invalid in [
+        "https, 192.0.2.1, 443, client-fingerprint=firefox",
+        "socks5, 192.0.2.1, 1080, client-fingerprint=mock-browser",
+    ] {
+        assert!(outbound_from_proxy_body(invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn snell_ech_policy_validates_before_dial_and_honors_existing_certificate_options() {
     let config = include_str!("../../../testdata/mock-snell-ech-config.txt").trim();
     let body = format!(
@@ -2756,6 +2817,7 @@ fn quic_blocking_obeys_global_and_policy_modes() {
         alpn: Vec::new(),
         client_identity: None,
         server_cert_verify_name: None,
+        client_fingerprint: Default::default(),
         always_use_connect: false,
         headers: None,
     });
@@ -2772,6 +2834,7 @@ fn quic_blocking_obeys_global_and_policy_modes() {
         alpn: Vec::new(),
         client_identity: None,
         server_cert_verify_name: None,
+        client_fingerprint: Default::default(),
         udp_relay: true,
     });
 

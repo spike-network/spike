@@ -51,6 +51,7 @@ pub struct H2ConnectConfig {
     pub alpn: Vec<String>,
     pub client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
+    pub client_fingerprint: crate::runtime::transport::tls::ClientFingerprint,
     /// Custom headers: `Key:Value|Key2:Value2` or `;` separated.
     pub headers: Option<String>,
     pub max_streams: usize,
@@ -258,6 +259,7 @@ struct PoolKey {
     alpn: Vec<String>,
     client_identity: Option<[u8; 32]>,
     server_cert_verify_name: Option<String>,
+    client_fingerprint: crate::runtime::transport::tls::ClientFingerprint,
     physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
     headers: String,
     trust: bool,
@@ -372,6 +374,7 @@ fn pool_key(
             .as_deref()
             .map(crate::runtime::transport::tls::TlsClientIdentity::cache_key),
         server_cert_verify_name: cfg.server_cert_verify_name.clone(),
+        client_fingerprint: cfg.client_fingerprint,
         physical_dial: opts.physical_identity(),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
@@ -756,6 +759,7 @@ impl H2Session {
                         alpn: &alpn,
                         verify_name: cfg.server_cert_verify_name.as_deref(),
                         client_identity: cfg.client_identity.as_deref(),
+                        client_fingerprint: cfg.client_fingerprint,
                     },
                 )
                 .await

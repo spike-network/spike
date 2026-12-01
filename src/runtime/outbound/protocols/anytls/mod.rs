@@ -69,6 +69,8 @@ pub(crate) async fn wrap_carrier(
                         TlsSettings {
                             sni: Some(&cdn.host),
                             alpn: &["http/1.1".into()],
+                            // The CDN handshake is the one visible on the path.
+                            client_fingerprint: endpoint.tls.client_fingerprint,
                             ..TlsSettings::default()
                         },
                     )
@@ -397,6 +399,7 @@ struct PoolKey {
     alpn: Vec<String>,
     verify_name: Option<String>,
     client_identity: Option<Arc<TlsClientIdentity>>,
+    client_fingerprint: crate::runtime::transport::tls::ClientFingerprint,
     physical_dial: Option<crate::runtime::outbound::PhysicalDialIdentity>,
 }
 
@@ -419,6 +422,7 @@ impl PoolKey {
             alpn: tls.alpn.to_vec(),
             verify_name: tls.verify_name.map(str::to_string),
             client_identity: tls.client_identity.cloned().map(Arc::new),
+            client_fingerprint: tls.client_fingerprint,
             physical_dial,
         }
     }
@@ -436,6 +440,7 @@ impl PoolKey {
                 alpn: &self.alpn,
                 verify_name: self.verify_name.as_deref(),
                 client_identity: self.client_identity.as_deref(),
+                client_fingerprint: self.client_fingerprint,
             },
         }
     }
@@ -813,6 +818,7 @@ mod tests {
             alpn: vec!["h2".into()],
             verify_name: Some("proxy.example.test".into()),
             client_identity: None,
+            client_fingerprint: Default::default(),
             physical_dial: Some(options.physical_identity()),
         }
     }
@@ -839,7 +845,7 @@ mod tests {
             path: "/carrier?route=1".into(),
         });
         assert_ne!(plain, cdn);
-        let mut variants = vec![cdn.clone(); 8];
+        let mut variants = vec![cdn.clone(); 9];
         variants[0].cdn.as_mut().unwrap().host = "other.example.test".into();
         variants[1].cdn.as_mut().unwrap().path = "/carrier?route=2".into();
         variants[2].sni = Some("origin.example.test".into());
@@ -848,6 +854,7 @@ mod tests {
         variants[5].alpn = vec![];
         variants[6].verify_name = Some("other.example.test".into());
         variants[7].transport_scope = "mock-next-generation-or-underlying".into();
+        variants[8].client_fingerprint = crate::runtime::transport::tls::ClientFingerprint::Apple26;
         for variant in variants {
             assert_ne!(cdn, variant);
         }

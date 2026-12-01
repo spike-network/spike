@@ -31,10 +31,10 @@ use crate::msgs::codec::Codec;
 use crate::msgs::enums::{Compression, ExtensionType};
 use crate::msgs::handshake::{
     CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
-    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
-    TransportParameters,
+    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HOOK_CERTIFICATE_EXTENSIONS,
+    HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName,
+    PskKeyExchangeModes, Random, ServerNamePayload, SessionId, SupportedEcPointFormats,
+    SupportedProtocolVersions, TransportParameters,
 };
 use crate::msgs::message::{Message, MessagePayload};
 use crate::msgs::persist;
@@ -452,12 +452,15 @@ fn emit_client_hello_for_retry(
     let custom_encoding =
         if config.client_hello_rewriter.is_some() || config.session_id_hook.is_some() {
             if ech_state.is_some()
-                || tls13_session.is_some()
+                || input.resuming.is_some()
                 || cx.common.is_quic()
-                || config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
+                || (config.session_id_hook.is_some()
+                    && config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol))
             {
                 return Err(Error::General(
-                    "ClientHello hooks require non-resumed stream TLS 1.3 without ECH".into(),
+                    "ClientHello hooks require a non-resumed stream handshake without ECH; \
+                     session ID hooks also require TLS 1.3 only"
+                        .into(),
                 ));
             }
             let custom = super::hello::customize(
@@ -475,6 +478,12 @@ fn emit_client_hello_for_retry(
             {
                 cx.data.ech_status = EchStatus::Grease;
             }
+            cx.data.hook_certificate_extensions = custom
+                .extensions
+                .iter()
+                .copied()
+                .filter(|ext| HOOK_CERTIFICATE_EXTENSIONS.contains(ext))
+                .collect();
             input.hello.sent_extensions = custom.extensions;
             input.hello.offered_cipher_suites = custom.cipher_suites;
             input.session_id = custom.session_id;

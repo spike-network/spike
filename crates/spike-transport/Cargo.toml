@@ -18,6 +18,7 @@ anyhow = "1"
 # Only the ML-KEM primitive; TLS continues to use the ring provider.
 aws-lc-rs = { version = "1", default-features = false, features = ["non-fips", "alloc", "prebuilt-nasm"] }
 brotli = "9"
+flate2 = "1"
 x509-parser = { version = "0.18", default-features = false }
 futures-util = "0.3"
 base64 = "0.23"

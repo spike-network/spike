@@ -24,6 +24,7 @@ fn pool_identity_includes_scope_verify_name_and_physical_dial() {
         alpn: vec!["h2".into()],
         client_identity: None,
         server_cert_verify_name: Some("verify-a.example.test".into()),
+        client_fingerprint: Default::default(),
         headers: None,
         max_streams: 3,
         trust_tunnel: false,
@@ -34,6 +35,10 @@ fn pool_identity_includes_scope_verify_name_and_physical_dial() {
 
     config.server_cert_verify_name = Some("verify-b.example.test".into());
     assert_ne!(base, pool_key(&config, options, "engine-a:generation-1"));
+    config.server_cert_verify_name = Some("verify-a.example.test".into());
+    config.client_fingerprint = crate::runtime::transport::tls::ClientFingerprint::Chromium155;
+    assert_ne!(base, pool_key(&config, options, "engine-a:generation-1"));
+    config.client_fingerprint = Default::default();
 
     let mut different_dial = options;
     different_dial.tos = Some(32);
@@ -118,6 +123,7 @@ async fn extended_connect_uses_masque_path_and_capsule_protocol() {
         alpn: vec!["h2".into()],
         client_identity: None,
         server_cert_verify_name: None,
+        client_fingerprint: Default::default(),
         headers: Some("X-Spike-Test:enabled".into()),
         max_streams: 3,
         trust_tunnel: false,
@@ -160,6 +166,7 @@ async fn goaway_marks_session_unavailable_for_reuse() {
         alpn: vec!["h2".into()],
         client_identity: None,
         server_cert_verify_name: None,
+        client_fingerprint: Default::default(),
         headers: None,
         max_streams: 3,
         trust_tunnel: false,
@@ -204,6 +211,7 @@ fn test_config() -> H2ConnectConfig {
         alpn: vec!["h2".into()],
         client_identity: None,
         server_cert_verify_name: None,
+        client_fingerprint: Default::default(),
         headers: None,
         max_streams: 3,
         trust_tunnel: false,

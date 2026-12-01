@@ -453,7 +453,7 @@ pub(super) fn proxy_type_classification(name: &str) -> Classification {
         ),
         "vless" => classified(
             CapabilityStatus::Partial,
-            "TCP and per-destination UDP support plain TCP, TLS, WebSocket, HTTPUpgrade and chaining; REALITY uses authenticated TLS 1.3 and a frozen Chrome 133 ClientHello; Vision, gRPC and XHTTP are rejected",
+            "TCP and per-destination UDP support plain TCP, TLS, WebSocket, HTTPUpgrade and chaining; REALITY uses authenticated TLS 1.3 and the selected Apple 26 or Chromium 155 ClientHello template; Vision, gRPC and XHTTP are rejected",
         ),
         "snell" => classified(
             CapabilityStatus::Active,
@@ -958,23 +958,37 @@ pub(super) fn proxy_parameter_classification(
             CapabilityStatus::Active,
             "authenticates REALITY TLS; ordinary TLS certificate fallback is rejected",
         ),
-        "client-fingerprint" if proxy_type == "vless" => classified(
-            if proxy_param(proxy, "reality-public-key").is_some()
-                && matches!(
-                    value.to_ascii_lowercase().as_str(),
-                    "chrome" | "chrome133" | "chrome-133"
-                )
-            {
-                CapabilityStatus::Active
-            } else {
-                CapabilityStatus::Unsupported
-            },
-            "REALITY supports the frozen Chrome 133 ClientHello profile",
-        ),
-        "reality-public-key" | "reality-short-id" | "client-fingerprint" => classified(
+        "reality-public-key" | "reality-short-id" => classified(
             CapabilityStatus::Unsupported,
             "REALITY authentication parameters require a VLESS policy",
         ),
+        "client-fingerprint" => {
+            let quic = matches!(proxy_type, "hysteria2" | "tuic" | "tuic-v5" | "masque")
+                || proxy_type == "trust-tunnel" && proxy_param_truthy(proxy, "h3");
+            if crate::runtime::outbound::ClientFingerprint::parse(value).is_err() {
+                classified(
+                    CapabilityStatus::Unsupported,
+                    "unknown ClientHello template; the policy fails to load",
+                )
+            } else if quic {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "QUIC handshakes keep the native ClientHello",
+                )
+            } else if proxy_type == "vless" && proxy_param(proxy, "reality-public-key").is_some()
+                || proxy_uses_tls_parameter(proxy, name)
+            {
+                classified(
+                    CapabilityStatus::Active,
+                    "shapes the TLS ClientHello with the selected browser template",
+                )
+            } else {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "parameter is accepted but this proxy has no TLS handshake to shape",
+                )
+            }
+        }
         "encryption" => {
             if value.trim().eq_ignore_ascii_case("none") {
                 classified(

@@ -1852,6 +1852,25 @@ fn tls_alpn(p: &crate::profile::ParsedProxy) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The ClientHello template (`client-fingerprint`, default `auto`). The value
+/// is always validated; a proxy without a TCP TLS handshake keeps the native
+/// hello because it has nothing to imitate.
+fn tls_client_fingerprint(
+    p: &crate::profile::ParsedProxy,
+    tls: bool,
+) -> Result<crate::runtime::outbound::ClientFingerprint> {
+    let fingerprint = crate::runtime::outbound::ClientFingerprint::parse(
+        param_str(p, "client-fingerprint")
+            .as_deref()
+            .unwrap_or("auto"),
+    )?;
+    Ok(if tls {
+        fingerprint
+    } else {
+        crate::runtime::outbound::ClientFingerprint::None
+    })
+}
+
 fn tls_fingerprint(p: &crate::profile::ParsedProxy) -> Result<Option<[u8; 32]>> {
     let Some(value) = param_str(p, "server-cert-fingerprint-sha256") else {
         return Ok(None);

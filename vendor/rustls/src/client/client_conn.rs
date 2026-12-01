@@ -18,7 +18,7 @@ use crate::enums::{CipherSuite, ProtocolVersion, SignatureScheme};
 use crate::error::Error;
 use crate::kernel::KernelConnection;
 use crate::log::trace;
-use crate::msgs::enums::NamedGroup;
+use crate::msgs::enums::{ExtensionType, NamedGroup};
 use crate::msgs::handshake::ClientExtensionsInput;
 use crate::msgs::persist;
 use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
@@ -1111,6 +1111,10 @@ impl std::error::Error for EarlyDataError {}
 pub struct ClientConnectionData {
     pub(super) early_data: EarlyData,
     pub(super) ech_status: EchStatus,
+    /// Certificate entry extensions offered by a ClientHello hook.
+    pub(super) hook_certificate_extensions: Vec<ExtensionType>,
+    /// The server negotiated ALPS (new codepoint) offered by a ClientHello hook.
+    pub(super) hook_alps_negotiated: bool,
 }
 
 impl ClientConnectionData {
@@ -1118,6 +1122,8 @@ impl ClientConnectionData {
         Self {
             early_data: EarlyData::new(),
             ech_status: EchStatus::NotOffered,
+            hook_certificate_extensions: Vec::new(),
+            hook_alps_negotiated: false,
         }
     }
 }

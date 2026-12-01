@@ -1725,10 +1725,25 @@ impl TlsListElement for CertificateDer<'_> {
 /// that is directly controllable by the peer.
 pub(crate) const CERTIFICATE_MAX_SIZE_LIMIT: usize = 0x1_0000;
 
+/// Trust anchor IDs (draft-ietf-tls-trust-anchor-ids).
+pub(crate) const TRUST_ANCHORS_EXTENSION: ExtensionType = ExtensionType::Unknown(0xca34);
+
+/// Certificate entry extensions that only a ClientHello hook can offer.
+pub(crate) const HOOK_CERTIFICATE_EXTENSIONS: &[ExtensionType] =
+    &[ExtensionType::SCT, TRUST_ANCHORS_EXTENSION];
+
 extension_struct! {
     pub(crate) struct CertificateExtensions<'a> {
         ExtensionType::StatusRequest =>
             pub(crate) status: Option<CertificateStatus<'a>>,
+
+        /// Signed certificate timestamps (RFC6962), checked against the hook's offer
+        ExtensionType::SCT =>
+            pub(crate) signed_certificate_timestamps: Option<Payload<'a>>,
+
+        /// Trust anchor match, checked against the hook's offer
+        TRUST_ANCHORS_EXTENSION =>
+            pub(crate) trust_anchors: Option<Payload<'a>>,
     }
 }
 
@@ -1736,6 +1751,12 @@ impl CertificateExtensions<'_> {
     fn into_owned(self) -> CertificateExtensions<'static> {
         CertificateExtensions {
             status: self.status.map(|s| s.into_owned()),
+            signed_certificate_timestamps: self
+                .signed_certificate_timestamps
+                .map(|p| p.into_owned()),
+            trust_anchors: self
+                .trust_anchors
+                .map(|p| p.into_owned()),
         }
     }
 }

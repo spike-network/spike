@@ -154,6 +154,7 @@ pub mod h2_connect_interop {
     pub use crate::runtime::outbound::h2_connect::{
         H2ConnectConfig, H2ConnectUdp, dial_h2_connect_udp,
     };
+    pub use spike_transport::ClientFingerprint;
 }
 
 pub use auth::ProxyAuth;

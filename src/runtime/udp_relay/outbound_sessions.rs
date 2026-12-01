@@ -147,6 +147,7 @@ async fn run_outbound_session_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             udp_relay: _,
         } => {
             let (control, datagram) = match underlying {
@@ -174,6 +175,7 @@ async fn run_outbound_session_transport(
                     alpn: &alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint,
                 }),
                 shadow_tls: shadow_tls.as_ref(),
             };
@@ -203,6 +205,7 @@ async fn run_outbound_session_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             ws,
             ws_path,
             ws_headers,
@@ -238,6 +241,7 @@ async fn run_outbound_session_transport(
                     alpn: &alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     ws,
@@ -259,6 +263,7 @@ async fn run_outbound_session_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             headers,
             max_streams,
             udp_relay,
@@ -291,6 +296,7 @@ async fn run_outbound_session_transport(
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                client_fingerprint,
                 headers,
                 max_streams,
                 trust_tunnel,
@@ -552,6 +558,7 @@ async fn run_outbound_session_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             reuse,
         } => {
             if !udp_relay {
@@ -579,6 +586,7 @@ async fn run_outbound_session_transport(
                         alpn: &alpn,
                         verify_name: server_cert_verify_name.as_deref(),
                         client_identity: client_identity.as_deref(),
+                        client_fingerprint,
                     },
                 },
                 reuse,
@@ -601,6 +609,7 @@ async fn run_outbound_session_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             aead,
             ws,
             ws_path,
@@ -628,6 +637,7 @@ async fn run_outbound_session_transport(
                 alpn,
                 verify_name: server_cert_verify_name,
                 client_identity: client_identity.as_deref().cloned(),
+                client_fingerprint,
                 legacy: !aead,
                 ws,
                 ws_path,

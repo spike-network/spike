@@ -368,6 +368,7 @@ fn parse_http_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, tls)?,
         always_use_connect: param_bool(p, &["always-use-connect"]),
         headers: param_str(p, "headers"),
     })
@@ -391,6 +392,7 @@ fn parse_socks5_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, tls)?,
         udp_relay: param_bool(p, &["udp-relay"]),
     })
 }
@@ -469,6 +471,7 @@ fn parse_trojan_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, true)?,
         ws,
         ws_path: param_str(p, "ws-path"),
         ws_headers: param_str(p, "ws-headers"),
@@ -634,6 +637,7 @@ fn parse_anytls_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, true)?,
         reuse: param_bool_or(p, &["reuse"], true),
     })
 }
@@ -707,6 +711,7 @@ fn parse_h2_connect_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, !h3)?,
         headers: param_str(p, "headers"),
         max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
             param_str(p, "max-streams").as_deref(),
@@ -764,6 +769,7 @@ fn parse_vmess_outbound(
         alpn: tls_alpn(p),
         client_identity,
         server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint: tls_client_fingerprint(p, tls)?,
         aead,
         ws,
         ws_path: param_str(p, "ws-path"),
@@ -806,22 +812,23 @@ fn parse_vless_outbound(
         );
         anyhow::ensure!(
             tls_alpn(p).is_empty() || tls_alpn(p) == ["h2", "http/1.1"],
-            "REALITY Chrome requires alpn=h2,http/1.1"
+            "REALITY requires alpn=h2,http/1.1"
         );
         Some(spike_transport::reality::RealityConfig::new(
             &param_str(p, "sni").context("REALITY requires sni")?,
             &key,
             &param_str(p, "reality-short-id").unwrap_or_default(),
-            &param_str(p, "client-fingerprint").unwrap_or_else(|| "chrome".into()),
+            tls_client_fingerprint(p, true)?,
         )?)
     } else {
         anyhow::ensure!(
-            param_str(p, "reality-short-id").is_none()
-                && param_str(p, "client-fingerprint").is_none(),
+            param_str(p, "reality-short-id").is_none(),
             "REALITY parameters require reality-public-key"
         );
         None
     };
+    // REALITY runs its own handshake with the template it was given.
+    let client_fingerprint = tls_client_fingerprint(p, uses_tls && reality.is_none())?;
     let (server, port) = parse_server_port(p)?;
     Ok(Outbound::Vless(Box::new(
         crate::runtime::outbound::vless::VlessConfig {
@@ -836,6 +843,7 @@ fn parse_vless_outbound(
             alpn: tls_alpn(p),
             client_identity,
             server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+            client_fingerprint,
             ws,
             ws_path: param_str(p, "ws-path"),
             ws_headers: param_str(p, "ws-headers"),

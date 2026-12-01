@@ -30,6 +30,15 @@
  }
 --- a/src/client/client_conn.rs
 +++ b/src/client/client_conn.rs
+@@ -18,7 +18,7 @@
+ use crate::error::Error;
+ use crate::kernel::KernelConnection;
+ use crate::log::trace;
+-use crate::msgs::enums::NamedGroup;
++use crate::msgs::enums::{ExtensionType, NamedGroup};
+ use crate::msgs::handshake::ClientExtensionsInput;
+ use crate::msgs::persist;
+ use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
 @@ -130,6 +130,34 @@
  
      /// Return true if any certificates at all are available.
@@ -80,10 +89,31 @@
      /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
      ///
      /// Set to `None` to disable sending the extension (the default).
+@@ -1075,6 +1111,10 @@
+ pub struct ClientConnectionData {
+     pub(super) early_data: EarlyData,
+     pub(super) ech_status: EchStatus,
++    /// Certificate entry extensions offered by a ClientHello hook.
++    pub(super) hook_certificate_extensions: Vec<ExtensionType>,
++    /// The server negotiated ALPS (new codepoint) offered by a ClientHello hook.
++    pub(super) hook_alps_negotiated: bool,
+ }
+ 
+ impl ClientConnectionData {
+@@ -1082,6 +1122,8 @@
+         Self {
+             early_data: EarlyData::new(),
+             ech_status: EchStatus::NotOffered,
++            hook_certificate_extensions: Vec::new(),
++            hook_alps_negotiated: false,
+         }
+     }
+ }
 --- /dev/null
 +++ b/src/client/hello.rs
-@@ -0,0 +1,154 @@
-+//! Local, opt-in ClientHello customization. Stock certificate parsing is untouched.
+@@ -0,0 +1,155 @@
++//! Local, opt-in ClientHello customization. Certificate entries accept only
++//! the extra extensions a custom hello offered (see tls13.rs).
 +use alloc::vec::Vec;
 +
 +use super::client_conn::{ClientHelloRewriter, ClientHelloSessionIdHook};
@@ -239,7 +269,7 @@
 +}
 --- a/src/client/hs.rs
 +++ b/src/client/hs.rs
-@@ -27,6 +27,7 @@
+@@ -27,13 +27,14 @@
  use crate::hash_hs::HandshakeHashBuffer;
  use crate::log::{debug, trace};
  use crate::msgs::base::Payload;
@@ -247,19 +277,33 @@
  use crate::msgs::enums::{Compression, ExtensionType};
  use crate::msgs::handshake::{
      CertificateStatusRequest, ClientExtensions, ClientExtensionsInput, ClientHelloPayload,
-@@ -448,6 +449,43 @@
+-    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HandshakeMessagePayload,
+-    HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName, PskKeyExchangeModes, Random,
+-    ServerNamePayload, SessionId, SupportedEcPointFormats, SupportedProtocolVersions,
+-    TransportParameters,
++    ClientSessionTicket, ClientTicketRequest, EncryptedClientHello, HOOK_CERTIFICATE_EXTENSIONS,
++    HandshakeMessagePayload, HandshakePayload, HelloRetryRequest, KeyShareEntry, ProtocolName,
++    PskKeyExchangeModes, Random, ServerNamePayload, SessionId, SupportedEcPointFormats,
++    SupportedProtocolVersions, TransportParameters,
+ };
+ use crate::msgs::message::{Message, MessagePayload};
+ use crate::msgs::persist;
+@@ -448,6 +449,52 @@
  
      let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
  
 +    let custom_encoding =
 +        if config.client_hello_rewriter.is_some() || config.session_id_hook.is_some() {
 +            if ech_state.is_some()
-+                || tls13_session.is_some()
++                || input.resuming.is_some()
 +                || cx.common.is_quic()
-+                || config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
++                || (config.session_id_hook.is_some()
++                    && config.supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol))
 +            {
 +                return Err(Error::General(
-+                    "ClientHello hooks require non-resumed stream TLS 1.3 without ECH".into(),
++                    "ClientHello hooks require a non-resumed stream handshake without ECH; \
++                     session ID hooks also require TLS 1.3 only"
++                        .into(),
 +                ));
 +            }
 +            let custom = super::hello::customize(
@@ -277,6 +321,12 @@
 +            {
 +                cx.data.ech_status = EchStatus::Grease;
 +            }
++            cx.data.hook_certificate_extensions = custom
++                .extensions
++                .iter()
++                .copied()
++                .filter(|ext| HOOK_CERTIFICATE_EXTENSIONS.contains(ext))
++                .collect();
 +            input.hello.sent_extensions = custom.extensions;
 +            input.hello.offered_cipher_suites = custom.cipher_suites;
 +            input.session_id = custom.session_id;
@@ -291,7 +341,7 @@
      let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
          // If we're performing ECH and resuming, then the PSK binder will have been dealt with
          // separately, and we need to take the early_data_key_schedule computed for the inner hello.
-@@ -480,7 +518,13 @@
+@@ -480,7 +527,13 @@
              // (retryreq == None means we're in the "initial ClientHello" case)
              None => ProtocolVersion::TLSv1_0,
          },
@@ -306,6 +356,71 @@
      };
  
      if retryreq.is_some() {
+--- a/src/client/tls13.rs
++++ b/src/client/tls13.rs
+@@ -446,6 +446,9 @@
+     common.send_msg(m, false);
+ }
+ 
++/// Application-layer protocol settings, new codepoint.
++const ALPS_EXTENSION: u16 = 0x44cd;
++
+ fn validate_encrypted_extensions(
+     common: &mut CommonState,
+     hello: &ClientHelloDetails,
+@@ -498,6 +501,10 @@
+         self.transcript.add_message(&m);
+ 
+         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
++        // Only reachable when a ClientHello hook offered ALPS.
++        cx.data.hook_alps_negotiated = exts
++            .unknown_extensions
++            .contains(&ALPS_EXTENSION);
+         hs::process_alpn_protocol(
+             cx.common,
+             &self.hello.alpn_protocols,
+@@ -1119,6 +1126,21 @@
+             ));
+         }
+ 
++        // SCT and trust-anchor entries are only valid when a ClientHello hook
++        // offered them; otherwise fail exactly like the stock decoder.
++        let mut allowed = vec![ExtensionType::StatusRequest];
++        allowed.extend_from_slice(&cx.data.hook_certificate_extensions);
++        if cert_chain
++            .entries
++            .iter()
++            .any(|e| !e.extensions.only_contains(&allowed))
++        {
++            return Err(cx.common.send_fatal_alert(
++                AlertDescription::DecodeError,
++                InvalidMessage::UnknownCertificateExtension,
++            ));
++        }
++
+         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();
+         let server_cert = ServerCertDetails::new(
+             cert_chain
+@@ -1384,6 +1406,19 @@
+         }
+ 
+         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
++
++        // Negotiated ALPS: answer with empty client settings in a client
++        // EncryptedExtensions message before any client authentication.
++        if core::mem::take(&mut cx.data.hook_alps_negotiated) {
++            let mut body = Vec::with_capacity(6);
++            body.extend_from_slice(&4u16.to_be_bytes());
++            body.extend_from_slice(&ALPS_EXTENSION.to_be_bytes());
++            body.extend_from_slice(&0u16.to_be_bytes());
++            flight.add(HandshakeMessagePayload(HandshakePayload::Unknown((
++                HandshakeType::EncryptedExtensions,
++                Payload::new(body),
++            ))));
++        }
+ 
+         /* Send our authentication/finished messages.  These are still encrypted
+          * with our handshake keys. */
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -585,6 +585,7 @@
@@ -328,3 +443,54 @@
      };
      #[cfg(feature = "std")]
      pub use client_conn::{ClientConnection, WriteEarlyData};
+--- a/src/msgs/handshake.rs
++++ b/src/msgs/handshake.rs
+@@ -1725,10 +1725,25 @@
+ /// that is directly controllable by the peer.
+ pub(crate) const CERTIFICATE_MAX_SIZE_LIMIT: usize = 0x1_0000;
+ 
++/// Trust anchor IDs (draft-ietf-tls-trust-anchor-ids).
++pub(crate) const TRUST_ANCHORS_EXTENSION: ExtensionType = ExtensionType::Unknown(0xca34);
++
++/// Certificate entry extensions that only a ClientHello hook can offer.
++pub(crate) const HOOK_CERTIFICATE_EXTENSIONS: &[ExtensionType] =
++    &[ExtensionType::SCT, TRUST_ANCHORS_EXTENSION];
++
+ extension_struct! {
+     pub(crate) struct CertificateExtensions<'a> {
+         ExtensionType::StatusRequest =>
+             pub(crate) status: Option<CertificateStatus<'a>>,
++
++        /// Signed certificate timestamps (RFC6962), checked against the hook's offer
++        ExtensionType::SCT =>
++            pub(crate) signed_certificate_timestamps: Option<Payload<'a>>,
++
++        /// Trust anchor match, checked against the hook's offer
++        TRUST_ANCHORS_EXTENSION =>
++            pub(crate) trust_anchors: Option<Payload<'a>>,
+     }
+ }
+ 
+@@ -1736,6 +1751,12 @@
+     fn into_owned(self) -> CertificateExtensions<'static> {
+         CertificateExtensions {
+             status: self.status.map(|s| s.into_owned()),
++            signed_certificate_timestamps: self
++                .signed_certificate_timestamps
++                .map(|p| p.into_owned()),
++            trust_anchors: self
++                .trust_anchors
++                .map(|p| p.into_owned()),
+         }
+     }
+ }
+--- a/src/msgs/handshake_test.rs
++++ b/src/msgs/handshake_test.rs
+@@ -962,6 +962,7 @@
+                 status: Some(CertificateStatus {
+                     ocsp_response: PayloadU24::from(Payload::new(vec![1, 2, 3])),
+                 }),
++                ..Default::default()
+             },
+         }],
+     }

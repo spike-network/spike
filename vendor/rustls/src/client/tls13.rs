@@ -446,6 +446,9 @@ pub(super) fn emit_fake_ccs(sent_tls13_fake_ccs: &mut bool, common: &mut CommonS
     common.send_msg(m, false);
 }
 
+/// Application-layer protocol settings, new codepoint.
+const ALPS_EXTENSION: u16 = 0x44cd;
+
 fn validate_encrypted_extensions(
     common: &mut CommonState,
     hello: &ClientHelloDetails,
@@ -498,6 +501,10 @@ impl State<ClientConnectionData> for ExpectEncryptedExtensions {
         self.transcript.add_message(&m);
 
         validate_encrypted_extensions(cx.common, &self.hello, exts)?;
+        // Only reachable when a ClientHello hook offered ALPS.
+        cx.data.hook_alps_negotiated = exts
+            .unknown_extensions
+            .contains(&ALPS_EXTENSION);
         hs::process_alpn_protocol(
             cx.common,
             &self.hello.alpn_protocols,
@@ -1119,6 +1126,21 @@ impl State<ClientConnectionData> for ExpectCertificate {
             ));
         }
 
+        // SCT and trust-anchor entries are only valid when a ClientHello hook
+        // offered them; otherwise fail exactly like the stock decoder.
+        let mut allowed = vec![ExtensionType::StatusRequest];
+        allowed.extend_from_slice(&cx.data.hook_certificate_extensions);
+        if cert_chain
+            .entries
+            .iter()
+            .any(|e| !e.extensions.only_contains(&allowed))
+        {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::DecodeError,
+                InvalidMessage::UnknownCertificateExtension,
+            ));
+        }
+
         let end_entity_ocsp = cert_chain.end_entity_ocsp().to_vec();
         let server_cert = ServerCertDetails::new(
             cert_chain
@@ -1384,6 +1406,19 @@ impl State<ClientConnectionData> for ExpectFinished {
         }
 
         let mut flight = HandshakeFlightTls13::new(&mut st.transcript);
+
+        // Negotiated ALPS: answer with empty client settings in a client
+        // EncryptedExtensions message before any client authentication.
+        if core::mem::take(&mut cx.data.hook_alps_negotiated) {
+            let mut body = Vec::with_capacity(6);
+            body.extend_from_slice(&4u16.to_be_bytes());
+            body.extend_from_slice(&ALPS_EXTENSION.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            flight.add(HandshakeMessagePayload(HandshakePayload::Unknown((
+                HandshakeType::EncryptedExtensions,
+                Payload::new(body),
+            ))));
+        }
 
         /* Send our authentication/finished messages.  These are still encrypted
          * with our handshake keys. */

@@ -154,6 +154,7 @@ pub(super) struct VmessUdpDial {
     pub(super) alpn: Vec<String>,
     pub(super) verify_name: Option<String>,
     pub(super) client_identity: Option<crate::runtime::transport::tls::TlsClientIdentity>,
+    pub(super) client_fingerprint: crate::runtime::transport::tls::ClientFingerprint,
     pub(super) legacy: bool,
     pub(super) ws: bool,
     pub(super) ws_path: Option<String>,
@@ -180,6 +181,7 @@ impl VmessUdpDial {
                 alpn: &self.alpn,
                 verify_name: self.verify_name.as_deref(),
                 client_identity: self.client_identity.as_ref(),
+                client_fingerprint: self.client_fingerprint,
             },
             ws: crate::runtime::outbound::ws::WsSettings::when(
                 self.ws,
@@ -811,6 +813,7 @@ mod tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: Default::default(),
                 ws: false,
                 ws_path: None,
                 ws_headers: None,

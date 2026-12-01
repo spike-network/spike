@@ -46,6 +46,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 always_use_connect,
                 headers,
             } => {
@@ -81,6 +83,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 udp_relay,
             } => {
                 let client_identity = tls_identity(client_identity);
@@ -164,6 +168,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 ws,
                 ws_path,
                 ws_headers,
@@ -237,6 +243,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 reuse,
             } => {
                 let client_identity = tls_identity(client_identity);
@@ -307,6 +315,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 headers,
                 max_streams,
                 udp_relay,
@@ -380,6 +390,8 @@ impl Outbound {
                     alpn,
                     client_identity,
                     server_cert_verify_name,
+                    // Joins below only when it differs from the default.
+                    client_fingerprint: _,
                     ws,
                     ws_path,
                     ws_headers,
@@ -421,6 +433,8 @@ impl Outbound {
                 alpn,
                 client_identity,
                 server_cert_verify_name,
+                // Joins below only when it differs from the default.
+                client_fingerprint: _,
                 aead,
                 ws,
                 ws_path,
@@ -523,8 +537,66 @@ impl Outbound {
             Self::Tailscale(config) => json!(["tailscale", config.history_fingerprint()]),
             Self::External(config) => json!(["external", config.history_fingerprint()]),
         };
-        Some(history_digest(material))
+        Some(history_digest(with_client_fingerprint(
+            material,
+            self.non_default_client_fingerprint(),
+        )))
     }
+
+    /// The ClientHello template when it differs from the transport default:
+    /// `auto` for a TCP TLS handshake, the native hello otherwise.
+    fn non_default_client_fingerprint(&self) -> Option<ClientFingerprint> {
+        let (fingerprint, tls) = match self {
+            Self::Http {
+                tls,
+                client_fingerprint,
+                ..
+            }
+            | Self::Socks5 {
+                tls,
+                client_fingerprint,
+                ..
+            }
+            | Self::Vmess {
+                tls,
+                client_fingerprint,
+                ..
+            } => (*client_fingerprint, *tls),
+            Self::Trojan {
+                client_fingerprint, ..
+            }
+            | Self::AnyTls {
+                client_fingerprint, ..
+            } => (*client_fingerprint, true),
+            Self::H2Connect {
+                client_fingerprint,
+                h3,
+                ..
+            } => (*client_fingerprint, !*h3),
+            Self::Vless(config) => match &config.reality {
+                Some(reality) => (reality.fingerprint(), true),
+                None => (config.client_fingerprint, config.tls),
+            },
+            _ => return None,
+        };
+        let default = if tls {
+            ClientFingerprint::Apple26
+        } else {
+            ClientFingerprint::None
+        };
+        (fingerprint != default).then_some(fingerprint)
+    }
+}
+
+/// Only a non-default template joins the identity, so history recorded before
+/// client fingerprints stays valid.
+fn with_client_fingerprint(mut material: Value, fingerprint: Option<ClientFingerprint>) -> Value {
+    if let Some(fingerprint) = fingerprint
+        && let Some(fields) = material.get_mut(1).and_then(|f| f.as_object_mut())
+    {
+        fields.insert("client_fingerprint".into(), json!(fingerprint.as_str()));
+    }
+    material
 }
 
 #[cfg(test)]
@@ -574,6 +646,7 @@ mod tests {
             alpn: vec!["http/1.1".into()],
             client_identity: None,
             server_cert_verify_name: None,
+            client_fingerprint: ClientFingerprint::Apple26,
             always_use_connect: false,
             headers: None,
         };
@@ -621,6 +694,59 @@ mod tests {
                 }
             }
             assert_ne!(baseline, changed.history_fingerprint());
+        }
+    }
+
+    #[test]
+    fn only_a_non_default_client_fingerprint_joins_the_identity() {
+        let make = |tls, client_fingerprint| Outbound::Http {
+            server: "tls.example.test".into(),
+            port: 443,
+            username: None,
+            password: None,
+            tls,
+            sni: None,
+            skip_cert_verify: false,
+            server_cert_fingerprint_sha256: None,
+            alpn: Vec::new(),
+            client_identity: None,
+            server_cert_verify_name: None,
+            client_fingerprint,
+            always_use_connect: false,
+            headers: None,
+        };
+        let material = |tls| {
+            json!([
+                "http",
+                {
+                    "server": "tls.example.test",
+                    "port": 443,
+                    "username": null,
+                    "password": null,
+                    "tls": tls,
+                    "sni": null,
+                    "skip_cert_verify": false,
+                    "server_cert_fingerprint_sha256": null,
+                    "alpn": [],
+                    "client_identity": null,
+                    "server_cert_verify_name": null,
+                    "always_use_connect": false,
+                    "headers": null
+                }
+            ])
+        };
+        // History recorded before fingerprints existed keeps its identity.
+        assert_eq!(
+            make(true, ClientFingerprint::Apple26).history_fingerprint(),
+            Some(history_digest(material(true)))
+        );
+        assert_eq!(
+            make(false, ClientFingerprint::None).history_fingerprint(),
+            Some(history_digest(material(false)))
+        );
+        let baseline = make(true, ClientFingerprint::Apple26).history_fingerprint();
+        for other in [ClientFingerprint::None, ClientFingerprint::Chromium155] {
+            assert_ne!(baseline, make(true, other).history_fingerprint());
         }
     }
 }

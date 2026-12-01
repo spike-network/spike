@@ -73,6 +73,7 @@ pub const COMMON_PROXY_PARAMS: &[&str] = &[
     "server-cert-fingerprint-sha256",
     "alpn",
     "client-cert",
+    "client-fingerprint",
     // Shadow TLS
     "shadow-tls-password",
     "shadow-tls-sni",
@@ -84,7 +85,16 @@ fn param_enum_values(key: &str) -> Option<&'static [&'static str]> {
     match key.to_ascii_lowercase().as_str() {
         "ip-version" => Some(&["dual", "v4-only", "v6-only", "prefer-v4", "prefer-v6"]),
         "ecn" => Some(&["auto", "on", "off", "true", "false"]),
-        "client-fingerprint" => Some(&["chrome", "chrome133", "chrome-133"]),
+        "client-fingerprint" => Some(&[
+            "auto",
+            "none",
+            "apple-26",
+            "chromium-155",
+            // Earlier spellings of chromium-155.
+            "chrome",
+            "chrome133",
+            "chrome-133",
+        ]),
         "block-quic" => Some(&["auto", "on", "off", "adaptive"]),
         "obfs" => Some(&["http", "tls"]),
         "encrypt-method" => Some(&[
@@ -129,6 +139,10 @@ const BOOLEAN_PROXY_PARAMS: &[&str] = &[
 
 /// Preferred editor choices. Existing alternative boolean spellings remain valid.
 pub fn proxy_parameter_choices(key: &str) -> Option<&'static [&'static str]> {
+    if key.eq_ignore_ascii_case("client-fingerprint") {
+        // Browser templates first, then native TLS, as in the reference editor.
+        return Some(&["auto", "apple-26", "chromium-155", "none"]);
+    }
     param_enum_values(key).or_else(|| {
         let runtime_flag = matches!(
             key.to_ascii_lowercase().as_str(),
@@ -306,11 +320,15 @@ pub fn proxy_editor_parameters(name: &str) -> Option<(Vec<&'static str>, Vec<&'s
                 | "server-cert-fingerprint-sha256"
                 | "alpn"
                 | "client-cert"
+                | "client-fingerprint"
         ) {
             if !matches!(
                 schema.name,
                 "http" | "socks5" | "ss" | "snell" | "ssh" | "external" | "wireguard" | "tailscale"
             ) && !(schema.name == "socks5-tls" && key == "skip-server-cert-verify")
+                // QUIC handshakes keep the native ClientHello.
+                && !(key == "client-fingerprint"
+                    && matches!(schema.name, "tuic" | "tuic-v5" | "hysteria2" | "masque"))
             {
                 fields.push(key);
             }
@@ -393,6 +411,15 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
         presentation
             .default_values
             .insert("port-hopping-interval", "30");
+    }
+    if presentation
+        .editor_parameters
+        .as_ref()
+        .is_some_and(|fields| fields.contains(&"client-fingerprint"))
+    {
+        presentation
+            .default_values
+            .insert("client-fingerprint", "auto");
     }
     if matches!(schema.name, "h2-connect" | "trust-tunnel") {
         presentation.default_values.insert("max-streams", "3");
@@ -565,7 +592,6 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "tls",
             "reality-public-key",
             "reality-short-id",
-            "client-fingerprint",
         ],
         supports_udp_flag: false,
     },
@@ -1421,12 +1447,10 @@ fn validate_one_proxy(
                     != ["h2", "http/1.1"]
             }) {
                 diags.push(err(format!(
-                    "proxy `{name}`: REALITY Chrome requires alpn=h2,http/1.1"
+                    "proxy `{name}`: REALITY requires alpn=h2,http/1.1"
                 )));
             }
-        } else if params.contains_key("reality-short-id")
-            || params.contains_key("client-fingerprint")
-        {
+        } else if params.contains_key("reality-short-id") {
             diags.push(err(format!(
                 "proxy `{name}`: REALITY parameters require reality-public-key"
             )));

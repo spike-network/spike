@@ -5,22 +5,25 @@ REALITY 是可选的 VLESS TCP 传输层。它使用服务端 X25519 公钥认�
 
 ```ini
 [Proxy]
-Mock Reality = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk, reality-short-id=0102, client-fingerprint=chrome
+Mock Reality = vless, 192.0.2.1, 443, username=mock-user, sni=cover.example.test, reality-public-key=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk, reality-short-id=0102
 ```
 
 以上公钥与用户 ID 仅用于演示，必须替换为自己服务器的配置。
 `reality-public-key` 接受 32 字节 base64url 公钥（可带一个末尾 `=`）；
 `reality-short-id` 接受 0–16 位偶数位十六进制，省略时为全零。
 `vless://` 分享链接中的 `security=reality`、`pbk`、`sid`、`fp`、`sni`
-映射到这些 Profile 字段；`type` 可省略或为 `tcp` / `raw`，链接中的 `alpn` 不带入，
-由 Chrome 指纹固定为 `h2,http/1.1`。编辑 schema 与兼容报告也提供这些字段。
+映射到这些 Profile 字段（`fp` 按 TLS 链接的通用规则映射为 `client-fingerprint`）；
+`type` 可省略或为 `tcp` / `raw`，链接中的 `alpn` 不带入，由 REALITY 固定为 `h2,http/1.1`。
+编辑 schema 与兼容报告也提供这些字段。
 effective config 会遮盖 short-id 和用户 ID。
 
-`client-fingerprint` 默认为 `chrome`；`chrome133`、`chrome-133` 是相同别名。
-当前实现冻结 [uTLS 的 HelloChrome_133](https://github.com/refraction-networking/utls/blob/master/u_parrots.go)
-线格式：GREASE、随机扩展顺序、X25519MLKEM768 与共享其 X25519 分量的第二份 key share、
-ALPN `h2,http/1.1`、ALPS、Brotli 证书压缩及 GREASE ECH。
-这是指定版本的握手仿真，不是完整浏览器网络栈，也不是真 ECH。
+ClientHello 使用通用的 `client-fingerprint` 模板。REALITY 总是仿真浏览器：
+`auto`（默认）与 `none` 都选择 Apple 26；`chromium-155` 选择 Chromium 155，
+旧写法 `chrome`、`chrome133`、`chrome-133` 也映射到 Chromium 155（原 Chrome 133 模板已移除）。
+两种模板都发送 X25519MLKEM768 与共享其 X25519 分量的第二份 key share，ALPN 为 `h2,http/1.1`；
+Apple 26 使用固定扩展顺序与 zlib 证书压缩，Chromium 155 另含 GREASE、逐连接扩展置换、
+ALPS、Brotli 证书压缩、trust anchor 扩展及 GREASE ECH。
+这是冻结版本的握手仿真，不追踪浏览器更新，不是完整浏览器网络栈，也不是真 ECH。
 会话恢复和 0-RTT 关闭，每次连接产生新随机数、密钥和认证 session-id。
 认证 session-id 使用精确发送的 ClientHello（session-id 清零）作为 AES-GCM AAD；
 服务端合成 Ed25519 证书的 HMAC 以及 TLS CertificateVerify 均必须通过。
@@ -28,7 +31,7 @@ ALPN `h2,http/1.1`、ALPS、Brotli 证书压缩及 GREASE ECH。
 
 只支持 REALITY over TCP、TLS 1.3；VLESS TCP 与按目标的 UDP-over-TCP 使用同一认证层。
 直接拨号与已有 underlying stream 共用握手函数；本层也仍可承载后续 stream 协议。
-XTLS Vision、gRPC、XHTTP、其他浏览器指纹与 REALITY WebSocket 不支持并明确拒绝。
+XTLS Vision、gRPC、XHTTP、未知指纹与 REALITY WebSocket 不支持并明确拒绝。
 `sni` 必须为 DNS 名；`tls=false`、普通 TLS 跳过证书校验、pin、独立证书验证名、
 客户端证书均不能与 REALITY 组合。ALPN 可省略；显式设置时只允许 `h2,http/1.1`。
 不匹配的服务器、公钥和认证证书均失败，不提供普通 PKI 回退或明文回退。
@@ -39,9 +42,9 @@ Cargo 使用仓库内维护的 [rustls 最小补丁](../../vendor/rustls/PATCH.m
 以官方 crates.io **0.23.46** 发布包为基线，原包 SHA-256、发布 commit 和完整差异均随仓库保存。
 该补丁暴露 opt-in ClientHello 重写和 session-id 认证 hook，重写后的报文同时进入 TLS transcript；
 hook 拒绝、输出格式错误或修改随机数 / SNI / ALPN / 真实 key share 时直接终止握手，不回退原始报文。
-只有 REALITY 设置这两个 hook；普通 TLS、QUIC、ECH 路径不设置。
-官方证书解析和校验保持不变，不接受额外的未知证书扩展。
-默认 CryptoProvider 仍为 ring；`aws-lc-rs` 仅在 REALITY 的混合密钥交换中调用 ML-KEM 原语，
+REALITY 设置这两个 hook；普通 TLS 在 `client-fingerprint` 选择模板时只设置 ClientHello 重写 hook，`none`、QUIC 与 ECH 路径不设置。
+官方证书签名校验保持不变；仅当发出的 ClientHello 提供过 SCT 或 trust anchor 时才接受对应证书条目扩展（内容忽略），其他未知扩展仍拒绝。
+默认 CryptoProvider 仍为 ring；`aws-lc-rs` 仅在 ClientHello 模板（REALITY 与 `client-fingerprint`）的混合密钥交换中调用 ML-KEM 原语，
 没有启用其 rustls provider，也没有切换全局 provider。
 升级 rustls 时必须同步审查 hook 的 transcript、HRR 和默认空 hook 路径，并重跑下述回归。
 Core 作为 path dependency 嵌入其他 Cargo workspace 时，Cargo 不继承依赖仓库的
@@ -97,6 +100,6 @@ SPIKE_INTEROP_XRAY_LEGACY_BINARY=/path/to/xray \
 手动触发的 interop workflow harness job 使用固定 Linux 发布包执行同一测试；
 本地已验证 macOS arm64 reference，未在本任务中运行远程 CI。
 测试只启动本机 loopback cover TLS、TCP/UDP echo 和 reference 进程，结束后清理。
-覆盖直接/预连接 stream 的 TCP 与 UDP、多个 TLS record、错误公钥和 short-id 拒绝；
+对 Apple 26 与 Chromium 155 两种模板分别覆盖直接/预连接 stream 的 TCP 与 UDP、多个 TLS record、错误公钥和 short-id 拒绝；
 不证明真实节点、公共 cover 站点、完整多级 underlying 选路、长时间 soak 或跨平台运行时互操作。
 协议状态保持 **Experimental**。

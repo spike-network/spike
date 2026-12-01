@@ -1,6 +1,6 @@
 //! Public-API regressions for the locally maintained TLS patch.
 use super::*;
-use rustls::client::ClientHelloRewriter;
+use crate::fingerprint::hello::extensions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn config() -> RealityConfig {
@@ -8,7 +8,7 @@ fn config() -> RealityConfig {
         "cover.example.test",
         &URL_SAFE_NO_PAD.encode([9; 32]),
         "0102",
-        "chrome",
+        ClientFingerprint::Chromium155,
     )
     .unwrap()
 }
@@ -86,7 +86,7 @@ impl ClientHelloRewriter for InvalidRewrite {
                 raw[offset + 6] ^= 1;
             }
             Edit::Duplicate => {
-                let value = chrome::extensions(&raw).unwrap().remove(0);
+                let value = extensions(&raw).unwrap().remove(0);
                 append_extension(&mut raw, value.0, &value.1);
             }
             Edit::Psk => {
@@ -166,7 +166,7 @@ fn hooks_reject_configurations_that_also_enable_tls12() {
     assert!(
         error
             .to_string()
-            .contains("hooks require non-resumed stream TLS 1.3")
+            .contains("session ID hooks also require TLS 1.3 only")
     );
 }
 
@@ -201,9 +201,9 @@ async fn hello_retry_preserves_authenticated_session_id_and_echoes_cookie() {
         body.extend_from_slice(&retry_random);
         body.extend_from_slice(&initial[38..71]);
         body.extend_from_slice(&[0x13, 1, 0]);
-        let extensions = [0, 43, 0, 2, 3, 4, 0, 44, 0, 6, 0, 4, b'm', b'o', b'c', b'k'];
-        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
-        body.extend_from_slice(&extensions);
+        let server_extensions = [0, 43, 0, 2, 3, 4, 0, 44, 0, 6, 0, 4, b'm', b'o', b'c', b'k'];
+        body.extend_from_slice(&(server_extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&server_extensions);
         let mut message = vec![2, 0, 0, body.len() as u8];
         message.extend_from_slice(&body);
         let mut record = vec![22, 3, 3];
@@ -214,7 +214,7 @@ async fn hello_retry_preserves_authenticated_session_id_and_echoes_cookie() {
         let retried = read_hello(&mut server).await;
         assert_eq!(&initial[6..71], &retried[6..71]);
         assert!(
-            chrome::extensions(&retried)
+            extensions(&retried)
                 .unwrap()
                 .contains(&(44, vec![0, 4, b'm', b'o', b'c', b'k']))
         );

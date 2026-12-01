@@ -721,6 +721,7 @@ mod tests {
             alpn: Vec::new(),
             client_identity: None,
             server_cert_verify_name: None,
+            client_fingerprint: Default::default(),
             always_use_connect: true,
             headers: None,
         };

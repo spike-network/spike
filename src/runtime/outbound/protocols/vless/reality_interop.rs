@@ -155,60 +155,65 @@ async fn run_reference(variable: &str, version: &str) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let body = format!(
-        "vless, 127.0.0.1, {port}, username={ID}, sni=cover.example.test, reality-public-key={PUBLIC}, reality-short-id=0102"
-    );
-    let crate::runtime::outbound::Outbound::Vless(config) =
-        crate::runtime::policy::outbound_from_proxy_body(&body).unwrap()
-    else {
-        panic!("VLESS config")
-    };
-    for preconnected in [false, true] {
-        eprintln!("REALITY reference: TCP, preconnected={preconnected}");
-        tcp_roundtrip(&config, tcp_port, preconnected).await;
-        eprintln!("REALITY reference: UDP, preconnected={preconnected}");
-        let transport = if preconnected {
-            Some(AnyStream::new(
-                TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
-            ))
-        } else {
-            None
+    // The default (`auto`) template, then the Chromium template.
+    for suffix in ["", ", client-fingerprint=chromium-155"] {
+        let body = format!(
+            "vless, 127.0.0.1, {port}, username={ID}, sni=cover.example.test, reality-public-key={PUBLIC}, reality-short-id=0102{suffix}"
+        );
+        let crate::runtime::outbound::Outbound::Vless(config) =
+            crate::runtime::policy::outbound_from_proxy_body(&body).unwrap()
+        else {
+            panic!("VLESS config")
         };
-        let stream = connect(&config, transport, Default::default())
-            .await
-            .unwrap();
-        let mut stream = open_udp_over(stream, &config.id, "127.0.0.1", udp_port)
-            .await
-            .unwrap();
-        write_udp_frame(&mut stream, b"mock-udp").await.unwrap();
-        assert_eq!(
-            read_udp_frame(&mut stream).await.unwrap().as_deref(),
-            Some(&b"mock-udp"[..])
-        );
-        stream.shutdown().await.unwrap();
-    }
-    for (public, short_id) in [
-        (URL_SAFE_NO_PAD.encode([9; 32]), "0102"),
-        (PUBLIC.to_owned(), "0304"),
-    ] {
-        let mut wrong = config.as_ref().clone();
-        wrong.reality = Some(
-            spike_transport::reality::RealityConfig::new(
-                "cover.example.test",
-                &public,
-                short_id,
-                "chrome",
-            )
-            .unwrap(),
-        );
-        let error = connect(&wrong, None, Default::default())
-            .await
-            .err()
-            .expect("authentication must fail");
-        assert!(
-            format!("{error:#}").contains("REALITY server authentication failed"),
-            "{error:#}"
-        );
+        let fingerprint = config.reality.as_ref().unwrap().fingerprint();
+        eprintln!("REALITY reference: {}", fingerprint.as_str());
+        for preconnected in [false, true] {
+            eprintln!("REALITY reference: TCP, preconnected={preconnected}");
+            tcp_roundtrip(&config, tcp_port, preconnected).await;
+            eprintln!("REALITY reference: UDP, preconnected={preconnected}");
+            let transport = if preconnected {
+                Some(AnyStream::new(
+                    TcpStream::connect(("127.0.0.1", port)).await.unwrap(),
+                ))
+            } else {
+                None
+            };
+            let stream = connect(&config, transport, Default::default())
+                .await
+                .unwrap();
+            let mut stream = open_udp_over(stream, &config.id, "127.0.0.1", udp_port)
+                .await
+                .unwrap();
+            write_udp_frame(&mut stream, b"mock-udp").await.unwrap();
+            assert_eq!(
+                read_udp_frame(&mut stream).await.unwrap().as_deref(),
+                Some(&b"mock-udp"[..])
+            );
+            stream.shutdown().await.unwrap();
+        }
+        for (public, short_id) in [
+            (URL_SAFE_NO_PAD.encode([9; 32]), "0102"),
+            (PUBLIC.to_owned(), "0304"),
+        ] {
+            let mut wrong = config.as_ref().clone();
+            wrong.reality = Some(
+                spike_transport::reality::RealityConfig::new(
+                    "cover.example.test",
+                    &public,
+                    short_id,
+                    fingerprint,
+                )
+                .unwrap(),
+            );
+            let error = connect(&wrong, None, Default::default())
+                .await
+                .err()
+                .expect("authentication must fail");
+            assert!(
+                format!("{error:#}").contains("REALITY server authentication failed"),
+                "{error:#}"
+            );
+        }
     }
 }
 

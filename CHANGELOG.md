@@ -37,14 +37,27 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - The REALITY TLS dependency is maintained locally from the checksum-verified
   official rustls 0.23.46 package. A reproducible minimal patch and offline
   provenance checker replace the external fork dependency; invalid ClientHello
-  hooks fail closed and official certificate-extension parsing is retained.
+  hooks fail closed, and certificate entry extensions are accepted only when
+  the sent ClientHello offered them.
 
-- Experimental VLESS REALITY over TCP, with authenticated TLS 1.3 and a
-  frozen Chrome 133 ClientHello, including hybrid ML-KEM/X25519 key shares.
+- TLS proxies accept `client-fingerprint=auto|none|apple-26|chromium-155`.
+  HTTPS, SOCKS5-TLS, Trojan, AnyTLS (including its CDN outer TLS), TLS VMess
+  and VLESS, h2-connect and HTTP/2 Trust Tunnel send a frozen Apple 26
+  ClientHello by default (`auto`); `chromium-155` selects the Chromium
+  template and `none` keeps the native hello. A template disables session
+  resumption, and a server that picks a suite, group or signature the TLS
+  stack cannot complete (CBC or 3DES, P-521, SHA-1, ML-DSA) fails the
+  handshake. QUIC, ShadowTLS camouflage and Snell ECH-TLS keep their own
+  hellos. `chrome`, `chrome133` and `chrome-133` remain aliases of
+  `chromium-155`; share links map `fp` browser names to these templates.
+
+- Experimental VLESS REALITY over TCP, with authenticated TLS 1.3 and the
+  `client-fingerprint` ClientHello templates (Apple 26 by default, or
+  Chromium 155), including hybrid ML-KEM/X25519 key shares.
   Share links preserve REALITY authentication fields. TCP and UDP tunnels
   use the same transport, directly or over a preconnected underlying stream;
-  invalid authentication never falls back to ordinary TLS. XTLS Vision and
-  other browser fingerprints remain unsupported.
+  invalid authentication never falls back to ordinary TLS. XTLS Vision
+  remains unsupported.
 
 - AnyTLS supports an opt-in `obfs=wss-tls` CDN carrier: verified outer TLS
   with HTTP/1.1 WebSocket, then the existing inner TLS and AnyTLS protocol.

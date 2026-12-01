@@ -3,7 +3,9 @@
 #[path = "support/interop.rs"]
 mod interop;
 
-use spike_core::runtime::h2_connect_interop::{DialOptions, H2ConnectConfig, dial_h2_connect_udp};
+use spike_core::runtime::h2_connect_interop::{
+    ClientFingerprint, DialOptions, H2ConnectConfig, dial_h2_connect_udp,
+};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -445,6 +447,8 @@ fn config(port: u16, password: &str) -> H2ConnectConfig {
         alpn: vec!["h2".into()],
         client_identity: None,
         server_cert_verify_name: None,
+        // The profile default, matching the generated reference profile.
+        client_fingerprint: ClientFingerprint::Apple26,
         headers: None,
         max_streams: 8,
         trust_tunnel: false,

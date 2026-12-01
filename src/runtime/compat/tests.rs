@@ -576,6 +576,44 @@ fn reality_authentication_parameters_are_active() {
 }
 
 #[test]
+fn client_fingerprint_is_active_only_for_tcp_tls_handshakes() {
+    let profile = parse_str(
+        "[Proxy]\n\
+         Https = https, 192.0.2.1, 443, client-fingerprint=apple-26\n\
+         Trojan = trojan, 192.0.2.1, 443, password=mock-password, client-fingerprint=none\n\
+         VmessTls = vmess, 192.0.2.1, 443, username=mock-user, tls=true, client-fingerprint=chromium-155\n\
+         VlessPlain = vless, 192.0.2.1, 80, username=mock-user, client-fingerprint=auto\n\
+         Socks = socks5, 192.0.2.1, 1080, client-fingerprint=auto\n\
+         Tunnel = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-password, client-fingerprint=auto\n\
+         TunnelQuic = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-password, h3=true, client-fingerprint=auto\n\
+         Hy2 = hysteria2, 192.0.2.1, 443, password=mock-password, client-fingerprint=auto\n\
+         Bad = https, 192.0.2.1, 443, client-fingerprint=mock-browser\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let findings = capability_registry(&profile);
+    for (subject, status) in [
+        ("Https", CapabilityStatus::Active),
+        ("Trojan", CapabilityStatus::Active),
+        ("VmessTls", CapabilityStatus::Active),
+        ("Tunnel", CapabilityStatus::Active),
+        ("VlessPlain", CapabilityStatus::ParseOnly),
+        ("Socks", CapabilityStatus::ParseOnly),
+        ("TunnelQuic", CapabilityStatus::ParseOnly),
+        ("Hy2", CapabilityStatus::ParseOnly),
+        ("Bad", CapabilityStatus::Unsupported),
+    ] {
+        assert_subject_finding_status(
+            &findings,
+            CapabilityCategory::ProxyParameter,
+            "client-fingerprint",
+            subject,
+            status,
+        );
+    }
+}
+
+#[test]
 fn context_sensitive_proxy_parameters_report_effective_runtime_status() {
     let profile = parse_str(
         "[Proxy]\n\

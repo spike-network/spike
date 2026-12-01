@@ -39,6 +39,8 @@ pub struct VlessConfig {
     pub alpn: Vec<String>,
     pub client_identity: Option<Arc<TlsClientIdentity>>,
     pub server_cert_verify_name: Option<String>,
+    /// ClientHello template for ordinary TLS; REALITY carries its own.
+    pub client_fingerprint: spike_transport::ClientFingerprint,
     pub ws: bool,
     pub ws_path: Option<String>,
     pub ws_headers: Option<String>,
@@ -123,6 +125,7 @@ pub(crate) async fn wrap_transport(
                 alpn: &config.alpn,
                 verify_name: config.server_cert_verify_name.as_deref(),
                 client_identity: config.client_identity.as_deref(),
+                client_fingerprint: config.client_fingerprint,
             },
         )
         .await

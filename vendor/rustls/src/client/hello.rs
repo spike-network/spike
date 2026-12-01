@@ -1,4 +1,5 @@
-//! Local, opt-in ClientHello customization. Stock certificate parsing is untouched.
+//! Local, opt-in ClientHello customization. Certificate entries accept only
+//! the extra extensions a custom hello offered (see tls13.rs).
 use alloc::vec::Vec;
 
 use super::client_conn::{ClientHelloRewriter, ClientHelloSessionIdHook};

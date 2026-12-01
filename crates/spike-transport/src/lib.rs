@@ -8,6 +8,8 @@
 mod datagram;
 #[path = "crypto/ech/mod.rs"]
 pub mod ech;
+#[path = "crypto/fingerprint/mod.rs"]
+mod fingerprint;
 #[path = "crypto/hpke/mod.rs"]
 mod hpke;
 #[path = "crypto/reality/mod.rs"]
@@ -57,6 +59,7 @@ pub use datagram::{
     DatagramFeedback, DatagramObserver, PolicyDatagram, PolicyDatagramReceiver,
     PolicyDatagramSender, UdpSessionPacket,
 };
+pub use fingerprint::ClientFingerprint;
 #[cfg(target_os = "linux")]
 pub use route_interface::routed_interface;
 pub use socket::{

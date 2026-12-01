@@ -5,32 +5,49 @@ use std::{collections::BTreeMap, sync::Mutex};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-// The hook only receives public bytes. Pending secrets live no longer than
-// their ActiveKeyExchange, including cancellation before ClientHello is built.
+// A session ID hook only receives public bytes. Remembered secrets live no
+// longer than their ActiveKeyExchange, including cancellation before the
+// ClientHello is built.
 static PENDING: Mutex<BTreeMap<[u8; 32], Zeroizing<[u8; 32]>>> = Mutex::new(BTreeMap::new());
 const CAPACITY: usize = 2048;
-pub(super) fn take(public: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
+pub(crate) fn take(public: &[u8; 32]) -> Option<Zeroizing<[u8; 32]>> {
     PENDING.lock().ok()?.remove(public)
 }
 
+/// X25519MLKEM768 (or X25519 alone), as a TLS 1.3 key share. `remember`
+/// keeps the X25519 secret available to [`take`] until the exchange ends.
 #[derive(Debug)]
-pub(super) struct Group(bool);
-pub(super) static HYBRID: Group = Group(true);
-pub(super) static CLASSIC: Group = Group(false);
+pub(crate) struct Group {
+    hybrid: bool,
+    remember: bool,
+}
+/// Hybrid share for client fingerprints, which rustls' ring provider lacks.
+pub(crate) static HYBRID: Group = Group {
+    hybrid: true,
+    remember: false,
+};
+pub(crate) static REMEMBERED_HYBRID: Group = Group {
+    hybrid: true,
+    remember: true,
+};
+pub(crate) static REMEMBERED_X25519: Group = Group {
+    hybrid: false,
+    remember: true,
+};
 
 impl SupportedKxGroup for Group {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
-        let failure = || Error::General("REALITY key generation unavailable".into());
+        let failure = || Error::General("TLS key generation unavailable".into());
         let mut bytes = Zeroizing::new([0; 32]);
         getrandom::fill(bytes.as_mut()).map_err(|_| failure())?;
         let secret = StaticSecret::from(*bytes);
         let public = PublicKey::from(&secret).to_bytes();
-        let kem = if self.0 {
+        let kem = if self.hybrid {
             Some(DecapsulationKey::generate(&ML_KEM_768).map_err(|_| failure())?)
         } else {
             None
         };
-        let mut wire = Vec::with_capacity(if self.0 { 1216 } else { 32 });
+        let mut wire = Vec::with_capacity(if self.hybrid { 1216 } else { 32 });
         if let Some(kem) = &kem {
             let key = kem
                 .encapsulation_key()
@@ -39,20 +56,23 @@ impl SupportedKxGroup for Group {
             wire.extend_from_slice(key.as_ref());
         }
         wire.extend_from_slice(&public);
-        let mut pending = PENDING.lock().map_err(|_| failure())?;
-        if pending.len() >= CAPACITY {
-            return Err(Error::General("REALITY handshake capacity reached".into()));
+        if self.remember {
+            let mut pending = PENDING.lock().map_err(|_| failure())?;
+            if pending.len() >= CAPACITY {
+                return Err(Error::General("REALITY handshake capacity reached".into()));
+            }
+            pending.insert(public, bytes);
         }
-        pending.insert(public, bytes);
         Ok(Box::new(Exchange {
             secret,
             public,
             wire,
             kem,
+            remembered: self.remember,
         }))
     }
     fn name(&self) -> NamedGroup {
-        if self.0 {
+        if self.hybrid {
             NamedGroup::X25519MLKEM768
         } else {
             NamedGroup::X25519
@@ -68,6 +88,7 @@ struct Exchange {
     public: [u8; 32],
     wire: Vec<u8>,
     kem: Option<DecapsulationKey>,
+    remembered: bool,
 }
 fn invalid() -> Error {
     Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare)
@@ -84,7 +105,9 @@ impl Exchange {
 }
 impl Drop for Exchange {
     fn drop(&mut self) {
-        let _ = take(&self.public);
+        if self.remembered {
+            let _ = take(&self.public);
+        }
     }
 }
 impl ActiveKeyExchange for Exchange {

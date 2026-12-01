@@ -1,28 +1,33 @@
 use super::*;
+use crate::fingerprint::hello::extensions;
 use rustls::crypto::SupportedKxGroup;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn config() -> RealityConfig {
+fn config_with(fingerprint: ClientFingerprint) -> RealityConfig {
     let public = PublicKey::from(&StaticSecret::from([7; 32]));
     RealityConfig::new(
         "cover.example.test",
         &URL_SAFE_NO_PAD.encode(public.as_bytes()),
         "0102",
-        "chrome",
+        fingerprint,
     )
     .unwrap()
+}
+
+fn config() -> RealityConfig {
+    config_with(ClientFingerprint::Chromium155)
 }
 
 #[test]
 fn parameters_fail_closed_and_history_isolates_authentication() {
     let valid = config();
     let key = URL_SAFE_NO_PAD.encode(valid.public_key);
-    for (name, key, sid, fp) in [
-        ("192.0.2.1", key.as_str(), "", "chrome"),
-        ("cover.example.test", "bad", "", "chrome"),
-        ("cover.example.test", key.as_str(), "1", "chrome"),
-        ("cover.example.test", key.as_str(), "gg", "chrome"),
-        ("cover.example.test", key.as_str(), "", "firefox"),
+    let fp = ClientFingerprint::Chromium155;
+    for (name, key, sid) in [
+        ("192.0.2.1", key.as_str(), ""),
+        ("cover.example.test", "bad", ""),
+        ("cover.example.test", key.as_str(), "1"),
+        ("cover.example.test", key.as_str(), "gg"),
     ] {
         assert!(RealityConfig::new(name, key, sid, fp).is_err());
     }
@@ -31,17 +36,48 @@ fn parameters_fail_closed_and_history_isolates_authentication() {
             "cover.example.test",
             &URL_SAFE_NO_PAD.encode([0; 32]),
             "",
-            "chrome"
+            fp
         )
         .is_err()
     );
-    let different = RealityConfig::new("cover.example.test", &key, "02", "chrome").unwrap();
+    let different = RealityConfig::new("cover.example.test", &key, "02", fp).unwrap();
     assert_ne!(valid.history_key(), different.history_key());
+    // REALITY never sends the native hello.
+    let none = RealityConfig::new("cover.example.test", &key, "", ClientFingerprint::None).unwrap();
+    assert_eq!(none.fingerprint, ClientFingerprint::Apple26);
 }
 
 #[tokio::test]
-async fn real_client_hello_is_chrome_shaped_and_authenticates_its_exact_bytes() {
-    let config = config();
+async fn real_client_hello_is_fingerprint_shaped_and_authenticates_its_exact_bytes() {
+    for (fingerprint, signatures, compression, chromium) in [
+        (
+            ClientFingerprint::Apple26,
+            &[
+                0, 20, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 8, 5, 5, 1, 8, 6, 6, 1, 2, 1,
+            ][..],
+            1,
+            false,
+        ),
+        (
+            ClientFingerprint::Chromium155,
+            &[
+                0, 22, 9, 4, 9, 5, 9, 6, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1,
+            ][..],
+            2,
+            true,
+        ),
+    ] {
+        authenticates_its_exact_bytes(config_with(fingerprint), signatures, compression, chromium)
+            .await;
+    }
+}
+
+async fn authenticates_its_exact_bytes(
+    config: RealityConfig,
+    signatures: &[u8],
+    compression: u8,
+    chromium: bool,
+) {
     let (client, mut server) = tokio::io::duplex(64);
     let task = tokio::spawn(async move { connect(client, &config).await });
     let mut header = [0; 5];
@@ -52,19 +88,19 @@ async fn real_client_hello_is_chrome_shaped_and_authenticates_its_exact_bytes() 
     assert_eq!(header[0], 22);
     let mut raw = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
     server.read_exact(&mut raw).await.unwrap();
-    let exts = chrome::extensions(&raw).unwrap();
+    let exts = extensions(&raw).unwrap();
     let ext = |id| &exts.iter().find(|(key, _)| *key == id).unwrap().1;
-    for id in [
-        0, 5, 10, 11, 13, 16, 18, 23, 27, 35, 43, 45, 51, 17613, 0xfe0d, 0xff01,
-    ] {
+    for id in [0, 5, 10, 11, 13, 16, 18, 23, 27, 43, 45, 51, 0xff01] {
         assert!(exts.iter().any(|(key, _)| *key == id), "extension {id}");
     }
-    assert_eq!(
-        ext(13),
-        &[0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1]
-    );
-    assert_eq!(ext(27), &[2, 0, 2]);
-    assert_eq!(ext(17613), &[0, 3, 2, b'h', b'2']);
+    for id in [35, 17613, 0xfe0d, 0xca34] {
+        assert_eq!(exts.iter().any(|(key, _)| *key == id), chromium);
+    }
+    assert_eq!(ext(13), signatures);
+    assert_eq!(ext(27), &[2, 0, compression]);
+    if chromium {
+        assert_eq!(ext(17613), &[0, 3, 2, b'h', b'2']);
+    }
     let shares = ext(51);
     let mut pos = 2;
     let mut x = None;
@@ -102,41 +138,10 @@ async fn real_client_hello_is_chrome_shaped_and_authenticates_its_exact_bytes() 
 
 #[test]
 fn key_share_abort_releases_pending_secret() {
-    let exchange = key_share::CLASSIC.start().unwrap();
+    let exchange = key_share::REMEMBERED_X25519.start().unwrap();
     let public: [u8; 32] = exchange.pub_key().try_into().unwrap();
     drop(exchange);
     assert!(key_share::take(&public).is_none());
-}
-
-#[test]
-fn hybrid_key_exchange_matches_both_peer_secrets_and_rejects_bad_shares() {
-    use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
-    let exchange = key_share::HYBRID.start().unwrap();
-    let public = exchange.pub_key();
-    let kem = EncapsulationKey::new(&ML_KEM_768, &public[..1184]).unwrap();
-    let (ciphertext, kem_secret) = kem.encapsulate().unwrap();
-    let peer = StaticSecret::from([9; 32]);
-    let x_secret = peer.diffie_hellman(&PublicKey::from(
-        <[u8; 32]>::try_from(&public[1184..]).unwrap(),
-    ));
-    let mut response = ciphertext.as_ref().to_vec();
-    response.extend_from_slice(PublicKey::from(&peer).as_bytes());
-    let mut expected = kem_secret.as_ref().to_vec();
-    expected.extend_from_slice(x_secret.as_bytes());
-    assert_eq!(
-        exchange.complete(&response).unwrap().secret_bytes(),
-        expected
-    );
-    for bytes in [&[][..], &[0; 32][..], &[0; 1120][..], &[0; 1121][..]] {
-        assert!(key_share::HYBRID.start().unwrap().complete(bytes).is_err());
-    }
-    assert!(
-        key_share::CLASSIC
-            .start()
-            .unwrap()
-            .complete(&[0; 32])
-            .is_err()
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -157,20 +162,6 @@ fn ordinary_tls_leaves_both_hooks_unset() {
     assert!(tls.client_hello_rewriter.is_none());
     assert!(tls.session_id_hook.is_none());
     assert!(tls.cert_decompressors.is_empty());
-}
-
-#[test]
-fn certificate_decompression_requires_a_complete_bounded_output() {
-    use rustls::compress::CertDecompressor;
-    let mut input = std::io::Cursor::new(b"mock-certificate");
-    let mut compressed = Vec::new();
-    brotli::BrotliCompress(&mut input, &mut compressed, &Default::default()).unwrap();
-    let mut output = [0; 16];
-    Brotli.decompress(&compressed, &mut output).unwrap();
-    assert_eq!(&output, b"mock-certificate");
-    assert!(Brotli.decompress(&compressed, &mut [0; 15]).is_err());
-    assert!(Brotli.decompress(&compressed, &mut [0; 17]).is_err());
-    assert!(Brotli.decompress(b"invalid", &mut output).is_err());
 }
 
 #[derive(Debug)]
@@ -240,7 +231,7 @@ async fn mock_server(mut stream: tokio::io::DuplexStream, authenticated: bool) -
     stream.read_exact(&mut header).await.unwrap();
     let mut raw = vec![0; u16::from_be_bytes([header[3], header[4]]) as usize];
     stream.read_exact(&mut raw).await.unwrap();
-    let extensions = chrome::extensions(&raw).unwrap();
+    let extensions = extensions(&raw).unwrap();
     let shares = &extensions.iter().find(|(id, _)| *id == 51).unwrap().1;
     let mut pos = 2;
     let mut public = None;
@@ -325,35 +316,4 @@ async fn authenticated_tls_roundtrip_survives_fragmentation_and_rejects_ordinary
             assert!(!server.await.unwrap());
         }
     }
-}
-
-#[test]
-fn chrome_grease_cipher_suite_is_independent_of_grease_ech_enc() {
-    use rustls::client::ClientHelloRewriter;
-
-    let (mut tls, _) = client_config(&config()).unwrap();
-    let tls_mut = Arc::make_mut(&mut tls);
-    tls_mut.client_hello_rewriter = None;
-    tls_mut.session_id_hook = None;
-    let mut conn =
-        rustls::ClientConnection::new(tls, ServerName::try_from("cover.example.test").unwrap())
-            .unwrap();
-    let mut record = Vec::new();
-    conn.write_tls(&mut record).unwrap();
-    let raw = &record[5..];
-
-    let mut entropy = [0u8; 512];
-    entropy[6] = 0x01; // GREASE ECH enc[0]
-    entropy[38] = 0x05; // GREASE cipher suite
-    let rewriter = chrome::Chrome::from_entropy_for_test(entropy, Arc::new(State::default()));
-    let rewritten = rewriter.rewrite(raw, false).unwrap();
-
-    let cipher_offset = 39 + usize::from(rewritten[38]) + 2;
-    let first_cipher = u16::from_be_bytes([rewritten[cipher_offset], rewritten[cipher_offset + 1]]);
-    let exts = chrome::extensions(&rewritten).unwrap();
-    let ech = &exts.iter().find(|(id, _)| *id == 0xfe0d).unwrap().1;
-    let ech_enc_first = ech[8];
-
-    assert_eq!(ech_enc_first, 0x01);
-    assert_eq!(first_cipher, 0x0a0a + 0x05 * 0x1010);
 }

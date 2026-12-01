@@ -41,7 +41,74 @@ fn reality_schema_validates_authentication_and_editor_choices() {
     }
     assert_eq!(
         proxy_parameter_choices("client-fingerprint"),
-        Some(&["chrome", "chrome133", "chrome-133"][..])
+        Some(&["auto", "apple-26", "chromium-155", "none"][..])
+    );
+}
+
+#[test]
+fn client_fingerprint_is_a_common_tls_parameter() {
+    let accepted = [
+        "Mock = https, 192.0.2.1, 443, client-fingerprint=Apple-26",
+        "Mock = trojan, 192.0.2.1, 443, password=mock-password, client-fingerprint=none",
+        "Mock = vless, 192.0.2.1, 443, username=mock-user, tls=true, client-fingerprint=chromium-155",
+        "Mock = vmess, 192.0.2.1, 443, username=mock-user, client-fingerprint=auto",
+        "Mock = anytls, 192.0.2.1, 443, password=mock-password, client-fingerprint=chrome",
+        "Mock = ss, 192.0.2.1, 443, encrypt-method=aes-128-gcm, password=mock-password, client-fingerprint=auto",
+    ];
+    for line in accepted {
+        let profile = parse_str(&format!("[Proxy]\n{line}\n"), &ParseOptions::default()).unwrap();
+        let diagnostics = validate_proxies(&profile, false, true);
+        assert!(diagnostics.is_empty(), "{line}: {diagnostics:?}");
+    }
+    let profile = parse_str(
+        "[Proxy]\nMock = https, 192.0.2.1, 443, client-fingerprint=firefox\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    assert!(!validate_proxies(&profile, false, true).is_empty());
+
+    let fields = |name| proxy_editor_parameters(name).unwrap().0;
+    for name in [
+        "https",
+        "socks5-tls",
+        "trojan",
+        "anytls",
+        "vless",
+        "vmess",
+        "h2-connect",
+        "trust-tunnel",
+    ] {
+        assert!(fields(name).contains(&"client-fingerprint"), "{name}");
+    }
+    for name in [
+        "http",
+        "socks5",
+        "ss",
+        "snell",
+        "ssh",
+        "tuic",
+        "tuic-v5",
+        "hysteria2",
+        "masque",
+        "wireguard",
+    ] {
+        assert!(!fields(name).contains(&"client-fingerprint"), "{name}");
+    }
+    let definition = ProxyDefinition {
+        protocol: "trojan".into(),
+        server: None,
+        port: None,
+        positional: Vec::new(),
+        parameters: Vec::new(),
+    };
+    let presentation = proxy_editor_presentation(&definition).unwrap();
+    assert_eq!(
+        presentation.default_values.get("client-fingerprint"),
+        Some(&"auto")
+    );
+    assert_eq!(
+        presentation.parameter_choices.get("client-fingerprint"),
+        Some(&&["auto", "apple-26", "chromium-155", "none"][..])
     );
 }
 
@@ -904,7 +971,11 @@ fn editor_trust_tunnel_fields_scope_required_auth_and_h3_extension() {
     );
     assert_eq!(
         presentation.default_values,
-        BTreeMap::from([("ip-version", "dual"), ("max-streams", "3")])
+        BTreeMap::from([
+            ("client-fingerprint", "auto"),
+            ("ip-version", "dual"),
+            ("max-streams", "3")
+        ])
     );
     assert_eq!(definition, before);
 }
@@ -946,7 +1017,11 @@ fn editor_h2_connect_fields_distinguish_optional_auth_and_udp_extension() {
     assert_eq!(fields.iter().collect::<BTreeSet<_>>().len(), fields.len());
     assert_eq!(
         presentation.default_values,
-        BTreeMap::from([("ip-version", "dual"), ("max-streams", "3")])
+        BTreeMap::from([
+            ("client-fingerprint", "auto"),
+            ("ip-version", "dual"),
+            ("max-streams", "3")
+        ])
     );
     assert_eq!(definition, before);
 }

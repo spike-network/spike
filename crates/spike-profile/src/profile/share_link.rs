@@ -118,6 +118,22 @@ impl Link {
             .filter(|value| !value.is_empty())
     }
 
+    /// `fp`, or a `clientFingerprint` spelled with any case or separators.
+    fn fingerprint(&self) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(name, _)| {
+                let name: String = name
+                    .chars()
+                    .filter(|c| !matches!(c, '-' | '_'))
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                matches!(name.as_str(), "fp" | "clientfingerprint")
+            })
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.is_empty())
+    }
+
     fn flag(&self, key: &str) -> bool {
         self.get(key)
             .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"))
@@ -296,11 +312,42 @@ fn tls_params(
     sni: Option<&str>,
     alpn: Option<&str>,
     insecure: bool,
+    fingerprint: Option<&str>,
 ) -> Result<(), String> {
     definition.optional("sni", sni)?;
     definition.optional("alpn", alpn)?;
     if insecure {
         definition.param("skip-cert-verify", "true")?;
+    }
+    client_fingerprint(definition, fingerprint)
+}
+
+/// Maps a link's `fp` to `client-fingerprint`: an exact profile value, or a
+/// browser family after an optional `hello` prefix and before the first `_`
+/// (`HelloChrome_Auto` is Chromium). `auto` is the default and is omitted.
+fn client_fingerprint(definition: &mut Definition, value: Option<&str>) -> Result<(), String> {
+    let Some(value) = value.map(|value| value.trim().to_ascii_lowercase()) else {
+        return Ok(());
+    };
+    let mapped = match value.as_str() {
+        exact @ ("auto" | "none" | "apple-26" | "chromium-155") => exact,
+        _ => {
+            let family = value.strip_prefix("hello").unwrap_or(&value);
+            match family.split('_').next().unwrap_or_default() {
+                "360" | "android" | "chrome" | "edge" | "qq" => "chromium-155",
+                "ios" | "safari" => "apple-26",
+                "firefox" | "golang" | "random" | "randomized" | "randomizedalpn"
+                | "randomizednoalpn" | "unsafe" => "auto",
+                _ => {
+                    return Err(format!(
+                        "unknown TLS client fingerprint `{value}` in the link"
+                    ));
+                }
+            }
+        }
+    };
+    if mapped != "auto" {
+        definition.param("client-fingerprint", mapped)?;
     }
     Ok(())
 }
@@ -357,6 +404,7 @@ fn vmess(link: &str) -> Result<ImportedProxy, String> {
                 sni.as_deref(),
                 field("alpn").as_deref(),
                 false,
+                field("fp").as_deref(),
             )?;
         }
         Some(other) => return Err(format!("the vmess `{other}` security is not supported")),
@@ -412,6 +460,7 @@ fn transport_and_security(
                     .or_else(|| link.get("host")),
                 link.get("alpn"),
                 link.flag("allowInsecure") || link.flag("insecure"),
+                link.fingerprint(),
             )
         }
         Some("reality") => Err("REALITY links are not supported yet".into()),
@@ -448,6 +497,7 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
         parsed.get("sni").or_else(|| parsed.get("peer")),
         parsed.get("alpn"),
         parsed.flag("allowInsecure") || parsed.flag("insecure"),
+        parsed.fingerprint(),
     )?;
     Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
 }
@@ -490,20 +540,13 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         let key = parsed
             .get("pbk")
             .ok_or("REALITY requires a public key (pbk)")?;
-        let fp = parsed.get("fp").unwrap_or("chrome");
-        if !matches!(
-            fp.to_ascii_lowercase().as_str(),
-            "chrome" | "chrome133" | "chrome-133"
-        ) {
-            return Err("REALITY supports only the Chrome 133 fingerprint".into());
-        }
         definition.param("tls", "true")?;
         definition.param("sni", name)?;
         definition.param("reality-public-key", key)?;
         definition.param("reality-short-id", parsed.get("sid").unwrap_or(""))?;
-        // The fingerprint fixes ALPN to h2,http/1.1, and the reference
-        // client ignores a link's alpn for REALITY, so it is not carried over.
-        definition.param("client-fingerprint", fp)?;
+        // REALITY fixes ALPN to h2,http/1.1, and the reference client
+        // ignores a link's alpn for REALITY, so it is not carried over.
+        client_fingerprint(&mut definition, parsed.fingerprint())?;
     } else {
         transport_and_security(&parsed, &mut definition, true)?;
     }
@@ -520,24 +563,24 @@ mod tests {
     fn reality_links_keep_authentication_and_chrome_profile() {
         let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
         let proxy = import(&format!(
-            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&sid=0102&fp=chrome"
+            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&sid=0102&fp=HelloChrome_Auto"
         ));
         for expected in [
             "tls=true",
             "sni=cover.example.test",
             &format!("reality-public-key={key}"),
             "reality-short-id=0102",
-            "client-fingerprint=chrome",
+            "client-fingerprint=chromium-155",
         ] {
             assert!(proxy.definition.contains(expected));
         }
-        assert!(rejected(&format!("vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&fp=firefox")).contains("fingerprint"));
+        assert!(rejected(&format!("vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&fp=mock-browser")).contains("fingerprint"));
         let omitted = import(&format!(
             "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}"
         ));
         let parsed = crate::profile::parse_proxy_body(&omitted.definition).unwrap();
         assert_eq!(parsed.params["reality-short-id"], "");
-        assert_eq!(parsed.params["client-fingerprint"], "chrome");
+        assert!(!parsed.params.contains_key("client-fingerprint"));
         let raw = import(&format!(
             "vless://{ID}@192.0.2.1:443?security=reality&type=raw&sni=cover.example.test&pbk={key}&alpn=h2"
         ));
@@ -684,6 +727,73 @@ mod tests {
             ("hysteria2://mock@192.0.2.1:443".into(), "not supported"),
         ] {
             assert!(rejected(&link).contains(expected), "{link}");
+        }
+    }
+
+    #[test]
+    fn tls_links_map_client_fingerprints_like_the_reference_client() {
+        for (fp, expected) in [
+            ("chrome", Some("chromium-155")),
+            ("HelloEdge_106", Some("chromium-155")),
+            ("360", Some("chromium-155")),
+            ("qq", Some("chromium-155")),
+            ("android", Some("chromium-155")),
+            ("Safari", Some("apple-26")),
+            ("HelloIOS_Auto", Some("apple-26")),
+            ("apple-26", Some("apple-26")),
+            ("Chromium-155", Some("chromium-155")),
+            ("none", Some("none")),
+            ("auto", None),
+            ("firefox", None),
+            ("randomizednoalpn", None),
+            ("golang", None),
+            ("unsafe", None),
+        ] {
+            let link = format!("trojan://mock-pass@192.0.2.1:443?fp={fp}");
+            let parsed = crate::profile::parse_proxy_body(&import(&link).definition).unwrap();
+            assert_eq!(
+                parsed.params.get("client-fingerprint").map(String::as_str),
+                expected,
+                "{fp}"
+            );
+        }
+        assert!(
+            import(&format!(
+                "vless://{ID}@192.0.2.1:443?security=tls&client-fingerprint=safari"
+            ))
+            .definition
+            .ends_with("client-fingerprint=apple-26")
+        );
+        assert!(
+            import(&format!(
+                "vmess://{ID}@192.0.2.1:443?security=tls&clientFingerprint=chrome"
+            ))
+            .definition
+            .ends_with("client-fingerprint=chromium-155")
+        );
+        let vmess = format!(
+            "vmess://{}",
+            b64(&format!(
+                r#"{{"add":"192.0.2.1","port":"443","id":"{ID}","tls":"tls","fp":"ios"}}"#
+            ))
+        );
+        assert!(
+            import(&vmess)
+                .definition
+                .ends_with("client-fingerprint=apple-26")
+        );
+        // Plain links have no TLS handshake to shape.
+        assert!(
+            !import(&format!("vless://{ID}@192.0.2.1:80?fp=chrome"))
+                .definition
+                .contains("client-fingerprint")
+        );
+        for fp in ["chromium-133", "mock-browser", "hello"] {
+            assert!(
+                rejected(&format!("trojan://mock-pass@192.0.2.1:443?fp={fp}"))
+                    .contains("unknown TLS client fingerprint"),
+                "{fp}"
+            );
         }
     }
 

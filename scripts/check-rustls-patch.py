@@ -18,7 +18,8 @@ TOP_LEVEL = {
 }
 MODIFIED = {
     "Cargo.toml", "src/lib.rs", "src/client/builder.rs",
-    "src/client/client_conn.rs", "src/client/hs.rs",
+    "src/client/client_conn.rs", "src/client/hs.rs", "src/client/tls13.rs",
+    "src/msgs/handshake.rs", "src/msgs/handshake_test.rs",
 }
 ADDED = {"src/client/hello.rs"}
 MAINTENANCE = {"UPSTREAM.json", "PATCH.md", "client-hello.patch", ".gitattributes"}

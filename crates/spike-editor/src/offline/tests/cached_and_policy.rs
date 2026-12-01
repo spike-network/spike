@@ -1404,6 +1404,7 @@ fn proxy_editor_trust_tunnel_schema_scopes_h3_extension_and_stream_default() {
         "headers",
         "max-streams",
         "client-cert",
+        "client-fingerprint",
     ] {
         assert!(fields.contains(&json!(key)));
     }
@@ -1417,7 +1418,11 @@ fn proxy_editor_trust_tunnel_schema_scopes_h3_extension_and_stream_default() {
     );
     assert_eq!(
         entry["default_values"],
-        json!({"ip-version":"dual", "max-streams":"3"})
+        json!({"client-fingerprint":"auto", "ip-version":"dual", "max-streams":"3"})
+    );
+    assert_eq!(
+        entry["parameter_choices"]["client-fingerprint"],
+        json!(["auto", "apple-26", "chromium-155", "none"])
     );
 }
 
@@ -1437,6 +1442,7 @@ fn proxy_editor_h2_connect_schema_scopes_udp_extension_and_stream_default() {
         "headers",
         "max-streams",
         "client-cert",
+        "client-fingerprint",
     ] {
         assert!(fields.contains(&json!(key)));
     }
@@ -1449,7 +1455,11 @@ fn proxy_editor_h2_connect_schema_scopes_udp_extension_and_stream_default() {
     );
     assert_eq!(
         entry["default_values"],
-        json!({"ip-version":"dual", "max-streams":"3"})
+        json!({"client-fingerprint":"auto", "ip-version":"dual", "max-streams":"3"})
+    );
+    assert_eq!(
+        entry["parameter_choices"]["client-fingerprint"],
+        json!(["auto", "apple-26", "chromium-155", "none"])
     );
 }
 

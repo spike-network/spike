@@ -1,19 +1,18 @@
-//! Authenticated REALITY TLS, with a frozen Chrome 133 ClientHello profile.
-//! Wire references: XTLS/Xray-core reality.go and refraction-networking/utls
-//! HelloChrome_133. No ordinary-certificate fallback yields a usable stream.
+//! Authenticated REALITY TLS over a client fingerprint ClientHello.
+//! Wire reference: XTLS/Xray-core reality.go. No ordinary-certificate
+//! fallback yields a usable stream.
 
-mod chrome;
 #[cfg(test)]
 mod hook_tests;
-mod key_share;
 #[cfg(test)]
 mod tests;
 
+use crate::fingerprint::{ClientFingerprint, key_share};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::{aead, hkdf, hmac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ClientHelloSessionIdHook, Resumption};
+use rustls::client::{ClientHelloRewriter, ClientHelloSessionIdHook, Resumption};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,12 +27,14 @@ pub struct RealityConfig {
     pub server_name: String,
     public_key: [u8; 32],
     short_id: [u8; 8],
+    fingerprint: ClientFingerprint,
 }
 
 impl std::fmt::Debug for RealityConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RealityConfig")
             .field("server_name", &self.server_name)
+            .field("fingerprint", &self.fingerprint)
             .finish_non_exhaustive()
     }
 }
@@ -42,14 +43,17 @@ impl RealityConfig {
     pub fn history_key(&self) -> (&str, &[u8; 32], &[u8; 8]) {
         (&self.server_name, &self.public_key, &self.short_id)
     }
-    pub fn new(name: &str, public_key: &str, short_id: &str, fingerprint: &str) -> Result<Self> {
-        ensure!(
-            matches!(
-                fingerprint.to_ascii_lowercase().as_str(),
-                "chrome" | "chrome133" | "chrome-133"
-            ),
-            "REALITY supports only the Chrome 133 fingerprint"
-        );
+    /// The ClientHello template; never [`ClientFingerprint::None`].
+    pub fn fingerprint(&self) -> ClientFingerprint {
+        self.fingerprint
+    }
+    /// REALITY always imitates a browser; `none` selects Apple 26 like `auto`.
+    pub fn new(
+        name: &str,
+        public_key: &str,
+        short_id: &str,
+        fingerprint: ClientFingerprint,
+    ) -> Result<Self> {
         ensure!(
             !name.eq_ignore_ascii_case("off")
                 && matches!(
@@ -89,6 +93,10 @@ impl RealityConfig {
             server_name: name.to_owned(),
             public_key,
             short_id: decoded,
+            fingerprint: match fingerprint {
+                ClientFingerprint::None => ClientFingerprint::Apple26,
+                fingerprint => fingerprint,
+            },
         })
     }
 }
@@ -217,32 +225,26 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
+/// Records whether the fingerprint rewrite ran for the latest hello.
 #[derive(Debug)]
-struct Brotli;
-impl rustls::compress::CertDecompressor for Brotli {
-    fn decompress(
-        &self,
-        input: &[u8],
-        output: &mut [u8],
-    ) -> Result<(), rustls::compress::DecompressionFailed> {
-        let mut input = std::io::Cursor::new(input);
-        let mut output = std::io::Cursor::new(output);
-        brotli::BrotliDecompress(&mut input, &mut output)
-            .map_err(|_| rustls::compress::DecompressionFailed)?;
-        if output.position() != output.get_ref().len() as u64 {
-            return Err(rustls::compress::DecompressionFailed);
-        }
-        Ok(())
-    }
-    fn algorithm(&self) -> rustls::CertificateCompressionAlgorithm {
-        rustls::CertificateCompressionAlgorithm::Brotli
+struct Tracked {
+    hello: Arc<dyn ClientHelloRewriter>,
+    state: Arc<State>,
+}
+
+impl ClientHelloRewriter for Tracked {
+    fn rewrite(&self, raw: &[u8], retry: bool) -> Option<Vec<u8>> {
+        self.state.1.store(false, Ordering::Release);
+        let hello = self.hello.rewrite(raw, retry)?;
+        self.state.1.store(true, Ordering::Release);
+        Some(hello)
     }
 }
 
 fn client_config(config: &RealityConfig) -> Result<(Arc<ClientConfig>, Arc<State>)> {
     let state = Arc::new(State::default());
     let mut provider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![&key_share::HYBRID, &key_share::CLASSIC];
+    provider.kx_groups = vec![&key_share::REMEMBERED_HYBRID, &key_share::REMEMBERED_X25519];
     let mut tls = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -250,8 +252,15 @@ fn client_config(config: &RealityConfig) -> Result<(Arc<ClientConfig>, Arc<State
         .with_no_client_auth();
     tls.resumption = Resumption::disabled();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    tls.cert_decompressors = vec![&Brotli];
-    tls.client_hello_rewriter = Some(Arc::new(chrome::Chrome::new(state.clone())?));
+    tls.cert_decompressors = config.fingerprint.decompressor().into_iter().collect();
+    let hello = config
+        .fingerprint
+        .rewriter()?
+        .context("REALITY requires a client fingerprint")?;
+    tls.client_hello_rewriter = Some(Arc::new(Tracked {
+        hello,
+        state: state.clone(),
+    }));
     tls.session_id_hook = Some(Arc::new(Authentication {
         config: config.clone(),
         state: state.clone(),
@@ -277,7 +286,7 @@ pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
     );
     ensure!(
         state.1.load(Ordering::Acquire),
-        "Chrome ClientHello construction failed"
+        "client fingerprint ClientHello construction failed"
     );
     let stream = tokio::time::timeout(Duration::from_secs(15), handshake)
         .await
@@ -285,7 +294,7 @@ pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
         .context("REALITY handshake failed")?;
     ensure!(
         state.1.load(Ordering::Acquire),
-        "Chrome ClientHello construction failed"
+        "client fingerprint ClientHello construction failed"
     );
     Ok(stream)
 }

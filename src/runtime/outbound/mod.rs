@@ -57,7 +57,7 @@ use crate::runtime::transport::PolicyDatagram;
 pub(crate) use crate::runtime::transport::socket::{PhysicalDialIdentity, bind_udp_socket};
 use anyhow::{Context, Result, bail};
 use spike_transport::AnyStream;
-pub use spike_transport::{DialOptions, EcnMode, InterfaceBinding, IpVersion};
+pub use spike_transport::{ClientFingerprint, DialOptions, EcnMode, InterfaceBinding, IpVersion};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -156,6 +156,8 @@ pub enum Outbound {
         /// Validate the server certificate against this name instead of the SNI
         /// (Surge `server-cert-verify-name`).
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         always_use_connect: bool,
         headers: Option<String>,
     },
@@ -172,6 +174,8 @@ pub enum Outbound {
         alpn: Vec<String>,
         client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         /// Surge requires an explicit `udp-relay=true` opt-in.
         udp_relay: bool,
     },
@@ -201,6 +205,8 @@ pub enum Outbound {
         alpn: Vec<String>,
         client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         ws: bool,
         ws_path: Option<String>,
         ws_headers: Option<String>,
@@ -244,6 +250,8 @@ pub enum Outbound {
         alpn: Vec<String>,
         client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         reuse: bool,
     },
     Hysteria2 {
@@ -274,6 +282,8 @@ pub enum Outbound {
         alpn: Vec<String>,
         client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         headers: Option<String>,
         max_streams: usize,
         /// Enable RFC 9298 CONNECT-UDP over the HTTP/2 session.
@@ -308,6 +318,8 @@ pub enum Outbound {
         alpn: Vec<String>,
         client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
         server_cert_verify_name: Option<String>,
+        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
+        client_fingerprint: ClientFingerprint,
         /// AEAD (true) or legacy alterId (false) handshake (`vmess-aead`).
         aead: bool,
         ws: bool,
@@ -580,6 +592,7 @@ pub async fn dial_with_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             ..
         } => {
             let mut stream = match transport {
@@ -602,6 +615,7 @@ pub async fn dial_with_transport(
                             alpn,
                             verify_name: server_cert_verify_name.as_deref(),
                             client_identity: client_identity.as_deref(),
+                            client_fingerprint: *client_fingerprint,
                         },
                     )
                     .await
@@ -689,6 +703,7 @@ pub async fn dial_with_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             ws,
             ws_path,
             ws_headers,
@@ -705,6 +720,7 @@ pub async fn dial_with_transport(
                     alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint: *client_fingerprint,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
@@ -859,6 +875,7 @@ pub async fn dial_with_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             reuse,
         } => {
             let endpoint = anytls::AnyTlsEndpoint {
@@ -873,6 +890,7 @@ pub async fn dial_with_transport(
                     alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint: *client_fingerprint,
                 },
             };
             if let Some(t) = transport {
@@ -910,6 +928,7 @@ pub async fn dial_with_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             headers,
             max_streams,
             udp_relay: _,
@@ -959,6 +978,7 @@ pub async fn dial_with_transport(
                 alpn: alpn.clone(),
                 client_identity: client_identity.clone(),
                 server_cert_verify_name: server_cert_verify_name.clone(),
+                client_fingerprint: *client_fingerprint,
                 headers: headers.clone(),
                 max_streams: *max_streams,
                 trust_tunnel: *trust_tunnel,
@@ -1033,6 +1053,7 @@ pub async fn dial_with_transport(
             alpn,
             client_identity,
             server_cert_verify_name,
+            client_fingerprint,
             aead,
             ws,
             ws_path,
@@ -1053,6 +1074,7 @@ pub async fn dial_with_transport(
                     alpn,
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
+                    client_fingerprint: *client_fingerprint,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
@@ -1102,6 +1124,7 @@ pub(crate) async fn dial_http_forward(
         alpn,
         client_identity,
         server_cert_verify_name,
+        client_fingerprint,
         ..
     } = outbound
     else {
@@ -1126,6 +1149,7 @@ pub(crate) async fn dial_http_forward(
                 alpn,
                 verify_name: server_cert_verify_name.as_deref(),
                 client_identity: client_identity.as_deref(),
+                client_fingerprint: *client_fingerprint,
             },
         )
         .await
@@ -1785,6 +1809,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 always_use_connect: false,
                 headers: None,
             },
@@ -1800,6 +1825,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 udp_relay: false,
             },
             Outbound::Trojan {
@@ -1812,6 +1838,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 ws: false,
                 ws_path: None,
                 ws_headers: None,
@@ -1829,6 +1856,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 reuse: false,
             },
             Outbound::Vmess {
@@ -1843,6 +1871,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 aead: true,
                 ws: false,
                 ws_path: None,
@@ -1860,6 +1889,7 @@ mod parse_tests {
                 alpn: Vec::new(),
                 client_identity: None,
                 server_cert_verify_name: None,
+                client_fingerprint: ClientFingerprint::Apple26,
                 headers: None,
                 max_streams: 3,
                 udp_relay: false,
