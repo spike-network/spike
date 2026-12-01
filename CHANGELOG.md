@@ -264,7 +264,7 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   destination managed within a day (three times, each within 10 minutes of the last), it is
   recorded as failed for that destination, which takes it out of the first tier for new
   connections there. If a second member is just as slow there within 30 minutes, the destination
-  itself is taken to be slow and nobody is demoted.
+  itself is taken to be slow and neither member stays demoted.
 
 ### Changed
 

@@ -241,22 +241,47 @@ impl GroupRuntimeState {
         }
     }
 
-    /// Makes room for one more destination, dropping idle ones first.
+    /// Whether `member`'s failed record for `site_key` is a current slow-transfer
+    /// demotion. A connection's first data says nothing about transfer speed,
+    /// so it does not replace that record.
+    pub(super) fn smart_transfer_demoted(
+        &self,
+        site_key: &str,
+        member: &str,
+        now: Instant,
+    ) -> bool {
+        self.smart_transfers.get(site_key).is_some_and(|site| {
+            site.demoted_member.as_deref() == Some(member)
+                && now.saturating_duration_since(site.demoted_at) < SMART_SITE_TTL
+        })
+    }
+
+    /// Makes room for one more destination, dropping idle ones first. A full
+    /// table drops its least recently updated tenth at once, so a stream of new
+    /// destinations does not scan it for each one.
     fn reserve_smart_transfer_site(&mut self, now: Instant) {
         if self.smart_transfers.len() < MAX_SMART_TRANSFER_SITES {
             return;
         }
         self.prune_smart_transfers(now);
-        while self.smart_transfers.len() >= MAX_SMART_TRANSFER_SITES {
-            let Some(oldest) = self
-                .smart_transfers
-                .iter()
-                .min_by_key(|(_, site)| site.updated_at)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            self.smart_transfers.remove(&oldest);
+        if self.smart_transfers.len() < MAX_SMART_TRANSFER_SITES {
+            return;
+        }
+        let mut ages: Vec<_> = self
+            .smart_transfers
+            .iter()
+            .map(|(key, site)| (site.updated_at, key))
+            .collect();
+        let evict = (ages.len() + 1 - MAX_SMART_TRANSFER_SITES)
+            .max(MAX_SMART_TRANSFER_SITES / 10)
+            .min(ages.len());
+        ages.select_nth_unstable(evict - 1);
+        let stale: Vec<String> = ages[..evict]
+            .iter()
+            .map(|(_, key)| (*key).clone())
+            .collect();
+        for key in stale {
+            self.smart_transfers.remove(&key);
         }
     }
 

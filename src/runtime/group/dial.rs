@@ -122,6 +122,8 @@ impl SmartObservedStream {
             protocol: self.protocol,
             elapsed,
         };
+        // Like the other feedback, a sample is dropped when the queue is full;
+        // that only delays a verdict.
         if let Err(error) = self.feedback.try_send(feedback) {
             debug!(%error, "dropping smart stream transfer feedback");
         }

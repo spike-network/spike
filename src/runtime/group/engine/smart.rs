@@ -281,15 +281,18 @@ impl PolicyEngine {
             health.use_score_updated_at = Some(now);
             state.set_smart_last_selected(group, member);
         }
-        state.insert_smart_site(
-            smart_site_key(group, target_host, protocol),
-            SmartSiteRecord {
-                member: member.to_string(),
-                success: true,
-                delay_ms: Some(delay.as_millis().min(u128::from(u64::MAX)) as u64),
-                recorded_at: now,
-            },
-        );
+        let site_key = smart_site_key(group, target_host, protocol);
+        if !state.smart_transfer_demoted(&site_key, member, now) {
+            state.insert_smart_site(
+                site_key,
+                SmartSiteRecord {
+                    member: member.to_string(),
+                    success: true,
+                    delay_ms: Some(delay.as_millis().min(u128::from(u64::MAX)) as u64),
+                    recorded_at: now,
+                },
+            );
+        }
         drop(state);
         self.mark_group_runtime_dirty();
         if route_changed {
@@ -505,7 +508,7 @@ impl PolicyEngine {
             target_host,
             elapsed_ms,
             baseline_ms,
-            verdict = judgement.verdict as u8,
+            verdict = ?judgement.verdict,
             "smart group transfer time"
         );
         let reason = || {

@@ -73,15 +73,21 @@ the last 24 hours is the baseline. A burst is slow when it took at least
 2 seconds and at least four times the baseline. Three slow bursts through the
 same member, each within 10 minutes of the previous one, demote that member:
 like a connection failure, it gets a failed record for the destination, which
-takes it out of the first tier for new connections there. A slow burst through another member restarts the streak,
-and a burst that is not slow ends it; when that burst comes through the demoted
-member, its failed record is withdrawn. If a different member was demoted for
-the destination within the last 30 minutes, the third slow burst instead marks
-the destination itself as slow: the earlier failed record is withdrawn, no
-member is demoted, and the slow time becomes the baseline.
+takes it out of the first tier for new connections there. While the demotion
+lasts, a connection through the member that merely receives its first data does
+not replace that record. A slow burst through another member restarts the
+streak, and a burst that is not slow ends it; when that burst comes through the
+demoted member, the member's failed record for the destination is withdrawn,
+whatever its cause. If a different member was demoted for the destination
+within the last 30 minutes, the third slow burst instead marks the destination
+itself as slow: the earlier member's failed record is withdrawn in the same
+way, no member is demoted, and the slow time becomes the baseline.
 
-Baselines and streaks are kept in memory only. They start over after a reload
-or restart, and they are cleared with the group's other observations when the
-network or an underlying transport changes. A demotion's failed record lasts
-as long as any other destination record. Demotion does not change the member's
-health or score, and it does not cancel established flows.
+Baselines, streaks and demotions are kept in memory only. They start over after
+a reload or restart, and they are cleared with the group's other observations
+when the network or an underlying transport changes. A demotion's failed record
+lasts as long as any other destination record. A record that outlives its
+demotion, for example across a reload, is like any other failed record: the
+member's next successful connection to the destination replaces it. Demotion
+does not change the member's health or score, and it does not cancel
+established flows.

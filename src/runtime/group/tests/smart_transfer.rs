@@ -126,6 +126,38 @@ fn transfer_verdicts_follow_the_destination_baseline() {
 }
 
 #[test]
+fn slow_bursts_need_four_times_the_baseline_and_two_seconds() {
+    let t0 = Instant::now();
+    for (baseline, sample, slow) in [
+        (500, 2_000, true),
+        (500, 1_999, false),
+        (600, 2_400, true),
+        (600, 2_399, false),
+    ] {
+        let mut state = GroupRuntimeState::default();
+        judge(&mut state, "mock-a", baseline, t0);
+        let judged = judge(&mut state, "mock-a", sample, t0 + ms(1));
+        assert_eq!(
+            judged.verdict == SmartTransferVerdict::Slow,
+            slow,
+            "{baseline} ms then {sample} ms"
+        );
+        // Neither is faster than the baseline, which stays.
+        assert_eq!(
+            judge(&mut state, "mock-a", baseline, t0 + ms(2)).baseline_ms,
+            Some(baseline)
+        );
+    }
+    // A burst as fast as the baseline is normal and ends a streak.
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 700, t0);
+    assert_eq!(verdict(&mut state, "mock-a", 2_800, t0), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 2_800, t0), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 700, t0), 0);
+    assert_eq!(verdict(&mut state, "mock-a", 2_800, t0), 1);
+}
+
+#[test]
 fn slow_streaks_need_one_member_within_ten_minutes() {
     let t0 = Instant::now();
     let mut state = GroupRuntimeState::default();
@@ -221,12 +253,22 @@ fn transfer_baselines_expire_after_a_day_and_sites_are_bounded() {
         ms(100),
         newest,
     );
-    assert_eq!(state.smart_transfers.len(), MAX_SMART_TRANSFER_SITES);
-    assert!(!state.smart_transfers.contains_key(&smart_site_key(
-        "mock-group",
-        "site-0.example.test",
-        "TCP"
-    )));
+    // A full table drops its least recently updated tenth.
+    let evicted = MAX_SMART_TRANSFER_SITES / 10;
+    assert_eq!(
+        state.smart_transfers.len(),
+        MAX_SMART_TRANSFER_SITES - evicted + 1
+    );
+    let tracked = |index: usize| {
+        state.smart_transfers.contains_key(&smart_site_key(
+            "mock-group",
+            &format!("site-{index}.example.test"),
+            "TCP",
+        ))
+    };
+    assert!(!tracked(0));
+    assert!(!tracked(evicted - 1));
+    assert!(tracked(evicted));
     assert!(state.smart_transfers.contains_key(&smart_site_key(
         "mock-group",
         "new.example.test",
@@ -274,11 +316,78 @@ fn a_demoted_member_leaves_the_front_for_the_destination() {
 }
 
 #[tokio::test]
-async fn observed_streams_report_the_first_mib_of_a_burst() {
-    let (client, mut server) = tokio::io::duplex(4 * MIB);
-    let (feedback, mut feedback_rx) = tokio::sync::mpsc::channel(8);
-    let mut stream = SmartObservedStream {
-        inner: AnyStream::new(client),
+async fn first_data_does_not_undo_a_slow_transfer_demotion() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         [Proxy Group]\nmock-group=smart,mock-a,mock-b\n",
+    );
+    let transfer = async |elapsed_ms| {
+        engine
+            .record_smart_transfer(
+                "mock-group",
+                "mock-a",
+                "example.test",
+                "TCP",
+                ms(elapsed_ms),
+            )
+            .await;
+    };
+    let first_data = async |host: &str| {
+        engine
+            .record_smart_first_rx("mock-group", "mock-a", host, "TCP", ms(5))
+            .await;
+    };
+    let record = async |host: &str| {
+        engine
+            .state
+            .read()
+            .await
+            .smart_site(
+                &smart_site_key("mock-group", host, "TCP"),
+                "mock-a",
+                Instant::now(),
+            )
+            .map(|record| record.success)
+    };
+    transfer(100).await;
+    for _ in 0..3 {
+        transfer(3_000).await;
+    }
+    assert_eq!(record("example.test").await, Some(false));
+    // A connection that only got its first data keeps the demotion in place;
+    // other destinations record it as usual.
+    first_data("example.test").await;
+    assert_eq!(record("example.test").await, Some(false));
+    first_data("other.example.test").await;
+    assert_eq!(record("other.example.test").await, Some(true));
+    // A burst that is not slow withdraws the demotion, and first data counts again.
+    transfer(100).await;
+    assert_eq!(record("example.test").await, None);
+    first_data("example.test").await;
+    assert_eq!(record("example.test").await, Some(true));
+
+    // A demotion stops shielding its record once the record would have expired.
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    for _ in 0..3 {
+        verdict(&mut state, "mock-a", 3_000, t0);
+    }
+    let site = smart_site_key("mock-group", "example.test", "TCP");
+    assert!(state.smart_transfer_demoted(&site, "mock-a", t0 + SMART_SITE_TTL - ms(1)));
+    assert!(!state.smart_transfer_demoted(&site, "mock-a", t0 + SMART_SITE_TTL));
+    assert!(!state.smart_transfer_demoted(&site, "mock-b", t0));
+}
+
+fn observed(
+    inner: AnyStream,
+) -> (
+    SmartObservedStream,
+    tokio::sync::mpsc::Receiver<SmartStreamFeedback>,
+) {
+    let (feedback, feedback_rx) = tokio::sync::mpsc::channel(8);
+    let stream = SmartObservedStream {
+        inner,
         feedback,
         group: "mock-group".into(),
         member: "mock-a".into(),
@@ -292,6 +401,13 @@ async fn observed_streams_report_the_first_mib_of_a_burst() {
         telemetry: None,
         transfer: SmartTransferMeter::default(),
     };
+    (stream, feedback_rx)
+}
+
+#[tokio::test]
+async fn observed_streams_report_the_first_mib_of_a_burst() {
+    let (client, mut server) = tokio::io::duplex(4 * MIB);
+    let (mut stream, mut feedback_rx) = observed(AnyStream::new(client));
     let writer = tokio::spawn(async move {
         tokio::time::sleep(ms(40)).await;
         server.write_all(&[1; 1024]).await.unwrap();
@@ -330,5 +446,82 @@ async fn observed_streams_report_the_first_mib_of_a_burst() {
         }
         _ => panic!("expected a transfer report"),
     }
+    assert!(feedback_rx.try_recv().is_err());
+}
+
+/// Fails every read; writes are accepted.
+struct FailingStream;
+
+impl tokio::io::AsyncRead for FailingStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+    }
+}
+
+impl tokio::io::AsyncWrite for FailingStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn observed_streams_report_no_transfer_at_eof_or_on_errors() {
+    // A burst cut short by EOF is not reported.
+    let (client, mut server) = tokio::io::duplex(MIB);
+    let (mut stream, mut feedback_rx) = observed(AnyStream::new(client));
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(ms(40)).await;
+        server.write_all(&[1; 1024]).await.unwrap();
+        server.write_all(&[2; 64 * 1024]).await.unwrap();
+    });
+    let mut buf = vec![0; 64 * 1024];
+    let mut received = 0;
+    loop {
+        let read = stream.read(&mut buf).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        received += read;
+    }
+    writer.await.unwrap();
+    assert_eq!(received, 1024 + 64 * 1024);
+    assert!(matches!(
+        feedback_rx.try_recv(),
+        Ok(SmartStreamFeedback::Success { .. })
+    ));
+    assert!(feedback_rx.try_recv().is_err());
+
+    // A read error reports a failure once the client has written, never a transfer.
+    let (mut stream, mut feedback_rx) = observed(AnyStream::new(FailingStream));
+    assert!(stream.read(&mut buf).await.is_err());
+    assert!(feedback_rx.try_recv().is_err());
+    stream.client_wrote = true;
+    assert!(stream.read(&mut buf).await.is_err());
+    assert!(matches!(
+        feedback_rx.try_recv(),
+        Ok(SmartStreamFeedback::Failure { .. })
+    ));
     assert!(feedback_rx.try_recv().is_err());
 }
