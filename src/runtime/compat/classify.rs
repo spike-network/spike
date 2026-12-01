@@ -48,11 +48,11 @@ pub(super) fn section_classification(name: &str, kind: SectionKind) -> Classific
         ),
         "keystore" => classified(
             CapabilityStatus::Active,
-            "PKCS#12 entries provide TLS client certificates and the MITM signing CA, and OpenSSH keys authenticate SSH policies",
+            "PKCS#12 entries provide TLS client certificates and the MITM signing CA, OpenSSH keys authenticate SSH policies, and WireGuard private keys back private-key-keystore-name",
         ),
         "wireguard" => classified(
             CapabilityStatus::Active,
-            "WireGuard sections configure the userspace TCP/UDP policy runtime; wildcard detached includes import named sections with physical origins and reject duplicate names",
+            "WireGuard sections configure the userspace TCP/UDP policy runtime, with the private key inline or from a wireguard-private-key Keystore item; wildcard detached includes import named sections with physical origins and reject duplicate names",
         ),
         "tailscale" => classified(
             CapabilityStatus::Active,
