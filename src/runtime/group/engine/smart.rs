@@ -399,6 +399,7 @@ impl PolicyEngine {
             silent_deadline: None,
             feedback_reported: false,
             telemetry: Some(telemetry),
+            transfer: SmartTransferMeter::default(),
         });
         if let Some((policy_chain, node)) = route {
             observed.set_outbound_route(policy_chain, node);
@@ -467,6 +468,66 @@ impl PolicyEngine {
                         .await;
                 }
             }
+            SmartStreamFeedback::Transfer {
+                group,
+                member,
+                target_host,
+                protocol,
+                elapsed,
+            } => {
+                self.record_smart_transfer(&group, &member, &target_host, protocol, elapsed)
+                    .await;
+            }
+        }
+    }
+
+    /// Judges a burst's first-MiB time against the destination's baseline; a
+    /// member that keeps being slow there is demoted for new connections.
+    pub(crate) async fn record_smart_transfer(
+        &self,
+        group: &str,
+        member: &str,
+        target_host: &str,
+        protocol: &str,
+        elapsed: Duration,
+    ) {
+        let now = Instant::now();
+        let site_key = smart_site_key(group, target_host, protocol);
+        let mut state = self.state.write().await;
+        state.prune_expired_smart_sites_if_due(now);
+        let judgement = state.judge_smart_transfer(&site_key, member, elapsed, now);
+        drop(state);
+        let elapsed_ms = elapsed.as_millis();
+        let baseline_ms = judgement.baseline_ms.unwrap_or(0);
+        debug!(
+            group,
+            member,
+            target_host,
+            elapsed_ms,
+            baseline_ms,
+            verdict = judgement.verdict as u8,
+            "smart group transfer time"
+        );
+        let reason = || {
+            format!(
+                "1 MiB in {:.1} s via {member}, the site has done it in {:.1} s",
+                elapsed.as_secs_f64(),
+                baseline_ms as f64 / 1_000.0
+            )
+        };
+        match judgement.verdict {
+            SmartTransferVerdict::MemberSlow => tracing::info!(
+                "Smart group {group}: {member} keeps being slow for {target_host} ({}), new connections to the site will use another policy",
+                reason()
+            ),
+            SmartTransferVerdict::SiteSlow => tracing::info!(
+                "Smart group {group}: {target_host} is slow through {member} as well ({}), the site is taken to be slow",
+                reason()
+            ),
+            SmartTransferVerdict::Normal | SmartTransferVerdict::Slow => {}
+        }
+        if judgement.records_changed {
+            self.mark_group_runtime_dirty();
         }
     }
 }

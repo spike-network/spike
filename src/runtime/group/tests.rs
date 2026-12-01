@@ -11,6 +11,7 @@ mod history;
 mod probe_paths;
 mod projection;
 mod smart_retry;
+mod smart_transfer;
 
 struct EditorForkFixture {
     root: PathBuf,

@@ -58,6 +58,7 @@ pub(super) struct SmartObservedStream {
     pub(super) silent_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     pub(super) feedback_reported: bool,
     pub(super) telemetry: Option<TcpRetransmissionTelemetry>,
+    pub(super) transfer: SmartTransferMeter,
 }
 
 pub(super) enum SmartStreamFeedback {
@@ -75,6 +76,14 @@ pub(super) enum SmartStreamFeedback {
         target_host: String,
         protocol: &'static str,
         retransmission: Option<TcpRetransmissionObservation>,
+    },
+    /// A downstream burst delivered its first MiB in `elapsed`.
+    Transfer {
+        group: String,
+        member: String,
+        target_host: String,
+        protocol: &'static str,
+        elapsed: Duration,
     },
 }
 
@@ -105,6 +114,19 @@ impl SmartObservedStream {
         }
     }
 
+    fn report_transfer(&mut self, elapsed: Duration) {
+        let feedback = SmartStreamFeedback::Transfer {
+            group: self.group.clone(),
+            member: self.member.clone(),
+            target_host: self.target_host.clone(),
+            protocol: self.protocol,
+            elapsed,
+        };
+        if let Err(error) = self.feedback.try_send(feedback) {
+            debug!(%error, "dropping smart stream transfer feedback");
+        }
+    }
+
     fn report_failure(&mut self) {
         if self.feedback_reported {
             return;
@@ -131,10 +153,15 @@ impl AsyncRead for SmartObservedStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let filled_before = buf.filled().len();
+        self.transfer.read_requested(Instant::now);
         match Pin::new(&mut self.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                if buf.filled().len() > filled_before {
+                let received = buf.filled().len() - filled_before;
+                if received > 0 {
                     self.report_success();
+                    if let Some(elapsed) = self.transfer.data_received(received, Instant::now()) {
+                        self.report_transfer(elapsed);
+                    }
                 } else if self.client_wrote {
                     self.report_failure();
                 }

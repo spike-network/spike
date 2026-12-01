@@ -376,6 +376,9 @@ pub(super) struct GroupRuntimeState {
     pub(super) smart_sites_by_age: BTreeSet<(Instant, String)>,
     /// Last expired-record sweep; capacity eviction is enforced on every insert.
     last_smart_site_cleanup: Option<Instant>,
+    /// Smart-group per-(group, protocol, hostname) transfer baselines and slow
+    /// streaks. Runtime-only.
+    pub(super) smart_transfers: HashMap<String, SmartTransferSite>,
     /// Smart-group exploration cursor per group; atomic so dials advance it
     /// under the shared read lock.
     pub(super) smart_cursor: HashMap<String, AtomicU64>,
@@ -850,6 +853,10 @@ impl GroupRuntimeState {
             key.split_once('\0')
                 .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
         });
+        self.smart_transfers.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !automatic_keys.contains(&policy_identity_key(group)))
+        });
         self.sticky.clear();
         sticky_eviction
             .lock()
@@ -876,6 +883,10 @@ impl GroupRuntimeState {
         });
         self.smart_sites_by_age
             .retain(|(_, key)| self.smart_sites.contains_key(key));
+        self.smart_transfers.retain(|key, _| {
+            key.split_once('\0')
+                .is_none_or(|(group, _)| !affected.contains(group))
+        });
         self.sticky.retain(|key, _| {
             key.split_once("\\0")
                 .is_none_or(|(group, _)| !affected.contains(&policy_identity_key(group)))
@@ -999,6 +1010,7 @@ impl GroupRuntimeState {
             smart_sites: self.smart_sites.clone(),
             smart_sites_by_age: self.smart_sites_by_age.clone(),
             last_smart_site_cleanup: self.last_smart_site_cleanup,
+            smart_transfers: self.smart_transfers.clone(),
             smart_cursor: self
                 .smart_cursor
                 .iter()
@@ -1053,6 +1065,20 @@ impl GroupRuntimeState {
         }
     }
 
+    /// Removes `member`'s record for `site_key` if it is a failure.
+    pub(super) fn remove_failed_smart_site(&mut self, site_key: &str, member: &str) -> bool {
+        let key = smart_site_member_key(site_key, member);
+        let Some(record) = self.smart_sites.get(&key).filter(|record| !record.success) else {
+            return false;
+        };
+        let removed = self
+            .smart_sites_by_age
+            .remove(&(record.recorded_at, key.clone()));
+        debug_assert!(removed, "smart site age index missed a failed record");
+        self.smart_sites.remove(&key);
+        true
+    }
+
     pub(super) fn smart_site(
         &self,
         site_key: &str,
@@ -1071,6 +1097,7 @@ impl GroupRuntimeState {
             return;
         }
         self.last_smart_site_cleanup = Some(now);
+        self.prune_smart_transfers(now);
 
         while self
             .smart_sites_by_age

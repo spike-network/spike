@@ -13,6 +13,8 @@ mod selection;
 mod session_adoption;
 #[path = "state/smart_retry.rs"]
 mod smart_retry;
+#[path = "state/smart_transfer.rs"]
+mod smart_transfer;
 #[path = "state/state.rs"]
 mod state;
 mod stun;
@@ -70,6 +72,7 @@ use selection::{
     smart_order, subnet_group_member, url_test_first, url_test_order,
 };
 use smart_retry::{SmartBackupTimer, smart_backup_interval};
+use smart_transfer::*;
 use spike_transport::AnyStream;
 use state::*;
 use std::borrow::Cow;

@@ -1,0 +1,334 @@
+use super::*;
+
+const MIB: usize = 1024 * 1024;
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+/// Feeds one read that started waiting at `requested` and got `len` bytes at `at`.
+fn read(
+    meter: &mut SmartTransferMeter,
+    requested: Instant,
+    at: Instant,
+    len: usize,
+) -> Option<Duration> {
+    meter.read_requested(|| requested);
+    meter.data_received(len, at)
+}
+
+#[test]
+fn transfer_meter_times_the_first_mib_of_each_burst() {
+    let t0 = Instant::now();
+    let mut meter = SmartTransferMeter::default();
+    // The first data waited 30 ms, so the burst starts when it arrives.
+    assert_eq!(read(&mut meter, t0, t0 + ms(30), 64 * 1024), None);
+    // A later poll of a pending read keeps the time the read started waiting.
+    meter.read_requested(|| t0 + ms(30));
+    meter.read_requested(|| t0 + ms(33));
+    assert_eq!(meter.data_received(MIB / 2, t0 + ms(35)), None);
+    assert_eq!(
+        read(&mut meter, t0 + ms(35), t0 + ms(40), MIB / 2),
+        Some(ms(10))
+    );
+    // Each burst is reported once; more data needs a new burst first.
+    assert_eq!(read(&mut meter, t0 + ms(40), t0 + ms(41), 2 * MIB), None);
+    // A read that waited over 499 ms starts the next burst.
+    assert_eq!(read(&mut meter, t0 + ms(41), t0 + ms(541), MIB), None);
+    // Time the reader spent not reading is not a stall: only the wait after
+    // it asked for more data counts.
+    assert_eq!(
+        read(&mut meter, t0 + ms(2_539), t0 + ms(2_541), MIB),
+        Some(ms(2_000))
+    );
+}
+
+#[test]
+fn transfer_meter_skips_queued_data_and_quick_first_data() {
+    let t0 = Instant::now();
+    let mut meter = SmartTransferMeter::default();
+    // First data within 19 ms of the read does not start a burst, and neither
+    // do short waits after it.
+    assert_eq!(read(&mut meter, t0, t0 + ms(19), MIB), None);
+    assert_eq!(read(&mut meter, t0 + ms(19), t0 + ms(518), 2 * MIB), None);
+    // A stall starts one; data queued right behind it restarts the timing
+    // without counting, until data arrives that had to be waited for.
+    assert_eq!(read(&mut meter, t0 + ms(518), t0 + ms(1_018), MIB), None);
+    assert_eq!(read(&mut meter, t0 + ms(1_018), t0 + ms(1_019), MIB), None);
+    assert_eq!(read(&mut meter, t0 + ms(1_019), t0 + ms(1_020), MIB), None);
+    assert_eq!(
+        read(&mut meter, t0 + ms(1_020), t0 + ms(1_028), MIB),
+        Some(ms(8))
+    );
+}
+
+fn judge(
+    state: &mut GroupRuntimeState,
+    member: &str,
+    elapsed_ms: u64,
+    at: Instant,
+) -> SmartTransferJudgement {
+    state.judge_smart_transfer(
+        &smart_site_key("mock-group", "example.test", "TCP"),
+        member,
+        ms(elapsed_ms),
+        at,
+    )
+}
+
+fn verdict(state: &mut GroupRuntimeState, member: &str, elapsed_ms: u64, at: Instant) -> u8 {
+    judge(state, member, elapsed_ms, at).verdict as u8
+}
+
+fn site_record(state: &GroupRuntimeState, member: &str, now: Instant) -> Option<bool> {
+    state
+        .smart_site(
+            &smart_site_key("mock-group", "example.test", "TCP"),
+            member,
+            now,
+        )
+        .map(|record| record.success)
+}
+
+#[test]
+fn transfer_verdicts_follow_the_destination_baseline() {
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    let first = judge(&mut state, "mock-a", 500, t0);
+    assert_eq!(
+        first,
+        SmartTransferJudgement {
+            verdict: SmartTransferVerdict::Normal,
+            baseline_ms: None,
+            records_changed: false,
+        }
+    );
+    // A faster burst lowers the baseline.
+    assert_eq!(judge(&mut state, "mock-a", 300, t0).baseline_ms, Some(500));
+    assert_eq!(judge(&mut state, "mock-a", 300, t0).baseline_ms, Some(300));
+    // Four times the baseline is slow only from two seconds on.
+    assert_eq!(verdict(&mut state, "mock-a", 1_999, t0), 0);
+    assert_eq!(verdict(&mut state, "mock-a", 2_000, t0 + ms(1)), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 2_000, t0 + ms(2)), 1);
+    let demoted = judge(&mut state, "mock-a", 2_000, t0 + ms(3));
+    assert_eq!(demoted.verdict, SmartTransferVerdict::MemberSlow);
+    assert_eq!(demoted.baseline_ms, Some(300));
+    assert!(demoted.records_changed);
+    assert_eq!(site_record(&state, "mock-a", t0 + ms(3)), Some(false));
+    // Another member's normal burst leaves the demotion in place; the demoted
+    // member's own normal burst withdraws it.
+    assert_eq!(verdict(&mut state, "mock-b", 400, t0 + ms(4)), 0);
+    assert_eq!(site_record(&state, "mock-a", t0 + ms(4)), Some(false));
+    let recovered = judge(&mut state, "mock-a", 350, t0 + ms(5));
+    assert_eq!(recovered.verdict, SmartTransferVerdict::Normal);
+    assert!(recovered.records_changed);
+    assert_eq!(site_record(&state, "mock-a", t0 + ms(5)), None);
+}
+
+#[test]
+fn slow_streaks_need_one_member_within_ten_minutes() {
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    // Another member's slow burst restarts the streak.
+    for (member, expected) in [("mock-a", 1), ("mock-b", 1), ("mock-a", 1), ("mock-a", 1)] {
+        assert_eq!(verdict(&mut state, member, 3_000, t0), expected);
+    }
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0), 2);
+
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(300_000)), 1);
+    // Ten minutes after the previous slow burst the streak starts over.
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(900_000)), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(900_001)), 1);
+    // A burst that is not slow, through any member, also ends it.
+    assert_eq!(verdict(&mut state, "mock-b", 150, t0 + ms(900_002)), 0);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(900_003)), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(900_004)), 1);
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, t0 + ms(900_005)), 2);
+}
+
+#[test]
+fn a_second_slow_member_marks_the_destination_slow() {
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    for _ in 0..3 {
+        verdict(&mut state, "mock-a", 3_000, t0);
+    }
+    assert_eq!(site_record(&state, "mock-a", t0), Some(false));
+    let late = t0 + ms(1_799_999);
+    assert_eq!(verdict(&mut state, "mock-b", 4_000, late), 1);
+    assert_eq!(verdict(&mut state, "mock-b", 4_000, late), 1);
+    let site_slow = judge(&mut state, "mock-b", 4_000, late);
+    assert_eq!(site_slow.verdict, SmartTransferVerdict::SiteSlow);
+    assert!(site_slow.records_changed);
+    // The earlier demotion is withdrawn and the slow time is the new baseline.
+    assert_eq!(site_record(&state, "mock-a", late), None);
+    assert_eq!(site_record(&state, "mock-b", late), None);
+    assert_eq!(
+        judge(&mut state, "mock-b", 4_000, late).baseline_ms,
+        Some(4_000)
+    );
+
+    // Once 30 minutes have passed, the second member is demoted on its own.
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    for _ in 0..3 {
+        verdict(&mut state, "mock-a", 3_000, t0);
+    }
+    let later = t0 + ms(1_800_000);
+    for expected in [1, 1, 2] {
+        assert_eq!(verdict(&mut state, "mock-b", 4_000, later), expected);
+    }
+    assert_eq!(site_record(&state, "mock-a", later), Some(false));
+    assert_eq!(site_record(&state, "mock-b", later), Some(false));
+}
+
+#[test]
+fn transfer_baselines_expire_after_a_day_and_sites_are_bounded() {
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    let day = SMART_TRANSFER_BASELINE_TTL;
+    assert_eq!(
+        judge(&mut state, "mock-a", 5_000, t0 + day - ms(1)).verdict as u8,
+        1
+    );
+    let expired = judge(&mut state, "mock-a", 5_000, t0 + day);
+    assert_eq!(expired.verdict, SmartTransferVerdict::Normal);
+    assert_eq!(expired.baseline_ms, None);
+    assert_eq!(
+        judge(&mut state, "mock-a", 6_000, t0 + day).baseline_ms,
+        Some(5_000)
+    );
+
+    let mut state = GroupRuntimeState::default();
+    for index in 0..MAX_SMART_TRANSFER_SITES {
+        state.judge_smart_transfer(
+            &smart_site_key("mock-group", &format!("site-{index}.example.test"), "TCP"),
+            "mock-a",
+            ms(100),
+            t0 + ms(index as u64),
+        );
+    }
+    let newest = t0 + ms(MAX_SMART_TRANSFER_SITES as u64);
+    state.judge_smart_transfer(
+        &smart_site_key("mock-group", "new.example.test", "TCP"),
+        "mock-a",
+        ms(100),
+        newest,
+    );
+    assert_eq!(state.smart_transfers.len(), MAX_SMART_TRANSFER_SITES);
+    assert!(!state.smart_transfers.contains_key(&smart_site_key(
+        "mock-group",
+        "site-0.example.test",
+        "TCP"
+    )));
+    assert!(state.smart_transfers.contains_key(&smart_site_key(
+        "mock-group",
+        "new.example.test",
+        "TCP"
+    )));
+    // Destinations idle for a day are swept with the destination records.
+    state.prune_expired_smart_sites_if_due(newest + day - ms(1));
+    assert_eq!(state.smart_transfers.len(), 1);
+}
+
+#[test]
+fn a_demoted_member_leaves_the_front_for_the_destination() {
+    let engine = engine_from_profile(
+        "[Proxy]\nmock-a=http,192.0.2.1,443\nmock-b=http,192.0.2.2,443\n\
+         [Proxy Group]\nmock-group=smart,mock-a,mock-b\n",
+    );
+    let group = engine.table().find_group("mock-group").unwrap();
+    let mut state = GroupRuntimeState::default();
+    for (member, delay) in [("mock-a", 30.0), ("mock-b", 35.0)] {
+        state.health.insert(
+            health_key(&group.name, member),
+            MemberHealth {
+                decision: DecisionHealth {
+                    first_data_delay_ms: Some(delay),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+    let t0 = Instant::now();
+    judge(&mut state, "mock-a", 100, t0);
+    for _ in 0..3 {
+        verdict(&mut state, "mock-a", 3_000, t0);
+    }
+    let mut other_first = HashSet::new();
+    for cursor in 0..50 {
+        let order = smart_order(group, "example.test", "TCP", &state, t0, cursor).0;
+        assert_eq!(order, ["mock-b", "mock-a"]);
+        // Other destinations keep both members in the first tier.
+        let other = smart_order(group, "other.example.test", "TCP", &state, t0, cursor).0;
+        other_first.insert(other[0].clone());
+    }
+    assert_eq!(other_first.len(), 2);
+}
+
+#[tokio::test]
+async fn observed_streams_report_the_first_mib_of_a_burst() {
+    let (client, mut server) = tokio::io::duplex(4 * MIB);
+    let (feedback, mut feedback_rx) = tokio::sync::mpsc::channel(8);
+    let mut stream = SmartObservedStream {
+        inner: AnyStream::new(client),
+        feedback,
+        group: "mock-group".into(),
+        member: "mock-a".into(),
+        target_host: "example.test".into(),
+        protocol: "TCP",
+        connected_at: Instant::now(),
+        client_wrote: false,
+        first_write_at: None,
+        silent_deadline: None,
+        feedback_reported: false,
+        telemetry: None,
+        transfer: SmartTransferMeter::default(),
+    };
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(ms(40)).await;
+        server.write_all(&[1; 1024]).await.unwrap();
+        tokio::time::sleep(ms(20)).await;
+        server.write_all(&vec![2; 2 * MIB]).await.unwrap();
+        server
+    });
+    let mut received = 0;
+    let mut buf = vec![0; 64 * 1024];
+    while received < 1024 + 2 * MIB {
+        received += stream.read(&mut buf).await.unwrap();
+    }
+    drop(writer.await.unwrap());
+    assert!(matches!(
+        feedback_rx.recv().await,
+        Some(SmartStreamFeedback::Success { .. })
+    ));
+    match feedback_rx.recv().await {
+        Some(SmartStreamFeedback::Transfer {
+            group,
+            member,
+            target_host,
+            protocol,
+            elapsed,
+        }) => {
+            assert_eq!(
+                (
+                    group.as_str(),
+                    member.as_str(),
+                    target_host.as_str(),
+                    protocol
+                ),
+                ("mock-group", "mock-a", "example.test", "TCP")
+            );
+            assert!(elapsed >= ms(10), "{elapsed:?}");
+        }
+        _ => panic!("expected a transfer report"),
+    }
+    assert!(feedback_rx.try_recv().is_err());
+}
