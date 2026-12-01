@@ -982,6 +982,13 @@ pub(super) fn proxy_parameter_classification(
                     CapabilityStatus::Active,
                     "shapes the TLS ClientHello with the selected browser template",
                 )
+            } else if proxy_type == "snell"
+                && proxy_obfs_mode(proxy).is_some_and(|mode| mode.eq_ignore_ascii_case("ech-tls"))
+            {
+                classified(
+                    CapabilityStatus::ParseOnly,
+                    "Snell ECH-TLS keeps the native ClientHello that ECH encrypts",
+                )
             } else {
                 classified(
                     CapabilityStatus::ParseOnly,

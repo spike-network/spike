@@ -587,6 +587,7 @@ fn client_fingerprint_is_active_only_for_tcp_tls_handshakes() {
          Tunnel = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-password, client-fingerprint=auto\n\
          TunnelQuic = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-password, h3=true, client-fingerprint=auto\n\
          Hy2 = hysteria2, 192.0.2.1, 443, password=mock-password, client-fingerprint=auto\n\
+         SnellEch = snell, 192.0.2.1, 443, psk=mock-secret, version=4, obfs=ech-tls, obfs-host=front.example.test, client-fingerprint=auto\n\
          Bad = https, 192.0.2.1, 443, client-fingerprint=mock-browser\n",
         &ParseOptions::default(),
     )
@@ -601,6 +602,7 @@ fn client_fingerprint_is_active_only_for_tcp_tls_handshakes() {
         ("Socks", CapabilityStatus::ParseOnly),
         ("TunnelQuic", CapabilityStatus::ParseOnly),
         ("Hy2", CapabilityStatus::ParseOnly),
+        ("SnellEch", CapabilityStatus::ParseOnly),
         ("Bad", CapabilityStatus::Unsupported),
     ] {
         assert_subject_finding_status(
@@ -611,6 +613,17 @@ fn client_fingerprint_is_active_only_for_tcp_tls_handshakes() {
             status,
         );
     }
+    let reason = |subject: &str| {
+        findings
+            .iter()
+            .find(|finding| {
+                finding.name == "client-fingerprint" && finding.subject.as_deref() == Some(subject)
+            })
+            .map(|finding| finding.reason.clone())
+            .unwrap()
+    };
+    assert!(reason("SnellEch").contains("ECH"), "{}", reason("SnellEch"));
+    assert!(reason("Socks").contains("no TLS handshake"));
 }
 
 #[test]

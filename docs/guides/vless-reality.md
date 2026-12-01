@@ -21,7 +21,8 @@ ClientHello 使用通用的 `client-fingerprint` 模板。REALITY 总是仿真�
 `auto`（默认）与 `none` 都选择 Apple 26；`chromium-155` 选择 Chromium 155，
 旧写法 `chrome`、`chrome133`、`chrome-133` 也映射到 Chromium 155（原 Chrome 133 模板已移除）。
 两种模板都发送 X25519MLKEM768 与共享其 X25519 分量的第二份 key share，ALPN 为 `h2,http/1.1`；
-Apple 26 使用固定扩展顺序与 zlib 证书压缩，Chromium 155 另含 GREASE、逐连接扩展置换、
+两种模板都带 GREASE（cipher、group、版本、key share 及首尾扩展）；
+Apple 26 使用固定扩展顺序与 zlib 证书压缩，Chromium 155 另含逐连接扩展置换、
 ALPS、Brotli 证书压缩、trust anchor 扩展及 GREASE ECH。
 这是冻结版本的握手仿真，不追踪浏览器更新，不是完整浏览器网络栈，也不是真 ECH。
 会话恢复和 0-RTT 关闭，每次连接产生新随机数、密钥和认证 session-id。

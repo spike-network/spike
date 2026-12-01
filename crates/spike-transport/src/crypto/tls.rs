@@ -611,6 +611,24 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 mod tests {
     use super::*;
     #[test]
+    fn ech_configs_reject_client_fingerprint_templates() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The guard runs before the ECH list is parsed, so any bytes reach it.
+        for client_fingerprint in [ClientFingerprint::Apple26, ClientFingerprint::Chromium155] {
+            let key = TlsConfigKey {
+                ech: Some(vec![0]),
+                verifier: TlsVerifierKey::WebPki,
+                alpn: Vec::new(),
+                disable_sni: false,
+                client_identity: None,
+                client_fingerprint,
+            };
+            let error = build_tls_config(&key, None).unwrap_err().to_string();
+            assert!(error.contains("ECH cannot be combined"), "{error}");
+        }
+    }
+
+    #[test]
     fn build_tls_config_with_verify_name_keeps_sni_enabled() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         // `server-cert-verify-name` must not disable SNI; it only redirects

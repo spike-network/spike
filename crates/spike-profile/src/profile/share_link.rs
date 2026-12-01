@@ -331,6 +331,8 @@ fn client_fingerprint(definition: &mut Definition, value: Option<&str>) -> Resul
     };
     let mapped = match value.as_str() {
         exact @ ("auto" | "none" | "apple-26" | "chromium-155") => exact,
+        // Older profile spellings of the Chromium template.
+        "chrome133" | "chrome-133" => "chromium-155",
         _ => {
             let family = value.strip_prefix("hello").unwrap_or(&value);
             match family.split('_').next().unwrap_or_default() {
@@ -734,6 +736,8 @@ mod tests {
     fn tls_links_map_client_fingerprints_like_the_reference_client() {
         for (fp, expected) in [
             ("chrome", Some("chromium-155")),
+            ("chrome133", Some("chromium-155")),
+            ("Chrome-133", Some("chromium-155")),
             ("HelloEdge_106", Some("chromium-155")),
             ("360", Some("chromium-155")),
             ("qq", Some("chromium-155")),
