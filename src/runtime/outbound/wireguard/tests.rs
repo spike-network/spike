@@ -1185,6 +1185,18 @@ fn private_key_keystore_name_resolves_the_same_profile_keystore() {
     let changed = leaf_config(&item(&key(3)));
     assert_eq!(changed.private_key, [3; 32]);
     assert_ne!(changed.identity_digest, first.identity_digest);
+    // Nor do they echo a key pasted into the name field.
+    let error = crate::runtime::policy::PolicyTable::from_profile(&tunnel(
+        &format!("private-key-keystore-name = {}", key(1)),
+        &item(&key(2)),
+    ))
+    .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("references no [Keystore] item"),
+        "unexpected error: {error}"
+    );
+    assert!(!error.contains(&key(1)), "key material leaked: {error}");
 }
 
 #[test]

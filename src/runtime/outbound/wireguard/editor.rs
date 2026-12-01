@@ -889,6 +889,35 @@ mod tests {
         .to_string();
         assert!(error.contains("Keystore section is invalid"), "{error}");
         assert!(!error.contains("mock-secret"), "{error}");
+        // So is an invalid section that also lacks the named item.
+        let error = validate_wireguard_editor_profile(
+            &profile("mock-other = type=wireguard-private-key, base64=bW9jaw==\r\n"),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Keystore section is invalid"), "{error}");
+        assert!(!error.contains("mock-secret"), "{error}");
+        // A key pasted into the name field is not echoed.
+        let pasted = "ab".repeat(32);
+        let error = validate_wireguard_editor_profile(
+            &profile::parse_str(
+                &format!(
+                    "{}\r\n[Keystore]\r\nmock-secret = type=wireguard-private-key, base64={key}\r\n",
+                    named.replacen("= mock-secret", &format!("= {pasted}"), 1)
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Keystore item"), "{error}");
+        assert!(!error.contains(&pasted), "{error}");
         // Other section errors keep the general message.
         let without_address = profile::parse_str(
             &format!(
