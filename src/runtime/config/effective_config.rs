@@ -863,6 +863,7 @@ fn host_list_strings(list: &HostList) -> Vec<String> {
 
 pub(crate) fn redact_profile_text(text: &str) -> String {
     let mut general = false;
+    let mut keystore = false;
     text.lines()
         .map(|line| {
             let trimmed = crate::profile::strip_inline_comment(line.trim()).0.trim();
@@ -871,11 +872,18 @@ pub(crate) fn redact_profile_text(text: &str) -> String {
                 .and_then(|rest| rest.strip_suffix(']'))
             {
                 general = name.trim().eq_ignore_ascii_case("General");
+                keystore = name.trim().eq_ignore_ascii_case("Keystore");
             }
-            general
+            let line = general
                 .then(|| redact_general_credentials(line))
                 .flatten()
-                .unwrap_or_else(|| redact_profile_line(line))
+                .unwrap_or_else(|| redact_profile_line(line));
+            if keystore {
+                // Keystore material may be an unprotected private key.
+                redact_inline_assignment(&line, "base64")
+            } else {
+                line
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -914,18 +922,19 @@ fn redact_general_credentials(line: &str) -> Option<String> {
 
 fn redact_profile_line(line: &str) -> String {
     let mut redacted = line.to_string();
-    for marker in [
-        "password=",
-        "passwd=",
-        "psk=",
-        "token=",
-        "uuid=",
-        "reality-short-id=",
-        "private-key=",
-        "secret=",
-        "authorization=",
+    for key in [
+        "password",
+        "passwd",
+        "psk",
+        "preshared-key",
+        "token",
+        "uuid",
+        "reality-short-id",
+        "private-key",
+        "secret",
+        "authorization",
     ] {
-        redacted = redact_inline_assignment(&redacted, marker);
+        redacted = redact_inline_assignment(&redacted, key);
     }
     if remote_cache::looks_like_url(line) || line.to_ascii_lowercase().contains("managed-config") {
         return remote_cache::redact_remote_url(&redacted);
@@ -933,17 +942,43 @@ fn redact_profile_line(line: &str) -> String {
     redacted
 }
 
-fn redact_inline_assignment(line: &str, marker: &str) -> String {
-    let Some(start) = line.to_ascii_lowercase().find(marker) else {
-        return line.to_string();
-    };
-    let value_at = start + marker.len();
-    let rest = &line[value_at..];
-    let end = rest
-        .find([',', ' ', '\t'])
-        .map(|index| value_at + index)
-        .unwrap_or(line.len());
-    format!("{}<redacted>{}", &line[..value_at], &line[end..])
+/// Masks the value of every `key=value` assignment of `key` in `line`,
+/// including `key = value` with spaces around `=`. The key must start the
+/// line or follow whitespace, `,` or `(`, so `private-key` does not match
+/// `ssh-private-key` or `private-key-keystore-name`.
+fn redact_inline_assignment(line: &str, key: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut redacted = String::with_capacity(line.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = lower[search..].find(key) {
+        let start = search + found;
+        search = start + key.len();
+        let follows_boundary = lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '('));
+        let after_key = &line[search..];
+        let Some(after_eq) = after_key.trim_start_matches([' ', '\t']).strip_prefix('=') else {
+            continue;
+        };
+        if !follows_boundary {
+            continue;
+        }
+        let value_at = line.len() - after_eq.trim_start_matches([' ', '\t']).len();
+        let end = line[value_at..]
+            .find([',', ' ', '\t'])
+            .map_or(line.len(), |index| value_at + index);
+        if end == value_at {
+            continue;
+        }
+        redacted.push_str(&line[copied..value_at]);
+        redacted.push_str("<redacted>");
+        copied = end;
+        search = end;
+    }
+    redacted.push_str(&line[copied..]);
+    redacted
 }
 
 fn redact_parameter(key: &str, value: &str) -> String {
@@ -1291,6 +1326,41 @@ mod tests {
         );
         let expected = include_str!("../../../testdata/snapshots/effective-config.json").trim();
         assert_eq!(normalized, expected);
+    }
+
+    #[test]
+    fn profile_text_masks_keystore_material_and_spaced_keys() {
+        let text = "[Keystore]\n\
+            mock-wg = type=wireguard-private-key, base64=bW9jay13Zy1rZXk=\n\
+            mock-p12 = type=p12, base64=bW9jay1wMTI=, password=mock-pass\n\
+            [WireGuard mock]\n\
+            private-key = bW9jay1pbmxpbmU=\n\
+            private-key-keystore-name = mock-wg\n\
+            peer = (public-key = bW9jay1wdWI=, preshared-key = bW9jay1wc2s=), (public-key = bW9jay1wdWI=, preshared-key=bW9jay1wc2sy)\n\
+            [Proxy]\n\
+            mock-ssh = ssh, 192.0.2.1, 22, username=mock-user, private-key=mock-ssh-key\n\
+            [Script]\n\
+            mock = type=generic, script-path=mock.js, argument=base64=kept";
+        let redacted = redact_profile_text(text);
+        for secret in [
+            "bW9jay13Zy1rZXk=",
+            "bW9jay1wMTI=",
+            "mock-pass",
+            "bW9jay1pbmxpbmU=",
+            "bW9jay1wc2s=",
+            "bW9jay1wc2sy",
+            "mock-ssh-key",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked:\n{redacted}");
+        }
+        assert!(redacted.contains("mock-wg = type=wireguard-private-key, base64=<redacted>"));
+        assert!(redacted.contains("\nprivate-key = <redacted>\n"));
+        assert!(redacted.contains("private-key-keystore-name = mock-wg"));
+        // A value runs to the next separator, so a closing parenthesis goes with it.
+        assert!(redacted.contains(
+            "peer = (public-key = bW9jay1wdWI=, preshared-key = <redacted>, (public-key = bW9jay1wdWI=, preshared-key=<redacted>\n"
+        ));
+        assert!(redacted.contains("argument=base64=kept"));
     }
 
     #[test]
