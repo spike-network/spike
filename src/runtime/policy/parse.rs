@@ -935,6 +935,7 @@ fn parse_ssh_outbound(
 fn parse_wireguard_outbound(
     p: &crate::profile::ParsedProxy,
     profile: Option<&Profile>,
+    keystore: &KeystoreStore,
 ) -> Result<Outbound> {
     let section_name = param_str(p, "section-name")
         .filter(|value| !value.is_empty())
@@ -942,7 +943,11 @@ fn parse_wireguard_outbound(
     let profile = profile
         .context("wireguard runtime construction requires its referenced profile section")?;
     Ok(Outbound::WireGuard(
-        crate::runtime::outbound::wireguard::config_from_profile(profile, &section_name)?,
+        crate::runtime::outbound::wireguard::config_with_keystore(
+            profile,
+            &section_name,
+            |name| keystore.wireguard_private_key(name),
+        )?,
     ))
 }
 
@@ -999,7 +1004,7 @@ fn outbound_from_parsed(
         "vless" => parse_vless_outbound(p, uses_tls, client_identity),
         "tuic" | "tuic-v5" => parse_tuic_outbound(p, &t, client_identity),
         "ssh" => parse_ssh_outbound(p, keystore),
-        "wireguard" => parse_wireguard_outbound(p, profile),
+        "wireguard" => parse_wireguard_outbound(p, profile, keystore),
         "tailscale" => parse_tailscale_outbound(p, profile),
         "external" => Ok(Outbound::External(
             crate::runtime::outbound::external::ExternalConfig::from_parsed(p)?,

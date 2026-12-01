@@ -201,6 +201,13 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
         sensitive: true,
         default_value: "",
     },
+    // Names a wireguard-private-key [Keystore] item instead of private-key.
+    WireGuardEditorKeySpec {
+        key: "private-key-keystore-name",
+        kind: "string",
+        sensitive: false,
+        default_value: "",
+    },
     WireGuardEditorKeySpec {
         key: "self-ip",
         kind: "string",

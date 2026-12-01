@@ -467,7 +467,8 @@ fn client_certificate_names_expand_sources_without_returning_key_material() {
     let path = directory.join("Example.conf");
     let keys = directory.join("Keys.dconf");
     std::fs::write(&path, "[Keystore]\nRoot = type=p12,base64=bW9jaw==\n#!include Keys.dconf\nChanged = type=p12,base64=bW9jaw==\nChanged = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n").unwrap();
-    std::fs::write(&keys, "[Keystore]\nDetached = base64=bW9jaw==,password=mock-secret\nSSH = type=openssh-private-key,base64=bW9jaw==\nInvalid = type=unknown,base64=bW9jaw==\n").unwrap();
+    let wireguard_key = "02".repeat(32);
+    std::fs::write(&keys, format!("[Keystore]\nDetached = base64=bW9jaw==,password=mock-secret\nSSH = type=openssh-private-key,base64=bW9jaw==\nTunnel = type=wireguard-private-key,base64={wireguard_key}\nInvalid = type=unknown,base64=bW9jaw==\n")).unwrap();
     let input = json!({"command":"file_client_certificate_names", "path":path}).to_string();
     let result = request(&input).unwrap();
     assert_eq!(result, json!({"names":["Detached", "Root"]}));
@@ -478,15 +479,23 @@ fn client_certificate_names_expand_sources_without_returning_key_material() {
     assert_eq!(ssh_result, json!({"names":["Changed", "SSH"]}));
     assert!(!ssh_result.to_string().contains("bW9jaw"));
     assert!(!ssh_result.to_string().contains("mock-secret"));
+    let wireguard_input =
+        json!({"command":"file_wireguard_private_key_names", "path":path}).to_string();
+    let wireguard_result = request(&wireguard_input).unwrap();
+    assert_eq!(wireguard_result, json!({"names":["Tunnel"]}));
+    assert!(!wireguard_result.to_string().contains(&wireguard_key));
     std::fs::write(&keys, "[Keystore]\nroot = type=p12,base64=bW9jaw==\n").unwrap();
     assert!(request(&input).is_err());
     assert!(request(&ssh_input).is_err());
+    assert!(request(&wireguard_input).is_err());
     std::fs::write(&keys, "[Keystore]\n#!include https://example.test/keys\n").unwrap();
     assert!(request(&input).is_err());
     assert!(request(&ssh_input).is_err());
+    assert!(request(&wireguard_input).is_err());
     std::fs::write(&keys, "[Keystore]\n#!include Missing.dconf\n").unwrap();
     assert!(request(&input).is_err());
     assert!(request(&ssh_input).is_err());
+    assert!(request(&wireguard_input).is_err());
 }
 
 #[test]

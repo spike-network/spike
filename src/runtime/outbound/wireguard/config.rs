@@ -298,14 +298,31 @@ impl fmt::Display for DnsServer {
     }
 }
 
-/// Compile one Surge `[WireGuard name]` section into a runtime configuration.
-pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<WireGuardConfig>> {
+/// Compile one Surge `[WireGuard name]` section into a runtime configuration,
+/// resolving `private-key-keystore-name` from the same profile's [Keystore].
+#[cfg(test)]
+pub(crate) fn config_from_profile(
+    profile: &Profile,
+    section_name: &str,
+) -> Result<Arc<WireGuardConfig>> {
+    config_with_keystore(profile, section_name, |name| {
+        crate::runtime::policy::wireguard_keystore_private_key(profile, name)
+    })
+}
+
+/// Compile a section, resolving `private-key-keystore-name` with `keystore`.
+pub(crate) fn config_with_keystore(
+    profile: &Profile,
+    section_name: &str,
+    keystore: impl FnOnce(&str) -> Result<[u8; 32]>,
+) -> Result<Arc<WireGuardConfig>> {
     let section = profile
         .sections_named("WireGuard")
         .find(|section| section.arg.as_deref() == Some(section_name))
         .with_context(|| format!("missing [WireGuard {section_name}]"))?;
 
     let mut private_key = None;
+    let mut private_key_keystore_name = None;
     let mut self_ipv4 = None;
     let mut self_ipv6 = None;
     let mut dns_servers = Vec::new();
@@ -327,6 +344,11 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
                     "private-key",
                 )?;
             }
+            "private-key-keystore-name" => set_once(
+                &mut private_key_keystore_name,
+                value.trim().to_owned(),
+                "private-key-keystore-name",
+            )?,
             "self-ip" => {
                 let address = value
                     .trim()
@@ -371,7 +393,14 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
         }
     }
 
-    let private_key = private_key.context("WireGuard section is missing private-key")?;
+    let private_key = match (private_key, private_key_keystore_name) {
+        (Some(_), Some(_)) => {
+            bail!("WireGuard private-key and private-key-keystore-name can't be used together")
+        }
+        (Some(key), None) => key,
+        (None, Some(name)) => keystore(&name)?,
+        (None, None) => bail!("WireGuard section is missing private-key"),
+    };
     if private_key == [0; 32] {
         bail!("WireGuard private-key must not be all zeroes");
     }
@@ -460,23 +489,8 @@ pub(super) fn parse_bool(value: &str, name: &str) -> Result<bool> {
 }
 
 pub(super) fn parse_key(value: &str, label: &str) -> Result<[u8; 32]> {
-    let value = value.trim().trim_matches('"');
-    let decoded = if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        let mut bytes = [0; 32];
-        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let pair = std::str::from_utf8(pair).expect("ASCII hex pair");
-            bytes[index] = u8::from_str_radix(pair, 16)
-                .with_context(|| format!("invalid hexadecimal {label}"))?;
-        }
-        bytes.to_vec()
-    } else {
-        base64::engine::general_purpose::STANDARD
-            .decode(value)
-            .with_context(|| format!("invalid Base64 {label}"))?
-    };
-    decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{label} must decode to exactly 32 bytes"))
+    crate::profile::decode_wireguard_key(value)
+        .with_context(|| format!("{label} must be 32 bytes of Base64 or hexadecimal"))
 }
 
 pub(super) fn parse_dns_server(value: &str) -> Result<DnsServer> {

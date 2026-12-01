@@ -1,6 +1,6 @@
 //! Native editor operations use the same parser as live WireGuard policies.
 
-use super::{config_from_profile, parse_peer, split_peer_groups};
+use super::{parse_peer, split_peer_groups};
 use crate::profile::{self, Entry, ParseOptions, ProfileEntryValueChange, ProfileValueChange};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,9 @@ pub fn validate_wireguard_editor_fields(
         };
         let valid = match key.to_ascii_lowercase().as_str() {
             "private-key" => super::parse_key(value, "private-key").is_ok_and(|key| key != [0; 32]),
+            "private-key-keystore-name" => {
+                !value.trim().is_empty() && !value.contains(['\r', '\n', '\0'])
+            }
             "self-ip" => value.trim().parse::<std::net::Ipv4Addr>().is_ok(),
             "self-ip-v6" => value.trim().parse::<std::net::Ipv6Addr>().is_ok(),
             "dns-server" => super::split_quoted_csv(value).is_ok_and(|values| {
@@ -176,7 +179,9 @@ pub fn validate_wireguard_editor_fields(
         );
     }
     if complete {
-        config_from_profile(parsed, name).map_err(|_| anyhow!(
+        // Sources may keep [Keystore] in another document. The expanded
+        // profile resolves the item; here only its presence is required.
+        super::config::config_with_keystore(parsed, name, |_| Ok([1; 32])).map_err(|_| anyhow!(
         "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
         ))?;
     }
@@ -238,9 +243,23 @@ pub fn validate_wireguard_editor_file(path: &std::path::Path, name: &str) -> Res
 }
 
 pub fn validate_wireguard_editor_profile(profile: &profile::Profile, name: &str) -> Result<()> {
-    config_from_profile(profile, name).map_err(|_| anyhow!(
-        "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
-    ))?;
+    let mut keystore_failed = false;
+    super::config::config_with_keystore(profile, name, |item| {
+        crate::runtime::policy::wireguard_keystore_private_key(profile, item)
+            .inspect_err(|_| keystore_failed = true)
+    })
+    .map_err(|_| {
+        // Name the failing source without echoing the item, which may be a pasted secret.
+        if keystore_failed {
+            anyhow!(
+                "The WireGuard private key is unavailable: its Keystore item doesn't exist or isn't a WireGuard private key"
+            )
+        } else {
+            anyhow!(
+                "WireGuard requires one private key, a local tunnel address and at least one peer; DNS servers need a matching address family and peer route"
+            )
+        }
+    })?;
     Ok(())
 }
 
@@ -443,6 +462,7 @@ fn update_wireguard_editor_source_impl(
 
 #[cfg(test)]
 mod tests {
+    use super::super::config_from_profile;
     use super::*;
 
     #[test]
@@ -803,6 +823,75 @@ mod tests {
             &[],
         );
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn keystore_named_private_keys_validate_sources_and_expanded_profiles() {
+        let key = "01".repeat(32);
+        let named = source().replacen(
+            &format!("private-key = {key}"),
+            "private-key-keystore-name = mock-secret",
+            1,
+        );
+        // The item may live in another document; a complete source names it.
+        validate_wireguard_editor_source(&named, "test").unwrap();
+        for invalid in [
+            named.replacen(
+                "private-key-keystore-name = mock-secret",
+                &format!("private-key-keystore-name = mock-secret\r\nprivate-key = {key}"),
+                1,
+            ),
+            named.replacen("= mock-secret", "= ", 1),
+        ] {
+            let error = validate_wireguard_editor_source(&invalid, "test")
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("mock-secret"), "{error}");
+        }
+
+        let profile = |keystore: &str| {
+            profile::parse_str(
+                &format!("{named}\r\n[Keystore]\r\n{keystore}"),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        validate_wireguard_editor_profile(
+            &profile(&format!(
+                "MOCK-SECRET = type=wireguard-private-key, base64={key}\r\n"
+            )),
+            "test",
+        )
+        .unwrap();
+        for keystore in [
+            String::new(),
+            "mock-secret = type=openssh-private-key, base64=bW9jaw==\r\n".into(),
+        ] {
+            let error = validate_wireguard_editor_profile(&profile(&keystore), "test")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Keystore item"), "{error}");
+            assert!(!error.contains("mock-secret"), "{error}");
+        }
+        // Other section errors keep the general message.
+        let without_address = profile::parse_str(
+            &format!(
+                "{}\r\n[Keystore]\r\nmock-secret = type=wireguard-private-key, base64={key}\r\n",
+                named.replacen("self-ip = 192.0.2.2\r\n", "", 1)
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = validate_wireguard_editor_profile(&without_address, "test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("local tunnel address"), "{error}");
     }
 
     #[test]

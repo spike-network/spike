@@ -76,9 +76,12 @@ const HANDSHAKE_TRAFFIC_CLASS: u32 = 0x88;
 /// their NAT mappings stay open while this node waits for connections.
 const PEER_ACCESS_KEEPALIVE: u16 = 25;
 
+pub use config::WireGuardConfig;
 pub(crate) use config::WireGuardPeerConfig;
+#[cfg(test)]
+pub(crate) use config::config_from_profile;
+pub(crate) use config::config_with_keystore;
 use config::*;
-pub use config::{WireGuardConfig, config_from_profile};
 use driver::*;
 pub(crate) use driver::{
     PeerTransport, WireGuardPeerStatus, WireGuardRuntimeStatus, prepare_direct_transports,

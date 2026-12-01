@@ -970,6 +970,9 @@ enum Request {
     FileSshPrivateKeyNames {
         path: std::path::PathBuf,
     },
+    FileWireguardPrivateKeyNames {
+        path: std::path::PathBuf,
+    },
     FileDnsScriptNames {
         path: std::path::PathBuf,
     },

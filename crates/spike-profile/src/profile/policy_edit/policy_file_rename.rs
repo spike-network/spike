@@ -1111,6 +1111,27 @@ mod tests {
     }
 
     #[test]
+    fn keystore_rename_updates_wireguard_private_key_keystore_names() {
+        let fixture = Fixture::new();
+        let key = "01".repeat(32);
+        let source = format!(
+            "[Keystore]\r\nKey = type=wireguard-private-key, base64={key}\r\n[WireGuard mock-tunnel]\r\nprivate-key-keystore-name = key # keep Key\r\nprivate-key-keystore-name = KEY //!REQUIREMENT mock-condition\r\nself-ip = 192.0.2.2\r\n[WireGuard other]\r\nprivate-key-keystore-name = Other\r\nprivate-key = Key\r\n"
+        );
+        let root = fixture.write("Example.conf", &source);
+        let raw = format!("Key = type=wireguard-private-key, base64={key}\r\n");
+        let plan = plan_file_keystore_rename(&root, &root, 2, &raw, "Tunnel Key").unwrap();
+        assert_eq!(plan.declarations_changed, 1);
+        assert_eq!(plan.references_changed, 2);
+        assert_eq!(
+            plan.documents[0].source,
+            source
+                .replacen("Key = type", "Tunnel Key = type", 1)
+                .replace("= key # keep Key", "= Tunnel Key # keep Key")
+                .replace("= KEY //!", "= Tunnel Key //!")
+        );
+    }
+
+    #[test]
     fn keystore_rename_guards_collisions_preconditions_conditions_and_noops() {
         let fixture = Fixture::new();
         let source = "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass //!REQUIREMENT mock-condition\nOther = type=p12, base64=bW9jaw==, password=mock-pass\n[Proxy]\nTls = https, tls.example.test, 443, client-cert=KEY, CLIENT-CERT=Key\n[Module]\nhttps://module.example.test/mock\n";

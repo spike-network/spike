@@ -552,6 +552,7 @@ impl EditorTestSources {
             "binding": self.binding,
             "client_certificate_names": names(crate::profile::KeystoreKind::P12),
             "private_key_names": names(crate::profile::KeystoreKind::OpensshPrivateKey),
+            "wireguard_private_key_names": names(crate::profile::KeystoreKind::WireguardPrivateKey),
         }))
     }
 

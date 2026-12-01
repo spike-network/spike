@@ -9,6 +9,25 @@ use std::collections::BTreeMap;
 pub enum KeystoreKind {
     P12,
     OpensshPrivateKey,
+    WireguardPrivateKey,
+}
+
+/// Decode a WireGuard key written as standard Base64 or 64 hexadecimal digits.
+pub fn decode_wireguard_key(value: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    let value = value.trim().trim_matches('"');
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut key = [0; 32];
+        for (byte, pair) in key.iter_mut().zip(value.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        return Some(key);
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .ok()?
+        .try_into()
+        .ok()
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +130,17 @@ pub fn keystore_reference_changes(
                     }
                 }
                 Entry::KeyValue { key, value, .. }
+                    if section.name == "WireGuard"
+                        && key.eq_ignore_ascii_case("private-key-keystore-name") =>
+                {
+                    inspect(
+                        section.arg.as_deref().unwrap_or_default(),
+                        "private-key-keystore-name",
+                        value,
+                        false,
+                    );
+                }
+                Entry::KeyValue { key, value, .. }
                     if section.name == "MITM" && key.eq_ignore_ascii_case("ca-keystore-name") =>
                 {
                     inspect("MITM", "ca-keystore-name", value, true);
@@ -188,6 +218,9 @@ pub fn resolve_keystore_definition(body: &str) -> Result<ResolvedKeystoreDefinit
         Some(value) if value.eq_ignore_ascii_case("openssh-private-key") => {
             KeystoreKind::OpensshPrivateKey
         }
+        Some(value) if value.eq_ignore_ascii_case("wireguard-private-key") => {
+            KeystoreKind::WireguardPrivateKey
+        }
         Some(_) => return Err("Keystore has unsupported type".into()),
         None if password.is_some() => KeystoreKind::P12,
         None => KeystoreKind::OpensshPrivateKey,
@@ -195,6 +228,15 @@ pub fn resolve_keystore_definition(body: &str) -> Result<ResolvedKeystoreDefinit
     let base64 = parameter("base64")
         .filter(|value| !value.trim().is_empty())
         .ok_or("Keystore is missing base64")?;
+    if kind == KeystoreKind::WireguardPrivateKey {
+        // The key itself is the item material, so a password has no use.
+        if password.is_some() {
+            return Err("Keystore WireGuard private key does not use password".into());
+        }
+        if decode_wireguard_key(&base64).is_none_or(|key| key == [0; 32]) {
+            return Err("Keystore base64 must be a WireGuard private key".into());
+        }
+    }
     Ok(ResolvedKeystoreDefinition {
         kind,
         base64,
@@ -578,6 +620,22 @@ pub fn keystore_reference_errors(profile: &Profile) -> Vec<String> {
             }
         }
     }
+    for section in profile.sections_named("WireGuard") {
+        for entry in &section.entries {
+            if let Entry::KeyValue { key, value, .. } = entry
+                && key.eq_ignore_ascii_case("private-key-keystore-name")
+            {
+                reference(
+                    value,
+                    KeystoreKind::WireguardPrivateKey,
+                    &format!(
+                        "WireGuard `{}` private-key-keystore-name",
+                        section.arg.as_deref().unwrap_or_default()
+                    ),
+                );
+            }
+        }
+    }
     let settings = crate::profile::MitmProfileSettings::from_profile(profile);
     if let Some(item) = settings
         .as_ref()
@@ -921,6 +979,69 @@ mod tests {
             ))
             .len(),
             1
+        );
+    }
+
+    #[test]
+    fn wireguard_private_key_items_hold_the_key_and_back_section_references() {
+        use base64::Engine;
+        let key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+        for body in [
+            format!("type=wireguard-private-key,base64={key}"),
+            format!("TYPE=WireGuard-Private-Key, BASE64={}", "01".repeat(32)),
+        ] {
+            let resolved = resolve_keystore_definition(&body).unwrap();
+            assert!(resolved.kind == KeystoreKind::WireguardPrivateKey);
+            assert_eq!(decode_wireguard_key(&resolved.base64), Some([1; 32]));
+        }
+        let zero = base64::engine::general_purpose::STANDARD.encode([0; 32]);
+        for (body, expected) in [
+            (
+                format!("type=wireguard-private-key,base64={key},password=mock-secret"),
+                "does not use password",
+            ),
+            (
+                "type=wireguard-private-key,base64=bW9jaw==".into(),
+                "must be a WireGuard private key",
+            ),
+            (
+                format!("type=wireguard-private-key,base64={zero}"),
+                "must be a WireGuard private key",
+            ),
+            ("type=wireguard-private-key".into(), "missing base64"),
+        ] {
+            let error = resolve_keystore_definition(&body).err().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("mock-secret"));
+        }
+
+        let source = format!(
+            "[Keystore]\nTunnelKey = type=wireguard-private-key,base64={key}\nMockKey = type=openssh-private-key,base64=bW9jaw==\n[WireGuard mock-tunnel]\nprivate-key-keystore-name = tunnelkey\n"
+        );
+        let profile = |source: &str| parse_str(source, &ParseOptions::default()).unwrap();
+        let errors = |source: &str| keystore_reference_errors(&profile(source));
+        assert!(errors(&source).is_empty());
+        for broken in [
+            source.replace("= tunnelkey", "= MockKey"),
+            source.replace("= tunnelkey", "= MissingKey"),
+            source.replace("= tunnelkey", "= "),
+        ] {
+            let errors = errors(&broken);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("mock-tunnel"), "{errors:?}");
+        }
+
+        let changed = source.replace(&key, &"02".repeat(32));
+        let changes = keystore_reference_changes(&profile(&source), &profile(&changed)).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].section, "WireGuard");
+        assert_eq!(changes[0].owner_name, "mock-tunnel");
+        assert_eq!(changes[0].parameter, "private-key-keystore-name");
+        assert_eq!(changes[0].item_name, "tunnelkey");
+        assert!(
+            keystore_reference_changes(&profile(&source), &profile(&source))
+                .unwrap()
+                .is_empty()
         );
     }
 }

@@ -404,6 +404,7 @@ pub struct PolicyTable {
 enum KeystoreItemKind {
     Pkcs12,
     OpensshPrivateKey,
+    WireguardPrivateKey,
 }
 
 struct KeystoreItem {
@@ -444,6 +445,9 @@ impl KeystoreStore {
                     crate::profile::KeystoreKind::P12 => KeystoreItemKind::Pkcs12,
                     crate::profile::KeystoreKind::OpensshPrivateKey => {
                         KeystoreItemKind::OpensshPrivateKey
+                    }
+                    crate::profile::KeystoreKind::WireguardPrivateKey => {
+                        KeystoreItemKind::WireguardPrivateKey
                     }
                 };
                 let folded = name.to_ascii_lowercase();
@@ -512,6 +516,35 @@ impl KeystoreStore {
             .clone()
             .map_err(|reason| anyhow::anyhow!("private-key `{}`: {reason}", item.name))
     }
+
+    fn wireguard_private_key(&self, name: &str) -> Result<[u8; 32]> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("private-key-keystore-name must name a [Keystore] item");
+        }
+        let item = self.items.get(&name.to_ascii_lowercase()).ok_or_else(|| {
+            anyhow::anyhow!("private-key-keystore-name references unknown keystore item `{name}`")
+        })?;
+        if item.kind != KeystoreItemKind::WireguardPrivateKey {
+            bail!(
+                "private-key-keystore-name `{}` must reference a wireguard-private-key keystore item",
+                item.name
+            );
+        }
+        // Declarations are validated when the store is built.
+        crate::profile::decode_wireguard_key(&item.base64).with_context(|| {
+            format!(
+                "private-key-keystore-name `{}`: invalid WireGuard private key",
+                item.name
+            )
+        })
+    }
+}
+
+/// Resolve a WireGuard section's `private-key-keystore-name` from the same
+/// profile's [Keystore] items, with the runtime's last-declaration lookup.
+pub(crate) fn wireguard_keystore_private_key(profile: &Profile, name: &str) -> Result<[u8; 32]> {
+    KeystoreStore::from_profile(profile)?.wireguard_private_key(name)
 }
 
 /// Local editor import. Validate material before exposing an editable definition.
@@ -570,10 +603,12 @@ pub fn import_keystore_file(
             decode_ssh_private_key(&item)
                 .map_err(|_| anyhow::anyhow!("invalid or unsupported OpenSSH private key"))?;
         }
+        KeystoreItemKind::WireguardPrivateKey => bail!("unsupported Keystore import type"),
     }
     let resolved_kind = match item.kind {
         KeystoreItemKind::Pkcs12 => "p12",
         KeystoreItemKind::OpensshPrivateKey => "openssh-private-key",
+        KeystoreItemKind::WireguardPrivateKey => "wireguard-private-key",
     };
     let mut parameters = vec![
         ("type".into(), resolved_kind.into()),

@@ -167,10 +167,11 @@ pub use host_editor::{
 pub use ip_rewrite::{IpRewriteAction, IpRewriteRule, IpRewriteRules, parse_ip_rewrite_definition};
 pub use keystore_editor::{
     KeystoreDefinition, KeystoreKind, KeystoreProfileEntry, KeystoreProfileMutation,
-    KeystoreReferenceChange, ResolvedKeystoreDefinition, edit_keystore_profile_entry,
-    keystore_form_values, keystore_profile_entries, keystore_reference_changes,
-    keystore_reference_errors, parse_keystore_definition, resolve_keystore_definition,
-    resolve_mitm_keystore_material, serialize_keystore_definition, update_keystore_form_values,
+    KeystoreReferenceChange, ResolvedKeystoreDefinition, decode_wireguard_key,
+    edit_keystore_profile_entry, keystore_form_values, keystore_profile_entries,
+    keystore_reference_changes, keystore_reference_errors, parse_keystore_definition,
+    resolve_keystore_definition, resolve_mitm_keystore_material, serialize_keystore_definition,
+    update_keystore_form_values,
 };
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,

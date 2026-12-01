@@ -1066,6 +1066,79 @@ fn accepts_hex_keys_and_base64_client_id() {
 }
 
 #[test]
+fn private_key_keystore_name_resolves_the_same_profile_keystore() {
+    let tunnel = |key_line: &str, keystore: &str| {
+        parse_str(
+            &format!(
+                "[Proxy]\nTunnel = wireguard, section-name=test\n[WireGuard test]\n{key_line}\nself-ip = 192.0.2.2\npeer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)\n[Keystore]\n{keystore}",
+                key(2)
+            ),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let item =
+        |material: &str| format!("TunnelKey = type=wireguard-private-key, base64={material}\n");
+    let inline =
+        config_from_profile(&tunnel(&format!("private-key = {}", key(1)), ""), "test").unwrap();
+    for (name, material) in [("TunnelKey", key(1)), ("tunnelkey", "01".repeat(32))] {
+        let config = config_from_profile(
+            &tunnel(
+                &format!("private-key-keystore-name = {name}"),
+                &item(&material),
+            ),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(config.private_key, [1; 32]);
+        assert_eq!(config.identity_digest, inline.identity_digest);
+        assert_eq!(config.history_fingerprint(), inline.history_fingerprint());
+    }
+    let rotated = config_from_profile(
+        &tunnel("private-key-keystore-name = TunnelKey", &item(&key(3))),
+        "test",
+    )
+    .unwrap();
+    assert_ne!(rotated.identity_digest, inline.identity_digest);
+    assert_ne!(rotated.history_fingerprint(), inline.history_fingerprint());
+
+    for (key_line, keystore, expected) in [
+        (
+            format!(
+                "private-key = {}\nprivate-key-keystore-name = TunnelKey",
+                key(1)
+            ),
+            item(&key(1)),
+            "can't be used together",
+        ),
+        (String::new(), item(&key(1)), "missing private-key"),
+        (
+            "private-key-keystore-name = Missing".into(),
+            item(&key(1)),
+            "unknown keystore item `Missing`",
+        ),
+        (
+            "private-key-keystore-name = TunnelKey".into(),
+            "TunnelKey = type=openssh-private-key, base64=bW9jaw==\n".into(),
+            "must reference a wireguard-private-key",
+        ),
+        (
+            "private-key-keystore-name = TunnelKey\nprivate-key-keystore-name = TunnelKey".into(),
+            item(&key(1)),
+            "private-key-keystore-name",
+        ),
+    ] {
+        let error = config_from_profile(&tunnel(&key_line, &keystore), "test").unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "unexpected error: {error}");
+        assert!(!error.contains(&key(1)), "key material leaked: {error}");
+    }
+}
+
+#[test]
 fn peer_access_defaults_keepalive_and_changes_identity() {
     let section = |extra: &str, keepalive: &str| {
         profile(&format!(

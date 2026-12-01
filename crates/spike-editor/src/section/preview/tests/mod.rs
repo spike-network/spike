@@ -1474,3 +1474,29 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[tokio::test]
+async fn keystore_preview_lists_wireguard_private_keys_separately() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("Root.conf");
+    let cache = fixture.0.join("cache");
+    let key = "01".repeat(32);
+    let text = format!(
+        "[Keystore]\nCA = type=p12,base64=bW9jaw==\nShell = type=openssh-private-key,base64=bW9jaw==\nTunnel = type=wireguard-private-key,base64={key}\n[Rule]\nFINAL,DIRECT\n"
+    );
+    fs::write(&root, &text).unwrap();
+    let sources = EditorTestSources::load(&root, &cache, None, None)
+        .await
+        .unwrap();
+    let preview = sources.preview_keystore_draft(None).await.unwrap();
+    assert_eq!(
+        preview["client_certificate_names"],
+        serde_json::json!(["CA"])
+    );
+    assert_eq!(preview["private_key_names"], serde_json::json!(["Shell"]));
+    assert_eq!(
+        preview["wireguard_private_key_names"],
+        serde_json::json!(["Tunnel"])
+    );
+    assert!(!preview.to_string().contains(&key));
+}

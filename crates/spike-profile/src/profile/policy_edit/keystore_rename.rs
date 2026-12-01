@@ -97,6 +97,26 @@ pub(in crate::profile) fn rename_keystore_source(
                     value,
                     requirement,
                     ..
+                } if section.name == "WireGuard"
+                    && key.eq_ignore_ascii_case("private-key-keystore-name")
+                    && value.trim().eq_ignore_ascii_case(old) =>
+                {
+                    result.references_changed += 1;
+                    crate::profile::base::replace_line_value(
+                        &format!("WireGuard {}", section.arg.as_deref().unwrap_or_default()),
+                        raw,
+                        value,
+                        name,
+                        Some(key),
+                        requirement.as_deref(),
+                    )
+                    .map_err(|_| "Keystore reference edit would change WireGuard annotations")?
+                }
+                Entry::KeyValue {
+                    key,
+                    value,
+                    requirement,
+                    ..
                 } if section.name == "MITM"
                     && key.eq_ignore_ascii_case("ca-keystore-name")
                     && value.trim().eq_ignore_ascii_case(old) =>

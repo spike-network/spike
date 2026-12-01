@@ -229,6 +229,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - WireGuard sections accept `listen-port`, which waits for peers on that UDP port and enables peer
   access. Peers may then omit `endpoint` and are reached at the address of their last authenticated
   packet; peers must have distinct public keys, and `underlying-proxy` is ignored.
+- WireGuard sections accept `private-key-keystore-name`, which loads the private key from a
+  `[Keystore]` item of the new `wireguard-private-key` type (`base64=` holds the key as Base64 or
+  hex). It replaces `private-key`; setting both or neither fails to load. A missing item or one of
+  another type fails without echoing the key, and changing the stored key starts a new handshake.
+  Keystore renames, reference checks and the editors' name lists cover the new reference.
 - `GET /v1/policies?include_external=true` adds `external-policies`, listing each policy loaded from
   a `policy-path` source with its group and the identifier that `$httpClient` accepts as `policy`.
 - Native hosts can measure DNS delay with the `dns_delay` runtime request, which reports how long a

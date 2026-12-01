@@ -240,11 +240,16 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
             )
         }
         Request::FileClientCertificateNames { ref path }
-        | Request::FileSshPrivateKeyNames { ref path } => {
-            let wanted = if matches!(request, Request::FileSshPrivateKeyNames { .. }) {
-                spike_core::profile::KeystoreKind::OpensshPrivateKey
-            } else {
-                spike_core::profile::KeystoreKind::P12
+        | Request::FileSshPrivateKeyNames { ref path }
+        | Request::FileWireguardPrivateKeyNames { ref path } => {
+            let wanted = match request {
+                Request::FileSshPrivateKeyNames { .. } => {
+                    spike_core::profile::KeystoreKind::OpensshPrivateKey
+                }
+                Request::FileWireguardPrivateKeyNames { .. } => {
+                    spike_core::profile::KeystoreKind::WireguardPrivateKey
+                }
+                _ => spike_core::profile::KeystoreKind::P12,
             };
             let profile = spike_core::profile::parse_file(path, &ParseOptions::default())?;
             let source =
