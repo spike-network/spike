@@ -311,8 +311,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 - Redacted profile exports and profile comparisons mask `[Keystore]` `base64=` material, WireGuard
   `preshared-key` values, and secret keys written with spaces around `=`, such as a WireGuard
-  section's `private-key = …`. A quoted secret value is masked up to its closing quote, past escaped quotes, and a secret key inside
-  quoted text such as a script argument masks the rest of that text.
+  section's `private-key = …`. A quoted secret value is masked up to its closing quote, past escaped
+  quotes, and a secret key inside quoted text such as a script argument masks the rest of that text.
 - Redacted profile exports and profile comparisons mask the `[MITM]` `ca-p12` archive, which holds
   the CA's private key, and its `ca-passphrase`.
 
