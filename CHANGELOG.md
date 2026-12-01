@@ -312,6 +312,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Redacted profile exports and profile comparisons mask `[Keystore]` `base64=` material, WireGuard
   `preshared-key` values, and secret keys written with spaces around `=`, such as a WireGuard
   section's `private-key = …`. A quoted secret value is masked up to its closing quote.
+- Redacted profile exports and profile comparisons mask the `[MITM]` `ca-p12` archive, which holds
+  the CA's private key, and its `ca-passphrase`.
 
 - A MITM HTTP/2 request is no longer sent upstream when its stream is reset or the client
   connection closes while rules are evaluated or the upstream connection is set up.

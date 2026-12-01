@@ -933,6 +933,9 @@ fn redact_profile_line(line: &str) -> String {
         "private-key",
         "secret",
         "authorization",
+        // A [MITM] CA archive holds the CA's private key.
+        "ca-p12",
+        "passphrase",
     ] {
         redacted = redact_inline_assignment(&redacted, key);
     }
@@ -1403,6 +1406,19 @@ mod tests {
         assert!(redacted.contains("\nPrivate-Key = <redacted>\n"));
         // Leaving [Keystore] stops masking base64 material.
         assert!(redacted.contains("argument=base64=kept"));
+    }
+
+    #[test]
+    fn profile_text_masks_the_mitm_ca_archive_and_passphrase() {
+        let text = "[MITM]\n\
+            hostname = example.test\n\
+            ca-passphrase = mock-ca-pass\n\
+            CA-P12 = bW9jay1jYS1wMTI=\n";
+        let redacted = redact_profile_text(text);
+        assert_eq!(
+            redacted,
+            "[MITM]\nhostname = example.test\nca-passphrase = <redacted>\nCA-P12 = <redacted>"
+        );
     }
 
     #[test]
