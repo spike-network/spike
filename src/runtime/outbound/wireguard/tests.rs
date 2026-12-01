@@ -1116,6 +1116,16 @@ fn private_key_keystore_name_resolves_the_same_profile_keystore() {
         ),
         (String::new(), item(&key(1)), "missing private-key"),
         (
+            "private-key-keystore-name = ".into(),
+            item(&key(1)),
+            "must name a [Keystore] item",
+        ),
+        (
+            "private-key-keystore-name =   \t".into(),
+            item(&key(1)),
+            "must name a [Keystore] item",
+        ),
+        (
             "private-key-keystore-name = Missing".into(),
             item(&key(1)),
             "references no [Keystore] item",
