@@ -68,8 +68,9 @@ struct TrafficRateWindow {
     sampled_at: Instant,
 }
 
-/// Per-second rates of the last minute, oldest first. It starts as a minute
-/// of zeros, so readers always get a full window.
+/// The last 60 rate samples (about one per second), oldest first. It starts
+/// as 60 zeros, so readers always get a full window. A delayed sample covers
+/// more than a second.
 #[derive(Debug)]
 struct TrafficSpeedHistory {
     upload: VecDeque<u64>,
@@ -106,7 +107,7 @@ pub(crate) struct TrafficSpeedSnapshot {
 }
 
 pub(crate) const TRAFFIC_RATE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-/// One minute of samples at `TRAFFIC_RATE_SAMPLE_INTERVAL`.
+/// About a minute of samples at `TRAFFIC_RATE_SAMPLE_INTERVAL`.
 pub(crate) const TRAFFIC_SPEED_HISTORY_SAMPLES: usize = 60;
 const MIN_RATE_WINDOW_MS: u128 = 200;
 const TRAFFIC_HISTORY_SCHEMA_VERSION: u32 = 1;

@@ -406,8 +406,8 @@ impl ControlPlane {
         })
     }
 
-    /// Current rates as `in`/`out` and one rate per second for the last
-    /// minute, oldest first, in bytes per second.
+    /// The last 60 rate samples (about one per second), oldest first, in
+    /// bytes per second. `in`/`out` are the newest samples.
     pub(in crate::runtime::control) fn surge_traffic_speed(&self) -> Value {
         let speed = self.conn_log.runtime_metrics().traffic_speed_snapshot();
         serde_json::json!({
