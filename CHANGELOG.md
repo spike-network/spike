@@ -308,11 +308,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
-- A MITM HTTP/2 request is no longer sent upstream when its stream is reset or the client
 - Redacted profile exports and profile comparisons mask `[Keystore]` `base64=` material, WireGuard
   `preshared-key` values, and secret keys written with spaces around `=`, such as a WireGuard
   section's `private-key = …`.
 
+- A MITM HTTP/2 request is no longer sent upstream when its stream is reset or the client
   connection closes while rules are evaluated or the upstream connection is set up.
 
 - AnyTLS profiles accept an explicit `tls=true`. TLS remains mandatory, and
