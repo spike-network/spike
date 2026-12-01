@@ -66,7 +66,8 @@ the remote counts: a reader that pauses because its own client is slow is not
 stalled. A burst starts with the first data of a stream when that read waited
 more than 19 ms, and with any data whose read waited more than 499 ms. Data
 that arrives within 1 ms of the burst start was already queued, so the burst
-restarts from it. Each burst is reported at most once.
+restarts from it. Data that starts or restarts a burst does not count toward
+its MiB. Each burst is reported at most once.
 
 For each group, destination and protocol, the fastest reported time within
 the last 24 hours is the baseline. A burst is slow when it took at least
@@ -81,13 +82,17 @@ demoted member, the member's failed record for the destination is withdrawn,
 whatever its cause. If a different member was demoted for the destination
 within the last 30 minutes, the third slow burst instead marks the destination
 itself as slow: the earlier member's failed record is withdrawn in the same
-way, no member is demoted, and the slow time becomes the baseline.
+way, no member is demoted, and the slow time becomes the baseline. Each
+destination remembers only its latest demotion: once another member is demoted
+there, the earlier one's record outlives its demotion.
 
 Baselines, streaks and demotions are kept in memory only. They start over after
 a reload or restart, and they are cleared with the group's other observations
 when the network or an underlying transport changes. A demotion's failed record
 lasts as long as any other destination record. A record that outlives its
-demotion, for example across a reload, is like any other failed record: the
+demotion, because another member was demoted, a full table dropped the
+destination's transfer state, or Spike reloaded or restarted, is like any other
+failed record: a burst through the member no longer withdraws it, and the
 member's next successful connection to the destination replaces it. Demotion
 does not change the member's health or score, and it does not cancel
 established flows.
