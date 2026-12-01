@@ -254,7 +254,7 @@ pub fn validate_wireguard_editor_profile(profile: &profile::Profile, name: &str)
             anyhow!("The WireGuard private key is unavailable: the Keystore section is invalid")
         } else if keystore_failed {
             anyhow!(
-                "The WireGuard private key is unavailable: its Keystore item doesn't exist or isn't a WireGuard private key"
+                "The WireGuard private key is unavailable: its Keystore item is unnamed, doesn't exist or isn't a WireGuard private key"
             )
         } else {
             anyhow!(
@@ -889,6 +889,24 @@ mod tests {
         .to_string();
         assert!(error.contains("Keystore section is invalid"), "{error}");
         assert!(!error.contains("mock-secret"), "{error}");
+        // An empty name is a Keystore problem too.
+        let error = validate_wireguard_editor_profile(
+            &profile::parse_str(
+                &format!(
+                    "{}\r\n[Keystore]\r\nmock-secret = type=wireguard-private-key, base64={key}\r\n",
+                    named.replacen("= mock-secret", "= ", 1)
+                ),
+                &ParseOptions {
+                    expand_includes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Keystore item is unnamed"), "{error}");
         // So is an invalid section that also lacks the named item.
         let error = validate_wireguard_editor_profile(
             &profile("mock-other = type=wireguard-private-key, base64=bW9jaw==\r\n"),
