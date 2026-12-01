@@ -949,8 +949,10 @@ fn redact_profile_line(line: &str) -> String {
 /// in `line`, including `key = value` with spaces around `=`. A prefixed key
 /// such as `shadow-tls-password` is masked too; `private-key-keystore-name`
 /// is not, because `-` rather than `=` follows `private-key`. A quoted value
-/// runs to its closing quote; otherwise a value ends at a comma or whitespace,
-/// or at `)` inside an unclosed `(` such as a WireGuard peer list.
+/// runs to its closing quote, past backslash-escaped quotes. An assignment
+/// inside quoted text, such as a script argument, masks the rest of that
+/// text. Otherwise a value ends at a comma or whitespace, or at `)` inside a
+/// parenthesised list such as a WireGuard peer.
 fn redact_inline_assignment(line: &str, key: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let mut redacted = String::with_capacity(line.len());
@@ -966,14 +968,13 @@ fn redact_inline_assignment(line: &str, key: &str) -> String {
         };
         let value_at = line.len() - after_eq.trim_start_matches([' ', '\t']).len();
         let value = &line[value_at..];
-        let end = if let Some(quoted) = value.strip_prefix('"') {
-            quoted
-                .find('"')
-                .map_or(line.len(), |index| value_at + 1 + index + 1)
+        let (enclosing, listed) = assignment_context(line, value_at);
+        let end = if let Some(open) = enclosing {
+            closing_quote(line, open).unwrap_or(line.len())
+        } else if value.starts_with('"') {
+            closing_quote(line, value_at).map_or(line.len(), |index| index + 1)
         } else {
-            let opened = line[..value_at].matches('(').count();
-            let closed = line[..value_at].matches(')').count();
-            let ends: &[char] = if opened > closed {
+            let ends: &[char] = if listed {
                 &[',', ' ', '\t', ')']
             } else {
                 &[',', ' ', '\t']
@@ -992,6 +993,51 @@ fn redact_inline_assignment(line: &str, key: &str) -> String {
     }
     redacted.push_str(&line[copied..]);
     redacted
+}
+
+/// Returns where `at` sits in `line`: the opening quote of the quoted text
+/// that contains it, if any, and whether it is inside a parenthesised list.
+/// Parentheses count only after the line's first `=`, so one in a name does
+/// not open a list, and neither do those inside quotes.
+fn assignment_context(line: &str, at: usize) -> (Option<usize>, bool) {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut declared = false;
+    let mut depth = 0usize;
+    for (index, byte) in line.bytes().enumerate().take(at) {
+        if quote.is_some() {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => quote = None,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => quote = Some(index),
+            b'=' => declared = true,
+            b'(' if declared => depth += 1,
+            b')' if declared => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (quote, depth > 0)
+}
+
+/// Returns the index of the quote that closes the quoted text opening at
+/// `open`, skipping backslash-escaped characters.
+fn closing_quote(line: &str, open: usize) -> Option<usize> {
+    let mut escaped = false;
+    for (index, byte) in line.bytes().enumerate().skip(open + 1) {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return Some(index),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn redact_parameter(key: &str, value: &str) -> String {
@@ -1406,6 +1452,22 @@ mod tests {
         assert!(redacted.contains("\nPrivate-Key = <redacted>\n"));
         // Leaving [Keystore] stops masking base64 material.
         assert!(redacted.contains("argument=base64=kept"));
+    }
+
+    #[test]
+    fn profile_text_masks_escaped_and_nested_quoted_secrets() {
+        let text = "[Proxy]\n\
+            mock-ss = ss, 192.0.2.3, 443, password=\"mock\\\"escaped tail\", encrypt-method=aes-128-gcm\n\
+            mock (HK = ss, 192.0.2.4, 443, password=mock)paren-tail\n\
+            [Script]\n\
+            mock = type=generic, script-path=mock.js, argument=\"token=mock nested-tail, user=(a\"";
+        let redacted = redact_profile_text(text);
+        for secret in ["escaped", "paren-tail", "nested-tail"] {
+            assert!(!redacted.contains(secret), "{secret} leaked:\n{redacted}");
+        }
+        assert!(redacted.contains("password=<redacted>, encrypt-method=aes-128-gcm\n"));
+        assert!(redacted.contains("mock (HK = ss, 192.0.2.4, 443, password=<redacted>\n"));
+        assert!(redacted.ends_with("argument=\"token=<redacted>\""));
     }
 
     #[test]
