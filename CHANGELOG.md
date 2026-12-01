@@ -244,6 +244,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Changed
 
+- SSH policies offer the hybrid key exchange `mlkem768x25519-sha256` first and fall back to
+  `curve25519-sha256` for servers that don't support it.
 - `PROCESS-NAME` matches executable names case-insensitively on Linux and macOS as well as
   Windows; absolute path patterns keep each platform's path case rules.
 - Provider refreshes report state per resource, commit partial results, and retain module
