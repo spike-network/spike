@@ -206,9 +206,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - Tailscale sections accept `magic-dns-short-name` (off by default). When on, bare node names such
   as `nas` resolve to the node's tailnet addresses and route through the policy like full MagicDNS
   names. It stays off by default because a node's name takes over the same bare name on the LAN.
-- `GET /v1/traffic/speed` returns the current rates as `in` and `out` and the last minute of
-  per-second rates as `downloadSpeedHistory` and `uploadSpeedHistory`, in bytes per second and
-  oldest first. The history starts as a minute of zeros.
+- `GET /v1/traffic/speed` returns the last 60 rate samples, taken about once a second, as
+  `downloadSpeedHistory` and `uploadSpeedHistory`, in bytes per second and oldest first. `in` and
+  `out` are the newest samples. The history starts as 60 zeros.
 - WireGuard sections accept `allow-peer-access` (also read as `accept-incoming`). Peers can then
   open TCP and UDP connections through the tunnel: traffic to the node's tunnel addresses reaches
   local services on any port and the DNS server, and other destinations are matched against the

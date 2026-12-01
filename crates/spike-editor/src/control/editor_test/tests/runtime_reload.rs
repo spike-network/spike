@@ -849,6 +849,31 @@ async fn bundled_geodata_survives_reload_and_guards_draft_source_changes() {
 }
 
 #[tokio::test]
+async fn scripts_read_the_traffic_speed_history() {
+    let fixture = Fixture::new();
+    let plane = fixture.plane().await;
+    for path in ["/v1/traffic/speed", "/traffic/speed"] {
+        let speed = plane
+            .call_surge_http_api("get", path, serde_json::json!({}))
+            .await
+            .unwrap();
+        for key in ["in", "out"] {
+            assert!(speed[key].is_u64(), "{path} {key}: {speed}");
+        }
+        for key in ["downloadSpeedHistory", "uploadSpeedHistory"] {
+            let history = speed[key].as_array().unwrap();
+            assert_eq!(history.len(), 60, "{path} {key}");
+            assert!(
+                history.iter().all(serde_json::Value::is_u64),
+                "{path} {key}"
+            );
+        }
+        assert_eq!(speed["in"], speed["downloadSpeedHistory"][59], "{path}");
+        assert_eq!(speed["out"], speed["uploadSpeedHistory"][59], "{path}");
+    }
+}
+
+#[tokio::test]
 async fn compatible_metrics_read_shared_counters_and_only_active_bans() {
     use std::time::{Duration, Instant};
 

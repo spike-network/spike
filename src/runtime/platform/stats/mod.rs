@@ -928,15 +928,17 @@ impl RuntimeMetrics {
         }
     }
 
-    /// Current rates and the per-second rates of the last minute.
+    /// Current rates and the per-second rates of the last minute. The
+    /// current rates are the newest samples, so they always match the end of
+    /// the history.
     pub(crate) fn traffic_speed_snapshot(&self) -> TrafficSpeedSnapshot {
         let history = self
             .speed_history
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         TrafficSpeedSnapshot {
-            upload_bytes_per_second: self.upload_bytes_per_second.load(Ordering::Relaxed),
-            download_bytes_per_second: self.download_bytes_per_second.load(Ordering::Relaxed),
+            upload_bytes_per_second: history.upload.back().copied().unwrap_or_default(),
+            download_bytes_per_second: history.download.back().copied().unwrap_or_default(),
             upload_history: history.upload.iter().copied().collect(),
             download_history: history.download.iter().copied().collect(),
         }
