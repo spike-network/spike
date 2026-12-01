@@ -929,9 +929,9 @@ impl RuntimeMetrics {
         }
     }
 
-    /// Current rates and the per-second rates of the last minute. The
-    /// current rates are the newest samples, so they always match the end of
-    /// the history.
+    /// Current rates and the last 60 rate samples (about one per second).
+    /// The current rates are the newest samples, so they always match the end
+    /// of the history.
     pub(crate) fn traffic_speed_snapshot(&self) -> TrafficSpeedSnapshot {
         let history = self
             .speed_history
