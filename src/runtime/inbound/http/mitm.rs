@@ -375,7 +375,7 @@ pub(super) async fn handle_h2_stream(
     let route = match unless_h2_client_gone(&mut respond, ctx.resolve_policy(meta)).await {
         Ok(route) => route,
         Err(gone) => {
-            tracing::debug!(%peer, url = %request_url, "MITM HTTP/2 request dropped: {gone}");
+            tracing::debug!(%peer, host = %dest_host, port = dest_port, "MITM HTTP/2 request dropped: {gone}");
             return Ok(());
         }
     };
@@ -444,7 +444,7 @@ pub(super) async fn handle_h2_stream(
             return Err(error);
         }
         Err(gone) => {
-            tracing::debug!(%peer, url = %request_url, "MITM HTTP/2 request dropped: {gone}");
+            tracing::debug!(%peer, host = %dest_host, port = dest_port, "MITM HTTP/2 request dropped: {gone}");
             if let Some(id) = capture_id {
                 ctx.http_capture.fail(id, gone).await;
             }
@@ -940,8 +940,9 @@ pub(super) async fn unless_h2_client_gone<T>(
     tokio::select! {
         biased;
         gone = std::future::poll_fn(|cx| respond.poll_reset(cx)) => Err(match gone {
-            Ok(reason) => format!("client reset the HTTP/2 stream ({reason:?})"),
-            Err(error) => format!("client HTTP/2 connection closed: {error}"),
+            // The reason may come from the client, a GOAWAY or h2 itself.
+            Ok(reason) => format!("HTTP/2 stream reset ({reason:?})"),
+            Err(error) => format!("HTTP/2 client connection closed: {error}"),
         }),
         value = work => Ok(value),
     }

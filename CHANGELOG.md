@@ -281,6 +281,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- A MITM HTTP/2 request is no longer sent upstream when its client resets the stream or closes
+  the connection while rules are evaluated or the upstream connection is set up.
+
 - AnyTLS profiles accept an explicit `tls=true`. TLS remains mandatory, and
   `tls=false` is rejected during validation.
 

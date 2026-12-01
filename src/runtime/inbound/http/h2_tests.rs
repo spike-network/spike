@@ -276,10 +276,7 @@ async fn h2_work_stops_once_the_client_resets_or_disconnects() {
     // A request body already ended by the client does not count as the client leaving.
     assert_eq!(h2_work_outcome(ClientAction::Wait).await, Ok("mock-done"));
     let reset = h2_work_outcome(ClientAction::Reset).await.unwrap_err();
-    assert!(
-        reset.contains("reset the HTTP/2 stream (CANCEL)"),
-        "{reset}"
-    );
+    assert!(reset.contains("HTTP/2 stream reset (CANCEL)"), "{reset}");
     let closed = h2_work_outcome(ClientAction::Disconnect).await.unwrap_err();
     assert!(closed.contains("connection closed"), "{closed}");
 }

@@ -2860,10 +2860,7 @@ async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
     let records = capture.records().await.records;
     assert_eq!(records.len(), 1);
     let error = records[0].error.as_deref().unwrap_or_default();
-    assert!(
-        error.contains("reset the HTTP/2 stream (CANCEL)"),
-        "{error}"
-    );
+    assert!(error.contains("HTTP/2 stream reset (CANCEL)"), "{error}");
     let mut handshake = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), upstream.read_to_end(&mut handshake))
         .await
