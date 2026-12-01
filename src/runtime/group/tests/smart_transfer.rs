@@ -366,6 +366,24 @@ async fn first_data_does_not_undo_a_slow_transfer_demotion() {
     first_data("example.test").await;
     assert_eq!(record("example.test").await, Some(true));
 
+    // A second member that keeps being slow makes the destination slow, which
+    // withdraws the first member's record and changes the group's runtime state.
+    let slow_b = async || {
+        for _ in 0..3 {
+            engine
+                .record_smart_transfer("mock-group", "mock-b", "example.test", "TCP", ms(3_000))
+                .await;
+        }
+    };
+    for _ in 0..3 {
+        transfer(3_000).await;
+    }
+    assert_eq!(record("example.test").await, Some(false));
+    let revision = engine.group_runtime_revision.load(Ordering::Acquire);
+    slow_b().await;
+    assert_eq!(record("example.test").await, None);
+    assert!(engine.group_runtime_revision.load(Ordering::Acquire) > revision);
+
     // A demotion stops shielding its record once the record would have expired.
     let t0 = Instant::now();
     let mut state = GroupRuntimeState::default();
@@ -377,6 +395,36 @@ async fn first_data_does_not_undo_a_slow_transfer_demotion() {
     assert!(state.smart_transfer_demoted(&site, "mock-a", t0 + SMART_SITE_TTL - ms(1)));
     assert!(!state.smart_transfer_demoted(&site, "mock-a", t0 + SMART_SITE_TTL));
     assert!(!state.smart_transfer_demoted(&site, "mock-b", t0));
+}
+
+#[test]
+fn transfer_state_is_cleared_with_the_group_observations() {
+    let t0 = Instant::now();
+    let sticky = StdMutex::new(StickyEvictionIndex::default());
+    let populated = || {
+        let mut state = GroupRuntimeState::default();
+        for group in ["mock-group", "mock-other"] {
+            let site = smart_site_key(group, "example.test", "TCP");
+            state.judge_smart_transfer(&site, "mock-a", ms(100), t0);
+        }
+        state
+    };
+    let tracked = |state: &GroupRuntimeState, group: &str| {
+        state
+            .smart_transfers
+            .contains_key(&smart_site_key(group, "example.test", "TCP"))
+    };
+    let groups = HashSet::from(["mock-group".to_string()]);
+
+    let mut state = populated();
+    state.invalidate_for_network_change(&groups, &sticky);
+    assert!(!tracked(&state, "mock-group"));
+    assert!(tracked(&state, "mock-other"));
+
+    let mut state = populated();
+    state.invalidate_for_affected_groups(&groups, &sticky);
+    assert!(!tracked(&state, "mock-group"));
+    assert!(tracked(&state, "mock-other"));
 }
 
 fn observed(
@@ -408,24 +456,30 @@ fn observed(
 async fn observed_streams_report_the_first_mib_of_a_burst() {
     let (client, mut server) = tokio::io::duplex(4 * MIB);
     let (mut stream, mut feedback_rx) = observed(AnyStream::new(client));
+    // The burst arrives in paced chunks: even if a stalled reader finds some
+    // of them queued, later ones are waited for, and a MiB spans at least
+    // eight pauses.
+    const CHUNK: usize = 128 * 1024;
     let writer = tokio::spawn(async move {
         tokio::time::sleep(ms(40)).await;
         server.write_all(&[1; 1024]).await.unwrap();
-        tokio::time::sleep(ms(20)).await;
-        server.write_all(&vec![2; 2 * MIB]).await.unwrap();
+        for _ in 0..16 {
+            tokio::time::sleep(ms(5)).await;
+            server.write_all(&[2; CHUNK]).await.unwrap();
+        }
         server
     });
     let mut received = 0;
     let mut buf = vec![0; 64 * 1024];
-    while received < 1024 + 2 * MIB {
+    while received < 1024 + 16 * CHUNK {
         received += stream.read(&mut buf).await.unwrap();
     }
     drop(writer.await.unwrap());
     assert!(matches!(
-        feedback_rx.recv().await,
-        Some(SmartStreamFeedback::Success { .. })
+        feedback_rx.try_recv(),
+        Ok(SmartStreamFeedback::Success { .. })
     ));
-    match feedback_rx.recv().await {
+    match feedback_rx.try_recv().ok() {
         Some(SmartStreamFeedback::Transfer {
             group,
             member,
@@ -442,7 +496,8 @@ async fn observed_streams_report_the_first_mib_of_a_burst() {
                 ),
                 ("mock-group", "mock-a", "example.test", "TCP")
             );
-            assert!(elapsed >= ms(10), "{elapsed:?}");
+            // Eight 5 ms pauses, less any delay before the reader saw the first data.
+            assert!(elapsed >= ms(20), "{elapsed:?}");
         }
         _ => panic!("expected a transfer report"),
     }
