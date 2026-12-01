@@ -82,21 +82,22 @@ destination, which takes it out of the first tier for new connections there.
 While the demotion lasts, a connection through the member that merely receives
 its first data does not replace that record. A slow burst through another
 member restarts the streak, and a burst that is not slow ends it; when that
-burst comes through the demoted member, the member's failed record for the
-destination is withdrawn, whatever its cause. If a different member was demoted
-for the destination within the last 30 minutes, the third slow burst instead
-marks the destination itself as slow: the earlier member's failed record is
-withdrawn in the same way, no member is demoted, and the slow time becomes the
-baseline. Each destination remembers only its latest demotion: once another
-member is demoted there, the earlier one's record outlives its demotion.
+burst comes through the demoted member while its demotion lasts, the member's
+failed record for the destination is withdrawn, whatever its cause. If a
+different member was demoted for the destination within the last 30 minutes,
+the third slow burst instead marks the destination itself as slow: the earlier
+member's failed record is withdrawn in the same way, no member is demoted, and
+the slow time becomes the baseline. Each destination remembers only its latest
+demotion: once another member is demoted there, the earlier one's record
+outlives its demotion.
 
 Baselines, streaks and demotions are kept in memory only. They start over after
 a reload or restart, and they are cleared with the group's other observations
-when the network or an underlying transport changes. A demotion's failed record
-lasts as long as any other destination record. A record that outlives its
-demotion, because another member was demoted, a full table dropped the
-destination's transfer state, or Spike reloaded or restarted, is like any other
-failed record: a burst through the member no longer withdraws it, and the
-member's next successful connection to the destination replaces it. Demotion
-does not change the member's health or score, and it does not cancel
-established flows.
+when the network or an underlying transport changes. A demotion lasts as long
+as its failed record, which lasts as long as any other destination record: one
+hour. A record that outlives its demotion, because another member was demoted,
+a full table dropped the destination's transfer state, or Spike reloaded or
+restarted, is like any other failed record: a burst through the member no
+longer withdraws it, and the member's next successful connection to the
+destination replaces it. Demotion does not change the member's health or score,
+and it does not cancel established flows.
