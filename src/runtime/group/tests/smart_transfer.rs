@@ -23,9 +23,11 @@ fn transfer_meter_times_the_first_mib_of_each_burst() {
     let mut meter = SmartTransferMeter::default();
     // The first data waited 30 ms, so the burst starts when it arrives.
     assert_eq!(read(&mut meter, t0, t0 + ms(30), 64 * 1024), None);
-    // A later poll of a pending read keeps the time the read started waiting.
+    // A later poll of a pending read keeps the time the read started waiting:
+    // the data waited 5 ms and counts, rather than 0.5 ms, which would restart
+    // the burst.
     meter.read_requested(|| t0 + ms(30));
-    meter.read_requested(|| t0 + ms(33));
+    meter.read_requested(|| t0 + Duration::from_micros(34_500));
     assert_eq!(meter.data_received(MIB / 2, t0 + ms(35)), None);
     assert_eq!(
         read(&mut meter, t0 + ms(35), t0 + ms(40), MIB / 2),
@@ -35,8 +37,8 @@ fn transfer_meter_times_the_first_mib_of_each_burst() {
     assert_eq!(read(&mut meter, t0 + ms(40), t0 + ms(41), 2 * MIB), None);
     // A read that waited over 499 ms starts the next burst.
     assert_eq!(read(&mut meter, t0 + ms(41), t0 + ms(541), MIB), None);
-    // Time the reader spent not reading is not a stall: only the wait after
-    // it asked for more data counts.
+    // Time the reader spent not reading does not start a burst, but it
+    // counts toward the burst already under way.
     assert_eq!(
         read(&mut meter, t0 + ms(2_539), t0 + ms(2_541), MIB),
         Some(ms(2_000))
@@ -49,6 +51,13 @@ fn transfer_meter_skips_queued_data_and_quick_first_data() {
     let mut meter = SmartTransferMeter::default();
     // First data within 19 ms of the read does not start a burst, and neither
     // do short waits after it.
+    assert_eq!(read(&mut meter, t0, t0 + ms(19), MIB), None);
+    assert_eq!(read(&mut meter, t0 + ms(19), t0 + ms(518), 2 * MIB), None);
+    // First data that waited 20 ms starts one.
+    let mut meter = SmartTransferMeter::default();
+    assert_eq!(read(&mut meter, t0, t0 + ms(20), 1024), None);
+    assert_eq!(read(&mut meter, t0 + ms(20), t0 + ms(25), MIB), Some(ms(5)));
+    let mut meter = SmartTransferMeter::default();
     assert_eq!(read(&mut meter, t0, t0 + ms(19), MIB), None);
     assert_eq!(read(&mut meter, t0 + ms(19), t0 + ms(518), 2 * MIB), None);
     // A stall starts one; data queued right behind it restarts the timing
@@ -183,6 +192,32 @@ fn slow_streaks_need_one_member_within_ten_minutes() {
 }
 
 #[test]
+fn a_lapsed_demotion_leaves_later_failures_in_place() {
+    let t0 = Instant::now();
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    for _ in 0..3 {
+        verdict(&mut state, "mock-a", 3_000, t0);
+    }
+    // An hour later the demotion has lapsed, and the member then fails for
+    // the destination on its own.
+    let later = t0 + SMART_SITE_TTL;
+    state.insert_smart_site(
+        smart_site_key("mock-group", "example.test", "TCP"),
+        SmartSiteRecord {
+            member: "mock-a".into(),
+            success: false,
+            delay_ms: None,
+            recorded_at: later,
+        },
+    );
+    let normal = judge(&mut state, "mock-a", 100, later);
+    assert_eq!(normal.verdict, SmartTransferVerdict::Normal);
+    assert!(!normal.records_changed);
+    assert_eq!(site_record(&state, "mock-a", later), Some(false));
+}
+
+#[test]
 fn a_second_slow_member_marks_the_destination_slow() {
     let t0 = Instant::now();
     let mut state = GroupRuntimeState::default();
@@ -234,6 +269,34 @@ fn transfer_baselines_expire_after_a_day_and_sites_are_bounded() {
     assert_eq!(expired.baseline_ms, None);
     assert_eq!(
         judge(&mut state, "mock-a", 6_000, t0 + day).baseline_ms,
+        Some(5_000)
+    );
+
+    // A time equal to the baseline sets it again, so it lives another day.
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    judge(&mut state, "mock-a", 100, t0 + day - ms(1));
+    assert_eq!(
+        judge(&mut state, "mock-a", 100, t0 + day).baseline_ms,
+        Some(100)
+    );
+
+    // The first time after a baseline expires is not slow: it becomes the
+    // baseline, ends the streak and withdraws a demotion still in force.
+    let mut state = GroupRuntimeState::default();
+    judge(&mut state, "mock-a", 100, t0);
+    let demoted_at = t0 + day - ms(1_800_000);
+    for expected in [1, 1, 2] {
+        assert_eq!(verdict(&mut state, "mock-a", 3_000, demoted_at), expected);
+    }
+    assert_eq!(verdict(&mut state, "mock-a", 3_000, demoted_at), 1);
+    let renewed = judge(&mut state, "mock-a", 5_000, t0 + day);
+    assert_eq!(renewed.verdict, SmartTransferVerdict::Normal);
+    assert_eq!(renewed.baseline_ms, None);
+    assert!(renewed.records_changed);
+    assert_eq!(site_record(&state, "mock-a", t0 + day), None);
+    assert_eq!(
+        judge(&mut state, "mock-a", 5_000, t0 + day).baseline_ms,
         Some(5_000)
     );
 
@@ -496,8 +559,10 @@ async fn observed_streams_report_the_first_mib_of_a_burst() {
                 ),
                 ("mock-group", "mock-a", "example.test", "TCP")
             );
-            // Eight 5 ms pauses, less any delay before the reader saw the first data.
-            assert!(elapsed >= ms(20), "{elapsed:?}");
+            // The burst starts no later than the first chunk that is waited
+            // for, and the MiB ends seven chunks later, each written at least
+            // 5 ms after the one before.
+            assert!(elapsed >= ms(35), "{elapsed:?}");
         }
         _ => panic!("expected a transfer report"),
     }

@@ -61,12 +61,14 @@ bounded, route-scoped observations and its existing score calculation.
 ## Slow transfers
 
 Smart TCP streams, including explicit HTTP dials, also time how long each
-downstream burst takes to deliver its first MiB. Only time spent waiting for
-the remote counts: a reader that pauses because its own client is slow is not
-stalled. A burst starts with the first data of a stream when that read waited
-more than 19 ms, and with any data whose read waited more than 499 ms. Data
-that arrives within 1 ms of the burst start was already queued, so the burst
-restarts from it. Data that starts or restarts a burst does not count toward
+downstream burst takes to deliver its first MiB. A burst starts with the first
+data of a stream when that read waited more than 19 ms, and with any data
+whose read waited more than 499 ms. Only time a read spends waiting for the
+remote decides this: a reader that pauses because its own client is slow does
+not start a burst, but once a burst has started, all time until its MiB
+counts. After a burst starts or restarts, data whose read waited no more than
+1 ms was already queued, so the burst restarts from it; this repeats until a
+read has to wait. Data that starts or restarts a burst does not count toward
 its MiB. Each burst is reported at most once.
 
 For each group, destination and protocol, the first reported time becomes the

@@ -1,8 +1,8 @@
 //! Smart group transfer-time feedback.
 //!
 //! A TCP stream times how long each downstream burst takes to deliver its first
-//! MiB. Per destination, the fastest such time within a day is the baseline.
-//! A member that keeps needing at least four times the baseline (and at least
+//! MiB. Per destination, the first such time becomes the baseline, a time no
+//! slower replaces it, and a baseline not replaced for a day expires. A member that keeps needing at least four times the baseline (and at least
 //! two seconds) is demoted for new connections to that destination; when a
 //! second member is just as slow there, the destination itself is taken to be
 //! slow and the baseline is reset instead.
@@ -61,8 +61,9 @@ impl SmartTransferMeter {
     /// reported at most once.
     pub(super) fn data_received(&mut self, len: usize, now: Instant) -> Option<Duration> {
         let first_data = !std::mem::replace(&mut self.received, true);
-        // Only time spent waiting for the remote counts: a reader that stopped
-        // reading because its own consumer was slow has no pending request.
+        // Only time spent waiting for the remote starts a burst: a reader that
+        // stopped reading because its own consumer was slow has no pending
+        // request. Once a burst has started, all time until its MiB counts.
         let waited_ms = self
             .read_requested_at
             .take()
@@ -182,7 +183,11 @@ impl GroupRuntimeState {
             }
             site.slow_count = 0;
             if site.demoted_member.as_deref() == Some(member) {
-                recovered = site.demoted_member.take();
+                // A lapsed demotion no longer owns the member's failed record.
+                let demoted = site.demoted_member.take();
+                if now.saturating_duration_since(site.demoted_at) < SMART_SITE_TTL {
+                    recovered = demoted;
+                }
             }
             SmartTransferVerdict::Normal
         } else {
