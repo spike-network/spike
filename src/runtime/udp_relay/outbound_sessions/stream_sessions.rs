@@ -797,8 +797,12 @@ mod tests {
                     assert_eq!(body, expected);
                 }
                 let _ = verified_tx.send(());
+                // The flow may close with reply frames still unread, which resets the socket.
                 let mut rest = Vec::new();
-                stream.read_to_end(&mut rest).await.unwrap();
+                match stream.read_to_end(&mut rest).await {
+                    Ok(_) => {}
+                    Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset),
+                }
             });
 
             let config = Arc::new(crate::runtime::outbound::vless::VlessConfig {
