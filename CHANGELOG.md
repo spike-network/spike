@@ -261,11 +261,12 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   servers; `address, server:dns` answers with the address. Several targets with `server:` are
   rejected.
 - Smart groups time how long each downstream burst of a TCP stream takes to deliver its first
-  MiB. When one member keeps taking at least 2 seconds and four times the fastest time the
-  destination managed within a day (three times, each within 10 minutes of the last), it is
-  recorded as failed for that destination, which takes it out of the first tier for new
-  connections there. If a second member is just as slow there within 30 minutes, the destination
-  itself is taken to be slow and neither member stays demoted.
+  MiB. The fastest time recorded for a destination is its baseline, kept for a day after it was
+  last set. When one member keeps taking at least 2 seconds and four times the baseline (three
+  times, each within 10 minutes of the last), it is recorded as failed for that destination,
+  which takes it out of the first tier for new connections there. If a second member is just as
+  slow there within 30 minutes, the destination itself is taken to be slow and neither member
+  stays demoted.
 
 ### Changed
 

@@ -69,22 +69,24 @@ that arrives within 1 ms of the burst start was already queued, so the burst
 restarts from it. Data that starts or restarts a burst does not count toward
 its MiB. Each burst is reported at most once.
 
-For each group, destination and protocol, the fastest reported time within
-the last 24 hours is the baseline. A burst is slow when it took at least
-2 seconds and at least four times the baseline. Three slow bursts through the
-same member, each within 10 minutes of the previous one, demote that member:
-like a connection failure, it gets a failed record for the destination, which
-takes it out of the first tier for new connections there. While the demotion
-lasts, a connection through the member that merely receives its first data does
-not replace that record. A slow burst through another member restarts the
-streak, and a burst that is not slow ends it; when that burst comes through the
-demoted member, the member's failed record for the destination is withdrawn,
-whatever its cause. If a different member was demoted for the destination
-within the last 30 minutes, the third slow burst instead marks the destination
-itself as slow: the earlier member's failed record is withdrawn in the same
-way, no member is demoted, and the slow time becomes the baseline. Each
-destination remembers only its latest demotion: once another member is demoted
-there, the earlier one's record outlives its demotion.
+For each group, destination and protocol, the first reported time becomes the
+baseline, and a time no slower than the baseline replaces it. A baseline that
+has not been replaced for 24 hours expires, and the next reported time takes
+its place. A burst is slow when it took at least 2 seconds and at least four
+times the baseline; without a baseline, no burst is slow. Three slow bursts
+through the same member, each within 10 minutes of the previous one, demote
+that member: like a connection failure, it gets a failed record for the
+destination, which takes it out of the first tier for new connections there.
+While the demotion lasts, a connection through the member that merely receives
+its first data does not replace that record. A slow burst through another
+member restarts the streak, and a burst that is not slow ends it; when that
+burst comes through the demoted member, the member's failed record for the
+destination is withdrawn, whatever its cause. If a different member was demoted
+for the destination within the last 30 minutes, the third slow burst instead
+marks the destination itself as slow: the earlier member's failed record is
+withdrawn in the same way, no member is demoted, and the slow time becomes the
+baseline. Each destination remembers only its latest demotion: once another
+member is demoted there, the earlier one's record outlives its demotion.
 
 Baselines, streaks and demotions are kept in memory only. They start over after
 a reload or restart, and they are cleared with the group's other observations
