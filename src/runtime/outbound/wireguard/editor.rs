@@ -250,7 +250,9 @@ pub fn validate_wireguard_editor_profile(profile: &profile::Profile, name: &str)
     })
     .map_err(|_| {
         // Name the failing source without echoing the item, which may be a pasted secret.
-        if keystore_failed {
+        if keystore_failed && !crate::runtime::policy::keystore_is_valid(profile) {
+            anyhow!("The WireGuard private key is unavailable: the Keystore section is invalid")
+        } else if keystore_failed {
             anyhow!(
                 "The WireGuard private key is unavailable: its Keystore item doesn't exist or isn't a WireGuard private key"
             )
@@ -876,6 +878,17 @@ mod tests {
             assert!(error.contains("Keystore item"), "{error}");
             assert!(!error.contains("mock-secret"), "{error}");
         }
+        // An unrelated invalid item is reported as such.
+        let error = validate_wireguard_editor_profile(
+            &profile(&format!(
+                "mock-secret = type=wireguard-private-key, base64={key}\r\nmock-other = type=wireguard-private-key, base64=bW9jaw==\r\n"
+            )),
+            "test",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Keystore section is invalid"), "{error}");
+        assert!(!error.contains("mock-secret"), "{error}");
         // Other section errors keep the general message.
         let without_address = profile::parse_str(
             &format!(

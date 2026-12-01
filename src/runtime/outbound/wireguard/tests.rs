@@ -1118,7 +1118,13 @@ fn private_key_keystore_name_resolves_the_same_profile_keystore() {
         (
             "private-key-keystore-name = Missing".into(),
             item(&key(1)),
-            "unknown keystore item `Missing`",
+            "references no [Keystore] item",
+        ),
+        // A key pasted into the name field is not echoed.
+        (
+            format!("private-key-keystore-name = {}", key(1)),
+            item(&key(2)),
+            "references no [Keystore] item",
         ),
         (
             "private-key-keystore-name = TunnelKey".into(),
@@ -1135,7 +1141,50 @@ fn private_key_keystore_name_resolves_the_same_profile_keystore() {
         let error = format!("{error:#}");
         assert!(error.contains(expected), "unexpected error: {error}");
         assert!(!error.contains(&key(1)), "key material leaked: {error}");
+        assert!(!error.contains("Missing"), "item name echoed: {error}");
     }
+
+    // The last declaration of a name wins; names differing only in case collide.
+    let repeated = format!("{}{}", item(&key(1)), item(&key(3)));
+    let config = config_from_profile(
+        &tunnel("private-key-keystore-name = TunnelKey", &repeated),
+        "test",
+    )
+    .unwrap();
+    assert_eq!(config.private_key, [3; 32]);
+    let colliding = format!(
+        "{}tunnelkey = type=wireguard-private-key, base64={}\n",
+        item(&key(1)),
+        key(3)
+    );
+    let error = config_from_profile(
+        &tunnel("private-key-keystore-name = TunnelKey", &colliding),
+        "test",
+    )
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("name collision"), "{error:#}");
+
+    // Policy tables resolve the item, and a changed item changes the identity.
+    let leaf_config = |keystore: &str| {
+        let table = crate::runtime::policy::PolicyTable::from_profile(&tunnel(
+            "private-key-keystore-name = TunnelKey",
+            keystore,
+        ))
+        .unwrap();
+        match &table.find_leaf("Tunnel").unwrap().outbound {
+            crate::runtime::outbound::Outbound::WireGuard(config) => Arc::clone(config),
+            _ => unreachable!(),
+        }
+    };
+    let first = leaf_config(&item(&key(1)));
+    assert_eq!(first.identity_digest, inline.identity_digest);
+    assert_eq!(
+        leaf_config(&item(&key(1))).identity_digest,
+        first.identity_digest
+    );
+    let changed = leaf_config(&item(&key(3)));
+    assert_eq!(changed.private_key, [3; 32]);
+    assert_ne!(changed.identity_digest, first.identity_digest);
 }
 
 #[test]

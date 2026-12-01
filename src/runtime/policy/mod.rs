@@ -522,22 +522,17 @@ impl KeystoreStore {
         if name.is_empty() {
             bail!("private-key-keystore-name must name a [Keystore] item");
         }
-        let item = self.items.get(&name.to_ascii_lowercase()).ok_or_else(|| {
-            anyhow::anyhow!("private-key-keystore-name references unknown keystore item `{name}`")
-        })?;
+        // The name is not echoed: a key pasted into the wrong field would be.
+        let item = self
+            .items
+            .get(&name.to_ascii_lowercase())
+            .context("private-key-keystore-name references no [Keystore] item")?;
         if item.kind != KeystoreItemKind::WireguardPrivateKey {
-            bail!(
-                "private-key-keystore-name `{}` must reference a wireguard-private-key keystore item",
-                item.name
-            );
+            bail!("private-key-keystore-name must reference a wireguard-private-key keystore item");
         }
         // Declarations are validated when the store is built.
-        crate::profile::decode_wireguard_key(&item.base64).with_context(|| {
-            format!(
-                "private-key-keystore-name `{}`: invalid WireGuard private key",
-                item.name
-            )
-        })
+        crate::profile::decode_wireguard_key(&item.base64)
+            .context("private-key-keystore-name references an invalid WireGuard private key")
     }
 }
 
@@ -545,6 +540,11 @@ impl KeystoreStore {
 /// profile's [Keystore] items, with the runtime's last-declaration lookup.
 pub(crate) fn wireguard_keystore_private_key(profile: &Profile, name: &str) -> Result<[u8; 32]> {
     KeystoreStore::from_profile(profile)?.wireguard_private_key(name)
+}
+
+/// Whether the profile's [Keystore] items are all valid, as the runtime reads them.
+pub(crate) fn keystore_is_valid(profile: &Profile) -> bool {
+    KeystoreStore::from_profile(profile).is_ok()
 }
 
 /// Local editor import. Validate material before exposing an editable definition.
