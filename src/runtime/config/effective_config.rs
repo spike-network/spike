@@ -942,33 +942,43 @@ fn redact_profile_line(line: &str) -> String {
     redacted
 }
 
-/// Masks the value of every `key=value` assignment of `key` in `line`,
-/// including `key = value` with spaces around `=`. The key must start the
-/// line or follow whitespace, `,` or `(`, so `private-key` does not match
-/// `ssh-private-key` or `private-key-keystore-name`.
+/// Masks the value of every `key=value` assignment whose key ends with `key`
+/// in `line`, including `key = value` with spaces around `=`. A prefixed key
+/// such as `shadow-tls-password` is masked too; `private-key-keystore-name`
+/// is not, because `-` rather than `=` follows `private-key`. A quoted value
+/// runs to its closing quote; otherwise a value ends at a comma or whitespace,
+/// or at `)` inside an unclosed `(` such as a WireGuard peer list.
 fn redact_inline_assignment(line: &str, key: &str) -> String {
     let lower = line.to_ascii_lowercase();
     let mut redacted = String::with_capacity(line.len());
     let mut copied = 0;
     let mut search = 0;
     while let Some(found) = lower[search..].find(key) {
-        let start = search + found;
-        search = start + key.len();
-        let follows_boundary = lower[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | '('));
-        let after_key = &line[search..];
-        let Some(after_eq) = after_key.trim_start_matches([' ', '\t']).strip_prefix('=') else {
+        search += found + key.len();
+        let Some(after_eq) = line[search..]
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix('=')
+        else {
             continue;
         };
-        if !follows_boundary {
-            continue;
-        }
         let value_at = line.len() - after_eq.trim_start_matches([' ', '\t']).len();
-        let end = line[value_at..]
-            .find([',', ' ', '\t'])
-            .map_or(line.len(), |index| value_at + index);
+        let value = &line[value_at..];
+        let end = if let Some(quoted) = value.strip_prefix('"') {
+            quoted
+                .find('"')
+                .map_or(line.len(), |index| value_at + 1 + index + 1)
+        } else {
+            let opened = line[..value_at].matches('(').count();
+            let closed = line[..value_at].matches(')').count();
+            let ends: &[char] = if opened > closed {
+                &[',', ' ', '\t', ')']
+            } else {
+                &[',', ' ', '\t']
+            };
+            value
+                .find(ends)
+                .map_or(line.len(), |index| value_at + index)
+        };
         if end == value_at {
             continue;
         }
@@ -1356,10 +1366,42 @@ mod tests {
         assert!(redacted.contains("mock-wg = type=wireguard-private-key, base64=<redacted>"));
         assert!(redacted.contains("\nprivate-key = <redacted>\n"));
         assert!(redacted.contains("private-key-keystore-name = mock-wg"));
-        // A value runs to the next separator, so a closing parenthesis goes with it.
         assert!(redacted.contains(
-            "peer = (public-key = bW9jay1wdWI=, preshared-key = <redacted>, (public-key = bW9jay1wdWI=, preshared-key=<redacted>\n"
+            "peer = (public-key = bW9jay1wdWI=, preshared-key = <redacted>), (public-key = bW9jay1wdWI=, preshared-key=<redacted>)\n"
         ));
+        assert!(redacted.contains("argument=base64=kept"));
+    }
+
+    #[test]
+    fn profile_text_masks_prefixed_quoted_and_mixed_case_keys() {
+        let text = "[KEYSTORE]\n\
+            # mock-old = type=p12, Base64 = bW9jay1jb21tZW50\n\
+            mock-p12 = type=p12, Base64 = bW9jay11cHBlcg== # mock-note\n\
+            [Proxy]\n\
+            mock-snell = snell, 192.0.2.1, 443, psk=mock-psk, shadow-tls-password=mock-shadow-secret\n\
+            mock-hy = hysteria2, 192.0.2.2, 443, Obfs-Password = mock-obfs-secret, password=\"mock quoted\"\n\
+            [WireGuard mock]\n\
+            Private-Key = bW9jay1taXhlZA==\n\
+            [Script]\n\
+            mock = type=generic, script-path=mock.js, argument=base64=kept";
+        let redacted = redact_profile_text(text);
+        for secret in [
+            "bW9jay1jb21tZW50",
+            "bW9jay11cHBlcg==",
+            "mock-psk",
+            "mock-shadow-secret",
+            "mock-obfs-secret",
+            "mock quoted",
+            "quoted",
+            "bW9jay1taXhlZA==",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked:\n{redacted}");
+        }
+        assert!(redacted.contains("Base64 = <redacted> # mock-note"));
+        assert!(redacted.contains("shadow-tls-password=<redacted>\n"));
+        assert!(redacted.contains("Obfs-Password = <redacted>, password=<redacted>\n"));
+        assert!(redacted.contains("\nPrivate-Key = <redacted>\n"));
+        // Leaving [Keystore] stops masking base64 material.
         assert!(redacted.contains("argument=base64=kept"));
     }
 
