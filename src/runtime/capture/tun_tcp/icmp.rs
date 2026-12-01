@@ -633,8 +633,8 @@ pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
     Ok(drops)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(not(test), allow(dead_code))]
+// Only the privileged macOS socket test binds without a destination route.
+#[cfg(all(test, target_os = "macos"))]
 pub(super) fn bind_icmp_socket(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     destination: IpAddr,
