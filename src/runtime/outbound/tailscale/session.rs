@@ -915,6 +915,25 @@ fn status_nodes(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::
     )
 }
 
+/// The MagicDNS name and tailnet addresses of each node that has both, in
+/// status order. Records and routes take their names from the same nodes.
+fn status_named_nodes(
+    value: &serde_json::Value,
+) -> impl Iterator<Item = (String, Vec<IpAddr>)> + '_ {
+    status_nodes(value).filter_map(|node| {
+        let name = status_dns_name(node)?;
+        let addresses = node
+            .get("TailscaleIPs")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .filter_map(|address| address.parse::<IpAddr>().ok())
+            .collect::<Vec<_>>();
+        (!addresses.is_empty()).then_some((name, addresses))
+    })
+}
+
 /// Routes for the tailnet: its MagicDNS suffix, peer addresses and, with
 /// `short_names`, the bare names of its nodes.
 pub(super) fn dynamic_routes_from_status(
@@ -924,12 +943,11 @@ pub(super) fn dynamic_routes_from_status(
     let mut routes = crate::runtime::network::DynamicPolicyRoutes::default();
     if let Some(suffix) = status_magic_dns_suffix(value) {
         if short_names {
-            routes
-                .domains
-                .extend(status_nodes(value).filter_map(|node| {
-                    let name = status_dns_name(node)?;
+            routes.domains.extend(
+                status_named_nodes(value).filter_map(|(name, _)| {
                     magic_dns_short_name(&name, &suffix).map(str::to_string)
-                }));
+                }),
+            );
         }
         routes.domain_suffixes.push(suffix);
     }
@@ -991,21 +1009,7 @@ pub(super) fn magic_dns_from_status(
         .then(|| status_magic_dns_suffix(value))
         .flatten();
     let mut short_hosts = Vec::new();
-    for node in status_nodes(value) {
-        let Some(name) = status_dns_name(node) else {
-            continue;
-        };
-        let addresses = node
-            .get("TailscaleIPs")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .filter_map(|address| address.parse::<IpAddr>().ok())
-            .collect::<Vec<_>>();
-        if addresses.is_empty() {
-            continue;
-        }
+    for (name, addresses) in status_named_nodes(value) {
         if let Some(short) = suffix
             .as_deref()
             .and_then(|suffix| magic_dns_short_name(&name, suffix))

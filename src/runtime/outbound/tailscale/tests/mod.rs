@@ -740,10 +740,17 @@ fn short_names_resolve_and_route_bare_node_names_of_the_tailnet() {
     let status = serde_json::json!({
         "CurrentTailnet": { "MagicDNSSuffix": "Tailnet.Example.Test." },
         "Self": {
-            "DNSName": "mock-client.tailnet.example.test.",
+            "DNSName": "MOCK-Client.Tailnet.Example.Test.",
             "TailscaleIPs": ["100.64.0.1"]
         },
         "Peer": {
+            "nodekey:offline": {
+                "DNSName": "mock-offline.tailnet.example.test.",
+                "TailscaleIPs": []
+            },
+            "nodekey:unaddressed": {
+                "DNSName": "mock-unaddressed.tailnet.example.test."
+            },
             "nodekey:nas": {
                 "DNSName": "Mock-NAS.tailnet.example.test.",
                 "TailscaleIPs": ["100.64.0.9", "fd7a:115c:a1e0::9"]
@@ -776,6 +783,15 @@ fn short_names_resolve_and_route_bare_node_names_of_the_tailnet() {
     );
     // Only names in this tailnet's suffix have a bare name.
     assert!(!records.hosts.contains_key("mock-shared"));
+    // Nodes without a tailnet address get neither records nor routes.
+    for name in ["mock-offline", "mock-unaddressed"] {
+        assert!(!records.hosts.contains_key(name));
+        assert!(
+            !records
+                .hosts
+                .contains_key(&format!("{name}.tailnet.example.test"))
+        );
+    }
 
     let mut routes = dynamic_routes_from_status(&status, true);
     routes.domains.sort();

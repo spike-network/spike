@@ -4956,6 +4956,55 @@ FINAL,DIRECT
     );
 }
 
+#[test]
+fn tailscale_routes_reach_the_router_only_with_auto_add_magic_dns_rule() {
+    let profile = parse_str(
+        r#"
+[Proxy]
+Routed = tailscale, section-name=mock-routed
+Unrouted = tailscale, section-name=mock-unrouted
+[Tailscale mock-routed]
+auth-key = mock-secret
+magic-dns-short-name = true
+[Tailscale mock-unrouted]
+auth-key = mock-secret
+auto-add-magic-dns-rule = false
+magic-dns-short-name = true
+[Rule]
+FINAL,DIRECT
+"#,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
+    let router = Arc::new(Router::from_profile(&profile, PathBuf::from(".")));
+    let geoip = crate::runtime::geoip::GeoDb::empty();
+    engine.attach_runtime_router(crate::runtime::snapshot::policy_router(&router, &geoip));
+
+    let config = |policy: &str| {
+        let Outbound::Tailscale(config) = &engine.table().find_leaf(policy).unwrap().outbound
+        else {
+            panic!("expected Tailscale leaf");
+        };
+        config.clone()
+    };
+    assert!(
+        engine
+            .tailscale_route_sink("Routed", &config("Routed"))
+            .is_some()
+    );
+    // Short names still resolve inside the session, but no routes are
+    // published to the router.
+    assert!(
+        engine
+            .tailscale_route_sink("Unrouted", &config("Unrouted"))
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn smart_backup_delay_ignores_avoided_members_unless_all_are_avoided() {
     let engine = engine_from_profile(
