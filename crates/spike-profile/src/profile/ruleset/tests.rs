@@ -522,7 +522,7 @@ fn inline_members_keep_their_physical_source_for_local_references() {
 
 #[test]
 fn ruleset_file_members_drop_inline_comments() {
-    let text = "DOMAIN,one.example.test // one\nIP-CIDR,192.0.2.0/24,no-resolve # two\nURL-REGEX,^http://three.example.test/a ; three\n";
+    let text = "DOMAIN,one.example.test // one\r\nIP-CIDR,192.0.2.0/24,no-resolve\t# two\r\nURL-REGEX,^http://three.example.test/a ; three\nAND,((DOMAIN,four.example.test),(DST-PORT,443)) // four\n";
     let url = "https://rules.example.test/notes.list";
     let dir = tempfile_dir();
     fs::write(dir.join("notes.list"), text).unwrap();
@@ -573,6 +573,11 @@ fn ruleset_file_members_drop_inline_comments() {
                     vec!["no-resolve".to_string()]
                 ),
                 ("URL-REGEX", Some("^http://three.example.test/a"), vec![]),
+                (
+                    "AND",
+                    Some("((DOMAIN,four.example.test),(DST-PORT,443))"),
+                    vec![]
+                ),
             ],
             "{reference}"
         );
