@@ -924,6 +924,19 @@ fn named_ruleset_requests_preserve_scope_and_reject_policy_injection() {
         )
     );
     request(&json!({"command":"validate_section_edit","original":source,"source":updated,"section":"Ruleset","arg":"First"}).to_string()).unwrap();
+    let noted = request(&json!({"command":"edit_ruleset_entry","source":source,"name":"First","mutation":{
+        "operation":"update","line":entry["line"],"expected_raw_line":entry["raw_line"],"definition":entry["definition"],"comment":"note"
+    }}).to_string()).unwrap();
+    assert_eq!(
+        noted["source"],
+        source.replace("#!MACOS-ONLY\r\n", "#!MACOS-ONLY // note\r\n")
+    );
+    let noted = request(
+        &json!({"command":"ruleset_entries","source":noted["source"],"name":"First"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(noted["entries"][0]["comment"], "note");
+    assert_eq!(noted["entries"][0]["requirement"], "#!MACOS-ONLY");
     assert!(request(&json!({"command":"validate_section_edit","original":source,"source":updated.replace("other.example.test", "changed.example.test"),"section":"Ruleset","arg":"First"}).to_string()).is_err());
     assert!(
         request(&json!({"command":"ruleset_entries","source":source,"name":"first"}).to_string())
@@ -1370,6 +1383,21 @@ fn external_ruleset_requests_use_plain_members_and_guard_bound_plans() {
     assert_eq!(
         entries["entries"][0]["definition"]["modifiers"],
         json!(["extended-matching"])
+    );
+    assert_eq!(entries["entries"][0]["comment"], json!(null));
+    let noted = request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"update","line":2,"expected_raw_line":entries["entries"][0]["raw_line"],"definition":entries["entries"][0]["definition"],"comment":"note"}}).to_string()).unwrap();
+    assert_eq!(
+        noted["source"],
+        original.replace("matching\r\n", "matching // note\r\n")
+    );
+    let noted = request(
+        &json!({"command":"ruleset_resource_entries","source":noted["source"]}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(noted["entries"][0]["comment"], "note");
+    assert_eq!(
+        noted["entries"][0]["value"],
+        "DOMAIN,example.test,extended-matching"
     );
     let candidate = request(&json!({"command":"edit_ruleset_resource_entry","source":original,"mutation":{"operation":"update","line":2,"expected_raw_line":document["entries"][0]["raw_line"],"definition":{"rule_type":"DOMAIN","value":"new.example.test","modifiers":["extended-matching"]}}}).to_string()).unwrap();
     let plan = request(&json!({"command":"plan_rule_resource_edit","declaration":declaration,"expected_resource_path":document["path"],"expected_binding":document["binding"],"content":candidate["source"]}).to_string()).unwrap();

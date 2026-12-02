@@ -626,6 +626,48 @@ pub fn serialize_proxy_definition(definition: &ProxyDefinition) -> Result<String
     Ok(body)
 }
 
+/// Split the inline comment of a physical line (without line ending) into its
+/// text and delimiter: `"//"`, `"#"` or `";"`.
+pub(in crate::profile) fn line_comment(content: &str) -> (Option<String>, Option<&'static str>) {
+    let (_, note) = crate::profile::strip_inline_comment(content);
+    let Some(note) = note else {
+        return (None, None);
+    };
+    let (delimiter, text) = if let Some(text) = note.strip_prefix("//") {
+        ("//", text)
+    } else if let Some(text) = note.strip_prefix('#') {
+        ("#", text)
+    } else if let Some(text) = note.strip_prefix(';') {
+        (";", text)
+    } else {
+        return (None, None);
+    };
+    (Some(text.trim().to_string()), Some(delimiter))
+}
+
+/// Set the inline comment of a physical line (without line ending), keeping
+/// its delimiter, or `//` for a line without one. `""` removes the comment.
+pub(in crate::profile) fn replace_inline_comment(
+    content: &str,
+    comment: &str,
+) -> Result<String, String> {
+    if comment.contains(['\r', '\n', '\0']) {
+        return Err("comments must be single-line text".into());
+    }
+    let code = crate::profile::strip_inline_comment(content).0.trim_end();
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Ok(code.to_string());
+    }
+    let delimiter = line_comment(content).1.unwrap_or("//");
+    let line = format!("{code} {delimiter} {comment}");
+    let (kept, note) = crate::profile::strip_inline_comment(&line);
+    if kept != code || note != Some(&line[code.len() + 1..]) {
+        return Err("comment cannot be kept after this declaration".into());
+    }
+    Ok(line)
+}
+
 /// Appends a ` // note` inline comment to a serialized list declaration body.
 pub(in crate::profile) fn with_inline_comment(
     body: &str,

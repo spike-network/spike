@@ -1,5 +1,6 @@
 //! Physical declarations for HTTP rewrites, mappings and port forwarding.
 
+use crate::profile::base::line_comment;
 use crate::profile::{Entry, ParseOptions, parse_str};
 use serde::{Deserialize, Serialize};
 
@@ -71,24 +72,6 @@ pub enum RewriteProfileMutation {
         expected_raw_line: String,
         enabled: bool,
     },
-}
-
-/// Split the inline comment of a physical line (without line ending).
-fn line_comment(content: &str) -> (Option<String>, Option<&'static str>) {
-    let (_, note) = crate::profile::strip_inline_comment(content);
-    let Some(note) = note else {
-        return (None, None);
-    };
-    let (delimiter, text) = if let Some(text) = note.strip_prefix("//") {
-        ("//", text)
-    } else if let Some(text) = note.strip_prefix('#') {
-        ("#", text)
-    } else if let Some(text) = note.strip_prefix(';') {
-        (";", text)
-    } else {
-        return (None, None);
-    };
-    (Some(text.trim().to_string()), Some(delimiter))
 }
 
 fn line_content(raw: &str) -> &str {

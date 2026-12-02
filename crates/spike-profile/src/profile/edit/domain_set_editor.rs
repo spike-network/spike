@@ -12,6 +12,8 @@ pub struct RuleResourceEntry {
     pub rule_type: Option<String>,
     pub error: Option<String>,
     pub definition: Option<crate::profile::RulesetDefinition>,
+    /// Inline comment text without its delimiter; rule set members only.
+    pub comment: Option<String>,
 }
 
 pub type DomainSetEntry = RuleResourceEntry;
@@ -98,6 +100,7 @@ pub fn domain_set_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
             }),
             rule_type: parsed.as_ref().ok().cloned(),
             error: parsed.err(),
+            comment: None,
         });
     }
     Ok(entries)

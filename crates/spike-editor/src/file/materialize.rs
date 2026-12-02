@@ -252,6 +252,7 @@ pub(crate) fn relocate_section_resources(
                             line: selected.line,
                             expected_raw_line: selected.raw_line.clone(),
                             definition,
+                            comment: None,
                         },
                     )
                 }

@@ -241,6 +241,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
   probe query takes through the active resolver.
 - Rule set file editing can disable a single member by keeping it as a `#` comment line and
   enable it again in place.
+- Rule set editing lists the inline comment of each member, in profile `[Ruleset]` sections and
+  rule set files, and can add, change or remove it. A changed comment keeps its delimiter and a new
+  one is written as ` // …`.
 - Command-line coverage for routing explanations, policy, UDP, DNS, encrypted DNS, and external IP
   tests, DNS lookup and trace, effective profile diffs, feature inspection, profile switching,
   interface and device reports, AEAD throughput benchmarks, and remote connection options.

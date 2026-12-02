@@ -1,8 +1,9 @@
 //! Physical edits of external RULE-SET text without synthetic profile sections.
 
+use crate::profile::base::{line_comment, replace_inline_comment, with_inline_comment};
 use crate::profile::{
     DomainSetEntry, RulesetDefinition, RulesetProfileMutation, parse_ruleset_definition,
-    serialize_ruleset_definition,
+    serialize_ruleset_definition, strip_inline_comment,
 };
 
 pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
@@ -17,34 +18,36 @@ pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, Str
         if body.is_empty() || body.starts_with(['#', ';']) || body.starts_with("//") {
             continue;
         }
-        let parsed = parse_ruleset_definition(body).and_then(|definition| {
+        let member = strip_inline_comment(body).0;
+        let parsed = parse_ruleset_definition(member).and_then(|definition| {
             serialize_ruleset_definition(&definition)?;
             Ok(definition)
         });
         entries.push(DomainSetEntry {
             line: index + 1,
             raw_line: raw.to_owned(),
-            value: body.to_owned(),
+            value: member.to_owned(),
             rule_type: parsed
                 .as_ref()
                 .ok()
                 .map(|definition| definition.rule_type.clone()),
             error: parsed.as_ref().err().cloned(),
             definition: parsed.ok(),
+            comment: line_comment(body).0,
         });
     }
     Ok(entries)
 }
 
 /// Rules kept behind `#` in a RULE-SET resource. `value` is the rule without
-/// the marker; other comments are not listed.
+/// the marker or its inline comment; other comments are not listed.
 pub fn ruleset_resource_disabled_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
     ruleset_resource_entries(source)?;
     Ok(source
         .split_inclusive('\n')
         .enumerate()
         .filter_map(|(index, raw)| {
-            let definition = disabled_ruleset_rule(raw)?;
+            let (definition, comment) = disabled_ruleset_rule(raw)?;
             Some(DomainSetEntry {
                 line: index + 1,
                 raw_line: raw.to_owned(),
@@ -52,16 +55,17 @@ pub fn ruleset_resource_disabled_entries(source: &str) -> Result<Vec<DomainSetEn
                 rule_type: Some(definition.rule_type.clone()),
                 error: None,
                 definition: Some(definition),
+                comment,
             })
         })
         .collect())
 }
 
-fn disabled_ruleset_rule(raw: &str) -> Option<RulesetDefinition> {
+fn disabled_ruleset_rule(raw: &str) -> Option<(RulesetDefinition, Option<String>)> {
     let body = raw.trim().strip_prefix('#')?.trim_start();
-    let definition = parse_ruleset_definition(body).ok()?;
+    let definition = parse_ruleset_definition(strip_inline_comment(body).0).ok()?;
     serialize_ruleset_definition(&definition).ok()?;
-    Some(definition)
+    Some((definition, line_comment(body).0))
 }
 
 /// Comments a RULE-SET member out with `#`, or restores a member disabled
@@ -148,10 +152,10 @@ pub fn edit_ruleset_resource_entry(
             expected_raw_line,
             comment,
         } => {
-            if comment.is_some_and(|comment| !comment.trim().is_empty()) {
-                return Err("ruleset files do not keep inline comments".into());
-            }
-            let body = serialize_ruleset_definition(&definition)?;
+            let body = with_inline_comment(
+                &serialize_ruleset_definition(&definition)?,
+                comment.as_deref(),
+            )?;
             let index = match (before_line, expected_raw_line) {
                 (Some(line), Some(raw)) => {
                     if !listed(line, &raw) {
@@ -178,18 +182,45 @@ pub fn edit_ruleset_resource_entry(
             line,
             expected_raw_line,
             definition,
+            comment,
         } => {
-            let index = checked(line, &expected_raw_line)?;
-            if entries[index].definition.as_ref() == Some(&definition) {
+            let entry = &entries[checked(line, &expected_raw_line)?];
+            let same_definition = entry.definition.as_ref() == Some(&definition);
+            let comment = comment
+                .as_deref()
+                .filter(|comment| comment.trim() != entry.comment.as_deref().unwrap_or(""));
+            if same_definition && comment.is_none() {
                 return Ok(source.to_owned());
             }
-            let body = serialize_ruleset_definition(&definition)?;
             let old = &lines[line - 1];
-            let indentation: String = old
-                .chars()
-                .take_while(|c| matches!(c, ' ' | '\t'))
-                .collect();
-            lines[line - 1] = format!("{indentation}{body}{}", ending(old));
+            let content = old.trim_end_matches(['\r', '\n']);
+            let member = content.trim_start_matches([' ', '\t']);
+            let indentation = &content[..content.len() - member.len()];
+            let code = strip_inline_comment(member).0;
+            // The member and its comment change independently; what is kept stays byte for byte.
+            let body = if same_definition {
+                code.to_owned()
+            } else {
+                serialize_ruleset_definition(&definition)?
+            };
+            let mut updated = format!("{indentation}{body}{}", &member[code.len()..]);
+            if let Some(comment) = comment {
+                updated = replace_inline_comment(&updated, comment)?;
+            }
+            let expected = comment.map_or(entry.comment.clone(), |comment| {
+                Some(comment.trim().to_owned()).filter(|comment| !comment.is_empty())
+            });
+            updated.push_str(ending(old));
+            lines[line - 1] = updated;
+            let result = lines.concat();
+            if !ruleset_resource_entries(&result)?.iter().any(|entry| {
+                entry.line == line
+                    && entry.definition.as_ref() == Some(&definition)
+                    && entry.comment == expected
+            }) {
+                return Err("comment cannot be kept after this declaration".into());
+            }
+            return Ok(result);
         }
         RulesetProfileMutation::Delete {
             line,
@@ -256,6 +287,7 @@ mod tests {
                 expected_raw_line: entries[0].raw_line.clone(),
                 definition: parse_ruleset_definition("DOMAIN,new.example.test,extended-matching")
                     .unwrap(),
+                comment: None,
             },
         )
         .unwrap();
@@ -388,6 +420,130 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn member_comments_are_listed_and_edited_in_place() {
+        let source = "DOMAIN,one.example.test  // one\r\n  #DOMAIN,two.example.test # two\r\nIP-CIDR,192.0.2.0/24,no-resolve\r\nUNKNOWN,old ; three\r\nDOMAIN,\"five.example.test\" // five\r\n";
+        let entries = ruleset_resource_entries(source).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.line, entry.value.as_str(), entry.comment.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "DOMAIN,one.example.test", Some("one")),
+                (3, "IP-CIDR,192.0.2.0/24,no-resolve", None),
+                (4, "UNKNOWN,old", Some("three")),
+                (5, "DOMAIN,\"five.example.test\"", Some("five")),
+            ]
+        );
+        let disabled = ruleset_resource_disabled_entries(source).unwrap();
+        assert_eq!(
+            (disabled[0].value.as_str(), disabled[0].comment.as_deref()),
+            ("DOMAIN,two.example.test", Some("two"))
+        );
+        let update = |index: usize, definition: &str, comment: Option<&str>| {
+            edit_ruleset_resource_entry(
+                source,
+                RulesetProfileMutation::Update {
+                    line: entries[index].line,
+                    expected_raw_line: entries[index].raw_line.clone(),
+                    definition: parse_ruleset_definition(definition).unwrap(),
+                    comment: comment.map(str::to_owned),
+                },
+            )
+        };
+        let one = "DOMAIN,one.example.test  // one";
+        for (index, definition, comment, from, to) in [
+            // A new member keeps the comment and its spacing.
+            (
+                0,
+                "DOMAIN,new.example.test",
+                None,
+                one,
+                "DOMAIN,new.example.test  // one",
+            ),
+            (
+                0,
+                "DOMAIN,one.example.test",
+                Some(" changed "),
+                one,
+                "DOMAIN,one.example.test // changed",
+            ),
+            (
+                0,
+                "DOMAIN,one.example.test",
+                Some(""),
+                one,
+                "DOMAIN,one.example.test",
+            ),
+            (0, "DOMAIN,one.example.test", Some("one"), one, one),
+            // A comment change keeps the member as written.
+            (
+                3,
+                "DOMAIN,five.example.test",
+                Some("changed"),
+                "// five",
+                "// changed",
+            ),
+            (
+                1,
+                "IP-CIDR,192.0.2.0/24,no-resolve",
+                Some("added"),
+                "no-resolve",
+                "no-resolve // added",
+            ),
+            // An undecodable member is replaced and keeps its delimiter.
+            (
+                2,
+                "DOMAIN,fixed.example.test",
+                None,
+                "UNKNOWN,old ; three",
+                "DOMAIN,fixed.example.test ; three",
+            ),
+            (
+                2,
+                "DOMAIN,fixed.example.test",
+                Some("fixed"),
+                "UNKNOWN,old ; three",
+                "DOMAIN,fixed.example.test ; fixed",
+            ),
+        ] {
+            assert_eq!(
+                update(index, definition, comment).unwrap(),
+                source.replace(from, to),
+                "{definition} {comment:?}"
+            );
+        }
+        assert!(update(0, "DOMAIN,one.example.test", Some("two\nlines")).is_err());
+
+        let added = edit_ruleset_resource_entry(
+            source,
+            RulesetProfileMutation::Add {
+                definition: parse_ruleset_definition("DOMAIN,added.example.test").unwrap(),
+                before_line: None,
+                expected_raw_line: None,
+                comment: Some("new".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            added,
+            format!("{source}DOMAIN,added.example.test // new\r\n")
+        );
+
+        // Commented members disable and restore with their comments.
+        let off =
+            set_ruleset_resource_entry_enabled(source, 1, &entries[0].raw_line, false).unwrap();
+        assert_eq!(off, format!("#{source}"));
+        let on =
+            set_ruleset_resource_entry_enabled(source, 2, &disabled[0].raw_line, true).unwrap();
+        assert_eq!(on, source.replace("#DOMAIN,two", "DOMAIN,two"));
+        assert_eq!(
+            ruleset_resource_entries(&on).unwrap()[1].comment.as_deref(),
+            Some("two")
         );
     }
 }

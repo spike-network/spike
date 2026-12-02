@@ -22,6 +22,8 @@ pub struct RulesetProfileEntry {
     pub requirement: Option<String>,
     pub definition: Option<RulesetDefinition>,
     pub error: Option<String>,
+    /// Inline comment text without its delimiter.
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,7 +33,7 @@ pub enum RulesetProfileMutation {
         definition: RulesetDefinition,
         before_line: Option<usize>,
         expected_raw_line: Option<String>,
-        /// Inline note kept after the declaration; profile rulesets only.
+        /// Inline comment written after the declaration as ` // …`.
         #[serde(default)]
         comment: Option<String>,
     },
@@ -39,6 +41,10 @@ pub enum RulesetProfileMutation {
         line: usize,
         expected_raw_line: String,
         definition: RulesetDefinition,
+        /// Absent or null keeps the current comment; `""` removes it. A new
+        /// comment keeps the line's delimiter.
+        #[serde(default)]
+        comment: Option<String>,
     },
     Delete {
         line: usize,
@@ -169,17 +175,19 @@ pub fn ruleset_profile_entries(
                     Ok(definition) => (Some(definition), None),
                     Err(error) => (None, Some(error)),
                 };
+                let raw_line = lines.get(line - 1).ok_or("ruleset line is missing")?;
                 entries.push(RulesetProfileEntry {
                     line: *line,
                     section_line: section.line,
                     body: value.clone(),
-                    raw_line: lines
-                        .get(line - 1)
-                        .ok_or("ruleset line is missing")?
-                        .to_string(),
+                    raw_line: raw_line.to_string(),
                     requirement: requirement.clone(),
                     definition,
                     error,
+                    comment: crate::profile::base::line_comment(
+                        raw_line.trim_end_matches(['\r', '\n']),
+                    )
+                    .0,
                 });
             }
         }
@@ -394,6 +402,78 @@ fn offset(source: &str, line: usize) -> usize {
         .sum()
 }
 
+/// Replace the declaration of `entry`, keeping its comment and annotations.
+fn replace_member(
+    source: &str,
+    name: &str,
+    entries: &[RulesetProfileEntry],
+    entry: &RulesetProfileEntry,
+    definition: &RulesetDefinition,
+) -> Result<String, String> {
+    let body = serialize_ruleset_definition(definition)?;
+    let start = offset(source, entry.line);
+    for (position, _) in entry.raw_line.match_indices(&entry.body) {
+        let mut candidate = source.to_string();
+        candidate.replace_range(start + position..start + position + entry.body.len(), &body);
+        let updated = ruleset_profile_entries(&candidate, name)?;
+        if updated.len() == entries.len()
+            && updated.iter().zip(entries).all(|(new, old)| {
+                if old.line == entry.line {
+                    new.line == old.line
+                        && new.section_line == old.section_line
+                        && new.requirement == old.requirement
+                        && new.comment == old.comment
+                        && new.definition.as_ref() == Some(definition)
+                } else {
+                    new == old
+                }
+            })
+        {
+            return Ok(candidate);
+        }
+    }
+    Err("ruleset edit would alter annotations".into())
+}
+
+/// Set or remove (`""`) the inline comment of the member on `line`, keeping
+/// its declaration and annotations.
+fn replace_member_comment(
+    source: &str,
+    name: &str,
+    line: usize,
+    comment: &str,
+) -> Result<String, String> {
+    let before = ruleset_profile_entries(source, name)?;
+    let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_string).collect();
+    let raw = lines.get(line - 1).ok_or("ruleset line is missing")?;
+    let content = raw.trim_end_matches(['\r', '\n']);
+    lines[line - 1] = format!(
+        "{}{}",
+        crate::profile::base::replace_inline_comment(content, comment)?,
+        &raw[content.len()..]
+    );
+    let result = lines.concat();
+    let after = ruleset_profile_entries(&result, name)?;
+    let expected = Some(comment.trim()).filter(|comment| !comment.is_empty());
+    let kept = before.len() == after.len()
+        && before.iter().zip(&after).all(|(old, new)| {
+            if old.line == line {
+                new.line == old.line
+                    && new.section_line == old.section_line
+                    && new.body == old.body
+                    && new.requirement == old.requirement
+                    && new.definition == old.definition
+                    && new.comment.as_deref() == expected
+            } else {
+                new == old
+            }
+        });
+    if !kept {
+        return Err("comment cannot be kept after this declaration".into());
+    }
+    Ok(result)
+}
+
 pub fn edit_ruleset_profile_entry(
     source: &str,
     name: &str,
@@ -443,36 +523,18 @@ pub fn edit_ruleset_profile_entry(
             line,
             expected_raw_line,
             definition,
+            comment,
         } => {
             let entry = selected(&entries, *line, expected_raw_line)?;
-            if entry.definition.as_ref() == Some(definition) {
-                return Ok(result);
+            let comment = comment
+                .as_deref()
+                .filter(|comment| comment.trim() != entry.comment.as_deref().unwrap_or(""));
+            if entry.definition.as_ref() != Some(definition) {
+                result = replace_member(source, name, &entries, entry, definition)?;
             }
-            let body = serialize_ruleset_definition(definition)?;
-            let start = offset(source, *line);
-            let mut replacement = None;
-            for (position, _) in expected_raw_line.match_indices(&entry.body) {
-                let mut candidate = source.to_string();
-                candidate
-                    .replace_range(start + position..start + position + entry.body.len(), &body);
-                let updated = ruleset_profile_entries(&candidate, name)?;
-                if updated.len() == entries.len()
-                    && updated.iter().zip(&entries).all(|(new, old)| {
-                        if old.line == *line {
-                            new.line == old.line
-                                && new.section_line == old.section_line
-                                && new.requirement == old.requirement
-                                && new.definition.as_ref() == Some(definition)
-                        } else {
-                            new == old
-                        }
-                    })
-                {
-                    replacement = Some(candidate);
-                    break;
-                }
+            if let Some(comment) = comment {
+                result = replace_member_comment(&result, name, *line, comment)?;
             }
-            result = replacement.ok_or("ruleset edit would alter annotations")?;
         }
         RulesetProfileMutation::Delete {
             line,
@@ -606,6 +668,7 @@ mod tests {
                 line: entries[0].line,
                 expected_raw_line: entries[0].raw_line.clone(),
                 definition: definition.clone(),
+                comment: None,
             },
         )
         .unwrap();
@@ -741,5 +804,72 @@ mod tests {
         .unwrap();
         assert!(added.contains("#!include child.list\r\n"));
         assert!(added.ends_with("DOMAIN,two.example.test\r\nDOMAIN,new.example.test\r\n"));
+    }
+
+    #[test]
+    fn member_comments_are_listed_and_edited_with_their_delimiter() {
+        let source = "[Ruleset Mock]\nDOMAIN,one.example.test // one\nDOMAIN,two.example.test #!MACOS-ONLY # two\nDOMAIN,three.example.test\n[Rule]\nRULE-SET,Mock,REJECT\nFINAL,DIRECT\n";
+        let entries = ruleset_profile_entries(source, "Mock").unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.comment.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("one"), Some("two"), None]
+        );
+        let update = |index: usize, definition: &str, comment: Option<&str>| {
+            edit_ruleset_profile_entry(
+                source,
+                "Mock",
+                &RulesetProfileMutation::Update {
+                    line: entries[index].line,
+                    expected_raw_line: entries[index].raw_line.clone(),
+                    definition: parse_ruleset_definition(definition).unwrap(),
+                    comment: comment.map(str::to_owned),
+                },
+            )
+        };
+        for (index, definition, comment, from, to) in [
+            (
+                0,
+                "DOMAIN,one.example.test",
+                Some("changed"),
+                "// one",
+                "// changed",
+            ),
+            (0, "DOMAIN,one.example.test", Some(""), " // one", ""),
+            (0, "DOMAIN,one.example.test", Some("one"), "", ""),
+            (
+                0,
+                "DOMAIN,new.example.test",
+                None,
+                "one.example.test",
+                "new.example.test",
+            ),
+            (
+                1,
+                "DOMAIN,two.example.test",
+                Some("changed"),
+                "# two",
+                "# changed",
+            ),
+            (
+                2,
+                "DOMAIN,four.example.test",
+                Some("added"),
+                "DOMAIN,three.example.test",
+                "DOMAIN,four.example.test // added",
+            ),
+        ] {
+            let updated = update(index, definition, comment).unwrap();
+            assert_eq!(
+                updated,
+                source.replacen(from, to, 1),
+                "{definition} {comment:?}"
+            );
+            let entry = &ruleset_profile_entries(&updated, "Mock").unwrap()[index];
+            assert_eq!(entry.requirement, entries[index].requirement);
+        }
+        assert!(update(0, "DOMAIN,one.example.test", Some("two\nlines")).is_err());
     }
 }

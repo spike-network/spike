@@ -334,6 +334,7 @@ pub(super) fn named_entries(content: &str, name: &str) -> Result<Vec<profile::Do
                 .map(|definition| definition.rule_type.clone()),
             error: entry.error,
             definition: entry.definition,
+            comment: entry.comment,
         })
         .collect())
 }
