@@ -1,6 +1,8 @@
 //! Physical edits of external RULE-SET text without synthetic profile sections.
 
-use crate::profile::base::{line_comment, replace_inline_comment, with_inline_comment};
+use crate::profile::base::{
+    comment_change, line_comment, replace_inline_comment, with_inline_comment,
+};
 use crate::profile::{
     DomainSetEntry, RulesetDefinition, RulesetProfileMutation, parse_ruleset_definition,
     serialize_ruleset_definition, strip_inline_comment,
@@ -186,9 +188,7 @@ pub fn edit_ruleset_resource_entry(
         } => {
             let entry = &entries[checked(line, &expected_raw_line)?];
             let same_definition = entry.definition.as_ref() == Some(&definition);
-            let comment = comment
-                .as_deref()
-                .filter(|comment| comment.trim() != entry.comment.as_deref().unwrap_or(""));
+            let comment = comment_change(comment.as_deref(), entry.comment.as_deref());
             if same_definition && comment.is_none() {
                 return Ok(source.to_owned());
             }
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn member_comments_are_listed_and_edited_in_place() {
-        let source = "DOMAIN,one.example.test  // one\r\n  #DOMAIN,two.example.test # two\r\nIP-CIDR,192.0.2.0/24,no-resolve\r\nUNKNOWN,old ; three\r\nDOMAIN,\"five.example.test\" // five\r\n";
+        let source = "DOMAIN,one.example.test  // one\r\n  #DOMAIN,two.example.test # two\r\nIP-CIDR,192.0.2.0/24,no-resolve\r\nUNKNOWN,old ; three\r\nDOMAIN,\"five.example.test\" // five\r\nDOMAIN,six.example.test //\r\n";
         let entries = ruleset_resource_entries(source).unwrap();
         assert_eq!(
             entries
@@ -437,6 +437,7 @@ mod tests {
                 (3, "IP-CIDR,192.0.2.0/24,no-resolve", None),
                 (4, "UNKNOWN,old", Some("three")),
                 (5, "DOMAIN,\"five.example.test\"", Some("five")),
+                (6, "DOMAIN,six.example.test", Some("")),
             ]
         );
         let disabled = ruleset_resource_disabled_entries(source).unwrap();
@@ -509,6 +510,14 @@ mod tests {
                 Some("fixed"),
                 "UNKNOWN,old ; three",
                 "DOMAIN,fixed.example.test ; fixed",
+            ),
+            // A delimiter left without text is still removed.
+            (
+                4,
+                "DOMAIN,six.example.test",
+                Some(""),
+                "DOMAIN,six.example.test //",
+                "DOMAIN,six.example.test",
             ),
         ] {
             assert_eq!(

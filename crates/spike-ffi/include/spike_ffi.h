@@ -213,11 +213,14 @@ char *spike_tun_prepare(const char *config_json);
  * and read_cached_profile_named_section_names {profile_path,section,expected_binding?} use
  * the loaded snapshot or pinned cache respectively; no resources are downloaded.
  * ruleset_schema {} returns member rule types/flags without FINAL/pre-matching.
- * ruleset_entries {source,name} reads ordered physical members without policy.
+ * ruleset_entries {source,name} reads ordered physical members without policy; each
+ * entry's comment holds its inline comment text without the delimiter, or null.
  * serialize_ruleset {definition:{rule_type,value,modifiers}} validates member fields.
  * edit_ruleset_entry {source,name,mutation:{operation,...}} supports add/update/delete/move;
  * line mutations require expected_raw_line, and add accepts before_line plus expected_raw_line
- * and an optional single-line comment kept as a trailing `// comment` (profile rulesets only).
+ * and an optional single-line comment written as a trailing `// comment`. update accepts an
+ * optional comment too: absent or null keeps it, "" removes it, and a changed one keeps its
+ * delimiter. Members disabled behind `#` are not updated in place.
  * validate_ruleset_file {path,name,installed_dir?} validates local/installed sources without fetching.
  * serialize_rule {definition} returns {body} with rule syntax/value validation.
  * update_rule_entry {source,line,expected_raw_line,definition}, delete_rule_entry
@@ -438,9 +441,11 @@ char *spike_tun_prepare(const char *config_json);
  * across names in the same file. Snapshot/cached named documents are read-only.
  * Managed ancestors stay read-only; remote children require a bound remote view
  * and are never resolved as local filenames or downloaded by this interface.
- * ruleset_resource_entries {source} inspects plain RULE-SET text without a section.
+ * ruleset_resource_entries {source} inspects plain RULE-SET text without a section;
+ * value excludes the inline comment, returned as comment like ruleset_entries.
  * edit_ruleset_resource_entry {source,mutation} uses the same typed add/update/delete/
- * move mutation as edit_ruleset_entry, with inherited policy and no conditions.
+ * move mutation as edit_ruleset_entry, comments included, with inherited policy and no
+ * conditions.
  * Script source commands: read_script_source {path,source_path,line,expected_raw_line}
  * returns {path,content,sha256,read_only,kind:local|inline}. For inline code, path is
  * the declaration's source document and the edit preserves its name/annotations.

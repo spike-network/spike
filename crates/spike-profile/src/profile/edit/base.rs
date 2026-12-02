@@ -645,6 +645,15 @@ pub(in crate::profile) fn line_comment(content: &str) -> (Option<String>, Option
     (Some(text.trim().to_string()), Some(delimiter))
 }
 
+/// The requested comment of an update when it differs from `current`. `""`
+/// also removes a delimiter left without text.
+pub(in crate::profile) fn comment_change<'a>(
+    requested: Option<&'a str>,
+    current: Option<&str>,
+) -> Option<&'a str> {
+    requested.filter(|comment| Some(comment.trim()).filter(|text| !text.is_empty()) != current)
+}
+
 /// Set the inline comment of a physical line (without line ending), keeping
 /// its delimiter, or `//` for a line without one. `""` removes the comment.
 pub(in crate::profile) fn replace_inline_comment(

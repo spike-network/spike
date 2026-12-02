@@ -526,9 +526,8 @@ pub fn edit_ruleset_profile_entry(
             comment,
         } => {
             let entry = selected(&entries, *line, expected_raw_line)?;
-            let comment = comment
-                .as_deref()
-                .filter(|comment| comment.trim() != entry.comment.as_deref().unwrap_or(""));
+            let comment =
+                crate::profile::base::comment_change(comment.as_deref(), entry.comment.as_deref());
             if entry.definition.as_ref() != Some(definition) {
                 result = replace_member(source, name, &entries, entry, definition)?;
             }
@@ -808,14 +807,14 @@ mod tests {
 
     #[test]
     fn member_comments_are_listed_and_edited_with_their_delimiter() {
-        let source = "[Ruleset Mock]\nDOMAIN,one.example.test // one\nDOMAIN,two.example.test #!MACOS-ONLY # two\nDOMAIN,three.example.test\n[Rule]\nRULE-SET,Mock,REJECT\nFINAL,DIRECT\n";
+        let source = "[Ruleset Mock]\nDOMAIN,one.example.test // one\nDOMAIN,two.example.test #!MACOS-ONLY # two\nDOMAIN,three.example.test\nDOMAIN,four.example.test //\n[Rule]\nRULE-SET,Mock,REJECT\nFINAL,DIRECT\n";
         let entries = ruleset_profile_entries(source, "Mock").unwrap();
         assert_eq!(
             entries
                 .iter()
                 .map(|entry| entry.comment.as_deref())
                 .collect::<Vec<_>>(),
-            [Some("one"), Some("two"), None]
+            [Some("one"), Some("two"), None, Some("")]
         );
         let update = |index: usize, definition: &str, comment: Option<&str>| {
             edit_ruleset_profile_entry(
@@ -859,6 +858,14 @@ mod tests {
                 Some("added"),
                 "DOMAIN,three.example.test",
                 "DOMAIN,four.example.test // added",
+            ),
+            // A delimiter left without text is still removed.
+            (
+                3,
+                "DOMAIN,four.example.test",
+                Some(""),
+                "DOMAIN,four.example.test //",
+                "DOMAIN,four.example.test",
             ),
         ] {
             let updated = update(index, definition, comment).unwrap();
