@@ -521,6 +521,65 @@ fn inline_members_keep_their_physical_source_for_local_references() {
 }
 
 #[test]
+fn ruleset_file_members_drop_inline_comments() {
+    let text = "DOMAIN,one.example.test // one\nIP-CIDR,192.0.2.0/24,no-resolve # two\nURL-REGEX,^http://three.example.test/a ; three\n";
+    let url = "https://rules.example.test/notes.list";
+    let dir = tempfile_dir();
+    fs::write(dir.join("notes.list"), text).unwrap();
+    for reference in [url, "notes.list"] {
+        let profile = crate::profile::parse_str(
+            &format!("[Rule]\nRULE-SET,{reference},REJECT\nFINAL,DIRECT\n"),
+            &ParseOptions {
+                expand_includes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = expand_profile_rules(
+            &profile,
+            &ExpandOptions {
+                base_dir: dir.clone(),
+                remote_texts: HashMap::from([(url.into(), text.into())]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
+            "{:?}",
+            report.diagnostics
+        );
+        let members: Vec<_> = report
+            .rules
+            .iter()
+            .filter(|r| r.rule.policy.as_deref() == Some("REJECT"))
+            .map(|r| {
+                (
+                    r.rule.rtype.as_str(),
+                    r.rule.value.as_deref(),
+                    r.rule.flags.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("DOMAIN", Some("one.example.test"), vec![]),
+                (
+                    "IP-CIDR",
+                    Some("192.0.2.0/24"),
+                    vec!["no-resolve".to_string()]
+                ),
+                ("URL-REGEX", Some("^http://three.example.test/a"), vec![]),
+            ],
+            "{reference}"
+        );
+    }
+}
+
+#[test]
 fn expand_local_ruleset() {
     let dir = tempfile_dir();
     let set_path = dir.join("ads.list");

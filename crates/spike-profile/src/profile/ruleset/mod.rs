@@ -536,7 +536,7 @@ fn expand_one(
                 let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
                     domain_set_line_to_rule(raw_line.trim())
                 } else {
-                    raw_line.trim().to_string()
+                    ruleset_file_member(raw_line)
                 };
                 expand_set_body_line(
                     profile,
@@ -781,7 +781,7 @@ fn expand_one(
         let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
             domain_set_line_to_rule(raw_line.trim())
         } else {
-            raw_line.trim().to_string()
+            ruleset_file_member(raw_line)
         };
         expand_set_body_line(
             profile,
@@ -1051,6 +1051,14 @@ fn format_set_body_line(body: &str, policy: &str) -> String {
         }
         _ => format!("{body},{policy}"),
     }
+}
+
+/// RULE-SET file line without its inline comment. Members of inline sets are
+/// already stripped by the profile parser.
+fn ruleset_file_member(raw_line: &str) -> String {
+    crate::profile::strip_inline_comment(raw_line.trim())
+        .0
+        .to_string()
 }
 
 /// DOMAIN-SET line → rule TYPE,VALUE (without policy).

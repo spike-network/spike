@@ -309,6 +309,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Rule set files drop the inline comment of a member line, written after whitespace as `// …`,
+  `# …` or `; …`, the same way inline `[Ruleset]` sections and rule lines do. The comment was
+  previously kept as part of the member's value or last parameter.
+
 - Redacted profile exports and profile comparisons mask `[Keystore]` `base64=` material, WireGuard
   `preshared-key` values, and secret keys written with spaces around `=`, such as a WireGuard
   section's `private-key = …`. A quoted secret value is masked up to its closing quote, past escaped
