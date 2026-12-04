@@ -504,7 +504,7 @@ async fn a_silent_server_fails_the_handshake_after_three_seconds() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (client_cfg, _) =
-        make_client_config(true, None, &[], None, false, None, None, false, 0).unwrap();
+        make_client_config(true, None, &[], None, false, None, None, false, 0, None).unwrap();
     endpoint.set_default_client_config(client_cfg);
     let started = std::time::Instant::now();
     let error = endpoint
@@ -922,7 +922,7 @@ async fn one_way_udp_lease_does_not_evict_shared_session_and_reuses_session_id()
 
 #[test]
 fn transport_config_applies_high_bdp_windows_client_bidi_limit_and_obfs_mtud() {
-    let (plain, no_brutal) = build_transport_config(None, false, 0);
+    let (plain, no_brutal) = build_transport_config(None, false, 0, None);
     assert!(no_brutal.is_none());
     let plain_dbg = format!("{plain:?}");
     assert!(
@@ -948,6 +948,7 @@ fn transport_config_applies_high_bdp_windows_client_bidi_limit_and_obfs_mtud() {
         Some(100_000_000),
         false,
         obfs_mtu_overhead(Some("mock-psk"), None),
+        None,
     );
     assert_eq!(
         brutal_handle.unwrap().mode(),
@@ -958,12 +959,16 @@ fn transport_config_applies_high_bdp_windows_client_bidi_limit_and_obfs_mtud() {
     let sal_dbg = format!("{sal:?}");
     assert!(sal_dbg.contains("upper_bound: 1444"), "{sal_dbg}");
 
-    let (gecko, _) =
-        build_transport_config(None, false, obfs_mtu_overhead(None, Some("mock-gecko")));
+    let (gecko, _) = build_transport_config(
+        None,
+        false,
+        obfs_mtu_overhead(None, Some("mock-gecko")),
+        None,
+    );
     let gecko_dbg = format!("{gecko:?}");
     assert!(gecko_dbg.contains("upper_bound: 1439"), "{gecko_dbg}");
 
-    let (policy, _) = build_transport_config(None, true, SALAMANDER_OVERHEAD);
+    let (policy, _) = build_transport_config(None, true, SALAMANDER_OVERHEAD, None);
     let policy_dbg = format!("{policy:?}");
     assert!(
         policy_dbg.contains("mtu_discovery_config: None"),

@@ -4326,6 +4326,32 @@ WithTimeout = url-test, Leaf, LeafExplicit, timeout=7
     assert_eq!(with_timeout.timeout, Some(Duration::from_secs(7)));
 }
 
+#[test]
+fn quic_dials_use_explicit_policy_timeout_then_general_timeout() {
+    let engine = engine_from_profile(
+        "[General]\ntest-timeout=12\n[Proxy]\n\
+         Default = hysteria2, proxy.example.test, 443, password=mock-pass\n\
+         Override = hysteria2, proxy.example.test, 443, password=mock-pass, test-timeout=4\n\
+         Stream = http, proxy.example.test, 443, test-timeout=30\n",
+    );
+    let options = |name| {
+        engine.leaf_quic_dial_options(
+            engine.find_leaf(name).unwrap(),
+            outbound::DialOptions::default(),
+        )
+    };
+    assert_eq!(
+        options("Default").quic_handshake_timeout,
+        Some(Duration::from_secs(12))
+    );
+    assert_eq!(options("Default").timeout, Duration::from_secs(12));
+    assert_eq!(
+        options("Override").quic_handshake_timeout,
+        Some(Duration::from_secs(4))
+    );
+    assert_eq!(options("Stream").quic_handshake_timeout, None);
+}
+
 #[tokio::test]
 async fn group_timeout_filters_automatic_group_candidates_by_probe_score() {
     let engine = engine_from_profile(

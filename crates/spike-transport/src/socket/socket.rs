@@ -176,6 +176,8 @@ pub struct DialOptions {
     pub read_etc_hosts: bool,
     /// Maximum time allowed for TCP connect + handshake.
     pub timeout: Duration,
+    /// Explicit timeout override for opening a QUIC proxy session.
+    pub quic_handshake_timeout: Option<Duration>,
     /// Optional physical interface selected by the concrete leaf policy.
     pub interface: Option<InterfaceBinding>,
     /// Address-family behavior for sockets created by this policy leaf.
@@ -207,6 +209,7 @@ impl Default for DialOptions {
             ipv6: false,
             read_etc_hosts: true,
             timeout: Duration::from_secs(10),
+            quic_handshake_timeout: None,
             interface: None,
             ip_version: IpVersion::Dual,
             tfo: false,

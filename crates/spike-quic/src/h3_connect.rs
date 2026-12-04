@@ -136,6 +136,7 @@ struct H3SessionKey {
     interface: Option<InterfaceBinding>,
     ecn: EcnMode,
     policy_transport: bool,
+    handshake_timeout: Option<Duration>,
 }
 
 struct H3Session {
@@ -276,6 +277,7 @@ impl H3Client {
             ip_version: opts.ip_version,
             interface: opts.interface,
             ecn: opts.ecn,
+            handshake_timeout: opts.quic_handshake_timeout,
             policy_transport,
         };
         let (_, pool) = self
@@ -312,6 +314,7 @@ impl H3Client {
             ip_version: opts.ip_version,
             interface: opts.interface,
             ecn: opts.ecn,
+            handshake_timeout: opts.quic_handshake_timeout,
             policy_transport,
         };
         let (_, pool) = self
@@ -842,6 +845,7 @@ impl H3Session {
             config,
             disable_sni,
             policy_transport,
+            opts.quic_handshake_timeout,
         )?);
         let connecting = endpoint
             .connect(peer, server_name)
@@ -1358,6 +1362,7 @@ fn make_client_config(
     config: &H3ConnectConfig,
     disable_sni: bool,
     policy_transport: bool,
+    handshake_timeout: Option<Duration>,
 ) -> Result<quinn::ClientConfig> {
     let alpn = if config.alpn.is_empty() {
         vec![b"h3".to_vec()]
@@ -1379,13 +1384,19 @@ fn make_client_config(
     let quic_tls = QuicClientConfig::try_from((*tls).clone())
         .map_err(|error| anyhow::anyhow!("HTTP/3 TLS config: {error}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client.transport_config(Arc::new(make_transport_config(policy_transport)));
+    client.transport_config(Arc::new(make_transport_config(
+        policy_transport,
+        handshake_timeout,
+    )));
     Ok(client)
 }
 
-fn make_transport_config(policy_transport: bool) -> quinn::TransportConfig {
+fn make_transport_config(
+    policy_transport: bool,
+    handshake_timeout: Option<Duration>,
+) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
-    crate::session::apply_liveness(&mut transport);
+    crate::session::apply_liveness(&mut transport, handshake_timeout);
     transport
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))

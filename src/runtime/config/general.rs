@@ -483,6 +483,7 @@ pub struct GeneralSettings {
     pub internet_test_url: Option<String>,
     /// Probe timeout (supports fractional seconds).
     pub test_timeout: Duration,
+    pub(crate) explicit_test_timeout: Option<Duration>,
     /// iOS-style LAN share: bind extra listeners on `0.0.0.0`.
     pub allow_wifi_access: bool,
     pub wifi_access_http_port: Option<u16>,
@@ -562,6 +563,7 @@ impl Default for GeneralSettings {
             proxy_test_url: "http://www.gstatic.com/generate_204".into(),
             internet_test_url: None,
             test_timeout: Duration::from_secs(5),
+            explicit_test_timeout: None,
             allow_wifi_access: false,
             wifi_access_http_port: None,
             wifi_access_socks5_port: None,
@@ -720,6 +722,7 @@ impl GeneralSettings {
                 "test-timeout" => {
                     if let Some(d) = parse_duration_secs(v) {
                         s.test_timeout = d;
+                        s.explicit_test_timeout = Some(d);
                     }
                 }
                 "allow-wifi-access" => {

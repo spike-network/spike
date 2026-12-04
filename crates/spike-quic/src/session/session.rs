@@ -16,12 +16,34 @@ pub const LIVENESS_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
 pub const LIVENESS_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Apply the shared dead-server detection to a proxy session transport.
-pub fn apply_liveness(transport: &mut quinn::TransportConfig) {
+pub fn apply_liveness(transport: &mut quinn::TransportConfig, handshake_timeout: Option<Duration>) {
     transport.keep_alive_interval(Some(LIVENESS_KEEP_ALIVE_INTERVAL));
-    // The idle timeout is carried in milliseconds.
-    transport.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
-        LIVENESS_IDLE_TIMEOUT.as_millis() as u32,
-    ))));
+    // Quinn applies this idle budget during the handshake too. Keep the
+    // default when no probe timeout was set or when it is shorter.
+    let idle = handshake_timeout
+        .unwrap_or_default()
+        .max(LIVENESS_IDLE_TIMEOUT);
+    let idle = quinn::IdleTimeout::try_from(idle)
+        .unwrap_or_else(|_| quinn::IdleTimeout::from(quinn::VarInt::MAX));
+    transport.max_idle_timeout(Some(idle));
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_quic_timeout_extends_the_default_liveness_budget() {
+    for (configured, expected_ms) in [
+        (None, 3000),
+        (Some(Duration::from_secs(1)), 3000),
+        (Some(Duration::from_secs(6)), 6000),
+    ] {
+        let mut config = quinn::TransportConfig::default();
+        apply_liveness(&mut config, configured);
+        let rendered = format!("{config:?}");
+        assert!(
+            rendered.contains(&format!("max_idle_timeout: Some({expected_ms})")),
+            "{rendered}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1179,6 +1179,7 @@ async fn independent_clients_isolate_scope_caches_and_telemetry() {
         interface: opts.interface,
         ecn: opts.ecn,
         policy_transport: false,
+        handshake_timeout: None,
     };
     client_a
         .sessions
@@ -1540,7 +1541,7 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
 
 #[test]
 fn transport_config_sets_high_bdp_windows_and_disables_server_bidi_streams() {
-    let direct = format!("{:?}", make_transport_config(false));
+    let direct = format!("{:?}", make_transport_config(false, None));
     assert!(
         direct.contains(&format!(
             "stream_receive_window: {:?},",
@@ -1581,7 +1582,7 @@ fn transport_config_sets_high_bdp_windows_and_disables_server_bidi_streams() {
         "{direct}"
     );
 
-    let policy = format!("{:?}", make_transport_config(true));
+    let policy = format!("{:?}", make_transport_config(true, None));
     assert!(
         policy.contains(&format!("initial_mtu: {POLICY_QUIC_MTU},")),
         "{policy}"

@@ -453,7 +453,7 @@ async fn open_leaf_datagram(
         } => bail!("h2-connect UDP relay is disabled for policy `{leaf_name}`"),
         _ => {}
     }
-    let opts = leaf.physical_dial_options(dial_options);
+    let opts = engine.leaf_quic_dial_options(&leaf, leaf.physical_dial_options(dial_options));
 
     let wireguard_session = if let Outbound::WireGuard(config) = &leaf.outbound {
         let underlying = config

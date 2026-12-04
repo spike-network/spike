@@ -13,7 +13,8 @@ impl PolicyEngine {
         dial_context: DialContext,
     ) -> Result<HttpDial> {
         probe::resume_probe().await;
-        let leaf_dial_opts = leaf.physical_dial_options(self.dial_options());
+        let leaf_dial_opts =
+            self.leaf_quic_dial_options(leaf, leaf.physical_dial_options(self.dial_options()));
         if !chain.last().is_some_and(|policy| policy == leaf_name) {
             if chain.iter().any(|policy| policy == leaf_name) {
                 chain.push(leaf_name.to_string());

@@ -370,6 +370,7 @@ fn dial_options(options: outbound::DialOptions) -> Value {
         tfo_override,
         tos,
         ecn,
+        quic_handshake_timeout: _,
     } = options;
     let interface = interface
         .map(|binding| json!([binding.name(), binding.allow_other(), binding.dns_follow()]));

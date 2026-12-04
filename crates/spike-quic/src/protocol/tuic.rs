@@ -23,6 +23,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -76,6 +77,7 @@ struct TuicSessionKey {
     interface: Option<InterfaceBinding>,
     ecn: EcnMode,
     policy_transport: bool,
+    handshake_timeout: Option<Duration>,
 }
 
 struct TuicSession {
@@ -117,6 +119,7 @@ fn session_key(
         ip_version: dial_opts.ip_version,
         interface: dial_opts.interface,
         ecn: dial_opts.ecn,
+        handshake_timeout: dial_opts.quic_handshake_timeout,
         policy_transport,
     }
 }
@@ -384,6 +387,7 @@ async fn connect_session(
         cfg.server_cert_verify_name.as_deref(),
         cfg.client_identity.as_deref(),
         policy_transport,
+        dial_opts.quic_handshake_timeout,
     )?);
 
     let connecting = endpoint
@@ -745,6 +749,7 @@ impl TuicUdpSession {
             cfg.server_cert_verify_name.as_deref(),
             cfg.client_identity.as_deref(),
             policy_transport,
+            dial_opts.quic_handshake_timeout,
         )?);
         let connecting = endpoint
             .connect(addr, server_name)
@@ -1154,6 +1159,7 @@ fn policy_peer(host: &str, port: u16) -> SocketAddr {
         .unwrap_or_else(|_| SocketAddr::from(([192, 0, 2, 1], port)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_client_config(
     skip_cert_verify: bool,
     server_cert_fingerprint_sha256: Option<[u8; 32]>,
@@ -1162,6 +1168,7 @@ fn make_client_config(
     verify_name: Option<&str>,
     client_identity: Option<&TlsClientIdentity>,
     policy_transport: bool,
+    handshake_timeout: Option<Duration>,
 ) -> Result<ClientConfig> {
     let tls = cached_tls_config_alpn_with_identity(
         skip_cert_verify,
@@ -1174,15 +1181,21 @@ fn make_client_config(
     let quic_tls =
         QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut config = ClientConfig::new(Arc::new(quic_tls));
-    config.transport_config(Arc::new(make_transport_config(policy_transport)));
+    config.transport_config(Arc::new(make_transport_config(
+        policy_transport,
+        handshake_timeout,
+    )));
     Ok(config)
 }
 
-fn make_transport_config(policy_transport: bool) -> quinn::TransportConfig {
+fn make_transport_config(
+    policy_transport: bool,
+    handshake_timeout: Option<Duration>,
+) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     // TUIC v5 has no CONNECT acknowledgement, so transport liveness must
     // expire a cached session after a server or network restart.
-    crate::session::apply_liveness(&mut transport);
+    crate::session::apply_liveness(&mut transport, handshake_timeout);
     transport
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))
@@ -1816,7 +1829,7 @@ mod tests {
 
     #[test]
     fn transport_config_sets_high_bdp_windows_and_disables_server_bidi_streams() {
-        let direct = format!("{:?}", make_transport_config(false));
+        let direct = format!("{:?}", make_transport_config(false, None));
         assert!(
             direct.contains(&format!(
                 "stream_receive_window: {:?},",
@@ -1857,7 +1870,7 @@ mod tests {
             "{direct}"
         );
 
-        let policy = format!("{:?}", make_transport_config(true));
+        let policy = format!("{:?}", make_transport_config(true, None));
         assert!(
             policy.contains(&format!("initial_mtu: {POLICY_QUIC_MTU},")),
             "{policy}"

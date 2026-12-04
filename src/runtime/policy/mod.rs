@@ -393,6 +393,7 @@ pub struct PolicyTable {
     /// From `[General] proxy-test-url` / `internet-test-url`.
     pub proxy_test_url: String,
     pub test_timeout: Duration,
+    pub(crate) explicit_test_timeout: Option<Duration>,
     pub proxy_test_udp: Option<UdpProbeTarget>,
     pub(crate) udp_policy_not_supported_behaviour:
         crate::runtime::general::UdpPolicyNotSupportedBehaviour,
@@ -799,6 +800,7 @@ impl PolicyTable {
             group_order,
             proxy_test_url,
             test_timeout,
+            explicit_test_timeout: general.explicit_test_timeout,
             proxy_test_udp,
             udp_policy_not_supported_behaviour,
             keystore,

@@ -580,6 +580,27 @@ impl PolicyEngine {
         self.find_leaf(name).map(LeafPolicy::is_plain_direct)
     }
 
+    pub(crate) fn leaf_quic_dial_options(
+        &self,
+        leaf: &LeafPolicy,
+        mut options: outbound::DialOptions,
+    ) -> outbound::DialOptions {
+        use outbound::Outbound;
+        if matches!(
+            leaf.outbound,
+            Outbound::Hysteria2 { .. }
+                | Outbound::Tuic { .. }
+                | Outbound::H2Connect { h3: true, .. }
+                | Outbound::Masque { .. }
+        ) {
+            options.quic_handshake_timeout = leaf.test_timeout.or(self.table.explicit_test_timeout);
+            if let Some(timeout) = options.quic_handshake_timeout {
+                options.timeout = options.timeout.max(timeout);
+            }
+        }
+        options
+    }
+
     pub(crate) fn has_policy(&self, name: &str) -> bool {
         self.table.has_policy(name)
     }
