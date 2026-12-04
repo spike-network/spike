@@ -1015,6 +1015,8 @@ alternatives that did not match. The connection timeline adds a `Sub-rule
 matched` note for the first eight and counts the rest. `/spike/rules/match`
 returns the same list.
 
+`decision_trace.route.direct`, when present, identifies a plain direct node
+independently of its configured `node` name. Aliases keep their original name.
 `decision_trace.route` names the node the current group selections lead to as
 soon as the rule matches, before the outbound dial starts; once the dial
 connects it is replaced with the route the connection actually took. The

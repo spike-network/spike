@@ -315,6 +315,9 @@ pub struct ControlConnectionDnsDecision {
 pub struct ControlConnectionRouteDecision {
     pub policy_chain: Vec<String>,
     pub node: Option<String>,
+    /// Whether the resolved node makes a plain direct connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
     pub group_steps: Vec<ControlConnectionGroupStep>,
     pub underlying_chain: Vec<String>,
 }
@@ -365,6 +368,7 @@ impl ControlConnectionRouteDecision {
         Self {
             policy_chain,
             node,
+            direct: None,
             group_steps,
             underlying_chain,
         }

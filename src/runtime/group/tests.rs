@@ -1936,6 +1936,7 @@ Bar = select, A, B
                 node: "A".to_string(),
             },
             "Foo -> A".to_string(),
+            None,
         )
         .await;
     let bar_conn = conn_log
@@ -1955,6 +1956,7 @@ Bar = select, A, B
                 node: "A".to_string(),
             },
             "Bar -> A".to_string(),
+            None,
         )
         .await;
     // Switch only Foo A→B: established tunnels keep their original routes.
@@ -2011,6 +2013,7 @@ Smart = smart, A, B
                 node: "A".to_string(),
             },
             "Foo -> A".to_string(),
+            None,
         )
         .await;
     let bar_conn = conn_log
@@ -2030,6 +2033,7 @@ Smart = smart, A, B
                 node: "A".to_string(),
             },
             "Bar -> A".to_string(),
+            None,
         )
         .await;
     let smart_conn = conn_log
@@ -2049,6 +2053,7 @@ Smart = smart, A, B
                 node: "A".to_string(),
             },
             "Smart -> A".to_string(),
+            None,
         )
         .await;
 

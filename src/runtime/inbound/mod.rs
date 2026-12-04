@@ -317,7 +317,13 @@ async fn preview_route_decision(
     let node = preview
         .final_node
         .or_else(|| preview.policy_chain.last().cloned());
-    crate::runtime::ControlConnectionRouteDecision::from_policy_chain(preview.policy_chain, node)
+    let direct = node.as_deref().and_then(|name| engine.plain_direct(name));
+    let mut decision = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+        preview.policy_chain,
+        node,
+    );
+    decision.direct = direct;
+    decision
 }
 
 /// Record the entry policy when no concrete outbound stream was produced.
@@ -344,9 +350,10 @@ pub(crate) async fn log_outbound_connected(
     // Record `chain` exactly once: tracing's text formatter appends duplicate
     // keys when a span field is updated more than once.
     if let Some((identity, chain)) = resolved {
+        let direct = engine.plain_direct(&identity.node);
         tracing::Span::current().record("chain", tracing::field::display(chain.as_str()));
         if let Some(recorded) = conn_log
-            .record_resolved_route(connection_id, identity, chain)
+            .record_resolved_route(connection_id, identity, chain, direct)
             .await
         {
             engine.retest_pending_active_route(recorded).await;
@@ -496,8 +503,8 @@ mod tests {
     #[tokio::test]
     async fn connection_trace_names_the_selected_node_before_the_dial() {
         let profile = parse_str(
-            "[Proxy]\nnode-a = http, 192.0.2.10, 8080\nnode-b = http, 192.0.2.11, 8080\n\
-             [Proxy Group]\nProxy = select, node-a, node-b\nLocal = select, DIRECT, node-a\n\
+            "[Proxy]\nnode-a = http, 192.0.2.10, 8080\nnode-b = http, 192.0.2.11, 8080\nmock-direct = direct\n\
+             [Proxy Group]\nProxy = select, node-a, node-b\nLocal = select, mock-direct, node-a\n\
              [Rule]\nDOMAIN-SUFFIX,local.example.test,Local\nFINAL,Proxy\n",
             &ParseOptions {
                 expand_includes: false,
@@ -510,9 +517,14 @@ mod tests {
         let router = Router::from_profile(&profile, PathBuf::from("."));
         let engine = PolicyEngine::new(PolicyTable::from_profile(&profile).unwrap());
         let log = ConnectionLog::new(10);
-        for (host, chain, node) in [
-            ("www.example.test", ["Proxy", "node-a"], "node-a"),
-            ("www.local.example.test", ["Local", "DIRECT"], "DIRECT"),
+        for (host, chain, node, direct) in [
+            ("www.example.test", ["Proxy", "node-a"], "node-a", false),
+            (
+                "www.local.example.test",
+                ["Local", "mock-direct"],
+                "mock-direct",
+                true,
+            ),
         ] {
             let route = resolve_policy_meta(
                 &general,
@@ -547,6 +559,7 @@ mod tests {
             let trace = view.decision_trace.unwrap();
             assert_eq!(trace.route.policy_chain, chain);
             assert_eq!(trace.route.node.as_deref(), Some(node));
+            assert_eq!(trace.route.direct, Some(direct));
         }
     }
 

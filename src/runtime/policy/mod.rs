@@ -321,6 +321,10 @@ impl From<Outbound> for LeafPolicy {
 }
 
 impl LeafPolicy {
+    pub(crate) fn is_plain_direct(&self) -> bool {
+        matches!(self.outbound, Outbound::Direct) && self.underlying.is_none()
+    }
+
     pub(crate) fn physical_dial_options(
         &self,
         base: crate::runtime::outbound::DialOptions,

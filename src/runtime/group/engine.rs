@@ -576,6 +576,10 @@ impl PolicyEngine {
         self.table.find_leaf(name)
     }
 
+    pub(crate) fn plain_direct(&self, name: &str) -> Option<bool> {
+        self.find_leaf(name).map(LeafPolicy::is_plain_direct)
+    }
+
     pub(crate) fn has_policy(&self, name: &str) -> bool {
         self.table.has_policy(name)
     }

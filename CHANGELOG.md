@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Plain aliases of `DIRECT` count as direct traffic while retaining their
+  configured names in the request list and policy totals.
+
 - On Windows, `PROCESS-NAME` rules with `include-children` also match verified
   parent processes of the local connection owner. Reused parent IDs are ignored.
 

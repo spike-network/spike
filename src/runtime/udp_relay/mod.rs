@@ -99,6 +99,7 @@ pub(crate) async fn open_udp_session(
     }
     let suppress_smart_failure = Arc::new(AtomicBool::new(false));
     let wake_epoch = crate::runtime::network::transport_wake_epoch();
+    let direct = leaf.is_plain_direct();
     let mut datagram = open_leaf_datagram(
         &engine,
         &leaf_name,
@@ -164,6 +165,7 @@ pub(crate) async fn open_udp_session(
         policy_chain,
         Some(leaf_name.clone()),
     );
+    route_decision.direct = Some(direct);
     for step in &mut route_decision.group_steps {
         step.manual = group_choices
             .iter()

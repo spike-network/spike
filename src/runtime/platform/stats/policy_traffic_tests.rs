@@ -74,6 +74,7 @@ async fn policy_totals_include_live_bytes_and_survive_completion_and_recent_evic
             node: "Mock Leaf".into(),
         },
         "Mock Group -> Mock Leaf".into(),
+        None,
     )
     .await
     .unwrap();

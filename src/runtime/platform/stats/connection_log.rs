@@ -779,6 +779,7 @@ impl ConnectionLog {
         id: u64,
         identity: ResolvedRouteIdentity,
         display_chain: String,
+        direct: Option<bool>,
     ) -> Option<RecordedResolvedRoute> {
         let mut state = self.state.write().await;
         let connection = state.live.get_mut(&id)?;
@@ -809,6 +810,7 @@ impl ConnectionLog {
                 identity.policy_chain.clone(),
                 Some(identity.node.clone()),
             );
+            trace.route.direct = direct;
         }
         let pending_groups = std::mem::take(&mut connection.pending_route_retests);
         state.touch(id);

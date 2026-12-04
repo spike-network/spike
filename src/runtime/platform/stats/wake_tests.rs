@@ -86,6 +86,7 @@ async fn system_wake_preserves_direct_loopback_and_existing_cancellation_reason(
             node: "DIRECT".into(),
         },
         "Local -> DIRECT".into(),
+        None,
     )
     .await;
     let proxy_loopback = start(&log, "127.0.0.1", "Proxy", "http").await;

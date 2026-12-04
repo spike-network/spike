@@ -55,6 +55,7 @@ async fn connection_timeline_survives_completion_and_json_roundtrip() {
             policy_chain: vec!["DIRECT".into()],
         },
         "DIRECT".into(),
+        None,
     )
     .await;
     assert!(log.snapshot().await.0 > before.0);
@@ -263,6 +264,7 @@ async fn route_update_does_not_mutate_an_already_captured_trace() {
             node: "Mock Leaf".into(),
         },
         "Mock Group -> Mock Leaf".into(),
+        None,
     )
     .await
     .unwrap();

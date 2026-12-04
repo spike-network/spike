@@ -605,12 +605,13 @@ fn control_totals(upload_bytes: u64, download_bytes: u64) -> crate::runtime::Con
 }
 
 fn connection_is_direct(connection: &ControlConnection) -> bool {
-    connection
-        .decision_trace
-        .as_ref()
-        .and_then(|trace| trace.route.node.as_deref())
-        .unwrap_or(connection.policy.as_str())
-        == "DIRECT"
+    let route = connection.decision_trace.as_ref().map(|trace| &trace.route);
+    route.and_then(|route| route.direct).unwrap_or_else(|| {
+        route
+            .and_then(|route| route.node.as_deref())
+            .unwrap_or(&connection.policy)
+            == "DIRECT"
+    })
 }
 
 /// Alternate anyhow form so logs and connection records keep the cause chain.
@@ -1447,6 +1448,7 @@ pub mod bench {
                 node: "node-a".into(),
             },
             "Proxy -> node-a".into(),
+            None,
         )
         .await;
     }

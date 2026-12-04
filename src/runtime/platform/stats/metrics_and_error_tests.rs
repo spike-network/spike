@@ -190,7 +190,7 @@ async fn resolved_route_recorded_before_retest_is_returned_in_batch() {
     };
 
     let recorded = log
-        .record_resolved_route(id, route.clone(), "Foo -> A".into())
+        .record_resolved_route(id, route.clone(), "Foo -> A".into(), None)
         .await
         .unwrap();
     assert!(recorded.pending_groups.is_empty());
@@ -225,7 +225,7 @@ async fn retest_started_before_route_recording_is_returned_as_pending() {
         node: "A".into(),
     };
     let recorded = log
-        .record_resolved_route(id, route.clone(), "Foo -> A".into())
+        .record_resolved_route(id, route.clone(), "Foo -> A".into(), None)
         .await
         .unwrap();
     assert_eq!(recorded.snapshot, LiveRouteSnapshot { id, route });
@@ -825,6 +825,37 @@ fn traffic_history_aggregates_periods_routes_and_rankings() {
     assert_eq!(overview.history.len(), 1);
     assert_eq!(overview.rankings.domains[0].label, "direct.example");
     assert_eq!(overview.rankings.policies.len(), 2);
+}
+
+#[test]
+fn traffic_history_counts_plain_direct_aliases_without_renaming_them() {
+    let history = TrafficHistory::default();
+    let mut connection = traffic_connection(1, "mock-direct", "example.test", 100, 300);
+    let mut route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+        vec!["mock-direct".into()],
+        Some("mock-direct".into()),
+    );
+    route.direct = Some(true);
+    connection.decision_trace = Some(crate::runtime::ControlConnectionDecisionTrace {
+        rule: "FINAL".into(),
+        rule_value: None,
+        matched_sub_rules: Vec::new(),
+        rule_policy: connection.policy.clone(),
+        pre_matching: false,
+        dns: crate::runtime::ControlConnectionDnsDecision {
+            mode: "none".into(),
+            addresses: Vec::new(),
+        },
+        route,
+    });
+    history.record_connection_at(&connection, 1_700_000_000_000);
+    let overview = history.snapshot(TrafficMetricsSnapshot {
+        sampled_at_unix_ms: 1_700_000_000_000,
+        ..Default::default()
+    });
+    assert_eq!(overview.direct.download_bytes, 300);
+    assert_eq!(overview.proxied.download_bytes, 0);
+    assert_eq!(overview.rankings.policies[0].label, "mock-direct");
 }
 
 #[tokio::test]
