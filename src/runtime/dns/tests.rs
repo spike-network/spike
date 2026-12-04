@@ -1626,9 +1626,10 @@ async fn diagnostic_interface_binds_doh3_socket() {
 
 #[tokio::test]
 async fn doh3_posts_dns_messages_and_reuses_one_connection() {
+    const QUERIES: usize = 128;
     let endpoint = encrypted_quic_test_endpoint("doh3.test", b"h3");
     let port = endpoint.local_addr().unwrap().port();
-    let server = tokio::spawn(serve_doh3_queries(endpoint, 2));
+    let server = tokio::spawn(serve_doh3_queries(endpoint, QUERIES));
     let resolver = DnsResolver::new(DnsConfig {
         encrypted: vec![EncryptedUpstream::Doh3 {
             url: format!("h3://doh3.test:{port}/dns-query"),
@@ -1640,7 +1641,10 @@ async fn doh3_posts_dns_messages_and_reuses_one_connection() {
         ..Default::default()
     });
 
-    for name in ["doh3-first.test", "doh3-second.test"] {
+    let expected = (0..QUERIES)
+        .map(|index| format!("query-{index}.example.test"))
+        .collect::<Vec<_>>();
+    for name in &expected {
         let query = build_query(name, 1).unwrap();
         let addresses = resolver
             .exchange_validated(&resolver.cfg.encrypted[0], &query, 1)
@@ -1655,7 +1659,7 @@ async fn doh3_posts_dns_messages_and_reuses_one_connection() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(names, ["doh3-first.test", "doh3-second.test"]);
+    assert_eq!(names, expected);
 }
 
 #[tokio::test]

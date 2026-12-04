@@ -199,6 +199,49 @@ async fn goaway_marks_session_unavailable_for_reuse() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn h2_peer_disconnect_releases_a_flow_control_blocked_write() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (disconnect, closed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut builder = h2::server::Builder::new();
+        builder.initial_window_size(0);
+        let mut connection = builder.handshake::<_, Bytes>(server_io).await.unwrap();
+        let (request, mut response) = connection.accept().await.unwrap().unwrap();
+        let send = response
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        tokio::select! { _ = closed => {}, _ = connection.accept() => {} }
+        drop((request, send));
+    });
+    let session = H2Session::from_h2_io(&test_config(), client_io)
+        .await
+        .unwrap();
+    let mut tunnel = session
+        .open_tunnel(
+            "target.example.test",
+            443,
+            session.try_reserve(3).unwrap(),
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    let write = async {
+        use tokio::io::AsyncWriteExt;
+        tunnel.write_all(b"blocked write").await
+    };
+    tokio::pin!(write);
+    assert!(futures_util::poll!(&mut write).is_pending());
+    disconnect.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    server.await.unwrap();
+}
+
 fn test_config() -> H2ConnectConfig {
     H2ConnectConfig {
         server: "proxy.example.test".into(),
