@@ -71,6 +71,20 @@ Missing one address family's default route does not make the other unavailable.
 macOS missing-route diagnostics are recognized regardless of the command's exit
 status, and a missing scoped route proceeds to the next reachable interface.
 
+## Embedded policy details
+
+The local embedded host can request `policy_details` for an exact policy `name`
+and the current status `revision`. This reads the running snapshot, including
+policies loaded through `policy-path` and policies derived for a group relay.
+The result includes `type`, `host`, `port`, `username`, `underlying_proxy`,
+`udp`, and `credential_kind`. Fields without applicable values are null. An
+outdated revision or unknown policy fails the request.
+
+The host should set `reveal_credential: true` only after an explicit user action.
+Only then can `credential` contain an applicable password, pre-shared key, token
+or UUID. The command is unavailable to HTTP and scripts. Hosts must not log or
+persist the result.
+
 ## Embedded host event lifecycle
 
 After an embedded runtime stops, its FFI event reader drains buffered events

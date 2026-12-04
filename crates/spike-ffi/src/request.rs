@@ -201,6 +201,12 @@ pub enum RuntimeRequest {
     SystemProxyBypass,
     Groups,
     Policies,
+    PolicyDetails {
+        name: String,
+        revision: u64,
+        #[serde(default)]
+        reveal_credential: bool,
+    },
     PolicyAvoidance,
     AddTemporaryRule {
         rule: String,
@@ -609,6 +615,11 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         RuntimeRequest::Policies => {
             serde_json::to_value(plane.list_policies().await).context("serialize policy catalog")
         }
+        RuntimeRequest::PolicyDetails {
+            name,
+            revision,
+            reveal_credential,
+        } => plane.embedded_policy_details(&name, revision, reveal_credential),
         RuntimeRequest::PolicyAvoidance => serde_json::to_value(plane.avoided_policies().await)
             .context("serialize policy avoidance"),
         RuntimeRequest::AddTemporaryRule { rule } => {

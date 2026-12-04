@@ -5,6 +5,7 @@ mod gateway;
 mod http_dispatch;
 mod modules;
 mod network;
+mod policy_details;
 mod reload;
 pub(super) mod resource_refresh;
 mod resources;

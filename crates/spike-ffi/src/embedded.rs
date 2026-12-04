@@ -267,7 +267,12 @@ mod tests {
         std::fs::write(
             &profile,
             "[General]\nloglevel = error\n[Proxy]\nmock-proxy = http, 192.0.2.1, 443\n\
-             [Proxy Group]\nmock-group = select, mock-proxy\n[Rule]\nFINAL,DIRECT\n",
+             [Proxy Group]\nmock-group = select, mock-proxy, policy-path=mock-provider.list, underlying-proxy=DIRECT\n[Rule]\nFINAL,DIRECT\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("mock-provider.list"),
+            "mock-imported = socks5, proxy.example.test, 1080, mock-user, mock-pass\n",
         )
         .unwrap();
         let mixed_port = reserve_port();
@@ -301,6 +306,36 @@ mod tests {
         for name in ["mock-proxy", "DIRECT", "REJECT"] {
             assert!(names.contains(&name), "missing policy: {name}");
         }
+
+        let revision = status["result"]["revision"].as_u64().unwrap();
+        let details = |name: &str, revision: u64, reveal_credential: bool| {
+            parse(
+                &runtime.request_json(
+                    &json!({
+                        "command": "policy_details", "name": name, "revision": revision,
+                        "reveal_credential": reveal_credential,
+                    })
+                    .to_string(),
+                ),
+            )
+        };
+        let local = details("mock-proxy", revision, false);
+        assert_eq!(local["result"]["host"], "192.0.2.1");
+        let imported_name = "mock-imported (via DIRECT)";
+        let hidden = details(imported_name, revision, false);
+        assert_eq!(hidden["result"]["host"], "proxy.example.test");
+        assert_eq!(hidden["result"]["port"], 1080);
+        assert_eq!(hidden["result"]["username"], "mock-user");
+        assert_eq!(hidden["result"]["underlying_proxy"], "DIRECT");
+        assert_eq!(hidden["result"]["credential_kind"], "password");
+        assert!(hidden["result"].get("credential").is_none());
+        assert!(!policies.to_string().contains("mock-pass"));
+        assert_eq!(
+            details(imported_name, revision, true)["result"]["credential"],
+            "mock-pass"
+        );
+        assert_eq!(details(imported_name, revision + 1, true)["ok"], false);
+        assert_eq!(details("Mock-Imported", revision, true)["ok"], false);
 
         let cache = parse(&runtime.request_json(r#"{"command":"dns_cache"}"#));
         assert_eq!(cache["ok"], true);
