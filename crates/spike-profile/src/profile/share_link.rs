@@ -546,10 +546,16 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         definition.param("sni", name)?;
         definition.param("reality-public-key", key)?;
         definition.param("reality-short-id", parsed.get("sid").unwrap_or(""))?;
+        if let Some(key) = parsed.get("pqv") {
+            definition.param("reality-mldsa65-verify", key)?;
+        }
         // REALITY fixes ALPN to h2,http/1.1, and the reference client
         // ignores a link's alpn for REALITY, so it is not carried over.
         client_fingerprint(&mut definition, parsed.fingerprint())?;
     } else {
+        if parsed.get("pqv").is_some() {
+            return Err("pqv requires REALITY security".into());
+        }
         transport_and_security(&parsed, &mut definition, true)?;
     }
     Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
@@ -565,13 +571,14 @@ mod tests {
     fn reality_links_keep_authentication_and_chrome_profile() {
         let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
         let proxy = import(&format!(
-            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&sid=0102&fp=HelloChrome_Auto"
+            "vless://{ID}@192.0.2.1:443?security=reality&sni=cover.example.test&pbk={key}&sid=0102&fp=HelloChrome_Auto&pqv=mock-verify-key"
         ));
         for expected in [
             "tls=true",
             "sni=cover.example.test",
             &format!("reality-public-key={key}"),
             "reality-short-id=0102",
+            "reality-mldsa65-verify=mock-verify-key",
             "client-fingerprint=chromium-155",
         ] {
             assert!(proxy.definition.contains(expected));

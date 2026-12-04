@@ -33,6 +33,10 @@ ALPS、Brotli 证书压缩、trust anchor 扩展及额外的 GREASE ECH 扩展�
 
 只支持 REALITY over TCP、TLS 1.3；VLESS TCP 与按目标的 UDP-over-TCP 使用同一认证层。
 直接拨号与已有 underlying stream 共用握手函数；本层也仍可承载后续 stream 协议。
+可选 `reality-mldsa65-verify` 接受 base64url 编码的 1952 字节 ML-DSA-65
+公钥。配置后，引擎校验服务端证书扩展中的签名，签名绑定两端 Hello 与
+REALITY 认证密钥。签名缺失或校验失败会中止握手。分享链接的 `pqv` 对应此字段。
+
 XTLS Vision、gRPC、XHTTP、未知指纹与 REALITY WebSocket 不支持并明确拒绝。
 `sni` 必须为 DNS 名；`tls=false`、普通 TLS 跳过证书校验、pin、独立证书验证名、
 客户端证书均不能与 REALITY 组合。ALPN 可省略；显式设置时只允许 `h2,http/1.1`。

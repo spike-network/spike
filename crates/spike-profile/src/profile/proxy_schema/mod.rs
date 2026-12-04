@@ -592,6 +592,7 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "tls",
             "reality-public-key",
             "reality-short-id",
+            "reality-mldsa65-verify",
         ],
         supports_udp_flag: false,
     },
@@ -1418,6 +1419,11 @@ fn validate_one_proxy(
             }) {
                 diags.push(err(format!("proxy `{name}`: REALITY short id must contain at most 16 even hexadecimal digits")));
             }
+            if params.get("reality-mldsa65-verify").is_some_and(|value| {
+                !matches!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value.trim_end_matches('=')), Ok(bytes) if bytes.len() == 1952)
+            }) {
+                diags.push(err(format!("proxy `{name}`: REALITY ML-DSA-65 public key must contain 1952 base64url-encoded bytes")));
+            }
             if params.get("ws").is_some_and(enabled)
                 || params.get("tls").is_some_and(|v| !enabled(v))
             {
@@ -1450,7 +1456,9 @@ fn validate_one_proxy(
                     "proxy `{name}`: REALITY requires alpn=h2,http/1.1"
                 )));
             }
-        } else if params.contains_key("reality-short-id") {
+        } else if params.contains_key("reality-short-id")
+            || params.contains_key("reality-mldsa65-verify")
+        {
             diags.push(err(format!(
                 "proxy `{name}`: REALITY parameters require reality-public-key"
             )));

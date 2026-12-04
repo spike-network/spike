@@ -39,7 +39,7 @@
  use crate::msgs::handshake::ClientExtensionsInput;
  use crate::msgs::persist;
  use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
-@@ -130,6 +130,34 @@
+@@ -130,6 +130,40 @@
  
      /// Return true if any certificates at all are available.
      fn has_certs(&self) -> bool;
@@ -59,6 +59,12 @@
 +        key_share_public: Option<&[u8]>,
 +        raw_client_hello: &[u8],
 +    ) -> Option<[u8; 32]>;
++
++    /// Observe the final ClientHello, including its authenticated session ID.
++    fn client_hello_sent(&self, _encoded: &[u8]) {}
++
++    /// Observe the accepted ServerHello encoding before certificate verification.
++    fn server_hello_received(&self, _encoded: &[u8]) {}
 +}
 +
 +/// Customizes the encoded ClientHello for a TLS fingerprint.
@@ -74,7 +80,7 @@
  }
  
  /// Common configuration for (typically) all connections made by a program.
-@@ -288,6 +316,14 @@
+@@ -288,6 +322,14 @@
      /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
      pub(super) ech_mode: Option<EchMode>,
  
@@ -89,7 +95,7 @@
      /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
      ///
      /// Set to `None` to disable sending the extension (the default).
-@@ -1075,6 +1111,10 @@
+@@ -1075,6 +1117,10 @@
  pub struct ClientConnectionData {
      pub(super) early_data: EarlyData,
      pub(super) ech_status: EchStatus,
@@ -100,7 +106,7 @@
  }
  
  impl ClientConnectionData {
-@@ -1082,6 +1122,8 @@
+@@ -1082,6 +1128,8 @@
          Self {
              early_data: EarlyData::new(),
              ech_status: EchStatus::NotOffered,
@@ -288,7 +294,7 @@
  };
  use crate::msgs::message::{Message, MessagePayload};
  use crate::msgs::persist;
-@@ -448,6 +449,52 @@
+@@ -448,6 +449,55 @@
  
      let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
  
@@ -333,6 +339,9 @@
 +            if let HandshakePayload::ClientHello(payload) = &mut chp.0 {
 +                payload.session_id = custom.session_id;
 +            }
++            if let Some(hook) = &config.session_id_hook {
++                hook.client_hello_sent(&custom.encoded);
++            }
 +            Some(custom.encoded)
 +        } else {
 +            None
@@ -341,7 +350,7 @@
      let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
          // If we're performing ECH and resuming, then the PSK binder will have been dealt with
          // separately, and we need to take the early_data_key_schedule computed for the inner hello.
-@@ -480,7 +527,13 @@
+@@ -480,7 +530,13 @@
              // (retryreq == None means we're in the "initial ClientHello" case)
              None => ProtocolVersion::TLSv1_0,
          },
@@ -356,6 +365,19 @@
      };
  
      if retryreq.is_some() {
+@@ -820,6 +876,12 @@
+             }
+         }
+ 
++        if let (Some(hook), MessagePayload::Handshake { encoded, .. }) =
++            (&config.session_id_hook, &m.payload)
++        {
++            hook.server_hello_received(encoded.bytes());
++        }
++
+         // Start our handshake hash, and input the server-hello.
+         let mut transcript = self
+             .transcript_buffer
 --- a/src/client/tls13.rs
 +++ b/src/client/tls13.rs
 @@ -446,6 +446,9 @@

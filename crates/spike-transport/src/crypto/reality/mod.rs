@@ -28,6 +28,7 @@ pub struct RealityConfig {
     public_key: [u8; 32],
     short_id: [u8; 8],
     fingerprint: ClientFingerprint,
+    mldsa65_verify: Option<Arc<[u8]>>,
 }
 
 impl std::fmt::Debug for RealityConfig {
@@ -42,6 +43,28 @@ impl std::fmt::Debug for RealityConfig {
 impl RealityConfig {
     pub fn history_key(&self) -> (&str, &[u8; 32], &[u8; 8]) {
         (&self.server_name, &self.public_key, &self.short_id)
+    }
+
+    pub fn mldsa65_verify_key(&self) -> Option<&[u8]> {
+        self.mldsa65_verify.as_deref()
+    }
+
+    pub fn with_mldsa65_verify(mut self, key: Option<&str>) -> Result<Self> {
+        self.mldsa65_verify = key
+            .map(|key| {
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(key.trim_end_matches('='))
+                    .map_err(|_| {
+                        anyhow::anyhow!("REALITY ML-DSA-65 public key must be base64url")
+                    })?;
+                ensure!(
+                    bytes.len() == 1952,
+                    "REALITY ML-DSA-65 public key must contain 1952 bytes"
+                );
+                Ok::<_, anyhow::Error>(Arc::from(bytes))
+            })
+            .transpose()?;
+        Ok(self)
     }
     /// The ClientHello template; never [`ClientFingerprint::None`].
     pub fn fingerprint(&self) -> ClientFingerprint {
@@ -93,6 +116,7 @@ impl RealityConfig {
             server_name: name.to_owned(),
             public_key,
             short_id: decoded,
+            mldsa65_verify: None,
             fingerprint: match fingerprint {
                 ClientFingerprint::None => ClientFingerprint::Apple26,
                 fingerprint => fingerprint,
@@ -102,7 +126,17 @@ impl RealityConfig {
 }
 
 #[derive(Default)]
-struct State(Mutex<Option<Zeroizing<[u8; 32]>>>, AtomicBool);
+struct State(
+    Mutex<Option<Zeroizing<[u8; 32]>>>,
+    AtomicBool,
+    Mutex<HandshakeHellos>,
+);
+
+#[derive(Default)]
+struct HandshakeHellos {
+    client: Vec<u8>,
+    server: Vec<u8>,
+}
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -162,10 +196,48 @@ impl ClientHelloSessionIdHook for Authentication {
         *self.state.0.lock().ok()? = Some(key);
         Some(session)
     }
+
+    fn client_hello_sent(&self, encoded: &[u8]) {
+        if self.config.mldsa65_verify.is_some()
+            && let Ok(mut hellos) = self.state.2.lock()
+        {
+            hellos.client = encoded.to_vec();
+        }
+    }
+
+    fn server_hello_received(&self, encoded: &[u8]) {
+        if self.config.mldsa65_verify.is_some()
+            && let Ok(mut hellos) = self.state.2.lock()
+        {
+            hellos.server = encoded.to_vec();
+        }
+    }
 }
 
 #[derive(Debug)]
-struct Verifier(Arc<State>);
+struct Verifier(Arc<State>, Option<Arc<[u8]>>);
+
+fn verify_mldsa65(
+    public_key: &[u8],
+    signature: Option<&[u8]>,
+    auth_key: &[u8],
+    ed25519: &[u8],
+    hellos: &HandshakeHellos,
+) -> Result<(), Error> {
+    use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+    let invalid = || Error::General("REALITY ML-DSA-65 authentication failed".into());
+    let signature = signature.ok_or_else(invalid)?;
+    if hellos.client.is_empty() || hellos.server.is_empty() {
+        return Err(invalid());
+    }
+    let mut transcript = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA512, auth_key));
+    transcript.update(ed25519);
+    transcript.update(&hellos.client);
+    transcript.update(&hellos.server);
+    UnparsedPublicKey::new(&ML_DSA_65, public_key)
+        .verify(transcript.sign().as_ref(), signature)
+        .map_err(|_| invalid())
+}
 
 impl ServerCertVerifier for Verifier {
     fn verify_server_cert(
@@ -195,6 +267,16 @@ impl ServerCertVerifier for Verifier {
             &cert.signature_value.data,
         )
         .map_err(|_| invalid())?;
+        if let Some(public_key) = &self.1 {
+            let hellos = self.0.2.lock().map_err(|_| invalid())?;
+            verify_mldsa65(
+                public_key,
+                cert.extensions().first().map(|entry| entry.value),
+                key.as_ref(),
+                &cert.public_key().subject_public_key.data,
+                &hellos,
+            )?;
+        }
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -248,7 +330,10 @@ fn client_config(config: &RealityConfig) -> Result<(Arc<ClientConfig>, Arc<State
     let mut tls = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Verifier(state.clone())))
+        .with_custom_certificate_verifier(Arc::new(Verifier(
+            state.clone(),
+            config.mldsa65_verify.clone(),
+        )))
         .with_no_client_auth();
     tls.resumption = Resumption::disabled();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

@@ -27,7 +27,9 @@ the retained files at LF line endings on Windows for byte-for-byte verification.
 - `src/client/hs.rs`: stream integration before transcript hashing and record
   output; use actual offered cipher suites/extensions, record which
   certificate entry extensions the custom hello offered, and preserve the
-  authenticated session id across HelloRetryRequest.
+  authenticated session id across HelloRetryRequest. The session-ID hook can
+  observe the final ClientHello and ServerHello bytes for additional
+  certificate authentication.
 - `src/client/tls13.rs`: accept SCT and trust-anchor certificate entry
   extensions only when offered; answer a negotiated ALPS extension.
 - `src/msgs/handshake.rs`: decode SCT and trust-anchor certificate entry

@@ -146,6 +146,12 @@ pub trait ClientHelloSessionIdHook: fmt::Debug + Send + Sync {
         key_share_public: Option<&[u8]>,
         raw_client_hello: &[u8],
     ) -> Option<[u8; 32]>;
+
+    /// Observe the final ClientHello, including its authenticated session ID.
+    fn client_hello_sent(&self, _encoded: &[u8]) {}
+
+    /// Observe the accepted ServerHello encoding before certificate verification.
+    fn server_hello_received(&self, _encoded: &[u8]) {}
 }
 
 /// Customizes the encoded ClientHello for a TLS fingerprint.

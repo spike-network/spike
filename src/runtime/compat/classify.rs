@@ -954,11 +954,15 @@ pub(super) fn proxy_parameter_classification(
                 )
             }
         }
-        "reality-public-key" | "reality-short-id" if proxy_type == "vless" => classified(
-            CapabilityStatus::Active,
-            "authenticates REALITY TLS; ordinary TLS certificate fallback is rejected",
-        ),
-        "reality-public-key" | "reality-short-id" => classified(
+        "reality-public-key" | "reality-short-id" | "reality-mldsa65-verify"
+            if proxy_type == "vless" =>
+        {
+            classified(
+                CapabilityStatus::Active,
+                "authenticates REALITY TLS; ordinary TLS certificate fallback is rejected",
+            )
+        }
+        "reality-public-key" | "reality-short-id" | "reality-mldsa65-verify" => classified(
             CapabilityStatus::Unsupported,
             "REALITY authentication parameters require a VLESS policy",
         ),

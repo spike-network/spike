@@ -18,6 +18,39 @@ fn config() -> RealityConfig {
     config_with(ClientFingerprint::Chromium155)
 }
 
+#[tokio::test]
+async fn mldsa65_requires_a_signature_bound_to_both_hellos() {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let public = key.public_key().as_ref();
+    let auth_key = [7; 32];
+    let ed25519 = [9; 32];
+    let mut hellos = HandshakeHellos {
+        client: vec![1, 2],
+        server: vec![3, 4],
+    };
+    let mut message = ed25519.to_vec();
+    message.extend_from_slice(&hellos.client);
+    message.extend_from_slice(&hellos.server);
+    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, &auth_key), &message);
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    let length = key.sign(tag.as_ref(), &mut signature).unwrap();
+    signature.truncate(length);
+    assert!(verify_mldsa65(public, Some(&signature), &auth_key, &ed25519, &hellos).is_ok());
+    assert!(verify_mldsa65(public, None, &auth_key, &ed25519, &hellos).is_err());
+    hellos.server.push(5);
+    assert!(verify_mldsa65(public, Some(&signature), &auth_key, &ed25519, &hellos).is_err());
+
+    let config = config()
+        .with_mldsa65_verify(Some(&URL_SAFE_NO_PAD.encode(public)))
+        .unwrap();
+    let (client, server) = tokio::io::duplex(64);
+    let server = tokio::spawn(mock_server(server, true));
+    let error = connect(client, &config).await.unwrap_err();
+    assert!(format!("{error:#}").contains("ML-DSA-65 authentication failed"));
+    assert!(!server.await.unwrap());
+}
+
 #[test]
 fn parameters_fail_closed_and_history_isolates_authentication() {
     let valid = config();

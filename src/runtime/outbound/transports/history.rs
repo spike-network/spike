@@ -398,12 +398,16 @@ impl Outbound {
                     ws_http_upgrade,
                 } = config.as_ref();
                 let id = hex::encode(id);
+                let reality_mldsa65 = reality
+                    .as_ref()
+                    .and_then(|config| config.mldsa65_verify_key());
                 let reality = reality.as_ref().map(|config| config.history_key());
                 let client_identity = tls_identity(client_identity);
                 json!([
                     "vless",
                     fields!(
                         reality,
+                        reality_mldsa65,
                         server,
                         port,
                         id,

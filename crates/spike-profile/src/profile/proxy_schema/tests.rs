@@ -19,6 +19,7 @@ fn reality_schema_validates_authentication_and_editor_choices() {
     for suffix in [
         ", reality-short-id=1",
         ", reality-short-id=mock-secret",
+        ", reality-mldsa65-verify=mock-verify-key",
         ", tls=false",
         ", ws=true",
         ", alpn=h2",

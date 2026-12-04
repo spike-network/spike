@@ -490,6 +490,9 @@ fn emit_client_hello_for_retry(
             if let HandshakePayload::ClientHello(payload) = &mut chp.0 {
                 payload.session_id = custom.session_id;
             }
+            if let Some(hook) = &config.session_id_hook {
+                hook.client_hello_sent(&custom.encoded);
+            }
             Some(custom.encoded)
         } else {
             None
@@ -871,6 +874,12 @@ impl State<ClientConnectionData> for ExpectServerHello {
                 self.suite = Some(suite);
                 cx.common.suite = Some(suite);
             }
+        }
+
+        if let (Some(hook), MessagePayload::Handshake { encoded, .. }) =
+            (&config.session_id_hook, &m.payload)
+        {
+            hook.server_hello_received(encoded.bytes());
         }
 
         // Start our handshake hash, and input the server-hello.

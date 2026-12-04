@@ -353,6 +353,7 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("encryption", CapabilityStatus::Partial),
     registered("tls", CapabilityStatus::Active),
     registered("reality-public-key", CapabilityStatus::Active),
+    registered("reality-mldsa65-verify", CapabilityStatus::Active),
     registered("reality-short-id", CapabilityStatus::Active),
     registered("client-fingerprint", CapabilityStatus::Active),
     registered("h3", CapabilityStatus::Active),

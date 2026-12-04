@@ -814,15 +814,19 @@ fn parse_vless_outbound(
             tls_alpn(p).is_empty() || tls_alpn(p) == ["h2", "http/1.1"],
             "REALITY requires alpn=h2,http/1.1"
         );
-        Some(spike_transport::reality::RealityConfig::new(
-            &param_str(p, "sni").context("REALITY requires sni")?,
-            &key,
-            &param_str(p, "reality-short-id").unwrap_or_default(),
-            tls_client_fingerprint(p, true)?,
-        )?)
+        Some(
+            spike_transport::reality::RealityConfig::new(
+                &param_str(p, "sni").context("REALITY requires sni")?,
+                &key,
+                &param_str(p, "reality-short-id").unwrap_or_default(),
+                tls_client_fingerprint(p, true)?,
+            )?
+            .with_mldsa65_verify(param_str(p, "reality-mldsa65-verify").as_deref())?,
+        )
     } else {
         anyhow::ensure!(
-            param_str(p, "reality-short-id").is_none(),
+            param_str(p, "reality-short-id").is_none()
+                && param_str(p, "reality-mldsa65-verify").is_none(),
             "REALITY parameters require reality-public-key"
         );
         None
