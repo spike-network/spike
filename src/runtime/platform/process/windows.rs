@@ -1,12 +1,13 @@
 //! Windows socket owners from the IP Helper owner-PID tables, then the image
-//! path of each owning process.
+//! path of each owning process, with its verified parent chain.
 //!
 //! Tables are parsed from raw bytes so the layout code is tested everywhere.
 //! Addresses and ports are stored in network byte order.
 
+use super::{FlowPorts, LookupFlow, MAX_PROCESS_ORIGINS, TransportProtocol};
 #[cfg(windows)]
-use super::ProcessMetadata;
-use super::{FlowPorts, LookupFlow, TransportProtocol};
+use super::{ProcessIdentity, ProcessMetadata};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const TCP4_ROW: usize = 24;
@@ -157,8 +158,39 @@ pub(super) fn nt_path_to_win32(path: &str, mappings: &[(String, String)]) -> Opt
     })
 }
 
+fn process_origin_pids(
+    pid: u32,
+    scan_started: u64,
+    parents: &HashMap<u32, u32>,
+    mut creation_time: impl FnMut(u32) -> Option<u64>,
+) -> Vec<u32> {
+    let Some(mut current_created) = creation_time(pid).filter(|&time| time <= scan_started) else {
+        return Vec::new();
+    };
+    let mut origins = Vec::new();
+    let mut current = pid;
+    while origins.len() < MAX_PROCESS_ORIGINS {
+        let Some(&parent) = parents.get(&current) else {
+            break;
+        };
+        if parent <= 4 || parent == pid || origins.contains(&parent) {
+            break;
+        }
+        // Windows leaves the original parent PID on its children after exit.
+        // A process now using that PID must not inherit the old parent's flows.
+        let Some(created) = creation_time(parent).filter(|&time| time <= current_created) else {
+            break;
+        };
+        origins.push(parent);
+        current = parent;
+        current_created = created;
+    }
+    origins
+}
+
 #[cfg(windows)]
 pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+    let scan_started = system::system_time();
     let ports = FlowPorts::new(flows);
     let mut matches = vec![Vec::new(); flows.len()];
     let mut unavailable = false;
@@ -176,14 +208,49 @@ pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
             }
         }
     }
-    let mut processes = std::collections::HashMap::new();
+    let mut processes = HashMap::new();
     let mut drive_mappings = None;
+    let mut identities = HashMap::new();
+    let mut identity = |pid| {
+        identities
+            .entry(pid)
+            .or_insert_with(|| process_identity(pid, &mut drive_mappings))
+            .clone()
+    };
+    let mut parents = None;
+    let mut generations = HashMap::new();
     matches
         .into_iter()
         .map(|matches| match select_owner(matches) {
             Ok(pid) => processes
                 .entry(pid)
-                .or_insert_with(|| process_metadata(pid, &mut drive_mappings))
+                .or_insert_with(|| {
+                    let origins = parents
+                        .get_or_insert_with(system::process_parents)
+                        .as_ref()
+                        .map(|parents| {
+                            process_origin_pids(pid, scan_started, parents, |pid| {
+                                generations
+                                    .entry(pid)
+                                    .or_insert_with(|| system::process_generation(pid))
+                                    .as_ref()
+                                    .map(|(created, _)| *created)
+                            })
+                            .into_iter()
+                            .map(&mut identity)
+                            .collect()
+                        })
+                        .unwrap_or_default();
+                    let ProcessIdentity { name, path } = identity(pid);
+                    ProcessMetadata {
+                        pid: Some(pid),
+                        name,
+                        path,
+                        lookup: "matched".into(),
+                        origins,
+                        ..Default::default()
+                    }
+                })
                 .clone(),
             Err("not_found") if unavailable => ProcessMetadata::unknown("proc_unavailable"),
             Err(reason) => ProcessMetadata::unknown(reason),
@@ -192,7 +259,7 @@ pub(super) fn scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
 }
 
 #[cfg(windows)]
-fn process_metadata(pid: u32, mappings: &mut Option<Vec<(String, String)>>) -> ProcessMetadata {
+fn process_identity(pid: u32, mappings: &mut Option<Vec<(String, String)>>) -> ProcessIdentity {
     let direct_path = system::image_path(pid);
     let native_path = direct_path
         .is_none()
@@ -211,34 +278,31 @@ fn process_metadata(pid: u32, mappings: &mut Option<Vec<(String, String)>>) -> P
         })
         .map(|path| super::bounded_text(&path))
         .filter(|path| !path.is_empty());
-    ProcessMetadata {
-        pid: Some(pid),
-        uid: None,
-        name,
-        path,
-        cgroup: None,
-        container: None,
-        lookup: "matched".into(),
-        origins: Vec::new(),
-        deferred: None,
-    }
+    ProcessIdentity { name, path }
 }
 
 #[cfg(windows)]
 mod system {
     use super::{Family, TransportProtocol};
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::collections::HashMap;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
     use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, NO_ERROR, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+        ERROR_INSUFFICIENT_BUFFER, FILETIME, INVALID_HANDLE_VALUE, NO_ERROR,
+        STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_CONNECTIONS,
         UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
 
@@ -293,21 +357,80 @@ mod system {
         Err(ERROR_INSUFFICIENT_BUFFER)
     }
 
-    pub(super) fn image_path(pid: u32) -> Option<String> {
+    pub(super) fn process_parents() -> Option<HashMap<u32, u32>> {
+        // SAFETY: TH32CS_SNAPPROCESS snapshots all processes and ignores the PID.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: `raw` is a new owned snapshot handle.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut parents = HashMap::new();
+        // SAFETY: the snapshot is live and `entry` is writable with the required size.
+        unsafe {
+            let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
+            while more != 0 {
+                parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
+            }
+        }
+        Some(parents)
+    }
+
+    fn filetime(time: FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    }
+
+    pub(super) fn system_time() -> u64 {
+        let mut time = FILETIME::default();
+        // SAFETY: `time` is a writable FILETIME.
+        unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+        filetime(time)
+    }
+
+    pub(super) fn process_generation(pid: u32) -> Option<(u64, OwnedHandle)> {
+        let process = open_process(pid)?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `process` is live and each output points to a writable FILETIME.
+        let ok = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        // Keeping the handle alive prevents PID reuse during image lookup.
+        (ok != 0).then(|| (filetime(created), process))
+    }
+
+    fn open_process(pid: u32) -> Option<OwnedHandle> {
         // SAFETY: plain call; a null handle reports failure.
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if raw.is_null() {
             return None;
         }
         // SAFETY: `raw` is a fresh process handle that nothing else owns.
-        let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    pub(super) fn image_path(pid: u32) -> Option<String> {
+        let process = open_process(pid)?;
         for capacity in [260_u32, 32_768] {
             let mut buffer = vec![0_u16; capacity as usize];
             let mut written = capacity;
             // SAFETY: `buffer` has room for `written` UTF-16 units.
             let ok = unsafe {
                 QueryFullProcessImageNameW(
-                    std::os::windows::io::AsRawHandle::as_raw_handle(&process),
+                    process.as_raw_handle(),
                     PROCESS_NAME_WIN32,
                     buffer.as_mut_ptr(),
                     &mut written,
@@ -415,6 +538,31 @@ mod system {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walks_verified_windows_ancestors_nearest_first() {
+        let parents = HashMap::from([(40, 30), (30, 20), (20, 4), (50, 40)]);
+        let times = HashMap::from([(40, 100), (30, 80), (20, 60), (50, 130)]);
+        let origins = |pid| process_origin_pids(pid, 120, &parents, |pid| times.get(&pid).copied());
+        assert_eq!(origins(40), [30, 20]);
+        assert!(origins(50).is_empty());
+        assert!(origins(60).is_empty());
+    }
+
+    #[test]
+    fn stops_at_a_reused_missing_or_cyclic_windows_parent() {
+        let parents = HashMap::from([(40, 30), (30, 20), (20, 40)]);
+        let origins = |parent_created| {
+            process_origin_pids(40, 200, &parents, |pid| match pid {
+                40 | 30 => Some(100),
+                20 => parent_created,
+                _ => None,
+            })
+        };
+        assert_eq!(origins(Some(101)), [30]);
+        assert_eq!(origins(None), [30]);
+        assert_eq!(origins(Some(100)), [30, 20]);
+    }
 
     fn table(rows: &[Vec<u8>]) -> Vec<u8> {
         let mut table = u32::try_from(rows.len()).unwrap().to_ne_bytes().to_vec();

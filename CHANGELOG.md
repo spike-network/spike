@@ -7,6 +7,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- On Windows, `PROCESS-NAME` rules with `include-children` also match verified
+  parent processes of the local connection owner. Reused parent IDs are ignored.
+
 - A panic in an embedded core is now an explicit error state instead of
   ending the host process, in builds that use the new `release-ffi` or
   `fast-release-ffi` profile (`panic = "unwind"`). The core records a crash

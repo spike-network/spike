@@ -407,7 +407,7 @@ const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("dns-failed", CapabilityStatus::Active),
     registered("pre-matching", CapabilityStatus::Active),
     // Processes working for an app are known on macOS and Linux, not Windows.
-    registered("include-children", CapabilityStatus::Partial),
+    registered("include-children", CapabilityStatus::Active),
 ];
 
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {

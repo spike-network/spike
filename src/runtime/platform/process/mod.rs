@@ -38,7 +38,7 @@ const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 const MAX_WAITING_LOOKUPS: usize = 4_096;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 /// How many processes a flow's process may be attributed to on top of its own.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 const MAX_PROCESS_ORIGINS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
