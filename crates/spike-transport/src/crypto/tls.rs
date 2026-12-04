@@ -189,6 +189,7 @@ async fn wrap_tls_stream_alpn_inner(
         .collect();
     let key = TlsConfigKey {
         ech: None,
+        stream: true,
         verifier: verifier_key(
             settings.skip_cert_verify,
             settings.fingerprint,
@@ -235,6 +236,7 @@ enum TlsVerifierKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct TlsConfigKey {
     ech: Option<Vec<u8>>,
+    stream: bool,
     verifier: TlsVerifierKey,
     alpn: Vec<Vec<u8>>,
     disable_sni: bool,
@@ -252,6 +254,69 @@ fn tls_config_cache() -> &'static Mutex<HashMap<TlsConfigKey, Arc<ClientConfig>>
 fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
+}
+
+/// Native stream TLS keeps ring's ordering and adds P-521 as a fallback.
+pub fn stream_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider.kx_groups.push(&P521);
+        Arc::new(provider)
+    }))
+}
+
+#[derive(Debug)]
+struct P521;
+
+struct P521Exchange {
+    private: aws_lc_rs::agreement::PrivateKey,
+    public: aws_lc_rs::agreement::PublicKey,
+}
+
+impl rustls::crypto::SupportedKxGroup for P521 {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        let failure = |_| rustls::Error::General("TLS P-521 key generation failed".into());
+        let private = aws_lc_rs::agreement::PrivateKey::generate(&aws_lc_rs::agreement::ECDH_P521)
+            .map_err(failure)?;
+        let public = private.compute_public_key().map_err(failure)?;
+        Ok(Box::new(P521Exchange { private, public }))
+    }
+
+    fn name(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp521r1
+    }
+
+    fn ffdhe_group(&self) -> Option<rustls::ffdhe_groups::FfdheGroup<'static>> {
+        None
+    }
+}
+
+impl rustls::crypto::ActiveKeyExchange for P521Exchange {
+    fn complete(
+        self: Box<Self>,
+        peer: &[u8],
+    ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+        use aws_lc_rs::agreement::{ECDH_P521, UnparsedPublicKey, agree};
+        let invalid = rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::InvalidKeyShare);
+        if peer.len() != 133 || peer[0] != 4 {
+            return Err(invalid);
+        }
+        agree(
+            &self.private,
+            UnparsedPublicKey::new(&ECDH_P521, peer),
+            invalid,
+            |secret| Ok(secret.into()),
+        )
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        self.public.as_ref()
+    }
+
+    fn group(&self) -> rustls::NamedGroup {
+        rustls::NamedGroup::secp521r1
+    }
 }
 
 fn root_cert_store() -> Arc<rustls::RootCertStore> {
@@ -290,6 +355,7 @@ pub fn cached_tls_config_alpn_with_identity(
 ) -> Result<Arc<ClientConfig>> {
     let key = TlsConfigKey {
         ech: None,
+        stream: false,
         verifier: verifier_key(skip_cert_verify, fingerprint, verify_name),
         alpn: alpn.to_vec(),
         disable_sni,
@@ -341,6 +407,7 @@ pub(super) fn cached_ech_config(
 ) -> Result<Arc<ClientConfig>> {
     let key = TlsConfigKey {
         ech: Some(ech.to_vec()),
+        stream: false,
         verifier: fingerprint
             .map(TlsVerifierKey::Fingerprint)
             .unwrap_or(if skip {
@@ -393,7 +460,11 @@ fn build_tls_config(
         key.ech.is_none() || key.client_fingerprint == ClientFingerprint::None,
         "ECH cannot be combined with a client fingerprint"
     );
-    let provider = key.client_fingerprint.provider(tls_provider());
+    let provider = key.client_fingerprint.provider(if key.stream {
+        stream_tls_provider()
+    } else {
+        tls_provider()
+    });
     let builder = if let Some(bytes) = &key.ech {
         ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_ech(rustls::client::EchMode::Enable(parse_ech_config_list(
@@ -610,6 +681,48 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_tls12_connects_to_origins_requiring_p384_or_p521() {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["origin.example.test".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let client = ClientConfig::builder_with_provider(stream_tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client));
+        for group in [rustls::crypto::ring::kx_group::SECP384R1, &P521] {
+            let mut provider = rustls::crypto::ring::default_provider();
+            provider.kx_groups = vec![group];
+            let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS12])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap();
+            let (client, stream) = tokio::io::duplex(4096);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let (client, server) = tokio::join!(
+                connector.connect(ServerName::try_from("origin.example.test").unwrap(), client),
+                acceptor.accept(stream)
+            );
+            assert!(server.is_ok());
+            assert_eq!(
+                client
+                    .unwrap()
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .unwrap()
+                    .name(),
+                group.name()
+            );
+        }
+    }
     #[test]
     fn ech_configs_reject_client_fingerprint_templates() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -617,6 +730,7 @@ mod tests {
         for client_fingerprint in [ClientFingerprint::Apple26, ClientFingerprint::Chromium155] {
             let key = TlsConfigKey {
                 ech: Some(vec![0]),
+                stream: false,
                 verifier: TlsVerifierKey::WebPki,
                 alpn: Vec::new(),
                 disable_sni: false,

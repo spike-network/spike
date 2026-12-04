@@ -80,7 +80,7 @@ pub use tcp_retransmission::{
 };
 pub use tls::{
     TlsClientIdentity, TlsSettings, cached_tls_config_alpn, cached_tls_config_alpn_with_identity,
-    resolve_sni, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
+    resolve_sni, stream_tls_provider, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
     wrap_tls_stream_proxy_configured_with_identity,
 };
 pub use traffic::{

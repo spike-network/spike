@@ -485,7 +485,7 @@ impl MitmRuntime {
     fn mint_server_config(&self, host: &str) -> Result<ServerConfig> {
         let (chain, private_key) = self.server_identity(host)?;
         let mut config =
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ServerConfig::builder_with_provider(spike_transport::stream_tls_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
                 .with_no_client_auth()
                 .with_single_cert(chain, private_key)?;
