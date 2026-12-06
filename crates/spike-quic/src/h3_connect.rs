@@ -170,7 +170,7 @@ impl Drop for H3Session {
 }
 
 struct H3SessionPool {
-    sessions: AsyncMutex<VecDeque<Arc<H3Session>>>,
+    sessions: Arc<AsyncMutex<VecDeque<Arc<H3Session>>>>,
     creation: AsyncMutex<()>,
     generation: AtomicU64,
     telemetry: &'static PoolTelemetry,
@@ -180,12 +180,67 @@ struct H3SessionPool {
 impl H3SessionPool {
     fn new(telemetry: &'static PoolTelemetry, resolver: Resolver) -> Self {
         Self {
-            sessions: AsyncMutex::new(VecDeque::new()),
+            sessions: Arc::new(AsyncMutex::new(VecDeque::new())),
             creation: AsyncMutex::new(()),
             generation: AtomicU64::new(0),
             telemetry,
             resolver,
         }
+    }
+
+    fn reaper(&self) -> H3SurplusReaper {
+        H3SurplusReaper {
+            sessions: Arc::downgrade(&self.sessions),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct H3SurplusReaper {
+    sessions: Weak<AsyncMutex<VecDeque<Arc<H3Session>>>>,
+}
+
+impl H3SurplusReaper {
+    fn schedule_surplus_reap(&self, session: Arc<H3Session>, usage_epoch: u64) {
+        if !session.try_begin_surplus_reap() {
+            return;
+        }
+        let reaper = self.clone();
+        let Ok(_runtime) = tokio::runtime::Handle::try_current() else {
+            session.finish_surplus_reap();
+            return;
+        };
+        spike_transport::tasks::spawn(async move {
+            tokio::time::sleep(SURPLUS_SESSION_IDLE_TIMEOUT).await;
+            session.finish_surplus_reap();
+            let current_epoch = session.usage_epoch();
+            if current_epoch != usage_epoch {
+                if session.fully_idle() && reaper.sessions.strong_count() > 0 {
+                    reaper.schedule_surplus_reap(session, current_epoch);
+                }
+                return;
+            }
+            if session.fully_idle()
+                && let Some(sessions) = reaper.sessions.upgrade()
+            {
+                Self::retire_surplus_idle(&sessions, &session).await;
+            }
+        });
+    }
+
+    async fn retire_surplus_idle(
+        sessions: &AsyncMutex<VecDeque<Arc<H3Session>>>,
+        target: &Arc<H3Session>,
+    ) {
+        let mut sessions = sessions.lock().await;
+        let target_is_pooled = sessions.iter().any(|session| Arc::ptr_eq(session, target));
+        let another_live = sessions
+            .iter()
+            .any(|session| !Arc::ptr_eq(session, target) && session.alive());
+        if target_is_pooled && target.alive() && target.fully_idle() && another_live {
+            target.retire("surplus pooled HTTP/3 session idle");
+        }
+        sessions.retain(|session| session.alive());
     }
 }
 
@@ -406,9 +461,14 @@ impl H3SessionPool {
             .reserve_or_connect(config, opts, &mut datagram, None, policy_transport)
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
-        match session
-            .open_stream(request, permit, open_timeout, Arc::downgrade(self))
-            .await
+        match H3ConnectStream::open(
+            Arc::clone(&session),
+            request,
+            permit,
+            open_timeout,
+            self.reaper(),
+        )
+        .await
         {
             Ok(stream) => Ok(stream),
             Err(error) if is_non_retryable_connect_error(&error) => {
@@ -424,9 +484,14 @@ impl H3SessionPool {
                     .await
                     .with_context(|| format!("HTTP/3 replacement after: {error:#}"))?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
-                let replacement_error = match replacement
-                    .open_stream(retry_request, permit, open_timeout, Arc::downgrade(self))
-                    .await
+                let replacement_error = match H3ConnectStream::open(
+                    Arc::clone(&replacement),
+                    retry_request,
+                    permit,
+                    open_timeout,
+                    self.reaper(),
+                )
+                .await
                 {
                     Ok(stream) => return Ok(stream),
                     Err(replacement_error)
@@ -451,14 +516,14 @@ impl H3SessionPool {
                         .try_acquire_owned()
                         .context("reserve HTTP/3 replacement request retry capacity")?;
                     let retry_timeout = session_open_timeout(opts.timeout, true);
-                    return match replacement
-                        .open_stream(
-                            retry_on_replacement,
-                            retry_permit,
-                            retry_timeout,
-                            Arc::downgrade(self),
-                        )
-                        .await
+                    return match H3ConnectStream::open(
+                        Arc::clone(&replacement),
+                        retry_on_replacement,
+                        retry_permit,
+                        retry_timeout,
+                        self.reaper(),
+                    )
+                    .await
                     {
                         Ok(stream) => Ok(stream),
                         Err(retry_error) => {
@@ -487,14 +552,14 @@ impl H3SessionPool {
                         )
                     })?;
                 let retry_timeout = session_open_timeout(opts.timeout, reused);
-                match retry_session
-                    .open_stream(
-                        retry_on_replacement,
-                        retry_permit,
-                        retry_timeout,
-                        Arc::downgrade(self),
-                    )
-                    .await
+                match H3ConnectStream::open(
+                    Arc::clone(&retry_session),
+                    retry_on_replacement,
+                    retry_permit,
+                    retry_timeout,
+                    self.reaper(),
+                )
+                .await
                 {
                     Ok(stream) => Ok(stream),
                     Err(retry_error) => {
@@ -529,9 +594,14 @@ impl H3SessionPool {
             .reserve_or_connect(config, opts, &mut datagram, datagram_dial, policy_transport)
             .await?;
         let open_timeout = session_open_timeout(opts.timeout, reused);
-        match session
-            .open_connect_udp(request, permit, open_timeout, Arc::downgrade(self))
-            .await
+        match H3ConnectUdp::open(
+            Arc::clone(&session),
+            request,
+            permit,
+            open_timeout,
+            self.reaper(),
+        )
+        .await
         {
             Ok(flow) => Ok(flow),
             Err(error) if is_non_retryable_connect_error(&error) => {
@@ -553,9 +623,14 @@ impl H3SessionPool {
                     .await
                     .with_context(|| format!("HTTP/3 CONNECT-UDP replacement after: {error:#}"))?;
                 let open_timeout = session_open_timeout(opts.timeout, reused);
-                match replacement
-                    .open_connect_udp(retry_request, permit, open_timeout, Arc::downgrade(self))
-                    .await
+                match H3ConnectUdp::open(
+                    Arc::clone(&replacement),
+                    retry_request,
+                    permit,
+                    open_timeout,
+                    self.reaper(),
+                )
+                .await
                 {
                     Ok(flow) => Ok(flow),
                     Err(replacement_error)
@@ -711,55 +786,6 @@ impl H3SessionPool {
             session.retire_when_idle();
         }
         failed.retire_when_idle();
-    }
-
-    fn schedule_surplus_reap(self: &Arc<Self>, session: Arc<H3Session>, usage_epoch: u64) {
-        if session
-            .surplus_reap_scheduled
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let pool = Arc::downgrade(self);
-        let Ok(_runtime) = tokio::runtime::Handle::try_current() else {
-            session
-                .surplus_reap_scheduled
-                .store(false, Ordering::Release);
-            return;
-        };
-        spike_transport::tasks::spawn(async move {
-            tokio::time::sleep(SURPLUS_SESSION_IDLE_TIMEOUT).await;
-            session
-                .surplus_reap_scheduled
-                .store(false, Ordering::Release);
-            if session.usage_epoch.load(Ordering::Acquire) != usage_epoch {
-                if session.fully_idle()
-                    && let Some(pool) = pool.upgrade()
-                {
-                    let next_epoch = session.usage_epoch.load(Ordering::Acquire);
-                    pool.schedule_surplus_reap(session, next_epoch);
-                }
-                return;
-            }
-            if session.fully_idle()
-                && let Some(pool) = pool.upgrade()
-            {
-                pool.retire_surplus_idle(&session).await;
-            }
-        });
-    }
-
-    async fn retire_surplus_idle(&self, target: &Arc<H3Session>) {
-        let mut sessions = self.sessions.lock().await;
-        let target_is_pooled = sessions.iter().any(|session| Arc::ptr_eq(session, target));
-        let another_live = sessions
-            .iter()
-            .any(|session| !Arc::ptr_eq(session, target) && session.alive());
-        if target_is_pooled && target.alive() && target.fully_idle() && another_live {
-            target.retire("surplus pooled HTTP/3 session idle");
-        }
-        sessions.retain(|session| session.alive());
     }
 }
 
@@ -925,177 +951,56 @@ impl H3Session {
             && self.connection.close_reason().is_none()
     }
 
-    async fn open_stream(
-        self: &Arc<Self>,
-        mut request: Request<()>,
-        permit: OwnedSemaphorePermit,
-        timeout: Duration,
-        pool: Weak<H3SessionPool>,
-    ) -> Result<H3ConnectStream> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        self.apply_request_headers(&mut request)?;
-        let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
-        let mut sender = self.sender.clone();
-        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT request", timeout)?;
-        let mut request_stream =
-            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
-                Ok(result) => result.context("send HTTP/3 CONNECT request")?,
-                Err(_) => {
-                    anyhow::bail!("HTTP/3 CONNECT request timed out after {timeout:?}");
-                }
-            };
-        let recv_budget = remaining_budget(deadline, "HTTP/3 CONNECT response", timeout)?;
-        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
-        {
-            Ok(result) => result.context("receive HTTP/3 CONNECT response")?,
-            Err(_) => {
-                anyhow::bail!("HTTP/3 CONNECT response timed out after {timeout:?}");
-            }
-        };
-        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            self.retire("proxy authentication rejected");
-        }
-        if !response.status().is_success() {
-            return Err(ConnectStatusError(response.status()).into());
-        }
-        self.activate_port_hopping();
-        Ok(H3ConnectStream::new(request_stream, permit, session))
+    fn clone_sender(&self) -> H3Sender {
+        self.sender.clone()
     }
 
-    async fn open_connect_udp(
-        self: &Arc<Self>,
-        mut request: Request<()>,
-        permit: OwnedSemaphorePermit,
-        timeout: Duration,
-        pool: Weak<H3SessionPool>,
-    ) -> Result<H3ConnectUdp> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        self.apply_request_headers(&mut request)?;
-        let session = H3SessionLease::acquire(Arc::clone(self), pool)?;
-        // RFC 9220 Section 3: wait for the server SETTINGS frame before
-        // sending an Extended CONNECT request.
-        self.wait_for_extended_connect_support(deadline).await?;
-        let mut sender = self.sender.clone();
-        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT-UDP request", timeout)?;
-        let mut request_stream =
-            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
-                Ok(result) => result.context("send HTTP/3 CONNECT-UDP request")?,
-                Err(_) => {
-                    anyhow::bail!("HTTP/3 CONNECT-UDP request timed out after {timeout:?}");
-                }
-            };
-        let quarter_stream_id = request_stream.id().index();
-        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_FLOW_CHANNEL_CAPACITY);
+    fn register_datagram_flow(
+        &self,
+        quarter_stream_id: u64,
+        tx: mpsc::Sender<Result<Bytes, String>>,
+    ) {
         self.datagram_flows
             .write()
             .expect("HTTP/3 datagram flow registry poisoned")
-            .insert(quarter_stream_id, datagram_tx.clone());
+            .insert(quarter_stream_id, tx);
+    }
 
-        let recv_budget = match remaining_budget(deadline, "HTTP/3 CONNECT-UDP response", timeout) {
-            Ok(budget) => budget,
-            Err(error) => {
-                self.remove_datagram_flow(quarter_stream_id);
-                return Err(error);
-            }
-        };
-        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                self.remove_datagram_flow(quarter_stream_id);
-                return Err(error).context("receive HTTP/3 CONNECT-UDP response");
-            }
-            Err(_) => {
-                self.remove_datagram_flow(quarter_stream_id);
-                anyhow::bail!("HTTP/3 CONNECT-UDP response timed out after {timeout:?}");
-            }
-        };
-        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-            self.retire("proxy authentication rejected");
+    fn acquire_user(&self) -> Result<()> {
+        if !self.alive() {
+            anyhow::bail!("HTTP/3 session retired before request registration");
         }
-        if !response.status().is_success() {
-            self.remove_datagram_flow(quarter_stream_id);
-            return Err(ConnectStatusError(response.status()).into());
+        self.usage_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.users.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.telemetry.active_opened();
         }
-        if let Err(error) = self.wait_for_datagram_support(deadline).await {
-            self.remove_datagram_flow(quarter_stream_id);
-            return Err(error);
-        }
-        self.activate_port_hopping();
-        let control_task = spike_transport::tasks::spawn(async move {
-            let mut decoder = CapsuleDecoder::default();
-            loop {
-                match request_stream.recv_data().await {
-                    Ok(Some(mut data)) => {
-                        while data.has_remaining() {
-                            let chunk = data.chunk();
-                            let length = chunk.len();
-                            if let Err(error) = decoder.push(chunk) {
-                                let _ = datagram_tx.send(Err(error.to_string())).await;
-                                return;
-                            }
-                            data.advance(length);
-                            loop {
-                                match decoder.next() {
-                                    Ok(Some(capsule)) => {
-                                        if capsule.capsule_type != DATAGRAM_CAPSULE_TYPE {
-                                            continue;
-                                        }
-                                        let (context_id, payload) =
-                                            match decode_datagram_value(&capsule.value) {
-                                                Ok(decoded) => decoded,
-                                                Err(error) => {
-                                                    let _ = datagram_tx
-                                                        .send(Err(error.to_string()))
-                                                        .await;
-                                                    return;
-                                                }
-                                            };
-                                        if context_id != DEFAULT_CONTEXT_ID {
-                                            debug!(
-                                                context_id,
-                                                "discarding unregistered CONNECT-UDP capsule context"
-                                            );
-                                            continue;
-                                        }
-                                        match datagram_tx
-                                            .try_send(Ok(Bytes::copy_from_slice(payload)))
-                                        {
-                                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
-                                        }
-                                    }
-                                    Ok(None) => break,
-                                    Err(error) => {
-                                        let _ = datagram_tx.send(Err(error.to_string())).await;
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = datagram_tx
-                            .send(Err("HTTP/3 CONNECT-UDP stream closed".to_string()))
-                            .await;
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = datagram_tx.send(Err(error.to_string())).await;
-                        return;
-                    }
-                }
+        if !self.alive() {
+            if self.release_user().is_some() {
+                self.telemetry.active_closed();
             }
-        });
-        Ok(H3ConnectUdp {
-            guard: Arc::new(H3DatagramFlow {
-                quarter_stream_id,
-                session,
-                _permit: permit,
-                control_task,
-            }),
-            receiver: datagram_rx,
-        })
+            anyhow::bail!("HTTP/3 session retired during request registration");
+        }
+        Ok(())
+    }
+
+    fn release_user_for_lease(&self) -> Option<u64> {
+        let usage_epoch = self.release_user()?;
+        self.telemetry.active_closed();
+        Some(usage_epoch)
+    }
+
+    fn try_begin_surplus_reap(&self) -> bool {
+        self.surplus_reap_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn finish_surplus_reap(&self) {
+        self.surplus_reap_scheduled.store(false, Ordering::Release);
+    }
+
+    fn usage_epoch(&self) -> u64 {
+        self.usage_epoch.load(Ordering::Acquire)
     }
 
     fn apply_request_headers(&self, request: &mut Request<()>) -> Result<()> {
@@ -1279,6 +1184,139 @@ pub struct H3ConnectUdp {
 }
 
 impl H3ConnectUdp {
+    async fn open(
+        session: Arc<H3Session>,
+        mut request: Request<()>,
+        permit: OwnedSemaphorePermit,
+        timeout: Duration,
+        reaper: H3SurplusReaper,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        session.apply_request_headers(&mut request)?;
+        let lease = H3SessionLease::acquire(Arc::clone(&session), reaper)?;
+        // RFC 9220 Section 3: wait for the server SETTINGS frame before
+        // sending an Extended CONNECT request.
+        session.wait_for_extended_connect_support(deadline).await?;
+        let mut sender = session.clone_sender();
+        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT-UDP request", timeout)?;
+        let mut request_stream =
+            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
+                Ok(result) => result.context("send HTTP/3 CONNECT-UDP request")?,
+                Err(_) => {
+                    anyhow::bail!("HTTP/3 CONNECT-UDP request timed out after {timeout:?}");
+                }
+            };
+        let quarter_stream_id = request_stream.id().index();
+        let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_FLOW_CHANNEL_CAPACITY);
+        session.register_datagram_flow(quarter_stream_id, datagram_tx.clone());
+
+        let recv_budget = match remaining_budget(deadline, "HTTP/3 CONNECT-UDP response", timeout) {
+            Ok(budget) => budget,
+            Err(error) => {
+                session.remove_datagram_flow(quarter_stream_id);
+                return Err(error);
+            }
+        };
+        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                session.remove_datagram_flow(quarter_stream_id);
+                return Err(error).context("receive HTTP/3 CONNECT-UDP response");
+            }
+            Err(_) => {
+                session.remove_datagram_flow(quarter_stream_id);
+                anyhow::bail!("HTTP/3 CONNECT-UDP response timed out after {timeout:?}");
+            }
+        };
+        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            session.retire("proxy authentication rejected");
+        }
+        if !response.status().is_success() {
+            session.remove_datagram_flow(quarter_stream_id);
+            return Err(ConnectStatusError(response.status()).into());
+        }
+        if let Err(error) = session.wait_for_datagram_support(deadline).await {
+            session.remove_datagram_flow(quarter_stream_id);
+            return Err(error);
+        }
+        session.activate_port_hopping();
+        let control_task = spike_transport::tasks::spawn(async move {
+            let mut decoder = CapsuleDecoder::default();
+            loop {
+                match request_stream.recv_data().await {
+                    Ok(Some(mut data)) => {
+                        while data.has_remaining() {
+                            let chunk = data.chunk();
+                            let length = chunk.len();
+                            if let Err(error) = decoder.push(chunk) {
+                                let _ = datagram_tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                            data.advance(length);
+                            loop {
+                                match decoder.next() {
+                                    Ok(Some(capsule)) => {
+                                        if capsule.capsule_type != DATAGRAM_CAPSULE_TYPE {
+                                            continue;
+                                        }
+                                        let (context_id, payload) =
+                                            match decode_datagram_value(&capsule.value) {
+                                                Ok(decoded) => decoded,
+                                                Err(error) => {
+                                                    let _ = datagram_tx
+                                                        .send(Err(error.to_string()))
+                                                        .await;
+                                                    return;
+                                                }
+                                            };
+                                        if context_id != DEFAULT_CONTEXT_ID {
+                                            debug!(
+                                                context_id,
+                                                "discarding unregistered CONNECT-UDP capsule context"
+                                            );
+                                            continue;
+                                        }
+                                        match datagram_tx
+                                            .try_send(Ok(Bytes::copy_from_slice(payload)))
+                                        {
+                                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(error) => {
+                                        let _ = datagram_tx.send(Err(error.to_string())).await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = datagram_tx
+                            .send(Err("HTTP/3 CONNECT-UDP stream closed".to_string()))
+                            .await;
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = datagram_tx.send(Err(error.to_string())).await;
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            guard: Arc::new(H3DatagramFlow {
+                quarter_stream_id,
+                session: lease,
+                _permit: permit,
+                control_task,
+            }),
+            receiver: datagram_rx,
+        })
+    }
+
     /// Split the flow into independent sending and receiving handles.
     pub fn split(self) -> (H3ConnectUdpSend, H3ConnectUdpRecv) {
         (
@@ -1561,6 +1599,43 @@ async fn run_write_task(
 }
 
 impl H3ConnectStream {
+    async fn open(
+        session: Arc<H3Session>,
+        mut request: Request<()>,
+        permit: OwnedSemaphorePermit,
+        timeout: Duration,
+        reaper: H3SurplusReaper,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        session.apply_request_headers(&mut request)?;
+        let lease = H3SessionLease::acquire(Arc::clone(&session), reaper)?;
+        let mut sender = session.clone_sender();
+        let send_budget = remaining_budget(deadline, "HTTP/3 CONNECT request", timeout)?;
+        let mut request_stream =
+            match tokio::time::timeout(send_budget, sender.send_request(request)).await {
+                Ok(result) => result.context("send HTTP/3 CONNECT request")?,
+                Err(_) => {
+                    anyhow::bail!("HTTP/3 CONNECT request timed out after {timeout:?}");
+                }
+            };
+        let recv_budget = remaining_budget(deadline, "HTTP/3 CONNECT response", timeout)?;
+        let response = match tokio::time::timeout(recv_budget, request_stream.recv_response()).await
+        {
+            Ok(result) => result.context("receive HTTP/3 CONNECT response")?,
+            Err(_) => {
+                anyhow::bail!("HTTP/3 CONNECT response timed out after {timeout:?}");
+            }
+        };
+        if response.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            session.retire("proxy authentication rejected");
+        }
+        if !response.status().is_success() {
+            return Err(ConnectStatusError(response.status()).into());
+        }
+        session.activate_port_hopping();
+        Ok(Self::new(request_stream, permit, lease))
+    }
+
     fn new(stream: H3RequestStream, permit: OwnedSemaphorePermit, session: H3SessionLease) -> Self {
         Self::new_with_drop_timeout(stream, permit, session, STREAM_DROP_DRAIN_TIMEOUT).0
     }
@@ -1622,25 +1697,13 @@ impl H3ConnectStream {
 
 struct H3SessionLease {
     session: Arc<H3Session>,
-    pool: Weak<H3SessionPool>,
+    reaper: H3SurplusReaper,
 }
 
 impl H3SessionLease {
-    fn acquire(session: Arc<H3Session>, pool: Weak<H3SessionPool>) -> Result<Self> {
-        if !session.alive() {
-            anyhow::bail!("HTTP/3 session retired before request registration");
-        }
-        session.usage_epoch.fetch_add(1, Ordering::AcqRel);
-        if session.users.fetch_add(1, Ordering::SeqCst) == 0 {
-            session.telemetry.active_opened();
-        }
-        if !session.alive() {
-            if session.release_user().is_some() {
-                session.telemetry.active_closed();
-            }
-            anyhow::bail!("HTTP/3 session retired during request registration");
-        }
-        Ok(Self { session, pool })
+    fn acquire(session: Arc<H3Session>, reaper: H3SurplusReaper) -> Result<Self> {
+        session.acquire_user()?;
+        Ok(Self { session, reaper })
     }
 
     #[cfg(test)]
@@ -1659,13 +1722,11 @@ impl std::ops::Deref for H3SessionLease {
 
 impl Drop for H3SessionLease {
     fn drop(&mut self) {
-        let Some(usage_epoch) = self.session.release_user() else {
+        let Some(usage_epoch) = self.session.release_user_for_lease() else {
             return;
         };
-        self.session.telemetry.active_closed();
-        if let Some(pool) = self.pool.upgrade() {
-            pool.schedule_surplus_reap(Arc::clone(&self.session), usage_epoch);
-        }
+        self.reaper
+            .schedule_surplus_reap(Arc::clone(&self.session), usage_epoch);
     }
 }
 

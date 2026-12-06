@@ -306,7 +306,8 @@ pub(crate) fn config_from_profile(
     section_name: &str,
 ) -> Result<Arc<WireGuardConfig>> {
     config_with_keystore(profile, section_name, |name| {
-        crate::runtime::policy::wireguard_keystore_private_key(profile, name)
+        crate::profile::resolve_wireguard_keystore_private_key(profile, name)
+            .map_err(anyhow::Error::msg)
     })
 }
 

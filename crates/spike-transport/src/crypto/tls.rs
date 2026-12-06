@@ -518,7 +518,7 @@ fn build_tls_config(
     if !key.alpn.is_empty() {
         config.alpn_protocols = key.alpn.clone();
     }
-    key.client_fingerprint.configure(&mut config)?;
+    crate::fingerprint::configure(key.client_fingerprint, &mut config)?;
     Ok(config)
 }
 

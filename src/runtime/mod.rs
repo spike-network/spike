@@ -130,7 +130,6 @@ pub fn ensure_rustls_provider() {
 #[doc(hidden)]
 pub mod bench {
     pub use crate::runtime::capture::tun_tcp::bench as tun;
-    pub use crate::runtime::capture::udp_session_bench as transparent_udp;
     pub use crate::runtime::dns::cache_bench as dns_cache;
     pub use crate::runtime::dns::endpoint_bench as endpoint_dns;
     pub use crate::runtime::observability::events::bench as event_log;
@@ -142,6 +141,7 @@ pub mod bench {
     #[cfg(target_os = "linux")]
     pub use crate::runtime::relay::bench as direct_relay;
     pub use crate::runtime::router::bench as router;
+    pub use crate::runtime::snapshot::transparent_udp_bench as transparent_udp;
     pub use crate::runtime::stats::bench as connection_log;
     pub use crate::runtime::udp_relay::bench as udp_direct;
 }

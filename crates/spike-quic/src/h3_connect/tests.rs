@@ -350,10 +350,8 @@ async fn retires_surplus_sessions_after_idle_grace() {
             .lock()
             .await
             .extend([Arc::clone(&first), Arc::clone(&second)]);
-        let first_lease =
-            H3SessionLease::acquire(Arc::clone(&first), Arc::downgrade(&pool)).unwrap();
-        let second_lease =
-            H3SessionLease::acquire(Arc::clone(&second), Arc::downgrade(&pool)).unwrap();
+        let first_lease = H3SessionLease::acquire(Arc::clone(&first), pool.reaper()).unwrap();
+        let second_lease = H3SessionLease::acquire(Arc::clone(&second), pool.reaper()).unwrap();
         drop(second_lease);
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1506,7 +1504,8 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
         assert!(response.status().is_success());
 
         let permit = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
-        let lease = H3SessionLease::acquire(Arc::clone(&session), Weak::new()).unwrap();
+        let lease =
+            H3SessionLease::acquire(Arc::clone(&session), H3SurplusReaper::default()).unwrap();
         let drop_timeout = Duration::from_millis(80);
         let (mut stream, write_task) =
             H3ConnectStream::new_with_drop_timeout(request_stream, permit, lease, drop_timeout);

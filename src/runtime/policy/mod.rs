@@ -437,15 +437,11 @@ impl fmt::Debug for KeystoreStore {
 
 impl KeystoreStore {
     fn from_profile(profile: &Profile) -> Result<Self> {
-        let mut items: HashMap<String, Arc<KeystoreItem>> = HashMap::new();
-        for section in profile.sections_named("Keystore") {
-            for entry in &section.entries {
-                let Entry::Named { name, body, .. } = entry else {
-                    continue;
-                };
-                let parsed = crate::profile::resolve_keystore_definition(body)
-                    .map_err(|error| anyhow::anyhow!(error))
-                    .with_context(|| format!("keystore item `{name}`"))?;
+        let parsed_items =
+            crate::profile::collect_keystore_definitions(profile).map_err(anyhow::Error::msg)?;
+        let items = parsed_items
+            .into_iter()
+            .map(|(folded, (name, parsed))| {
                 let kind = match parsed.kind {
                     crate::profile::KeystoreKind::P12 => KeystoreItemKind::Pkcs12,
                     crate::profile::KeystoreKind::OpensshPrivateKey => {
@@ -455,28 +451,19 @@ impl KeystoreStore {
                         KeystoreItemKind::WireguardPrivateKey
                     }
                 };
-                let folded = name.to_ascii_lowercase();
-                if let Some(existing) = items.get(&folded)
-                    && existing.name != *name
-                {
-                    bail!(
-                        "keystore item name collision: `{name}` conflicts with `{}`",
-                        existing.name
-                    );
-                }
-                items.insert(
+                (
                     folded,
                     Arc::new(KeystoreItem {
-                        name: name.clone(),
+                        name,
                         kind,
                         base64: parsed.base64,
                         password: parsed.password,
                         client_identity: OnceLock::new(),
                         ssh_private_key: OnceLock::new(),
                     }),
-                );
-            }
-        }
+                )
+            })
+            .collect();
         Ok(Self {
             items: Arc::new(items),
         })
@@ -539,17 +526,6 @@ impl KeystoreStore {
         crate::profile::decode_wireguard_key(&item.base64)
             .context("private-key-keystore-name references an invalid WireGuard private key")
     }
-}
-
-/// Resolve a WireGuard section's `private-key-keystore-name` from the same
-/// profile's [Keystore] items, with the runtime's last-declaration lookup.
-pub(crate) fn wireguard_keystore_private_key(profile: &Profile, name: &str) -> Result<[u8; 32]> {
-    KeystoreStore::from_profile(profile)?.wireguard_private_key(name)
-}
-
-/// Whether the profile's [Keystore] items are all valid, as the runtime reads them.
-pub(crate) fn keystore_is_valid(profile: &Profile) -> bool {
-    KeystoreStore::from_profile(profile).is_ok()
 }
 
 /// Local editor import. Validate material before exposing an editable definition.

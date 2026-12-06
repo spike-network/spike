@@ -338,9 +338,7 @@ fn client_config(config: &RealityConfig) -> Result<(Arc<ClientConfig>, Arc<State
     tls.resumption = Resumption::disabled();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     tls.cert_decompressors = config.fingerprint.decompressor().into_iter().collect();
-    let hello = config
-        .fingerprint
-        .rewriter()?
+    let hello = crate::fingerprint::rewriter(config.fingerprint)?
         .context("REALITY requires a client fingerprint")?;
     tls.client_hello_rewriter = Some(Arc::new(Tracked {
         hello,

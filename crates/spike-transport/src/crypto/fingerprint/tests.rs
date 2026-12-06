@@ -79,7 +79,7 @@ fn client_config(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     tls.alpn_protocols = alpn.iter().map(|value| value.to_vec()).collect();
-    fingerprint.configure(&mut tls).unwrap();
+    super::configure(fingerprint, &mut tls).unwrap();
     Arc::new(tls)
 }
 

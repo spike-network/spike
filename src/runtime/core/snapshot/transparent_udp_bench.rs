@@ -1,9 +1,20 @@
 //! One established transparent UDP flow, for the per-packet table path.
 
-use super::*;
+use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::gateway::GatewayClientScope;
+use crate::runtime::capture::tproxy::TproxyUdpReplyPool;
+use crate::runtime::capture::udp_session_table::{
+    TransparentUdpCapture, TransparentUdpFlow, TransparentUdpRouteIdentity,
+    TransparentUdpRouteState, TransparentUdpSessionTable, UdpDatagramContext,
+};
+use crate::runtime::group::{UdpGroupChoice, policy_identity_key};
 use crate::runtime::snapshot::{RuntimeSnapshot, RuntimeStores, load_snapshot};
+use crate::runtime::stats::ConnectionLog;
+use crate::runtime::udp_relay::UdpSessionPacket;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc};
 
 /// Route the flow's session was established on.
 #[derive(Debug, Clone, Copy)]
@@ -103,18 +114,10 @@ impl EstablishedFlowFixture {
             source: "192.0.2.10:40000".parse().expect("benchmark source"),
             destination: "198.51.100.1:443".parse().expect("benchmark destination"),
         };
-        let (tx, packets) = mpsc::channel(UDP_SESSION_QUEUE_SIZE);
         let mut table = TransparentUdpSessionTable::new(TransparentUdpCapture::Tproxy(Arc::new(
             TproxyUdpReplyPool::default(),
         )));
-        table.sessions.insert(
-            flow,
-            ManagedSession {
-                route,
-                outbound: UdpSessionHandle::detached(tx),
-                replies: None,
-            },
-        );
+        let packets = table.insert_established_bench_session(flow, route);
         Self {
             runtime,
             root,
@@ -134,9 +137,7 @@ impl EstablishedFlowFixture {
     pub fn forward(&mut self, packets: u64) -> Duration {
         // Routes are re-resolved after `UDP_ROUTE_CACHE_TTL`; one call of a
         // benchmark run stays well inside it.
-        for session in self.table.sessions.values_mut() {
-            session.route.resolved_at = Instant::now();
-        }
+        self.table.refresh_bench_route_timestamps();
         let _runtime = self.runtime.enter();
         let mut payload = vec![0_u8; 1200];
         let started = Instant::now();
@@ -145,7 +146,7 @@ impl EstablishedFlowFixture {
                 .handle_datagram(
                     self.flow,
                     payload,
-                    crate::runtime::capture::udp_session_table::UdpDatagramContext {
+                    UdpDatagramContext {
                         snapshot: Arc::clone(&self.snapshot) as Arc<dyn CaptureSnapshot>,
                         conn_log: &self.conn_log,
                         semaphore: &self.semaphore,
@@ -161,7 +162,7 @@ impl EstablishedFlowFixture {
         }
         let elapsed = started.elapsed();
         assert!(
-            self.table.pending.is_empty(),
+            !self.table.has_pending_flows(),
             "the route went stale while measuring"
         );
         elapsed

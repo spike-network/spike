@@ -245,12 +245,13 @@ pub fn validate_wireguard_editor_file(path: &std::path::Path, name: &str) -> Res
 pub fn validate_wireguard_editor_profile(profile: &profile::Profile, name: &str) -> Result<()> {
     let mut keystore_failed = false;
     super::config::config_with_keystore(profile, name, |item| {
-        crate::runtime::policy::wireguard_keystore_private_key(profile, item)
+        crate::profile::resolve_wireguard_keystore_private_key(profile, item)
+            .map_err(anyhow::Error::msg)
             .inspect_err(|_| keystore_failed = true)
     })
     .map_err(|_| {
         // Name the failing source without echoing the item, which may be a pasted secret.
-        if keystore_failed && !crate::runtime::policy::keystore_is_valid(profile) {
+        if keystore_failed && !crate::profile::keystore_definitions_valid(profile) {
             anyhow!("The WireGuard private key is unavailable: the Keystore section is invalid")
         } else if keystore_failed {
             anyhow!(

@@ -4,6 +4,9 @@ mod builder;
 pub(crate) mod control_tls;
 mod facts;
 mod network;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod transparent_udp_bench;
 
 pub use builder::load_editor_publication_snapshot;
 pub use builder::load_editor_snapshot_with_draft;

@@ -51,13 +51,6 @@ impl ClientFingerprint {
         }
     }
 
-    pub(crate) fn rewriter(self) -> Result<Option<Arc<dyn ClientHelloRewriter>>> {
-        Ok(match self {
-            Self::None => None,
-            _ => Some(Arc::new(hello::Hello::new(self)?)),
-        })
-    }
-
     /// The certificate compression algorithm the template offers.
     pub(crate) fn decompressor(self) -> Option<&'static dyn CertDecompressor> {
         match self {
@@ -83,18 +76,27 @@ impl ClientFingerprint {
         ];
         Arc::new(provider)
     }
+}
 
-    /// Installs the template on a configuration built from [`Self::provider`].
-    pub(crate) fn configure(self, tls: &mut ClientConfig) -> Result<()> {
-        let Some(rewriter) = self.rewriter()? else {
-            return Ok(());
-        };
-        // A resumed hello would need a PSK binder over the rewritten bytes.
-        tls.resumption = Resumption::disabled();
-        tls.cert_decompressors = self.decompressor().into_iter().collect();
-        tls.client_hello_rewriter = Some(rewriter);
-        Ok(())
-    }
+pub(crate) fn rewriter(
+    fingerprint: ClientFingerprint,
+) -> Result<Option<Arc<dyn ClientHelloRewriter>>> {
+    Ok(match fingerprint {
+        ClientFingerprint::None => None,
+        _ => Some(Arc::new(hello::Hello::new(fingerprint)?)),
+    })
+}
+
+/// Installs the template on a configuration built from [`ClientFingerprint::provider`].
+pub(crate) fn configure(fingerprint: ClientFingerprint, tls: &mut ClientConfig) -> Result<()> {
+    let Some(rewriter) = rewriter(fingerprint)? else {
+        return Ok(());
+    };
+    // A resumed hello would need a PSK binder over the rewritten bytes.
+    tls.resumption = Resumption::disabled();
+    tls.cert_decompressors = fingerprint.decompressor().into_iter().collect();
+    tls.client_hello_rewriter = Some(rewriter);
+    Ok(())
 }
 
 impl std::fmt::Display for ClientFingerprint {

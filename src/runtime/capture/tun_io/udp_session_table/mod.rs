@@ -274,6 +274,36 @@ impl TransparentUdpSessionTable {
         !self.sessions.is_empty() || !self.pending.is_empty()
     }
 
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn insert_established_bench_session(
+        &mut self,
+        flow: TransparentUdpFlow,
+        route: TransparentUdpRouteState,
+    ) -> mpsc::Receiver<UdpSessionPacket> {
+        let (tx, packets) = mpsc::channel(UDP_SESSION_QUEUE_SIZE);
+        self.sessions.insert(
+            flow,
+            ManagedSession {
+                route,
+                outbound: UdpSessionHandle::detached(tx),
+                replies: None,
+            },
+        );
+        packets
+    }
+
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn refresh_bench_route_timestamps(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.route.resolved_at = Instant::now();
+        }
+    }
+
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn has_pending_flows(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(crate) fn maintain(&mut self) {
         let reapers = &mut self.reapers;
         prune_closed_sessions(&mut self.sessions, ManagedSession::is_closed, |session| {
@@ -1041,10 +1071,6 @@ pub(crate) fn prune_closed_sessions<K, V>(
         retire(session);
     }
 }
-
-#[cfg(feature = "bench-internals")]
-#[doc(hidden)]
-pub mod bench;
 
 #[cfg(test)]
 mod tests;

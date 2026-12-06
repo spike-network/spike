@@ -706,6 +706,65 @@ pub fn resolve_mitm_keystore_material(
     Err("[MITM] ca-keystore-name references unknown item".into())
 }
 
+/// Collect validated `[Keystore]` definitions keyed by ASCII-lowercased name,
+/// keeping the last declaration for identical names and rejecting case-only
+/// collisions.
+pub fn collect_keystore_definitions(
+    profile: &Profile,
+) -> Result<std::collections::HashMap<String, (String, ResolvedKeystoreDefinition)>, String> {
+    let mut items: std::collections::HashMap<String, (String, ResolvedKeystoreDefinition)> =
+        std::collections::HashMap::new();
+    for section in profile.sections_named("Keystore") {
+        for entry in &section.entries {
+            let Entry::Named { name, body, .. } = entry else {
+                continue;
+            };
+            let parsed = resolve_keystore_definition(body)
+                .map_err(|error| format!("keystore item `{name}`: {error}"))?;
+            let folded = name.to_ascii_lowercase();
+            if let Some((existing, _)) = items.get(&folded)
+                && existing != name
+            {
+                return Err(format!(
+                    "keystore item name collision: `{name}` conflicts with `{existing}`"
+                ));
+            }
+            items.insert(folded, (name.clone(), parsed));
+        }
+    }
+    Ok(items)
+}
+
+/// Resolve a WireGuard section's `private-key-keystore-name` from the same
+/// profile's `[Keystore]` items, with the runtime's last-declaration lookup.
+pub fn resolve_wireguard_keystore_private_key(
+    profile: &Profile,
+    name: &str,
+) -> Result<[u8; 32], String> {
+    let items = collect_keystore_definitions(profile)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("private-key-keystore-name must name a [Keystore] item".into());
+    }
+    // The name is not echoed: a key pasted into the wrong field would be.
+    let (_, item) = items
+        .get(&name.to_ascii_lowercase())
+        .ok_or_else(|| "private-key-keystore-name references no [Keystore] item".to_string())?;
+    if item.kind != KeystoreKind::WireguardPrivateKey {
+        return Err(
+            "private-key-keystore-name must reference a wireguard-private-key keystore item".into(),
+        );
+    }
+    crate::profile::decode_wireguard_key(&item.base64).ok_or_else(|| {
+        "private-key-keystore-name references an invalid WireGuard private key".into()
+    })
+}
+
+/// Whether the profile's `[Keystore]` items are all valid, as the runtime reads them.
+pub fn keystore_definitions_valid(profile: &Profile) -> bool {
+    collect_keystore_definitions(profile).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
