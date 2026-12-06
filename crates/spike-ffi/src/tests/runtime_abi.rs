@@ -1051,7 +1051,16 @@ fn embedded_stop_notifies_the_host_without_exiting_core() {
 
 #[test]
 fn embedded_host_features_reflect_helper_state() {
-    let (runtime, root, _) = start_test_runtime();
+    let (runtime, root, port) = start_test_runtime();
+    let read_feature = |name: &str| {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        write!(stream, "GET /v1/features/{name} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap()
+    };
     let plane = runtime.plane().unwrap();
     runtime
         .request(RuntimeRequest::SetHostFeatures {
@@ -1068,6 +1077,8 @@ fn embedded_host_features_reflect_helper_state() {
     assert!(system_proxy.enabled);
     assert!(system_proxy.available);
     assert!(system_proxy.mutable);
+    assert_eq!(read_feature("system%5Fproxy"), json!({"enabled":true}));
+    assert_eq!(read_feature("enhanced%5Fmode"), json!({"enabled":false}));
     let enhanced_mode = features
         .iter()
         .find(|feature| feature.name == "enhanced_mode")
@@ -1085,6 +1096,16 @@ fn embedded_host_features_reflect_helper_state() {
     runtime
         .request(RuntimeRequest::SetHostFeatures {
             system_proxy: false,
+            enhanced_mode: true,
+            helper_ready: true,
+        })
+        .unwrap();
+    assert_eq!(read_feature("enhanced%5Fmode"), json!({"enabled":true}));
+    assert_eq!(read_feature("system%5Fproxy"), json!({"enabled":false}));
+
+    runtime
+        .request(RuntimeRequest::SetHostFeatures {
+            system_proxy: false,
             enhanced_mode: false,
             helper_ready: false,
         })
@@ -1096,6 +1117,7 @@ fn embedded_host_features_reflect_helper_state() {
         .unwrap();
     assert!(!system_proxy.enabled);
     assert!(!system_proxy.available);
+    assert_eq!(read_feature("enhanced%5Fmode"), json!({"enabled":false}));
 
     runtime.control.shutdown();
     runtime.join();

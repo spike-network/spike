@@ -269,7 +269,6 @@ impl ControlPlane {
         }
     }
 
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
     pub(in crate::runtime::control) fn spike_feature_enabled(&self, name: &str) -> Option<bool> {
         self.feature_states()
             .into_iter()

@@ -19,7 +19,7 @@ pub(super) fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Opti
             .find(|check| check.name == "capture")
             .and_then(|check| check.expected)
             .map(|expected| expected > 0),
-        "system_proxy" | "enhanced_mode" => Some(false),
+        "system_proxy" | "enhanced_mode" => state.plane.spike_feature_enabled(name),
         _ => None,
     }
 }

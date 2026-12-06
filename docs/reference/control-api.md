@@ -772,13 +772,13 @@ the helper can be disarmed and the system proxy restored first.
 
 ## Host-owned features
 
-The embedded macOS host publishes the helper's current system-proxy and
-traditional-TUN states to Core. `GET /spike/features` reports these as
-`system_proxy` and `enhanced_mode` with their actual enabled state and helper
-availability. Both remain `mutable: false` through the Core API: changing them
-requires host-managed proxy cleanup or a Core restart, so `POST /spike/features`
-rejects these names instead of applying a partial change. A headless runtime
-reports both as unavailable.
+The macOS and Windows hosts publish their current system proxy and enhanced mode
+states to Core. `GET /spike/features` lists their enabled state and availability.
+`GET /v1/features/system_proxy` and `GET /v1/features/enhanced_mode` return
+the same enabled values individually. A headless runtime reports both as
+unavailable and disabled. An embedded host with its helper ready can handle
+system proxy changes requested through `POST /spike/features`. Enhanced mode
+changes go through the host application.
 
 The embedded `system_proxy_bypass` request returns `domains`,
 `set_system_socks_proxy` and `exclude_simple_hostnames` from one active snapshot.
