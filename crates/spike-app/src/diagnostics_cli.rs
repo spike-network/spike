@@ -60,9 +60,11 @@ impl Reporter {
 }
 
 pub(super) fn run(args: DiagnosticsArgs, runtime_dir: &Path) -> Result<ExitCode> {
-    let mut client_args = args.client;
-    client_args.timeout.get_or_insert(120);
-    let client = match client_args.into_client(runtime_dir) {
+    let client = match args
+        .client
+        .with_default_timeout(120)
+        .into_client(runtime_dir)
+    {
         Ok(client) => client,
         Err(error) => return Ok(report_control_error(error)),
     };

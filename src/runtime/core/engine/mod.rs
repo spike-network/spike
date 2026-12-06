@@ -1120,7 +1120,7 @@ async fn run_with_shutdown_source(
     let control_permits = Arc::new(tokio::sync::Semaphore::new(
         opts.limits.max_control_connections,
     ));
-    if plan.api_port.is_some() {
+    if plan.api_enabled() {
         let listener = control_listener
             .take()
             .context("control API listener was not bound")?;

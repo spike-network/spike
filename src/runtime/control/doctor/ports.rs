@@ -61,7 +61,7 @@ pub(super) fn check_ports(
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    if plan.api_port.is_some() && api_addrs.is_empty() {
+    if plan.api_enabled() && api_addrs.is_empty() {
         checks.push(
             DoctorCheck::new(
                 "port.api",

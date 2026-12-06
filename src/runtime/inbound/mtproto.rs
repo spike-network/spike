@@ -492,7 +492,7 @@ struct PolicyRouting {
 /// Shared MTProto listener runtime (config + live DC map + failover state).
 pub struct MtprotoRuntime {
     pub config: MtprotoConfig,
-    map: Mutex<DcMap>,
+    dc_map: Mutex<DcMap>,
     failures: Mutex<FailureMarks>,
     cache_path: PathBuf,
     next_cache_refresh_check: Mutex<std::time::Instant>,
@@ -519,7 +519,7 @@ impl MtprotoRuntime {
         });
         let runtime = Arc::new(Self {
             config,
-            map: Mutex::new(map),
+            dc_map: Mutex::new(map),
             failures: Mutex::new(FailureMarks::new()),
             cache_path,
             next_cache_refresh_check: Mutex::new(std::time::Instant::now()),
@@ -547,7 +547,7 @@ impl MtprotoRuntime {
 
     /// Pick first eligible endpoint after failure marks (Surge §5.6–§5.8).
     pub fn select_endpoint(&self, signed_dc: i16) -> Option<SelectedEndpoint> {
-        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let map = self.dc_map.lock().unwrap_or_else(|p| p.into_inner());
         let all = map.candidates(signed_dc, self.config.ipv6);
         drop(map);
         if all.is_empty() {
@@ -658,7 +658,7 @@ impl MtprotoRuntime {
             .await
             .with_context(|| format!("write {}", self.cache_path.display()))?;
         let count = new_map.endpoints.len();
-        *self.map.lock().unwrap_or_else(|p| p.into_inner()) = new_map;
+        *self.dc_map.lock().unwrap_or_else(|p| p.into_inner()) = new_map;
         info!(
             endpoints = count,
             %url,
@@ -1821,7 +1821,7 @@ mod tests {
                 ipv6: false,
                 dc_config_url: DEFAULT_DC_CONFIG_URL.into(),
             },
-            map: Mutex::new(DcMap { endpoints }),
+            dc_map: Mutex::new(DcMap { endpoints }),
             failures: Mutex::new(FailureMarks::new()),
             cache_path: PathBuf::from("/tmp/spike-mtproto-test-cache.json"),
             next_cache_refresh_check: Mutex::new(std::time::Instant::now()),

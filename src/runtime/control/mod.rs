@@ -730,7 +730,7 @@ impl StartupSettings {
             .map(|(address, credential)| (address, blake3::hash(credential.as_bytes())))
             .collect();
         http_listener_auth.sort_by_key(|(address, _)| *address);
-        let control_tcp = if plan.api_port.is_some() {
+        let control_tcp = if plan.api_enabled() {
             Some(
                 plan.api_addr()
                     .context("candidate control API listen address is invalid")?

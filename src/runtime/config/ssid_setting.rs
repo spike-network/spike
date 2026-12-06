@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedNetworkSetting {
     index: usize,
-    pub(crate) setting: SsidSetting,
+    setting: SsidSetting,
 }
 
 impl ResolvedNetworkSetting {
@@ -45,6 +45,10 @@ impl ResolvedNetworkSetting {
             tfo_behaviour: overrides.tfo_behaviour.map(tfo_name).map(str::to_owned),
             cellular_mode_requested: overrides.cellular_mode,
         }
+    }
+
+    pub(crate) fn overrides(&self) -> &crate::profile::SsidSettingOverrides {
+        &self.setting.overrides
     }
 
     pub(crate) fn requests_metered_mode(&self) -> bool {

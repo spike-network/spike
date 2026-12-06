@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Option<bool> {
     let snap = state.plane.current();
     match name {
-        "mitm" => Some(snap.http_inspect.mitm.is_some()),
+        "mitm" => Some(snap.http_inspect.mitm_available()),
         "rewrite" => Some(
             !snap.http_inspect.rewrite.url.is_empty()
                 || !snap.http_inspect.rewrite.headers.is_empty()

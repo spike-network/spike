@@ -303,7 +303,7 @@ fn effective_listeners(
             }
             .into(),
             address: format_host_port(&plan.api_host, port),
-            authentication: if plan.api_password.is_some() {
+            authentication: if plan.has_api_password() {
                 "password"
             } else {
                 "none"
@@ -347,7 +347,7 @@ fn listener_authentication(
             _ => "none",
         };
     }
-    if (kind == "wifi-http" && plan.wifi_http_auth.is_some())
+    if (kind == "wifi-http" && plan.has_wifi_http_auth())
         || (kind == "http"
             && plan
                 .http_credentials()

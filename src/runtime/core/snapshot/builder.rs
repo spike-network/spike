@@ -509,7 +509,7 @@ async fn load_snapshot_inner(
     let tfo_override = crate::runtime::ssid_setting::tfo_override(
         network_setting
             .as_ref()
-            .and_then(|setting| setting.setting.overrides.tfo_behaviour),
+            .and_then(|setting| setting.overrides().tfo_behaviour),
     );
     // Includes were fetched before the network setting was known; resources
     // fetched from here on follow it.
@@ -763,7 +763,7 @@ async fn load_snapshot_inner(
         &general,
         network_setting
             .as_ref()
-            .map(|setting| &setting.setting.overrides),
+            .map(crate::runtime::ssid_setting::ResolvedNetworkSetting::overrides),
     )?;
     let mut dns_cfg = if sealed_sources {
         dns_cfg.with_loaded_host_set_mappings(

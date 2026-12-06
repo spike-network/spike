@@ -55,8 +55,6 @@ struct EmbeddedConfig {
     tun_auto_route: bool,
     #[serde(default)]
     helper_managed_tun: bool,
-    #[serde(skip)]
-    tun_descriptor: Option<spike_core::runtime::TunDescriptor>,
     helper_tun_plan: Option<spike_core::runtime::EmbeddedTunPlan>,
     cache_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
@@ -75,6 +73,27 @@ fn loopback() -> String {
 }
 
 impl EmbeddedConfig {
+    fn take_helper_tun(
+        &mut self,
+        tun_descriptor: Option<spike_core::runtime::TunDescriptor>,
+    ) -> Result<(
+        Option<spike_core::runtime::TunDescriptor>,
+        Option<spike_core::runtime::EmbeddedTunPlan>,
+    )> {
+        if self.helper_managed_tun != tun_descriptor.is_some() {
+            anyhow::bail!("helper-managed TUN requires exactly one supplied descriptor");
+        }
+        if tun_descriptor.is_some()
+            && (!self.tun || self.tun_auto_route || self.packet_tunnel_socket.is_some())
+        {
+            anyhow::bail!("supplied TUN descriptor cannot be combined with other capture modes");
+        }
+        if self.helper_managed_tun != self.helper_tun_plan.is_some() {
+            anyhow::bail!("helper-managed TUN requires a prepared plan");
+        }
+        Ok((tun_descriptor, self.helper_tun_plan.take()))
+    }
+
     fn into_options(self) -> Result<RunOptions> {
         anyhow::ensure!(
             self.packet_tunnel_socket.is_none(),
@@ -209,21 +228,16 @@ impl Drop for SpikeRuntime {
 }
 
 impl SpikeRuntime {
-    fn start(mut config: EmbeddedConfig) -> Result<Self> {
+    fn start(config: EmbeddedConfig) -> Result<Self> {
+        Self::start_with_tun(config, None)
+    }
+
+    fn start_with_tun(
+        mut config: EmbeddedConfig,
+        tun_descriptor: Option<spike_core::runtime::TunDescriptor>,
+    ) -> Result<Self> {
         panic_guard::ensure_healthy()?;
-        if config.helper_managed_tun != config.tun_descriptor.is_some() {
-            anyhow::bail!("helper-managed TUN requires exactly one supplied descriptor");
-        }
-        if config.tun_descriptor.is_some()
-            && (!config.tun || config.tun_auto_route || config.packet_tunnel_socket.is_some())
-        {
-            anyhow::bail!("supplied TUN descriptor cannot be combined with other capture modes");
-        }
-        if config.helper_managed_tun != config.helper_tun_plan.is_some() {
-            anyhow::bail!("helper-managed TUN requires a prepared plan");
-        }
-        let descriptor = config.tun_descriptor.take();
-        let plan = config.helper_tun_plan.take();
+        let (descriptor, plan) = config.take_helper_tun(tun_descriptor)?;
         let options = config.into_options()?;
         // Unit tests deliberately panic inside runtimes; only real hosts
         // install the process-wide hook.
@@ -723,10 +737,9 @@ unsafe fn create_runtime_with_tun(
             .context("duplicate helper-managed TUN descriptor")?;
         // SAFETY: required by this function's C contract.
         let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
-        let mut config: EmbeddedConfig =
+        let config: EmbeddedConfig =
             serde_json::from_str(config_json).context("parse engine configuration")?;
-        config.tun_descriptor = Some(descriptor);
-        SpikeRuntime::start(config)
+        SpikeRuntime::start_with_tun(config, Some(descriptor))
     });
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),

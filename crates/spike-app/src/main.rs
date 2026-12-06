@@ -798,6 +798,20 @@ struct ControlClientArgs {
 }
 
 impl ControlClientArgs {
+    #[cfg(target_os = "macos")]
+    fn has_explicit_target(&self) -> bool {
+        self.client_config.is_some()
+            || self.url.is_some()
+            || self.socket.is_some()
+            || self.bearer.is_some()
+            || self.basic.is_some()
+    }
+
+    fn with_default_timeout(mut self, seconds: u64) -> Self {
+        self.timeout.get_or_insert(seconds);
+        self
+    }
+
     fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
         let defaults = CLIENT_DEFAULTS.lock().unwrap().clone();
         #[cfg(target_os = "macos")]

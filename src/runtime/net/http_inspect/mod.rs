@@ -115,6 +115,12 @@ impl HttpInspectConfig {
         self.mitm_enabled.load(Ordering::Relaxed) && self.mitm.is_some()
     }
 
+    pub(crate) fn should_mitm_intercept(&self, client: IpAddr, host: &str, port: u16) -> bool {
+        self.mitm
+            .as_ref()
+            .is_some_and(|mitm| mitm.should_intercept(client, host, port))
+    }
+
     pub(crate) fn set_mitm_enabled(&self, enabled: bool) -> bool {
         if self.mitm.is_none() {
             return false;

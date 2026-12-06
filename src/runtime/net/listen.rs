@@ -505,6 +505,18 @@ impl ListenPlan {
             .collect()
     }
 
+    pub fn api_enabled(&self) -> bool {
+        self.api_port.is_some()
+    }
+
+    pub fn has_api_password(&self) -> bool {
+        self.api_password.is_some()
+    }
+
+    pub fn has_wifi_http_auth(&self) -> bool {
+        self.wifi_http_auth.is_some()
+    }
+
     pub fn api_authenticated(&self) -> bool {
         self.api_password
             .as_deref()

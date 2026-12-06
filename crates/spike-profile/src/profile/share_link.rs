@@ -138,6 +138,13 @@ impl Link {
         self.get(key)
             .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"))
     }
+
+    fn require_user(&self, missing_error: &str) -> Result<&str, String> {
+        if self.user.is_empty() {
+            return Err(missing_error.into());
+        }
+        Ok(&self.user)
+    }
 }
 
 /// Builds `type, server, port, key=value, ...` with each field encoded.
@@ -416,11 +423,10 @@ fn vmess(link: &str) -> Result<ImportedProxy, String> {
 
 fn vmess_uri(link: &str) -> Result<ImportedProxy, String> {
     let parsed = Link::parse(link)?;
-    if parsed.user.is_empty() {
-        return Err("the vmess link is neither Base64 JSON nor a URI with a user id".into());
-    }
+    let user =
+        parsed.require_user("the vmess link is neither Base64 JSON nor a URI with a user id")?;
     let mut definition = Definition::new("vmess", &parsed.host, parsed.port)?;
-    definition.param("username", &parsed.user)?;
+    definition.param("username", user)?;
     vmess_cipher(&mut definition, parsed.get("encryption"))?;
     definition.param("vmess-aead", "true")?;
     transport_and_security(&parsed, &mut definition, true)?;
@@ -473,9 +479,7 @@ fn transport_and_security(
 /// `trojan://password@host:port?sni=...#name`; Trojan always runs over TLS.
 fn trojan(link: &str) -> Result<ImportedProxy, String> {
     let parsed = Link::parse(link)?;
-    if parsed.user.is_empty() {
-        return Err("the trojan link has no password".into());
-    }
+    let password = parsed.require_user("the trojan link has no password")?;
     match parsed
         .get("security")
         .map(str::to_ascii_lowercase)
@@ -487,7 +491,7 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
         Some(other) => return Err(format!("the trojan `{other}` security is not supported")),
     }
     let mut definition = Definition::new("trojan", &parsed.host, parsed.port)?;
-    definition.param("password", &parsed.user)?;
+    definition.param("password", password)?;
     Transport {
         network: parsed.get("type").unwrap_or_default(),
         host: parsed.get("host"),
@@ -507,9 +511,7 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
 /// `vless://uuid@host:port?security=tls&type=ws...#name`.
 fn vless(link: &str) -> Result<ImportedProxy, String> {
     let parsed = Link::parse(link)?;
-    if parsed.user.is_empty() {
-        return Err("the vless link has no user id".into());
-    }
+    let user = parsed.require_user("the vless link has no user id")?;
     if let Some(flow) = parsed.get("flow") {
         return Err(format!("the vless flow `{flow}` is not supported"));
     }
@@ -521,7 +523,7 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         ));
     }
     let mut definition = Definition::new("vless", &parsed.host, parsed.port)?;
-    definition.param("username", &parsed.user)?;
+    definition.param("username", user)?;
     if parsed
         .get("security")
         .is_some_and(|s| s.eq_ignore_ascii_case("reality"))

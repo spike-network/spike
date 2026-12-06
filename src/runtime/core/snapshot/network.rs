@@ -24,7 +24,9 @@ impl RuntimeSnapshot {
         let upstreams = crate::runtime::dns::DnsConfig::from_general_with_network(
             &self.profile,
             &self.general,
-            setting.as_ref().map(|value| &value.setting.overrides),
+            setting
+                .as_ref()
+                .map(crate::runtime::ssid_setting::ResolvedNetworkSetting::overrides),
         )?;
         // Retain loaded Host mappings and the pre-capture physical resolver.
         let mut cfg = self.dns.config().clone();

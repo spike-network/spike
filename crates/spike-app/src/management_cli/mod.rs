@@ -520,33 +520,31 @@ impl From<CaptureFilterModeArg> for ControlHttpCaptureFilterMode {
     }
 }
 
-impl CaptureFilterArgs {
-    /// Apply the requested changes; `false` when nothing was requested.
-    fn apply(&self, filter: &mut ControlHttpCaptureFilter) -> bool {
-        let mut changed = false;
-        let mut set = |field: &mut bool, value: Option<bool>| {
-            if let Some(value) = value {
-                *field = value;
-                changed = true;
-            }
-        };
-        set(&mut filter.hide_crash_reporters, self.hide_crash_reporters);
-        set(&mut filter.hide_udp, self.hide_udp);
-        set(&mut filter.only_http, self.only_http);
-        set(&mut filter.hide_apple, self.hide_apple);
-        if let Some(mode) = self.mode {
-            filter.mode = mode.into();
+/// Apply the requested filter changes; `false` when nothing was requested.
+fn apply_capture_filter(args: &CaptureFilterArgs, filter: &mut ControlHttpCaptureFilter) -> bool {
+    let mut changed = false;
+    let mut set = |field: &mut bool, value: Option<bool>| {
+        if let Some(value) = value {
+            *field = value;
             changed = true;
         }
-        if self.clear_keywords {
-            filter.keywords.clear();
-            changed = true;
-        } else if !self.keywords.is_empty() {
-            filter.keywords = self.keywords.clone();
-            changed = true;
-        }
-        changed
+    };
+    set(&mut filter.hide_crash_reporters, args.hide_crash_reporters);
+    set(&mut filter.hide_udp, args.hide_udp);
+    set(&mut filter.only_http, args.only_http);
+    set(&mut filter.hide_apple, args.hide_apple);
+    if let Some(mode) = args.mode {
+        filter.mode = mode.into();
+        changed = true;
     }
+    if args.clear_keywords {
+        filter.keywords.clear();
+        changed = true;
+    } else if !args.keywords.is_empty() {
+        filter.keywords = args.keywords.clone();
+        changed = true;
+    }
+    changed
 }
 
 fn print_capture_filter(filter: &ControlHttpCaptureFilter) {
@@ -624,7 +622,7 @@ pub(super) fn run_capture(command: CaptureCmd, runtime_dir: &Path) -> Result<Exi
             } else {
                 status.settings.capture_filter.clone()
             };
-            if !args.apply(&mut filter) {
+            if !apply_capture_filter(args, &mut filter) {
                 return Ok(status);
             }
             client.edit_http_capture(&if args.memory {
@@ -960,13 +958,7 @@ fn feature_changeability(feature: &Value, local_host: bool) -> &'static str {
 #[cfg(target_os = "macos")]
 fn uses_local_mac_app(args: &super::ControlClientArgs) -> bool {
     let defaults = super::CLIENT_DEFAULTS.lock().unwrap();
-    defaults.remote.is_none()
-        && !defaults.password_stdin
-        && args.client_config.is_none()
-        && args.url.is_none()
-        && args.socket.is_none()
-        && args.bearer.is_none()
-        && args.basic.is_none()
+    defaults.remote.is_none() && !defaults.password_stdin && !args.has_explicit_target()
 }
 
 #[cfg(target_os = "macos")]
