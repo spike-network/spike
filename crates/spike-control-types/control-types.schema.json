@@ -508,6 +508,13 @@
     },
     "ControlConnectionRouteDecision": {
       "properties": {
+        "direct": {
+          "description": "Whether the resolved node makes a plain direct connection.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "group_steps": {
           "items": {
             "$ref": "#/$defs/ControlConnectionGroupStep"
