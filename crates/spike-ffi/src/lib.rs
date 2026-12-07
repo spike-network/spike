@@ -338,11 +338,7 @@ impl SpikeRuntime {
 
     #[cfg(any(target_os = "macos", windows))]
     pub(crate) fn detach_managed_tun(&self) -> Result<()> {
-        self.executor.block_on(async {
-            tokio::time::timeout(Duration::from_secs(60), self.control.detach_helper_tun())
-                .await
-                .context("detaching managed TUN timed out")?
-        })
+        self.executor.block_on(self.control.detach_helper_tun())
     }
 
     fn wait_ready(&self, timeout: Option<Duration>) -> Result<Value> {

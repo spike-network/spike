@@ -40,6 +40,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info, warn};
 
+#[cfg(any(windows, test))]
+mod tun_timeout;
 mod wireguard_peer;
 
 #[derive(Clone)]
@@ -310,6 +312,19 @@ impl RuntimeControl {
 
     #[cfg(any(target_os = "macos", windows))]
     pub async fn detach_helper_tun(&self) -> Result<()> {
+        let budget = Duration::from_secs(60);
+        #[cfg(windows)]
+        {
+            tun_timeout::while_awake(budget, tun_timeout::awake_time, self.detach_tun()).await?
+        }
+        #[cfg(target_os = "macos")]
+        tokio::time::timeout(budget, self.detach_tun())
+            .await
+            .context("detaching managed TUN timed out")?
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    async fn detach_tun(&self) -> Result<()> {
         self.wait_until_ready().await?;
         let sender = self
             .lifecycle
