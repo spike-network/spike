@@ -1021,6 +1021,8 @@ fn custom_url_policy_probes_cross_c_abi_without_changing_profile() {
         while seen < 2 {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // An accepted stream can inherit the listener's non-blocking mode.
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(1)))
                         .unwrap();
