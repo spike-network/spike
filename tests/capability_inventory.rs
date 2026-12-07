@@ -134,7 +134,8 @@ fn customer_facing_matrices_match_capability_inventory() {
         0,
         1,
         StatusDialect::Compatibility,
-        &[],
+        // A rule modifier documented next to its rule type.
+        &["PROCESS-NAME,...,include-children"],
     );
     assert_documented_inventory(
         CapabilityCategory::ProxyType,
