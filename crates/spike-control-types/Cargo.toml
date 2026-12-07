@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "Transport-independent Spike Control API wire contracts"
 license = "MIT"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 repository = "https://github.com/spike-network/spike"
 
 [features]

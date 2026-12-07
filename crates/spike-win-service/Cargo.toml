@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "Privileged Windows service that owns the Spike Wintun adapter"
 license = "MIT"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 
 [[bin]]
 name = "spike-service"

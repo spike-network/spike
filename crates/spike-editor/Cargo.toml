@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "Profile editing, file management and named-tunnel publication for Spike"
 license = "MIT"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 
 [features]
 default = ["jq-rewrite", "scripting"]
