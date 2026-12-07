@@ -9,7 +9,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("spike-script-behavior-{}", next_request_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "spike-script-behavior-{}-{}",
+            std::process::id(),
+            next_request_id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let profile =
             crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap();
