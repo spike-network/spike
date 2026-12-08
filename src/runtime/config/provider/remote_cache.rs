@@ -617,10 +617,11 @@ pub(crate) fn next_refresh_after(
         .unwrap_or(Duration::ZERO)
 }
 
-/// Unix mtime of a remote cache entry, if a regular file exists.
-pub(crate) fn cache_mtime_unix(cache_dir: &Path, namespace: &str, url: &str) -> Option<u64> {
+/// Where the active cache generation keeps a remote entry, whether or not
+/// it has been downloaded.
+pub(crate) fn cache_path(cache_dir: &Path, namespace: &str, url: &str) -> Option<PathBuf> {
     let directory = super::cache_generation::resolve_cache_dir(cache_dir).ok()?;
-    file_mtime_unix(&cache_file(&directory, namespace, url))
+    Some(cache_file(&directory, namespace, url))
 }
 
 /// Unix mtime of a local path, if a regular file exists.

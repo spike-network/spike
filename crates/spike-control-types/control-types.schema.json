@@ -3933,6 +3933,13 @@
           ],
           "description": "Whether a usable local file or cached remote source exists."
         },
+        "content_path": {
+          "description": "The file Core reads the source from: the local file, or the cached\ndownload of a remote source. Absent while the source is missing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "freshness": {
           "anyOf": [
             {

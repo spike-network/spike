@@ -573,6 +573,9 @@ pub(crate) struct ExternalProvider {
     pub(crate) status: String,
     pub(crate) last_updated_unix: Option<u64>,
     pub(crate) update_interval_seconds: u64,
+    /// The file the source is read from: a local file, or the remote cache
+    /// entry of the active cache generation. `None` while it is missing.
+    pub(crate) content_path: Option<PathBuf>,
 }
 
 impl ExternalProvider {
@@ -624,6 +627,12 @@ impl ExternalProvider {
     }
 }
 
+/// A provider file that exists, with its modification time.
+fn existing_file(path: Option<PathBuf>) -> (Option<PathBuf>, Option<u64>) {
+    let updated = path.as_deref().and_then(remote_cache::file_mtime_unix);
+    (updated.and(path), updated)
+}
+
 pub(crate) fn list_external_providers(
     rulesets: &[RemoteRuleset],
     policy_groups: &[PolicyGroupRefreshSpec],
@@ -642,11 +651,11 @@ pub(crate) fn list_external_providers(
         let source = group.policy_path.as_str();
         let remote = remote_cache::looks_like_url(source);
         let interval = group.update_interval.map(normalize_interval);
-        let last_updated_unix = if remote {
-            remote_cache::cache_mtime_unix(&policy_cache, "", source)
+        let (content_path, last_updated_unix) = existing_file(if remote {
+            remote_cache::cache_path(&policy_cache, "", source)
         } else {
-            remote_cache::file_mtime_unix(&remote_cache::resolve_local(base_dir, source))
-        };
+            Some(remote_cache::resolve_local(base_dir, source))
+        });
         providers.push(ExternalProvider {
             id: provider_id("policy-group", group.name.as_str(), source),
             type_name: "policy-group".into(),
@@ -664,6 +673,7 @@ pub(crate) fn list_external_providers(
                 "missing".into()
             },
             last_updated_unix,
+            content_path,
             update_interval_seconds: interval.map_or(0, |interval| interval.as_secs()),
         });
     }
@@ -671,7 +681,8 @@ pub(crate) fn list_external_providers(
     for resource in rulesets {
         let source = resource.url.clone();
         let references = set_sources.get(&source);
-        let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "ruleset", &source);
+        let (content_path, last_updated_unix) =
+            existing_file(remote_cache::cache_path(cache_root, "ruleset", &source));
         providers.push(ExternalProvider {
             id: provider_id("ruleset", "", &source),
             type_name: "ruleset".into(),
@@ -696,6 +707,7 @@ pub(crate) fn list_external_providers(
                 "missing".into()
             },
             last_updated_unix,
+            content_path,
             update_interval_seconds: resource
                 .update_interval
                 .map(|interval| interval.as_secs())
@@ -707,7 +719,7 @@ pub(crate) fn list_external_providers(
         if remote_cache::looks_like_url(source) {
             continue;
         }
-        let last_updated_unix = remote_cache::file_mtime_unix(Path::new(source));
+        let (content_path, last_updated_unix) = existing_file(Some(PathBuf::from(source)));
         providers.push(ExternalProvider {
             id: provider_id("ruleset", "", source),
             type_name: "ruleset".into(),
@@ -728,6 +740,7 @@ pub(crate) fn list_external_providers(
             }
             .into(),
             last_updated_unix,
+            content_path,
             update_interval_seconds: 0,
         });
     }
@@ -737,8 +750,11 @@ pub(crate) fn list_external_providers(
         if !seen.insert(&resource.url) {
             continue;
         }
-        let last_updated_unix =
-            remote_cache::cache_mtime_unix(cache_root, "include", &resource.url);
+        let (content_path, last_updated_unix) = existing_file(remote_cache::cache_path(
+            cache_root,
+            "include",
+            &resource.url,
+        ));
         providers.push(ExternalProvider {
             id: provider_id("include", "", &resource.url),
             type_name: "include".into(),
@@ -757,17 +773,18 @@ pub(crate) fn list_external_providers(
             }
             .into(),
             last_updated_unix,
+            content_path,
             update_interval_seconds: resource.update_interval.as_secs(),
         });
     }
 
     for (source, usage) in script_resources(scripts) {
         let remote = remote_cache::looks_like_url(source);
-        let last_updated_unix = if remote {
-            remote_cache::cache_mtime_unix(cache_root, "scripts", source)
+        let (content_path, last_updated_unix) = existing_file(if remote {
+            remote_cache::cache_path(cache_root, "scripts", source)
         } else {
-            remote_cache::file_mtime_unix(&remote_cache::resolve_local(base_dir, source))
-        };
+            Some(remote_cache::resolve_local(base_dir, source))
+        });
         providers.push(ExternalProvider {
             id: provider_id("script", "", source),
             type_name: "script".into(),
@@ -790,6 +807,7 @@ pub(crate) fn list_external_providers(
             }
             .into(),
             last_updated_unix,
+            content_path,
             update_interval_seconds: usage.interval.as_secs(),
         });
     }
@@ -844,6 +862,7 @@ pub(crate) fn list_geodata_providers(
                 let path = source_path?;
                 (path.to_string_lossy().into_owned(), path)
             };
+            let (content_path, last_updated_unix) = existing_file(Some(path.to_path_buf()));
             Some(ExternalProvider {
                 id: provider_id(type_name, "", &source),
                 type_name: type_name.into(),
@@ -856,7 +875,8 @@ pub(crate) fn list_geodata_providers(
                 }],
                 group: None,
                 status: if loaded { "ready" } else { "missing" }.into(),
-                last_updated_unix: remote_cache::file_mtime_unix(path),
+                last_updated_unix,
+                content_path,
                 update_interval_seconds: if remote.is_some()
                     && !general.disable_geoip_db_auto_update
                 {
@@ -878,7 +898,8 @@ pub(crate) fn list_map_local_providers(
     map_local_resources(resources)
         .into_iter()
         .map(|(source, usage)| {
-            let last_updated_unix = remote_cache::cache_mtime_unix(cache_root, "map-local", source);
+            let (content_path, last_updated_unix) =
+                existing_file(remote_cache::cache_path(cache_root, "map-local", source));
             ExternalProvider {
                 id: provider_id("map-local", "", source),
                 type_name: "map-local".into(),
@@ -901,6 +922,7 @@ pub(crate) fn list_map_local_providers(
                 }
                 .into(),
                 last_updated_unix,
+                content_path,
                 update_interval_seconds: usage.interval.map_or(0, |interval| interval.as_secs()),
             }
         })
@@ -1132,6 +1154,7 @@ mod tests {
         assert_eq!(remote.id, provider_id("script", "", url));
         assert_eq!(remote.update_interval_seconds, 60);
         assert_eq!(remote.status, "ready");
+        assert_eq!(remote.content_path.as_ref(), Some(&cache));
         assert_eq!(
             remote.references,
             [
@@ -1145,10 +1168,9 @@ mod tests {
                 },
             ]
         );
-        assert!(
-            list.iter()
-                .any(|p| p.source == "local.js" && p.source_kind == "local")
-        );
+        assert!(list.iter().any(|p| p.source == "local.js"
+            && p.source_kind == "local"
+            && p.content_path == Some(root.join("local.js"))));
         let fresh = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
         assert_eq!(fresh.script_providers, 1);
         assert_eq!(fresh.interval, Some(Duration::from_secs(60)));
@@ -1340,6 +1362,7 @@ mod tests {
             status: "ready".into(),
             last_updated_unix: Some(100),
             update_interval_seconds: 60,
+            content_path: None,
         };
 
         assert_eq!(
@@ -1387,6 +1410,7 @@ mod tests {
                 .into(),
                 last_updated_unix: updated,
                 update_interval_seconds: interval,
+                content_path: None,
             };
         let providers = vec![
             provider("stale", "https://rules.example.test/stale", Some(100), 60),
@@ -1572,6 +1596,7 @@ mod tests {
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].type_name, "include");
         assert_eq!(inventory[0].status, "missing");
+        assert_eq!(inventory[0].content_path, None);
         assert_eq!(inventory[0].source, resources[0].url);
         assert_eq!(inventory[0].update_interval_seconds, 60);
         assert!(missing.enabled());
@@ -1579,7 +1604,7 @@ mod tests {
         assert_eq!(missing.interval, Some(Duration::from_secs(60)));
         let cache = remote_cache::cache_file(&root, "include", &resources[0].url);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
-        std::fs::write(cache, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        std::fs::write(&cache, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let inventory = list_external_providers(
             &[],
             &table.refresh_specs(),
@@ -1591,6 +1616,7 @@ mod tests {
         );
         assert_eq!(inventory.len(), 1);
         assert_eq!(inventory[0].status, "ready");
+        assert_eq!(inventory[0].content_path.as_ref(), Some(&cache));
         assert_eq!(inventory[0].freshness(), ControlProviderFreshness::Fresh);
         let fresh = ProviderRefreshPlan::default().with_remote_includes(&resources, &root);
         assert!(fresh.next_refresh_after.unwrap() > Duration::from_secs(55));

@@ -1069,6 +1069,9 @@ fn control_provider_from_external(
         last_successful_activation_unix_ms: state.last_successful_activation_unix_ms,
         last_updated_unix: provider.last_updated_unix,
         update_interval_seconds: provider.update_interval_seconds,
+        content_path: provider
+            .content_path
+            .map(|path| path.to_string_lossy().into_owned()),
         last_refresh_attempt_unix: state.last_attempt_unix,
         last_refresh_error: state.last_error,
     }
@@ -1474,6 +1477,7 @@ mod control_provider_source_tests {
                 status: "ready".into(),
                 last_updated_unix: Some(1),
                 update_interval_seconds: 1,
+                content_path: None,
             },
             crate::runtime::provider::refresh::ProviderItemState {
                 refreshing: true,

@@ -282,6 +282,7 @@ export interface ControlProvider {
   last_successful_activation_unix_ms?: number;
   last_refresh_error?: string;
   last_refresh_attempt_unix?: number;
+  content_path?: string;
   last_updated_unix?: number;
   update_interval_seconds: number;
 }

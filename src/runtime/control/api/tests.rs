@@ -312,6 +312,7 @@ fn external_provider(
         status: "ready".into(),
         last_updated_unix: Some(updated),
         update_interval_seconds: 3600,
+        content_path: None,
     }
 }
 
@@ -332,6 +333,7 @@ fn control_provider(provider: &ExternalProvider, updated: u64) -> crate::runtime
         last_successful_activation_unix_ms: None,
         last_updated_unix: Some(updated),
         update_interval_seconds: provider.update_interval_seconds,
+        content_path: None,
         last_refresh_attempt_unix: None,
         last_refresh_error: None,
     }

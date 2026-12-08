@@ -1473,6 +1473,10 @@ discard an observed operation when Core restarts before its completion. Optional
 background or manual attempt for that source in this process: the error is
 bounded and absent after a successful attempt, and both are absent before the
 first attempt. Older responses omit them; clients must allow this.
+Optional `content_path` is the file Core reads the source from: the local
+file, or the cached download of a remote source in the active cache
+generation. It is absent while the source is missing, and clients use it to
+show the content or reveal the file, never to write it.
 
 The `providers` readiness check considers the active Profile's current inventory,
 even without an automatic refresh schedule. A non-refreshing resource needs

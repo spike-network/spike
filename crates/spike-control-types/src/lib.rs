@@ -865,6 +865,10 @@ pub struct ControlProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_unix: Option<u64>,
     pub update_interval_seconds: u64,
+    /// The file Core reads the source from: the local file, or the cached
+    /// download of a remote source. Absent while the source is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_path: Option<String>,
     /// When this process last finished a download attempt for the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_attempt_unix: Option<u64>,
