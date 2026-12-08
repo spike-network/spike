@@ -728,11 +728,8 @@ impl WireGuardSession {
                     )),
                 )) => {
                     tracing::debug!(%remote, %error, "WireGuard TCP connect refused");
-                    let error = anyhow::Error::new(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionRefused,
-                        "Connection refused",
-                    ))
-                    .context(format!("WireGuard TCP connect to {remote}"));
+                    let error = super::target_connection_refused("WireGuard TCP")
+                        .context(format!("WireGuard TCP connect to {remote}"));
                     return Err((error, budget_permit));
                 }
                 Ok(Err(error)) => last_error = Some(anyhow::anyhow!(error)),

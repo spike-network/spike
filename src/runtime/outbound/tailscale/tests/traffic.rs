@@ -147,6 +147,60 @@ async fn rejected_tcp_handshake_retains_bytes_and_releases_session_lease() {
 }
 
 #[tokio::test]
+async fn failed_daemon_dials_reject_the_target_not_the_tailnet() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = session(listener.local_addr().unwrap(), Vec::new());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            greeting(&mut socket).await;
+            let mut request = [0; 10];
+            socket.read_exact(&mut request).await.unwrap();
+            // The daemon's reply to any dial failure: general failure.
+            socket
+                .write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+        });
+        let error = session
+            .connect("203.0.113.7", 443, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a failed daemon dial must fail");
+        task.await.unwrap();
+        assert!(
+            crate::runtime::outbound::is_target_dial_rejection(&error),
+            "{error:#}"
+        );
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unreachable_daemon_fails_the_tailnet() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let session = session(address, Vec::new());
+        let error = session
+            .connect("203.0.113.7", 443, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a closed daemon port must fail");
+        assert!(
+            !crate::runtime::outbound::is_target_dial_rejection(&error),
+            "{error:#}"
+        );
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn policy_bridge_counts_each_socket_once_with_original_owner() {
     tokio::time::timeout(Duration::from_secs(10), async {
         for address in ["127.0.0.1:0", "[::1]:0"] {

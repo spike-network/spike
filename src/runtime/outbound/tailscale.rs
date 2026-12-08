@@ -1185,6 +1185,9 @@ impl TailscaleSession {
                 resolved
             };
             let mut failures = Vec::new();
+            // tailscaled answers every failed dial with a SOCKS5 failure reply, so a
+            // reply means the daemon and tailnet work and the target did not answer.
+            let mut daemon_answered_every_attempt = true;
             let candidate_count = candidates.len();
             for (index, candidate) in candidates.into_iter().enumerate() {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1193,6 +1196,7 @@ impl TailscaleSession {
                 let budget = remaining / remaining_candidates;
                 if budget.is_zero() {
                     failures.push(format!("{candidate}: connect budget exhausted"));
+                    daemon_answered_every_attempt = false;
                     break;
                 }
                 let attempt = async {
@@ -1215,16 +1219,26 @@ impl TailscaleSession {
                             _lease: lease,
                         }));
                     }
-                    Ok(Err(error)) => failures.push(format!("{candidate}: {error:#}")),
+                    Ok(Err(error)) => {
+                        daemon_answered_every_attempt &= error
+                            .chain()
+                            .any(|cause| cause.is::<super::Socks5Rejected>());
+                        failures.push(format!("{candidate}: {error:#}"));
+                    }
                     Err(_) => {
+                        daemon_answered_every_attempt = false;
                         failures.push(format!("{candidate}: connect timed out after {budget:?}"));
                     }
                 }
             }
-            bail!(
+            let message = format!(
                 "Tailscale could not connect to any resolved address for {target_host}:{target_port}: {}",
                 failures.join("; ")
-            )
+            );
+            if daemon_answered_every_attempt && !failures.is_empty() {
+                return Err(super::target_dial_rejected("Tailscale TCP", message));
+            }
+            bail!("{message}")
         };
         tokio::time::timeout_at(deadline, connect)
             .await

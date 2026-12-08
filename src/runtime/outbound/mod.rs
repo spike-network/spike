@@ -63,11 +63,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The policy reached its server, which reported that the target itself refused or
+/// could not be reached. The policy stays healthy; only this request fails.
 #[derive(Debug, thiserror::Error)]
 #[error("{protocol} target dial rejected: {message}")]
 struct TargetDialRejected {
     protocol: &'static str,
     message: String,
+    #[source]
+    source: Option<std::io::Error>,
 }
 
 pub(crate) fn target_dial_rejected(
@@ -77,6 +81,21 @@ pub(crate) fn target_dial_rejected(
     TargetDialRejected {
         protocol,
         message: message.into(),
+        source: None,
+    }
+    .into()
+}
+
+/// A target port that answered through the tunnel with a reset: the tunnel works,
+/// the port is closed. Keeps the `ConnectionRefused` kind for error reporting.
+pub(crate) fn target_connection_refused(protocol: &'static str) -> anyhow::Error {
+    TargetDialRejected {
+        protocol,
+        message: "the target port is closed".into(),
+        source: Some(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "Connection refused",
+        )),
     }
     .into()
 }

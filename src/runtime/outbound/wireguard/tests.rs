@@ -851,6 +851,10 @@ async fn refused_peer_port_fails_right_away() {
         format!("{error:#}").contains("Connection refused"),
         "{error:#}"
     );
+    assert!(
+        crate::runtime::outbound::is_target_dial_rejection(&error),
+        "a closed port must not count against the tunnel: {error:#}"
+    );
     assert_eq!(
         syns.load(Ordering::Acquire),
         1,

@@ -318,6 +318,13 @@ mod tests {
             Some("net.connection_refused")
         );
         assert_eq!(
+            status_error_code(
+                &crate::runtime::outbound::target_connection_refused("tunnel").context("connect")
+            )
+            .as_deref(),
+            Some("net.connection_refused")
+        );
+        assert_eq!(
             status_error_code(&anyhow::Error::new(crate::runtime::NetworkUnavailable)).as_deref(),
             Some("network_unavailable")
         );
