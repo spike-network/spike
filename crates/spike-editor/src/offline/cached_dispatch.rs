@@ -1480,6 +1480,28 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
                 .map_err(|error| anyhow!(error))?;
             Ok(json!({ "line": line }))
         }
+        Request::MixedSectionEntries { path, section } => {
+            let catalog =
+                spike_core::profile::profile_section_source_catalog(&path, &section, None)
+                    .map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(
+                spike_core::profile::mixed_section_entries(&catalog, &path, &section)
+                    .map_err(|error| anyhow!(error))?,
+            )?)
+        }
+        Request::PlanMixedSectionEdit {
+            path,
+            section,
+            mutation,
+        } => {
+            let catalog =
+                spike_core::profile::profile_section_source_catalog(&path, &section, None)
+                    .map_err(|error| anyhow!(error))?;
+            Ok(serde_json::to_value(
+                spike_core::profile::plan_mixed_section_edit(&catalog, &path, &section, &mutation)
+                    .map_err(|error| anyhow!(error))?,
+            )?)
+        }
         Request::ProxySchema {} => Ok(json!({
             "types": PROXY_TYPES.iter().map(|schema| {
                 let presentation = spike_core::profile::proxy_editor_presentation(&ProxyDefinition {

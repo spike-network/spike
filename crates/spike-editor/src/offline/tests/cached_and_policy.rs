@@ -1075,6 +1075,66 @@ fn copies_proxy_lines_and_imports_them_as_share_links() {
 }
 
 #[test]
+fn edits_mixed_include_sections_through_planned_documents() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Main.conf");
+    std::fs::write(
+        &root,
+        "[Proxy]\nMain = socks5, 192.0.2.1, 1080\n#!include Shared.dconf\n",
+    )
+    .unwrap();
+    let shared = directory.path().join("Shared.dconf");
+    std::fs::write(
+        &shared,
+        "[Proxy]\n# kept\nShared = socks5, 192.0.2.2, 1080\n",
+    )
+    .unwrap();
+
+    let listed = request(
+        &json!({"command":"mixed_section_entries","path":root,"section":"Proxy"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(listed["editable"], true);
+    let entries = listed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["name"], "Shared");
+    assert_eq!(entries[1]["display_path"], "Shared.dconf");
+    assert_eq!(entries[1]["definition"]["server"], "192.0.2.2");
+
+    let plan = request(
+        &json!({
+            "command":"plan_mixed_section_edit", "path":root, "section":"Proxy",
+            "mutation":{
+                "kind":"update", "path":entries[1]["path"], "line":entries[1]["line"],
+                "expected_raw_line":entries[1]["raw_line"],
+                "definition":{"protocol":"socks5","server":"192.0.2.3","port":1080,
+                    "positional":[],"parameters":[]},
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let changed: Vec<_> = plan["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|document| document["source"] != document["original"])
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["path"], entries[1]["path"]);
+    assert_eq!(
+        changed[0]["source"],
+        "[Proxy]\n# kept\nShared = socks5, 192.0.2.3, 1080\n"
+    );
+    // Planning never writes.
+    assert!(
+        std::fs::read_to_string(&shared)
+            .unwrap()
+            .contains("192.0.2.2")
+    );
+}
+
+#[test]
 fn exposes_schema_and_round_trips_ordered_parameters_without_runtime() {
     let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
     let types = schema["types"].as_array().unwrap();

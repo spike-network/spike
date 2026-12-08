@@ -1218,6 +1218,15 @@ enum Request {
         path: std::path::PathBuf,
         name: String,
     },
+    MixedSectionEntries {
+        path: std::path::PathBuf,
+        section: String,
+    },
+    PlanMixedSectionEdit {
+        path: std::path::PathBuf,
+        section: String,
+        mutation: spike_core::profile::MixedSectionMutation,
+    },
     ProxyEditorPresentation {
         definition: ProxyDefinition,
     },

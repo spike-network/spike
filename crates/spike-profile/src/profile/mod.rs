@@ -42,6 +42,8 @@ mod linked_materialization;
 mod managed;
 #[path = "model/mitm.rs"]
 mod mitm;
+#[path = "policy_edit/mixed_section.rs"]
+mod mixed_section;
 mod module;
 #[path = "linked/named_section_editor.rs"]
 mod named_section_editor;
@@ -190,6 +192,10 @@ pub use linked_graph::{
 pub use linked_materialization::materialize_linked_profile_section;
 pub use managed::ManagedConfig;
 pub use mitm::{MitmProfileSettings, MitmServerCertificate, parse_mitm_server_certificates};
+pub use mixed_section::{
+    MixedSectionEditPlan, MixedSectionEntries, MixedSectionEntry, MixedSectionMutation,
+    PolicyDefinition, SectionEntry, mixed_section_entries, plan_mixed_section_edit,
+};
 #[doc(hidden)]
 pub use module::{
     ModuleHeaderField, ModuleInstanceArguments, ModuleResolvedDeclaration, ModuleResolvedSource,

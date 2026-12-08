@@ -355,6 +355,8 @@ Proxy type 的整体成熟度、TCP/UDP 组合与 reference interop 证据见[�
 
 私有 `shareable_proxy_line` 编辑接口按名称返回 `[Proxy]` 节点的完整配置行（含密码等凭证，供"复制代理行"使用），可粘贴到其他配置的 `[Proxy]` 段，或经 `import_share_links` 作为分享链接导入：不带 scheme 的 `名称 = 定义` 行按节点行解析，注释与条件注解不带入，结果同样经运行时复核。只在本地来源中查找节点；托管配置（根配置或声明该节点的文件带 `#!MANAGED-CONFIG`）与仅由远程 include 声明的节点不提供。WireGuard、Tailscale、`external`、DIRECT / REJECT 系列，以及使用 Keystore 条目（`client-cert`，或 SSH 的 `private-key`）的节点依赖所在配置，不生成也不导入这类行，并说明原因。
 
+私有 `mixed_section_entries {path,section}` 与 `plan_mixed_section_edit {path,section,mutation}` 让自身条目与本地 `#!include` 混合的 `[Proxy]` / `[Proxy Group]` 段保持可编辑。列表按展开后的配置顺序返回各条目及其物理文件（规范路径与相对展示路径）和原始行；任一来源为远程 include、托管配置（`#!MANAGED-CONFIG`）或文件权限只读时整段返回 `editable=false` 与原因，规划同样拒绝。`mutation.kind` 为 `update` / `duplicate` / `delete` 时以物理文件、行号和原始行定位，原始行变化即拒绝；编辑写回条目所在文件，新增与复制写入主配置的同名段，注释留在原文件。新名称在完整展开配置中检查唯一，删除复用跨文件引用检查，候选结果须通过完整配置校验。计划返回该段全部本地来源的原文与新正文，不写文件；客户端须以多文件事务写入并重载。目录可写性不在检查之内，写入失败由保存事务报告。
+
 私有 `proxy_schema` 编辑接口为已核对的 HTTP / HTTPS / VMess 返回 `editor_parameters` 与 `advanced_editor_parameters`。HTTP 主表单不补 TLS 字段，HTTPS / VMess 保留 TLS 编辑入口，VMess 只补 username ID、不补未使用的 password；ShadowTLS 在更多设置中可编辑。已有声明（包括重复、未知与不适用字段）仍由编辑器保留并显示，不通过字段清单删除。其他协议暂返回空元数据并使用既有表单；这些字段仅控制展示，不改变 parser、校验、兼容状态或运行时能力。
 
 SOCKS5 / SOCKS5-TLS / Trojan / AnyTLS 的字段清单也按协议文档与运行时消费核对：SOCKS5 系列补可选用户名与密码，TLS 字段仅在 SOCKS5-TLS 展示；Trojan / AnyTLS 只补密码凭证且保留 TLS 设置。Trojan 不补运行时未消费的 `udp-relay`，UDP 自动可用；AnyTLS 提供 `reuse`、`udp-relay` 及显式 CDN 扩展字段（见下文）。SOCKS5-TLS 不补未消费的 `skip-server-cert-verify` 别名，保留有效的 `skip-cert-verify`。
