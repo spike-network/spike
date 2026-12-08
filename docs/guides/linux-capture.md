@@ -232,7 +232,7 @@ transparent socket 需要有效 `CAP_NET_ADMIN` 或 `CAP_NET_RAW`；managed nft/
 
 `run --tun` 接受重组后的 IPv4/IPv6 TCP 和 UDP；`--tproxy-port` 接受 kernel 已透明投递的两族 TCP/UDP。每个初始 TCP flow 占用与显式代理共享的 `--max-connections` permit。TUN 每个 flow 的发送 buffer 为 16 KiB；接收 buffer 为 256 KiB 并启用 window scaling，让经本机网关、往返时延较高的设备上传时不再被 16 KiB 窗口限速（50 ms RTT 下单连接上限约从 2.6 Mbit/s 提到 42 Mbit/s）。所有加宽的接收 buffer 合计最多 64 MiB，超出后新 flow 回到 16 KiB，直到前面的 flow 关闭；两类 buffer 都有界，并通过 async waker 把 kernel TCP window、TUN queue 和 outbound 的压力向上游传播；TPROXY 使用 Tokio TCP socket 的 kernel backpressure。正常 half-close、控制 API kill、idle timeout、shutdown deadline 和 relay 错误复用同一 relay/统计语义。
 
-UDP 以源/目的四元组建立有界会话；每个新会话同样占用全局 connection permit，并使用 `--udp-session-idle-timeout` 回收。TUN 入站 datagram、会话请求、reply 和 egress queue 均有 256 项上限；TPROXY datagram 由 kernel socket 缓冲。TUN 两族 reply 都保留原始目的地址/port；IPv4 大 reply 会按 MTU 分片，超过 IPv6 MTU 的 reply 当前会明确拒绝。
+UDP 以源/目的四元组建立有界会话；每个新会话同样占用全局 connection permit，并使用 `--udp-session-idle-timeout` 回收；识别为 QUIC 的会话至少保留 180 秒，避免客户端恢复静默连接时换用新源端口，被按地址和端口路由的服务器丢弃。TUN 入站 datagram、会话请求、reply 和 egress queue 均有 256 项上限；TPROXY datagram 由 kernel socket 缓冲。TUN 两族 reply 都保留原始目的地址/port；IPv4 大 reply 会按 MTU 分片，超过 IPv6 MTU 的 reply 当前会明确拒绝。
 
 握手完成后，flow 使用当前 runtime snapshot：
 

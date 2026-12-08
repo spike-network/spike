@@ -27,6 +27,19 @@ const PENDING_QUEUE_MAX: usize = 16;
 const MAX_PENDING_FLOWS: usize = 256;
 const PENDING_FLOW_MAX_AGE: Duration = Duration::from_secs(30);
 const QUIC_HELLO_ASSEMBLY_TIMEOUT: Duration = Duration::from_millis(500);
+/// Shortest idle time a captured QUIC flow keeps its session. Clients resume quiet
+/// QUIC connections after minutes, and servers that route by address and port drop
+/// packets from the new source port a fresh session would use.
+const QUIC_SESSION_MIN_IDLE: Duration = Duration::from_secs(180);
+
+/// Idle timeout of a captured flow: the configured one, raised for QUIC.
+fn session_idle_timeout(protocol: &str, configured: Duration) -> Duration {
+    if protocol == "QUIC" {
+        configured.max(QUIC_SESSION_MIN_IDLE)
+    } else {
+        configured
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TransparentUdpRouteIdentity {
@@ -1007,7 +1020,7 @@ async fn establish_session(
             smart_target_host: host,
         },
         conn_log,
-        idle_timeout,
+        session_idle_timeout(protocol, idle_timeout),
         snapshot.engine().dial_options(),
         Some(permit),
     )

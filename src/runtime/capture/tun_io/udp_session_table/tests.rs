@@ -917,3 +917,16 @@ mod process_lookup {
         .unwrap();
     }
 }
+
+#[test]
+fn captured_quic_flows_stay_open_at_least_three_minutes() {
+    let configured = Duration::from_secs(120);
+    assert_eq!(
+        session_idle_timeout("QUIC", configured),
+        Duration::from_secs(180)
+    );
+    assert_eq!(session_idle_timeout("UDP", configured), configured);
+    assert_eq!(session_idle_timeout("STUN", configured), configured);
+    let long = Duration::from_secs(600);
+    assert_eq!(session_idle_timeout("QUIC", long), long);
+}
