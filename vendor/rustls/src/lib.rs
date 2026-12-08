@@ -595,9 +595,9 @@ pub mod client {
 
     pub use builder::WantsClientCert;
     pub use client_conn::{
-        ClientConfig, ClientConnectionData, ClientHelloRewriter, ClientHelloSessionIdHook,
-        ClientSessionStore, EarlyDataError, ResolvesClientCert, Resumption, TicketRequest,
-        Tls12Resumption, UnbufferedClientConnection,
+        ClientConfig, ClientConnectionData, ClientHelloRandomHook, ClientHelloRewriter,
+        ClientHelloSessionIdHook, ClientSessionStore, EarlyDataError, ResolvesClientCert,
+        Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
     };
     #[cfg(feature = "std")]
     pub use client_conn::{ClientConnection, WriteEarlyData};

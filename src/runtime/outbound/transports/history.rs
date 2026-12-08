@@ -321,10 +321,11 @@ impl Outbound {
                 max_streams,
                 udp_relay,
                 trust_tunnel,
+                client_random,
                 h3,
             } => {
                 let client_identity = tls_identity(client_identity);
-                json!([
+                let mut material = json!([
                     "h2connect",
                     fields!(
                         server,
@@ -343,7 +344,14 @@ impl Outbound {
                         trust_tunnel,
                         h3
                     )
-                ])
+                ]);
+                // Joins only when set, so earlier history stays valid.
+                if let Some(rule) = client_random
+                    && let Some(fields) = material[1].as_object_mut()
+                {
+                    fields.insert("client_random".into(), json!(rule.profile_value()));
+                }
+                material
             }
             Self::Masque {
                 server,

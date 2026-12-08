@@ -700,6 +700,7 @@ fn parse_h2_connect_outbound(
         );
     }
     let (server, port) = parse_server_port(p)?;
+    let client_random = trust_tunnel_client_random(p, trust, &server)?;
     Ok(Outbound::H2Connect {
         server,
         port,
@@ -718,8 +719,63 @@ fn parse_h2_connect_outbound(
         ),
         udp_relay: !trust && param_bool(p, &["udp-relay"]),
         trust_tunnel: trust,
+        client_random,
         h3,
     })
+}
+
+/// `client-random-auth-key` or `client-random-prefix`, which TrustTunnel
+/// endpoints use to admit clients by their TLS client random.
+fn trust_tunnel_client_random(
+    p: &crate::profile::ParsedProxy,
+    trust: bool,
+    server: &str,
+) -> Result<Option<spike_transport::ClientRandomRule>> {
+    use spike_transport::ClientRandomRule;
+    const AUTH_KEY: &str = "client-random-auth-key";
+    const PREFIX: &str = "client-random-prefix";
+    let auth_key = param_str(p, AUTH_KEY);
+    let prefix = param_str(p, PREFIX);
+    if !trust {
+        if let Some(key) = [AUTH_KEY, PREFIX]
+            .into_iter()
+            .find(|key| param_str(p, key).is_some())
+        {
+            bail!("{key} is only supported by trust-tunnel");
+        }
+        return Ok(None);
+    }
+    match (auth_key, prefix) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => bail!(
+            "client-random-prefix and client-random-auth-key cannot be used together. \
+             The server ignores the prefix when it checks an auth key, so set only the one \
+             that matches the server's rules."
+        ),
+        (Some(value), None) => {
+            let rule = ClientRandomRule::parse_auth_key(&value)
+                .ok_or_else(|| anyhow::anyhow!("The value of `{AUTH_KEY}` is invalid."))?;
+            let sni_disabled = param_str(p, "sni").is_some_and(|sni| {
+                let sni = sni.trim();
+                sni.is_empty() || sni.eq_ignore_ascii_case("off")
+            });
+            let server_is_ip = param_str(p, "sni").is_none()
+                && server
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok();
+            if sni_disabled || server_is_ip {
+                bail!(
+                    "client-random-auth-key requires an SNI. \
+                     Set the sni parameter when the server address is an IP address."
+                );
+            }
+            Ok(Some(rule))
+        }
+        (None, Some(value)) => ClientRandomRule::parse_prefix(&value)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("The value of `{PREFIX}` is invalid.")),
+    }
 }
 
 fn parse_masque_outbound(

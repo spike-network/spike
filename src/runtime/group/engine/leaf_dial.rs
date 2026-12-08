@@ -334,6 +334,7 @@ impl PolicyEngine {
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint: *client_fingerprint,
+                    client_random: None,
                 },
             };
             return finish_outbound_route(

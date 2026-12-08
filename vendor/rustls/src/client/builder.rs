@@ -188,6 +188,7 @@ impl ConfigBuilder<ClientConfig, WantsClientCert> {
             send_ticket_request: None,
             session_id_hook: None,
             client_hello_rewriter: None,
+            client_random_hook: None,
         }
     }
 }

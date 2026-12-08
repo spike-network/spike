@@ -650,7 +650,13 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
         name: "trust-tunnel",
         layout: ProxyLayout::ServerPort,
         required_params: &["username", "password"],
-        optional_params: &["headers", "max-streams", "h3"],
+        optional_params: &[
+            "headers",
+            "max-streams",
+            "h3",
+            "client-random-auth-key",
+            "client-random-prefix",
+        ],
         supports_udp_flag: false,
     },
     ProxyTypeSchema {
@@ -1176,6 +1182,19 @@ fn validate_one_proxy(
                     "proxy `{name}` (trust-tunnel): required parameter `{credential}` must not be empty"
                 )));
             }
+        }
+        let has = |parameter: &str| {
+            parsed
+                .params
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(parameter))
+        };
+        if has("client-random-auth-key") && has("client-random-prefix") {
+            diags.push(err(format!(
+                "proxy `{name}` (trust-tunnel): client-random-prefix and client-random-auth-key \
+                 cannot be used together. The server ignores the prefix when it checks an auth \
+                 key, so set only the one that matches the server's rules."
+            )));
         }
     }
 

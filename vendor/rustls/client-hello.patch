@@ -19,12 +19,13 @@
  optional = true
 --- a/src/client/builder.rs
 +++ b/src/client/builder.rs
-@@ -186,6 +186,8 @@
+@@ -186,6 +186,9 @@
              cert_decompressors: compress::default_cert_decompressors().to_vec(),
              ech_mode: self.state.client_ech_mode,
              send_ticket_request: None,
 +            session_id_hook: None,
 +            client_hello_rewriter: None,
++            client_random_hook: None,
          }
      }
  }
@@ -39,7 +40,7 @@
  use crate::msgs::handshake::ClientExtensionsInput;
  use crate::msgs::persist;
  use crate::suites::{ExtractedSecrets, SupportedCipherSuite};
-@@ -130,6 +130,40 @@
+@@ -130,6 +130,51 @@
  
      /// Return true if any certificates at all are available.
      fn has_certs(&self) -> bool;
@@ -77,10 +78,21 @@
 +pub trait ClientHelloRewriter: fmt::Debug + Send + Sync {
 +    /// Return a replacement, or reject construction.
 +    fn rewrite(&self, raw_client_hello: &[u8], retry: bool) -> Option<Vec<u8>>;
++}
++
++/// Supplies the ClientHello random in place of the secure random source.
++///
++/// This opt-in hook runs once per connection, for stream TLS and QUIC. `sni`
++/// is the server name the hello carries, without a trailing dot, or `None`
++/// when no SNI is sent. Returning `None` aborts the handshake before a hello
++/// is sent. HelloRetryRequest reuses the random. ECH is rejected.
++pub trait ClientHelloRandomHook: fmt::Debug + Send + Sync {
++    /// Return the 32-byte client random, or reject the connection.
++    fn client_random(&self, sni: Option<&str>) -> Option<[u8; 32]>;
  }
  
  /// Common configuration for (typically) all connections made by a program.
-@@ -288,6 +322,14 @@
+@@ -288,6 +333,18 @@
      /// How to offer Encrypted Client Hello (ECH). The default is to not offer ECH.
      pub(super) ech_mode: Option<EchMode>,
  
@@ -92,10 +104,14 @@
 +    /// Defaults to `None`; requires stream TLS 1.3 without ECH or resumption.
 +    pub client_hello_rewriter: Option<Arc<dyn ClientHelloRewriter>>,
 +
++    /// Optional ClientHello random source. Defaults to `None`; works with
++    /// stream TLS and QUIC, and requires a configuration without ECH.
++    pub client_random_hook: Option<Arc<dyn ClientHelloRandomHook>>,
++
      /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
      ///
      /// Set to `None` to disable sending the extension (the default).
-@@ -1075,6 +1117,10 @@
+@@ -1075,6 +1132,10 @@
  pub struct ClientConnectionData {
      pub(super) early_data: EarlyData,
      pub(super) ech_status: EchStatus,
@@ -106,7 +122,7 @@
  }
  
  impl ClientConnectionData {
-@@ -1082,6 +1128,8 @@
+@@ -1082,6 +1143,8 @@
          Self {
              early_data: EarlyData::new(),
              ech_status: EchStatus::NotOffered,
@@ -294,7 +310,40 @@
  };
  use crate::msgs::message::{Message, MessagePayload};
  use crate::msgs::persist;
-@@ -448,6 +449,55 @@
+@@ -127,9 +128,31 @@
+             crate::rand::random_u16(config.provider.secure_random)?,
+         );
+ 
++        let random = match &config.client_random_hook {
++            None => Random::new(config.provider.secure_random)?,
++            Some(hook) => {
++                if config.ech_mode.is_some() {
++                    return Err(Error::General(
++                        "a ClientHello random hook cannot be combined with ECH".into(),
++                    ));
++                }
++                let sni = match (&server_name, config.enable_sni) {
++                    (ServerName::DnsName(name), true) => {
++                        let name = name.as_ref();
++                        Some(name.strip_suffix('.').unwrap_or(name))
++                    }
++                    _ => None,
++                };
++                let random = hook.client_random(sni).ok_or_else(|| {
++                    Error::General("the ClientHello random hook rejected the connection".into())
++                })?;
++                Random::from(random)
++            }
++        };
++
+         Ok(Self {
+             resuming,
+-            random: Random::new(config.provider.secure_random)?,
++            random,
+             sent_tls13_fake_ccs: false,
+             hello,
+             session_id,
+@@ -448,6 +471,55 @@
  
      let mut chp = HandshakeMessagePayload(HandshakePayload::ClientHello(chp_payload));
  
@@ -350,7 +399,7 @@
      let tls13_early_data_key_schedule = match (ech_state.as_mut(), tls13_session) {
          // If we're performing ECH and resuming, then the PSK binder will have been dealt with
          // separately, and we need to take the early_data_key_schedule computed for the inner hello.
-@@ -480,7 +530,13 @@
+@@ -480,7 +552,13 @@
              // (retryreq == None means we're in the "initial ClientHello" case)
              None => ProtocolVersion::TLSv1_0,
          },
@@ -365,7 +414,7 @@
      };
  
      if retryreq.is_some() {
-@@ -820,6 +876,12 @@
+@@ -820,6 +898,12 @@
              }
          }
  
@@ -453,18 +502,16 @@
      mod hs;
      #[cfg(test)]
      mod test;
-@@ -594,8 +595,9 @@
+@@ -594,7 +595,8 @@
  
      pub use builder::WantsClientCert;
      pub use client_conn::{
 -        ClientConfig, ClientConnectionData, ClientSessionStore, EarlyDataError, ResolvesClientCert,
--        Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
-+        ClientConfig, ClientConnectionData, ClientHelloRewriter, ClientHelloSessionIdHook,
-+        ClientSessionStore, EarlyDataError, ResolvesClientCert, Resumption, TicketRequest,
-+        Tls12Resumption, UnbufferedClientConnection,
++        ClientConfig, ClientConnectionData, ClientHelloRandomHook, ClientHelloRewriter,
++        ClientHelloSessionIdHook, ClientSessionStore, EarlyDataError, ResolvesClientCert,
+         Resumption, TicketRequest, Tls12Resumption, UnbufferedClientConnection,
      };
      #[cfg(feature = "std")]
-     pub use client_conn::{ClientConnection, WriteEarlyData};
 --- a/src/msgs/handshake.rs
 +++ b/src/msgs/handshake.rs
 @@ -1725,10 +1725,25 @@

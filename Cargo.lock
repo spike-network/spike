@@ -4561,6 +4561,7 @@ dependencies = [
 name = "spike-transport"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "aws-lc-rs",
  "base64 0.23.1",

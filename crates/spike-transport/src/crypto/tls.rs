@@ -126,6 +126,7 @@ pub async fn wrap_tls_stream_proxy_configured(
             verify_name,
             client_identity: None,
             client_fingerprint: ClientFingerprint::None,
+            client_random: None,
         },
     )
     .await
@@ -146,6 +147,8 @@ pub struct TlsSettings<'a> {
     pub client_identity: Option<&'a TlsClientIdentity>,
     /// ClientHello template (`client-fingerprint`); the default is native.
     pub client_fingerprint: ClientFingerprint,
+    /// TrustTunnel client random rule; `None` keeps a fully random value.
+    pub client_random: Option<&'a crate::ClientRandomRule>,
 }
 
 /// TLS-wrap a stream and optionally present a client certificate.
@@ -200,7 +203,12 @@ async fn wrap_tls_stream_alpn_inner(
         client_identity: settings.client_identity.map(TlsClientIdentity::cache_key),
         client_fingerprint: settings.client_fingerprint,
     };
-    let config = get_tls_config(key, settings.client_identity)?;
+    let mut config = get_tls_config(key, settings.client_identity)?;
+    if let Some(rule) = settings.client_random {
+        let mut custom = (*config).clone();
+        custom.client_random_hook = Some(rule.hook());
+        config = Arc::new(custom);
+    }
     let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;

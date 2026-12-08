@@ -452,6 +452,7 @@ fn config(port: u16, password: &str) -> H2ConnectConfig {
         headers: None,
         max_streams: 8,
         trust_tunnel: false,
+        client_random: None,
     }
 }
 

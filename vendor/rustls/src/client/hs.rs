@@ -128,9 +128,31 @@ impl ClientHelloInput {
             crate::rand::random_u16(config.provider.secure_random)?,
         );
 
+        let random = match &config.client_random_hook {
+            None => Random::new(config.provider.secure_random)?,
+            Some(hook) => {
+                if config.ech_mode.is_some() {
+                    return Err(Error::General(
+                        "a ClientHello random hook cannot be combined with ECH".into(),
+                    ));
+                }
+                let sni = match (&server_name, config.enable_sni) {
+                    (ServerName::DnsName(name), true) => {
+                        let name = name.as_ref();
+                        Some(name.strip_suffix('.').unwrap_or(name))
+                    }
+                    _ => None,
+                };
+                let random = hook.client_random(sni).ok_or_else(|| {
+                    Error::General("the ClientHello random hook rejected the connection".into())
+                })?;
+                Random::from(random)
+            }
+        };
+
         Ok(Self {
             resuming,
-            random: Random::new(config.provider.secure_random)?,
+            random,
             sent_tls13_fake_ccs: false,
             hello,
             session_id,

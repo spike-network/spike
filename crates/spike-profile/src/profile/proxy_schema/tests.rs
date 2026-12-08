@@ -354,6 +354,33 @@ fn trust_tunnel_accepts_boolean_h3_only() {
 }
 
 #[test]
+fn trust_tunnel_client_random_rules_are_exclusive_and_scoped() {
+    let profile = crate::profile::parse_str(
+        "[Proxy]\n\
+         Key = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-auth-key=00ff\n\
+         Prefix = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-prefix=aa/f0\n\
+         Both = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-auth-key=00ff, client-random-prefix=aa\n\
+         WrongType = h2-connect, proxy.example.test, 443, client-random-prefix=aa\n",
+        &crate::profile::ParseOptions::default(),
+    )
+    .unwrap();
+    let diagnostics = validate_proxies(&profile, true, true);
+    assert!(diagnostics.iter().all(|diagnostic| {
+        diagnostic.message.contains("Both") || diagnostic.message.contains("WrongType")
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.message.contains("Both")
+            && diagnostic.message.contains("cannot be used together")
+    }));
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.message.contains("WrongType")
+            && diagnostic
+                .message
+                .contains("unknown parameter `client-random-prefix`")
+    }));
+}
+
+#[test]
 fn masque_accepts_optional_auth_and_hopping_parameters() {
     let profile = crate::profile::parse_str(
         "[Proxy]\n\

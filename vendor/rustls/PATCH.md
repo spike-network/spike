@@ -20,11 +20,12 @@ from the retained official files, including the new helper. The local
 from whitespace checks; source files keep their normal checks. It also keeps
 the retained files at LF line endings on Windows for byte-for-byte verification.
 
-- `src/client/client_conn.rs`: two opt-in callback traits and config fields.
-- `src/client/builder.rs`: both fields default to `None`.
+- `src/client/client_conn.rs`: three opt-in callback traits and config fields.
+- `src/client/builder.rs`: all three fields default to `None`.
 - `src/client/hello.rs`: bounded, strict upstream ClientHello decoding, callback
   execution, immutable-field checks and authenticated session-id insertion.
-- `src/client/hs.rs`: stream integration before transcript hashing and record
+- `src/client/hs.rs`: take the ClientHello random from the random hook when
+  one is set; stream integration before transcript hashing and record
   output; use actual offered cipher suites/extensions, record which
   certificate entry extensions the custom hello offered, and preserve the
   authenticated session id across HelloRetryRequest. The session-ID hook can
@@ -38,7 +39,15 @@ the retained files at LF line endings on Windows for byte-for-byte verification.
 - `src/lib.rs`: expose the callback traits and register the private helper.
 - `Cargo.toml`: remove only the omitted example and benchmark targets.
 
-REALITY and proxy client fingerprints opt in. Configurations with hooks reject
+TrustTunnel `client-random-auth-key` and `client-random-prefix` opt in to the
+random hook. It runs once per connection, for stream TLS and QUIC alike, and is
+given the SNI the hello carries (trailing dot removed, `None` without SNI). It
+supplies the 32-byte ClientHello random in place of the secure random source;
+HelloRetryRequest reuses it, and the session-ID hook and rewriter see it like
+any other random. Returning `None` aborts before a hello is sent; ECH is
+rejected because the outer and inner hellos would need separate randoms.
+
+REALITY and proxy client fingerprints opt in to the other two hooks. Configurations with hooks reject
 ECH, QUIC and resumption; a session-id hook (REALITY) also rejects TLS 1.2.
 Hook rejection or invalid output aborts before sending a hello.
 Rewriting preserves random, session id, SNI, ALPN, compression and real key

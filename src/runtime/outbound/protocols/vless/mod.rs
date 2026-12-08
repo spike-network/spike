@@ -126,6 +126,7 @@ pub(crate) async fn wrap_transport(
                 verify_name: config.server_cert_verify_name.as_deref(),
                 client_identity: config.client_identity.as_deref(),
                 client_fingerprint: config.client_fingerprint,
+                client_random: None,
             },
         )
         .await

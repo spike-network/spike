@@ -357,6 +357,8 @@ const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
     registered("reality-short-id", CapabilityStatus::Active),
     registered("client-fingerprint", CapabilityStatus::Active),
     registered("h3", CapabilityStatus::Active),
+    registered("client-random-auth-key", CapabilityStatus::Active),
+    registered("client-random-prefix", CapabilityStatus::Active),
     registered("token", CapabilityStatus::Active),
     registered("port-hopping", CapabilityStatus::Active),
     registered("port-hopping-interval", CapabilityStatus::Active),

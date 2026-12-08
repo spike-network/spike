@@ -166,6 +166,17 @@ pub trait ClientHelloRewriter: fmt::Debug + Send + Sync {
     fn rewrite(&self, raw_client_hello: &[u8], retry: bool) -> Option<Vec<u8>>;
 }
 
+/// Supplies the ClientHello random in place of the secure random source.
+///
+/// This opt-in hook runs once per connection, for stream TLS and QUIC. `sni`
+/// is the server name the hello carries, without a trailing dot, or `None`
+/// when no SNI is sent. Returning `None` aborts the handshake before a hello
+/// is sent. HelloRetryRequest reuses the random. ECH is rejected.
+pub trait ClientHelloRandomHook: fmt::Debug + Send + Sync {
+    /// Return the 32-byte client random, or reject the connection.
+    fn client_random(&self, sni: Option<&str>) -> Option<[u8; 32]>;
+}
+
 /// Common configuration for (typically) all connections made by a program.
 ///
 /// Making one of these is cheap, though one of the inputs may be expensive: gathering trust roots
@@ -329,6 +340,10 @@ pub struct ClientConfig {
     /// Optional ClientHello rewriter, applied before the session-id hook.
     /// Defaults to `None`; requires stream TLS 1.3 without ECH or resumption.
     pub client_hello_rewriter: Option<Arc<dyn ClientHelloRewriter>>,
+
+    /// Optional ClientHello random source. Defaults to `None`; works with
+    /// stream TLS and QUIC, and requires a configuration without ECH.
+    pub client_random_hook: Option<Arc<dyn ClientHelloRandomHook>>,
 
     /// Request a specific number of TLS 1.3 session tickets via [RFC 9149].
     ///

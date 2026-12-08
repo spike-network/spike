@@ -4204,6 +4204,7 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
             max_streams: 0,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
 
         // Part 1: a stalled per-destination dial must not block rx or shutdown.

@@ -110,6 +110,7 @@ async fn reuses_one_h3_session_and_relays_connect_streams() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         for payload in [b"first".as_slice(), b"second".as_slice()] {
             let request =
@@ -166,6 +167,7 @@ async fn removing_session_closes_transport_with_concurrent_owner() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let session = Arc::new(
             H3Session::connect_with(
@@ -235,6 +237,7 @@ async fn invalidating_transport_generation_retires_pooled_siblings() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let first = Arc::new(
             H3Session::connect_with(
@@ -318,6 +321,7 @@ async fn retires_surplus_sessions_after_idle_grace() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let first = Arc::new(
             H3Session::connect_with(
@@ -454,6 +458,7 @@ async fn rebuilds_h3_session_after_request_transport_failure() {
             max_streams: 1,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let request = tcp_connect_request("target.example.test", 443, None).unwrap();
         let mut stream = open_stream(
@@ -515,6 +520,7 @@ async fn stream_flush_reports_transport_shutdown() {
             max_streams: 1,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let request = tcp_connect_request("target.example.test", 443, None).unwrap();
         let mut stream = open_stream(
@@ -643,6 +649,7 @@ async fn pooled_request_timeout_preserves_established_streams() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let mut established = open_stream(
             &config,
@@ -781,6 +788,7 @@ async fn fresh_session_request_timeout_redials_direct_transport() {
             max_streams: 1,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let opts = DialOptions {
             timeout: Duration::from_millis(300),
@@ -886,6 +894,7 @@ async fn relays_connect_udp_over_http_datagrams() {
             max_streams: 0,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let dns_tunnel = open_connect_udp(
             &config,
@@ -987,6 +996,7 @@ async fn reuses_policy_datagram_session_across_connect_udp_flows() {
             max_streams: 0,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let dial_count = Arc::new(AtomicUsize::new(0));
         let dial: PolicyDatagramDial = Arc::new({
@@ -1084,6 +1094,7 @@ async fn relays_connect_stream_over_policy_datagram() {
             max_streams: 1,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let request = tcp_connect_request("target.example.test", 443, None).unwrap();
         let underlying = PolicyDatagram::loopback_for_test().await.unwrap();
@@ -1167,6 +1178,7 @@ async fn independent_clients_isolate_scope_caches_and_telemetry() {
         max_streams: 0,
         alpn: Vec::new(),
         port_hopping: None,
+        client_random: None,
     };
     let opts = DialOptions::default();
     let key = H3SessionKey {
@@ -1254,6 +1266,7 @@ async fn connect_udp_fails_fast_without_rebuilding_when_extended_connect_unsuppo
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let err = open_connect_udp(
             &config,
@@ -1333,6 +1346,7 @@ async fn connect_udp_receives_rfc9297_datagram_capsules_on_request_stream() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let tunnel = open_connect_udp(
             &config,
@@ -1399,6 +1413,7 @@ async fn dropping_connect_stream_drains_accepted_writes_before_finishing() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let mut stream = open_stream(
             &config,
@@ -1482,6 +1497,7 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let session = Arc::new(
             H3Session::connect_with(
@@ -1637,6 +1653,7 @@ async fn client_disables_server_bidi_streams_while_allowing_h3_uni_streams() {
             max_streams: 2,
             alpn: Vec::new(),
             port_hopping: None,
+            client_random: None,
         };
         let _session = H3Session::connect_with(
             &config,

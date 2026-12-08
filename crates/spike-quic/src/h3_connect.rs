@@ -125,6 +125,8 @@ pub struct H3ConnectConfig {
     pub max_streams: usize,
     pub alpn: Vec<String>,
     pub port_hopping: Option<PortHoppingConfig>,
+    /// TrustTunnel client random rule for the QUIC ClientHello.
+    pub client_random: Option<spike_transport::ClientRandomRule>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1419,7 +1421,11 @@ fn make_client_config(
         disable_sni,
         config.client_identity.as_deref(),
     )?;
-    let quic_tls = QuicClientConfig::try_from((*tls).clone())
+    let mut tls = (*tls).clone();
+    if let Some(rule) = &config.client_random {
+        tls.client_random_hook = Some(rule.hook());
+    }
+    let quic_tls = QuicClientConfig::try_from(tls)
         .map_err(|error| anyhow::anyhow!("HTTP/3 TLS config: {error}"))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
     client.transport_config(Arc::new(make_transport_config(

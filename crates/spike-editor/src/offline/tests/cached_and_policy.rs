@@ -1403,6 +1403,8 @@ fn proxy_editor_trust_tunnel_schema_scopes_h3_extension_and_stream_default() {
         "password",
         "headers",
         "max-streams",
+        "client-random-auth-key",
+        "client-random-prefix",
         "client-cert",
         "client-fingerprint",
     ] {

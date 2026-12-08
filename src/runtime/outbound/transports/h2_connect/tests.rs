@@ -28,6 +28,7 @@ fn pool_identity_includes_scope_verify_name_and_physical_dial() {
         headers: None,
         max_streams: 3,
         trust_tunnel: false,
+        client_random: None,
     };
     let options = crate::runtime::outbound::DialOptions::default();
     let base = pool_key(&config, options, "engine-a:generation-1");
@@ -127,6 +128,7 @@ async fn extended_connect_uses_masque_path_and_capsule_protocol() {
         headers: Some("X-Spike-Test:enabled".into()),
         max_streams: 3,
         trust_tunnel: false,
+        client_random: None,
     };
     let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
     let reservation = session.try_reserve(3).unwrap();
@@ -170,6 +172,7 @@ async fn goaway_marks_session_unavailable_for_reuse() {
         headers: None,
         max_streams: 3,
         trust_tunnel: false,
+        client_random: None,
     };
     let session = H2Session::from_h2_io(&config, client_io).await.unwrap();
     let reservation = session.try_reserve(3).unwrap();
@@ -258,6 +261,7 @@ fn test_config() -> H2ConnectConfig {
         headers: None,
         max_streams: 3,
         trust_tunnel: false,
+        client_random: None,
     }
 }
 

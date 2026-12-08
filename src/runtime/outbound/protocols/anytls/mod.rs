@@ -441,6 +441,7 @@ impl PoolKey {
                 verify_name: self.verify_name.as_deref(),
                 client_identity: self.client_identity.as_deref(),
                 client_fingerprint: self.client_fingerprint,
+                client_random: None,
             },
         }
     }

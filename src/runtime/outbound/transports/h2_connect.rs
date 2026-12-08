@@ -57,6 +57,8 @@ pub struct H2ConnectConfig {
     pub max_streams: usize,
     /// When true, apply Trust Tunnel style auth headers.
     pub trust_tunnel: bool,
+    /// TrustTunnel client random rule for the TLS ClientHello.
+    pub client_random: Option<spike_transport::ClientRandomRule>,
 }
 
 pub struct H2ConnectUdp {
@@ -263,6 +265,7 @@ struct PoolKey {
     physical_dial: crate::runtime::outbound::PhysicalDialIdentity,
     headers: String,
     trust: bool,
+    client_random: Option<spike_transport::ClientRandomRule>,
     max_streams: usize,
 }
 
@@ -378,6 +381,7 @@ fn pool_key(
         physical_dial: opts.physical_identity(),
         headers: cfg.headers.clone().unwrap_or_default(),
         trust: cfg.trust_tunnel,
+        client_random: cfg.client_random.clone(),
         max_streams: cfg.max_streams.max(1),
     }
 }
@@ -760,6 +764,7 @@ impl H2Session {
                         verify_name: cfg.server_cert_verify_name.as_deref(),
                         client_identity: cfg.client_identity.as_deref(),
                         client_fingerprint: cfg.client_fingerprint,
+                        client_random: cfg.client_random.as_ref(),
                     },
                 )
                 .await

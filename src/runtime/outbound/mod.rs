@@ -308,6 +308,8 @@ pub enum Outbound {
         /// Enable RFC 9298 CONNECT-UDP over the HTTP/2 session.
         udp_relay: bool,
         trust_tunnel: bool,
+        /// TrustTunnel `client-random-auth-key` or `client-random-prefix`.
+        client_random: Option<spike_transport::ClientRandomRule>,
         /// Use HTTP/3 instead of the default HTTP/2 TrustTunnel transport.
         h3: bool,
     },
@@ -635,6 +637,7 @@ pub async fn dial_with_transport(
                             verify_name: server_cert_verify_name.as_deref(),
                             client_identity: client_identity.as_deref(),
                             client_fingerprint: *client_fingerprint,
+                            client_random: None,
                         },
                     )
                     .await
@@ -740,6 +743,7 @@ pub async fn dial_with_transport(
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint: *client_fingerprint,
+                    client_random: None,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
@@ -910,6 +914,7 @@ pub async fn dial_with_transport(
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint: *client_fingerprint,
+                    client_random: None,
                 },
             };
             if let Some(t) = transport {
@@ -952,6 +957,7 @@ pub async fn dial_with_transport(
             max_streams,
             udp_relay: _,
             trust_tunnel,
+            client_random,
             h3,
         } => {
             if *h3 {
@@ -972,6 +978,7 @@ pub async fn dial_with_transport(
                     max_streams: *max_streams,
                     alpn: alpn.clone(),
                     port_hopping: None,
+                    client_random: client_random.clone(),
                 };
                 let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
                     target_host,
@@ -1001,6 +1008,7 @@ pub async fn dial_with_transport(
                 headers: headers.clone(),
                 max_streams: *max_streams,
                 trust_tunnel: *trust_tunnel,
+                client_random: client_random.clone(),
             };
             if let Some(stream) = transport {
                 crate::runtime::outbound::h2_connect::dial_h2_connect_over(
@@ -1051,6 +1059,7 @@ pub async fn dial_with_transport(
                 max_streams: 0,
                 alpn: alpn.clone(),
                 port_hopping: port_hopping.clone(),
+                client_random: None,
             };
             let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
                 target_host,
@@ -1094,6 +1103,7 @@ pub async fn dial_with_transport(
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint: *client_fingerprint,
+                    client_random: None,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     *ws,
@@ -1169,6 +1179,7 @@ pub(crate) async fn dial_http_forward(
                 verify_name: server_cert_verify_name.as_deref(),
                 client_identity: client_identity.as_deref(),
                 client_fingerprint: *client_fingerprint,
+                client_random: None,
             },
         )
         .await
@@ -1224,6 +1235,7 @@ pub(crate) async fn dial_with_datagram(
             headers,
             max_streams,
             trust_tunnel,
+            client_random,
             h3: true,
             ..
         } => {
@@ -1241,6 +1253,7 @@ pub(crate) async fn dial_with_datagram(
                 max_streams: *max_streams,
                 alpn: alpn.clone(),
                 port_hopping: None,
+                client_random: client_random.clone(),
             };
             let request = h3_connect::tcp_connect_request(
                 target_host,
@@ -1279,6 +1292,7 @@ pub(crate) async fn dial_with_datagram(
                 max_streams: 0,
                 alpn: alpn.clone(),
                 port_hopping: None,
+                client_random: None,
             };
             let request = h3_connect::tcp_connect_request(target_host, target_port, None)?;
             h3_connect::open_stream_over_policy(&config, reuse_scope, request, opts, datagram).await
@@ -1913,6 +1927,7 @@ mod parse_tests {
                 max_streams: 3,
                 udp_relay: false,
                 trust_tunnel: false,
+                client_random: None,
                 h3: false,
             },
         ];

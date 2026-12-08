@@ -1617,6 +1617,79 @@ fn trust_tunnel_requires_credentials_while_h2_connect_does_not() {
 }
 
 #[test]
+fn trust_tunnel_client_random_rules_parse_and_validate() {
+    use spike_transport::ClientRandomRule;
+    let base = "trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass";
+    let rule = |extra: &str| match outbound_from_proxy_body(&format!("{base}, {extra}")) {
+        Ok(Outbound::H2Connect { client_random, .. }) => Ok(client_random),
+        Ok(other) => panic!("unexpected outbound {other:?}"),
+        Err(error) => Err(error.to_string()),
+    };
+
+    assert_eq!(
+        rule("client-random-auth-key=00FF").unwrap(),
+        Some(ClientRandomRule::AuthKey(vec![0x00, 0xff]))
+    );
+    assert_eq!(
+        rule("client-random-prefix=aabb/f00f").unwrap(),
+        Some(ClientRandomRule::Prefix {
+            prefix: vec![0xaa, 0xbb],
+            mask: Some(vec![0xf0, 0x0f]),
+        })
+    );
+    assert_eq!(
+        rule("h3=true, client-random-prefix=aabb").unwrap(),
+        Some(ClientRandomRule::Prefix {
+            prefix: vec![0xaa, 0xbb],
+            mask: None,
+        })
+    );
+
+    for (extra, message) in [
+        (
+            "client-random-auth-key=0",
+            "The value of `client-random-auth-key` is invalid.",
+        ),
+        (
+            "client-random-auth-key=",
+            "The value of `client-random-auth-key` is invalid.",
+        ),
+        (
+            "client-random-prefix=aabb/ff",
+            "The value of `client-random-prefix` is invalid.",
+        ),
+        (
+            "client-random-prefix=xyz0",
+            "The value of `client-random-prefix` is invalid.",
+        ),
+        (
+            "client-random-auth-key=00ff, client-random-prefix=aa",
+            "cannot be used together",
+        ),
+        ("client-random-auth-key=00ff, sni=off", "requires an SNI"),
+    ] {
+        let error = rule(extra).unwrap_err();
+        assert!(error.contains(message), "{extra}: {error}");
+    }
+
+    let on_ip = "trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass, \
+                 client-random-auth-key=00ff";
+    assert!(
+        outbound_from_proxy_body(on_ip)
+            .unwrap_err()
+            .to_string()
+            .contains("requires an SNI")
+    );
+    assert!(outbound_from_proxy_body(&format!("{on_ip}, sni=proxy.example.test")).is_ok());
+    assert!(
+        outbound_from_proxy_body("h2-connect, proxy.example.test, 443, client-random-prefix=aa")
+            .unwrap_err()
+            .to_string()
+            .contains("only supported by trust-tunnel")
+    );
+}
+
+#[test]
 fn h2_connect_udp_relay_is_explicit_and_excludes_trust_tunnel() {
     assert!(matches!(
         outbound_from_proxy_body("h2-connect, proxy.example.test, 443, udp-relay=true").unwrap(),

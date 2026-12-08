@@ -176,6 +176,7 @@ async fn run_outbound_session_transport(
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint,
+                    client_random: None,
                 }),
                 shadow_tls: shadow_tls.as_ref(),
             };
@@ -242,6 +243,7 @@ async fn run_outbound_session_transport(
                     verify_name: server_cert_verify_name.as_deref(),
                     client_identity: client_identity.as_deref(),
                     client_fingerprint,
+                    client_random: None,
                 },
                 ws: crate::runtime::outbound::ws::WsSettings::when(
                     ws,
@@ -268,6 +270,7 @@ async fn run_outbound_session_transport(
             max_streams,
             udp_relay,
             trust_tunnel,
+            client_random: _,
             h3: _,
         } => {
             if !udp_relay || trust_tunnel {
@@ -300,6 +303,7 @@ async fn run_outbound_session_transport(
                 headers,
                 max_streams,
                 trust_tunnel,
+                client_random: None,
             };
             session_h2_connect_udp(
                 reply_sink,
@@ -352,6 +356,7 @@ async fn run_outbound_session_transport(
                 max_streams: 0,
                 alpn,
                 port_hopping,
+                client_random: None,
             };
             session_masque_connect_udp(
                 reply_sink,
@@ -587,6 +592,7 @@ async fn run_outbound_session_transport(
                         verify_name: server_cert_verify_name.as_deref(),
                         client_identity: client_identity.as_deref(),
                         client_fingerprint,
+                        client_random: None,
                     },
                 },
                 reuse,

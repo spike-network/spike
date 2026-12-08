@@ -4,6 +4,8 @@
 //! concrete proxy protocol.  Routing and policy stay in `spike-core`, while
 //! protocol implementations may live in core or a dedicated protocol crate.
 
+#[path = "crypto/client_random.rs"]
+mod client_random;
 #[path = "stream/datagram.rs"]
 mod datagram;
 #[path = "crypto/ech/mod.rs"]
@@ -55,6 +57,7 @@ mod windows_packet_info;
 #[path = "route/windows_route_interface.rs"]
 mod windows_route_interface;
 
+pub use client_random::ClientRandomRule;
 pub use datagram::{
     DatagramFeedback, DatagramObserver, PolicyDatagram, PolicyDatagramReceiver,
     PolicyDatagramSender, UdpSessionPacket,

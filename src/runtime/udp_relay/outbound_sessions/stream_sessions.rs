@@ -182,6 +182,7 @@ impl VmessUdpDial {
                 verify_name: self.verify_name.as_deref(),
                 client_identity: self.client_identity.as_ref(),
                 client_fingerprint: self.client_fingerprint,
+                client_random: None,
             },
             ws: crate::runtime::outbound::ws::WsSettings::when(
                 self.ws,
