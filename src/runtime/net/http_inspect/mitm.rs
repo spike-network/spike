@@ -539,6 +539,22 @@ pub fn load_mitm_ca_material(profile: &Profile) -> Result<MitmCaMaterial> {
 /// root needs to last.
 const GENERATED_CA_DAYS: i64 = 3650;
 
+/// Generated CAs use RSA-2048, the key type clients most widely accept for an
+/// installed root. Leaves minted per connection keep the default key type.
+const GENERATED_CA_RSA_BITS: usize = 2048;
+
+fn generated_ca_key() -> Result<KeyPair> {
+    use rsa::pkcs8::EncodePrivateKey as _;
+    let key = rsa::PrivateKey::new(&mut rand::rng(), GENERATED_CA_RSA_BITS)
+        .context("generate the CA key")?;
+    let der = key.to_pkcs8_der().context("encode the CA key")?;
+    KeyPair::from_pkcs8_der_and_sign_algo(
+        &PrivatePkcs8KeyDer::from(der.as_bytes()),
+        &rcgen::PKCS_RSA_SHA256,
+    )
+    .context("load the generated CA key")
+}
+
 /// A new self-signed CA in the `ca-p12` / `ca-passphrase` form, for hosts
 /// without a system tool to create one.
 pub fn generate_mitm_ca() -> Result<MitmCaMaterial> {
@@ -568,7 +584,7 @@ pub fn generate_mitm_ca() -> Result<MitmCaMaterial> {
     };
     params.not_before = date(-1)?;
     params.not_after = date(GENERATED_CA_DAYS)?;
-    let key = KeyPair::generate()?;
+    let key = generated_ca_key()?;
     let certificate = params.self_signed(&key)?;
     let chain = p12_keystore::PrivateKeyChain::new(
         name.as_str(),
@@ -747,6 +763,23 @@ pub(crate) mod tests {
         assert!(
             (GENERATED_CA_DAYS * 86_400..=(GENERATED_CA_DAYS + 2) * 86_400).contains(&lifetime)
         );
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&material.encoded)
+            .unwrap();
+        let keystore =
+            KeyStore::from_pkcs12(&bytes, &material.password, Pkcs12ImportPolicy::Strict).unwrap();
+        let key = keystore
+            .entries()
+            .find_map(|(_, entry)| match entry {
+                KeyStoreEntry::PrivateKeyChain(chain) => Some(chain.key().as_der().to_vec()),
+                _ => None,
+            })
+            .unwrap();
+        use rsa::pkcs8::DecodePrivateKey as _;
+        use rsa::traits::PublicKeyParts as _;
+        let key = rsa::PrivateKey::from_pkcs8_der(&key).expect("an RSA CA key");
+        assert_eq!(key.size() * 8, GENERATED_CA_RSA_BITS);
+
         let (issuer, _) = issuer_from_material(&material).unwrap();
         let mut leaf = CertificateParams::new(vec!["example.test".into()]).unwrap();
         leaf.distinguished_name = DistinguishedName::new();

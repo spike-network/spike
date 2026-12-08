@@ -4340,6 +4340,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rquickjs",
+ "rsa",
  "russh",
  "rustls",
  "rustls-pki-types",

@@ -187,6 +187,8 @@ rcgen = { version = "0.14", default-features = false, features = [
   "ring",
   "x509-parser",
 ] }
+# Key generation only: signing stays on ring through rcgen.
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
 hmac = "0.13"
 h2 = "0.4"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
