@@ -202,6 +202,26 @@ mod tests {
     }
 
     #[test]
+    fn probe_urls_keep_the_request_target_and_authority() {
+        let url =
+            ProbeUrl::parse("http://probe.example.test:8080/a%2Fb/c%20d?x=1&y=%2F#frag").unwrap();
+        assert_eq!(url.path, "/a%2Fb/c%20d?x=1&y=%2F");
+        assert_eq!(url.authority, "probe.example.test:8080");
+        assert_eq!(url.host, "probe.example.test");
+        assert_eq!(url.port, 8080);
+
+        let url = ProbeUrl::parse("https://[2001:db8::1]:8443/probe?check=1").unwrap();
+        assert_eq!(url.host, "2001:db8::1");
+        assert_eq!(url.authority, "[2001:db8::1]:8443");
+        assert_eq!(url.path, "/probe?check=1");
+
+        let url = ProbeUrl::parse("http://[2001:db8::1]/").unwrap();
+        assert_eq!(url.authority, "[2001:db8::1]");
+        let url = ProbeUrl::parse("https://probe.example.test:443/").unwrap();
+        assert_eq!(url.authority, "probe.example.test");
+    }
+
+    #[test]
     fn host_prefixed_patterns_skip_other_hosts() {
         let rule = pattern(r"^https?://api\.example\.test/v1/");
         assert_eq!(
