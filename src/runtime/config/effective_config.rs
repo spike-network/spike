@@ -936,6 +936,9 @@ fn redact_profile_line(line: &str) -> String {
         // A [MITM] CA archive holds the CA's private key.
         "ca-p12",
         "passphrase",
+        // Tailscale and TrustTunnel keys, and the TrustTunnel admission prefix.
+        "auth-key",
+        "client-random-prefix",
     ] {
         redacted = redact_inline_assignment(&redacted, key);
     }
@@ -1067,6 +1070,9 @@ fn is_sensitive_key(key: &str) -> bool {
         || key.contains("cookie")
         || key == "args"
         || key.ends_with("-auth")
+        || key.contains("auth-key")
+        // A TrustTunnel endpoint admits clients by this prefix.
+        || key == "client-random-prefix"
 }
 
 fn contains_inline_secret(value: &str) -> bool {
@@ -1266,6 +1272,9 @@ mod tests {
             "reality-short-id",
             "ws-headers",
             "args",
+            "auth-key",
+            "client-random-auth-key",
+            "client-random-prefix",
         ] {
             assert_eq!(redact_parameter(key, "top-secret"), REDACTED);
         }
@@ -1280,6 +1289,12 @@ mod tests {
         assert_eq!(
             redact_profile_text("[Proxy]\nMock = vless, 192.0.2.1, 443, reality-short-id=0102"),
             "[Proxy]\nMock = vless, 192.0.2.1, 443, reality-short-id=<redacted>"
+        );
+        assert_eq!(
+            redact_profile_text(
+                "[Proxy]\nMock = trust-tunnel, 192.0.2.1, 443, client-random-prefix=a1b2/ff00"
+            ),
+            "[Proxy]\nMock = trust-tunnel, 192.0.2.1, 443, client-random-prefix=<redacted>"
         );
     }
 
