@@ -1473,6 +1473,13 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
         Request::ImportShareLinks { text } => Ok(json!({
             "imports": spike_core::runtime::import_share_links(&text),
         })),
+        Request::ShareableProxyLine { path, name } => {
+            let catalog = spike_core::profile::profile_section_source_catalog(&path, "Proxy", None)
+                .map_err(|error| anyhow!(error))?;
+            let line = spike_core::profile::shareable_profile_proxy_line(&catalog, &name)
+                .map_err(|error| anyhow!(error))?;
+            Ok(json!({ "line": line }))
+        }
         Request::ProxySchema {} => Ok(json!({
             "types": PROXY_TYPES.iter().map(|schema| {
                 let presentation = spike_core::profile::proxy_editor_presentation(&ProxyDefinition {

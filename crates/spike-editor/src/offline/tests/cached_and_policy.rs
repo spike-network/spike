@@ -1017,6 +1017,64 @@ fn imports_share_links_and_reports_links_the_runtime_refuses() {
 }
 
 #[test]
+fn copies_proxy_lines_and_imports_them_as_share_links() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Main.conf");
+    std::fs::write(
+        &root,
+        "[Proxy]\nMock = trojan, proxy.example.test, 443, password=mock-secret # note\nCert = https, proxy.example.test, 443, client-cert=Item\n#!include Shared.dconf\n#!include Managed.dconf\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("Shared.dconf"),
+        "[Proxy]\nShared = socks5, 192.0.2.1, 1080, mock-user, mock-pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("Managed.dconf"),
+        "#!MANAGED-CONFIG https://config.example.test/mock\n[Proxy]\nRemote = socks5, 192.0.2.2, 1080\n",
+    )
+    .unwrap();
+    let line = |name: &str| {
+        request(&json!({"command":"shareable_proxy_line","path":root,"name":name}).to_string())
+    };
+    let copied = line("Mock").unwrap()["line"].as_str().unwrap().to_string();
+    assert_eq!(
+        copied,
+        "Mock = trojan, proxy.example.test, 443, password=mock-secret"
+    );
+    assert_eq!(
+        line("Shared").unwrap()["line"],
+        "Shared = socks5, 192.0.2.1, 1080, mock-user, mock-pass"
+    );
+    for (name, reason) in [
+        ("Cert", "Keystore"),
+        ("Remote", "managed"),
+        ("Missing", "does not declare"),
+    ] {
+        let error = line(name).unwrap_err().to_string();
+        assert!(error.contains(reason), "{name}: {error}");
+    }
+
+    let response =
+        request(&json!({"command":"import_share_links","text":copied}).to_string()).unwrap();
+    let imports = response["imports"].as_array().unwrap();
+    assert_eq!(imports.len(), 1);
+    assert_eq!(imports[0]["proxy"]["name"], "Mock");
+    assert_eq!(
+        imports[0]["proxy"]["definition"],
+        "trojan, proxy.example.test, 443, password=mock-secret"
+    );
+
+    std::fs::write(
+        &root,
+        "#!MANAGED-CONFIG https://config.example.test/mock\n[Proxy]\nMock = socks5, 192.0.2.1, 1080\n",
+    )
+    .unwrap();
+    assert!(line("Mock").unwrap_err().to_string().contains("managed"));
+}
+
+#[test]
 fn exposes_schema_and_round_trips_ordered_parameters_without_runtime() {
     let schema = request(r#"{"command":"proxy_schema"}"#).unwrap();
     let types = schema["types"].as_array().unwrap();

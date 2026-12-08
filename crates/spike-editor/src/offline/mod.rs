@@ -1214,6 +1214,10 @@ enum Request {
     ImportShareLinks {
         text: String,
     },
+    ShareableProxyLine {
+        path: std::path::PathBuf,
+        name: String,
+    },
     ProxyEditorPresentation {
         definition: ProxyDefinition,
     },

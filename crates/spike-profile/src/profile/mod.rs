@@ -59,6 +59,7 @@ mod policy_rename;
 mod ponte_editor;
 #[path = "model/port_forwarding.rs"]
 mod port_forwarding;
+mod proxy_line;
 #[path = "schema/proxy_listen.rs"]
 mod proxy_listen;
 mod proxy_schema;
@@ -227,6 +228,7 @@ pub use ponte_editor::{
 pub use port_forwarding::{
     PortForwardingConfig, parse_line as parse_port_forwarding_definition, parse_port_forwarding,
 };
+pub use proxy_line::{import_proxy_line, shareable_profile_proxy_line, shareable_proxy_line};
 pub use proxy_listen::{
     HttpProxyListenEntry, ProxyListenProtocol, ProxyListenerFields, ProxyListenerRemoteAccess,
     parse_http_proxy_listeners, parse_proxy_listen_addresses, proxy_listen_entries,

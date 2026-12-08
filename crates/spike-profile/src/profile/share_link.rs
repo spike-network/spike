@@ -1,5 +1,5 @@
-//! Converts `ss://`, `vmess://`, `trojan://` and `vless://` share links into
-//! proxy definitions.
+//! Converts `ss://`, `vmess://`, `trojan://` and `vless://` share links, and
+//! pasted `[Proxy]` lines, into proxy definitions.
 //!
 //! A link either becomes a definition every runtime parameter of which keeps
 //! the link's meaning, or it is rejected with the reason; transports and
@@ -60,12 +60,21 @@ pub fn import_share_links(text: &str) -> Vec<ShareLinkImport> {
         .collect()
 }
 
-/// Imports one share link.
+/// Imports one share link, or a `name = body` line from a `[Proxy]` section.
 pub fn import_share_link(link: &str) -> Result<ImportedProxy, String> {
     let link = link.trim();
-    let (scheme, _) = link
+    let scheme = link
         .split_once("://")
-        .ok_or_else(|| "not a share link".to_string())?;
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    let Some(scheme) = scheme else {
+        return crate::profile::import_proxy_line(link);
+    };
     match scheme.to_ascii_lowercase().as_str() {
         "ss" => shadowsocks(link),
         "vmess" => vmess(link),
