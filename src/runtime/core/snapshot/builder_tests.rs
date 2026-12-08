@@ -1637,3 +1637,78 @@ fn retained_remote_rule_documents_are_bounded_without_changing_routing() {
         .is_none()
     );
 }
+
+/// A reload refetches an include whose cached copy has gone missing, so the
+/// profile applies without a restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_refetches_a_remote_include_whose_cache_is_missing() {
+    use crate::runtime::provider::cache_generation::{CacheGeneration, CacheRead, cache_file};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let fixture = EditorFixture::new();
+        let source = fixture.source();
+        let path = fixture.0.join("Owner.conf");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/hosts", listener.local_addr().unwrap());
+        std::fs::write(
+            &path,
+            format!(
+                "[General]\nread-etc-hosts=false\n[Host]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n"
+            ),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for serial in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() < 4096);
+                }
+                let body = format!("[Host]\nresource.example.test=203.0.113.{serial}\n");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+        let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+        let security = ListenerSecurityConfig::new(Default::default(), false);
+        let cached = async || {
+            let root = CacheRead::open(&source.cache_dir).await.unwrap().root;
+            cache_file(&root, "include", &url)
+        };
+
+        let mut previous: Option<Arc<RuntimeSnapshot>> = None;
+        for serial in 1..=2 {
+            let generation = Arc::new(CacheGeneration::begin(&source.cache_dir).await.unwrap());
+            let mut options = editor_options(&source, &security, &metrics);
+            options.editor_source_directories = None;
+            options.remote_cache_only = false;
+            options.remote_cache_writes = true;
+            options.allow_stale_on_error = true;
+            options.policy_path_cache_only = true;
+            options.cache_generation = Some(&generation);
+            options.remote_policy = previous.as_deref();
+            let snapshot = build_editor_fixture(&path, &stores, &source, options)
+                .await
+                .unwrap();
+            snapshot.prepare_remote_cache().await.unwrap();
+            snapshot.commit_remote_cache().unwrap();
+            let expected = format!("resource.example.test=203.0.113.{serial}");
+            let cache = cached().await;
+            assert!(std::fs::read_to_string(&cache).unwrap().contains(&expected));
+            assert!(format!("{:?}", snapshot.profile).contains(&expected));
+            if serial == 1 {
+                std::fs::remove_file(&cache).unwrap();
+            }
+            previous = Some(snapshot);
+        }
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
