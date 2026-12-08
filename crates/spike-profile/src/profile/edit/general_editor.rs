@@ -993,6 +993,35 @@ mod tests {
     }
 
     #[test]
+    fn removals_and_additions_leave_comments_where_they_were() {
+        let source = "[General]\n# Logging\nloglevel = notify # verbose while testing\n\
+                      # Network\nipv6 = false\n\n[Rule]\nFINAL,DIRECT\n";
+        let updated = update_general_profile_values(
+            source,
+            &[
+                change("loglevel", "notify", None),
+                change("ipv6", "false", Some("true")),
+                change("test-timeout", "", Some("5")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            updated,
+            "[General]\n# Logging\n# verbose while testing\n# Network\nipv6 = true\n\
+             test-timeout = 5\n\n[Rule]\nFINAL,DIRECT\n"
+        );
+        // Turning the option back on later adds it without moving the comments.
+        let restored =
+            update_general_profile_values(&updated, &[change("loglevel", "", Some("notify"))])
+                .unwrap();
+        assert_eq!(
+            restored,
+            "[General]\n# Logging\n# verbose while testing\n# Network\nipv6 = true\n\
+             test-timeout = 5\nloglevel = notify\n\n[Rule]\nFINAL,DIRECT\n"
+        );
+    }
+
+    #[test]
     fn rejects_conflicts_ambiguous_edits_and_syntax_injection_without_returning_source() {
         let source = "[General]\nipv6 = false\ntest-timeout = 5\n";
         assert!(
