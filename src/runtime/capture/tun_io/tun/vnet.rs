@@ -37,6 +37,7 @@ const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 4;
 const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
 
 const IPPROTO_TCP: u8 = 6;
+const TCP_CSUM_OFFSET: u16 = 16;
 const IPV6_EXT_HOP_BY_HOP: u8 = 0;
 const IPV6_EXT_DEST_OPTIONS: u8 = 60;
 const MAX_IPV6_EXT_HEADERS: usize = 8;
@@ -48,7 +49,7 @@ const TCP_FLAG_CWR: u8 = 0x80;
 const MAX_GSO_SEGMENTS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum VnetError {
+pub(crate) enum VnetError {
     TruncatedHeader,
     EmptyPayload,
     UnsupportedGsoType(u8),
@@ -120,7 +121,6 @@ impl VirtioNetHdr {
         })
     }
 
-    #[cfg(test)]
     fn to_bytes(self) -> [u8; VIRTIO_NET_HDR_LEN] {
         let mut out = [0_u8; VIRTIO_NET_HDR_LEN];
         out[0] = self.flags;
@@ -130,6 +130,153 @@ impl VirtioNetHdr {
         out[6..8].copy_from_slice(&self.csum_start.to_ne_bytes());
         out[8..10].copy_from_slice(&self.csum_offset.to_ne_bytes());
         out
+    }
+}
+
+/// Prepared TX metadata for one `IFF_VNET_HDR` TUN write.
+///
+/// Stores the 10-byte `virtio_net_hdr` and, when TCP checksum offload applies,
+/// the byte offset and uncomplemented big-endian pseudo-header partial sum so
+/// the caller can submit scatter-gather `IoSlice`s without copying `packet`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VnetTxFrame {
+    hdr: [u8; VIRTIO_NET_HDR_LEN],
+    patch: Option<(usize, [u8; 2])>,
+}
+
+/// Scatter-gather slices referencing [`VnetTxFrame`] and the outgoing IP packet.
+pub(crate) struct VnetTxSlices<'a> {
+    slices: [IoSlice<'a>; 4],
+    len: usize,
+}
+
+impl<'a> VnetTxSlices<'a> {
+    pub(crate) fn as_slice(&self) -> &[IoSlice<'a>] {
+        &self.slices[..self.len]
+    }
+}
+
+impl VnetTxFrame {
+    pub(crate) fn io_slices<'a>(&'a self, packet: &'a [u8]) -> VnetTxSlices<'a> {
+        match &self.patch {
+            Some((csum_pos, csum_bytes)) => VnetTxSlices {
+                slices: [
+                    IoSlice::new(&self.hdr),
+                    IoSlice::new(&packet[..*csum_pos]),
+                    IoSlice::new(csum_bytes),
+                    IoSlice::new(&packet[*csum_pos + 2..]),
+                ],
+                len: 4,
+            },
+            None => VnetTxSlices {
+                slices: [
+                    IoSlice::new(&self.hdr),
+                    IoSlice::new(packet),
+                    IoSlice::new(&[]),
+                    IoSlice::new(&[]),
+                ],
+                len: 2,
+            },
+        }
+    }
+}
+
+/// Prepares a `virtio_net_hdr` and optional 2-byte TCP pseudo-header checksum
+/// patch for Linux `IFF_VNET_HDR` TX checksum offload (`TUN_F_CSUM`).
+///
+/// For unfragmented IPv4/IPv6 TCP packets with valid header lengths, emits
+/// `VIRTIO_NET_HDR_F_NEEDS_CSUM` and computes only the IP pseudo-header partial
+/// sum (avoiding a full payload scan). All other packets (UDP, ICMP, fragments,
+/// truncated packets, or unsupported IPv6 extension headers) fall back safely
+/// to an all-zero `virtio_net_hdr`.
+pub(crate) fn prepare_vnet_tx_tcp_offload(packet: &[u8]) -> VnetTxFrame {
+    try_prepare_vnet_tx_tcp_offload(packet).unwrap_or(VnetTxFrame {
+        hdr: ZERO_VNET_HDR,
+        patch: None,
+    })
+}
+
+fn try_prepare_vnet_tx_tcp_offload(packet: &[u8]) -> Option<VnetTxFrame> {
+    match packet.first().map(|byte| byte >> 4)? {
+        4 => {
+            if packet.len() < 20 {
+                return None;
+            }
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > packet.len() {
+                return None;
+            }
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if total_len != packet.len() {
+                return None;
+            }
+            // Reject IPv4 fragments (MF bit or non-zero fragment offset).
+            if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+                return None;
+            }
+            if packet[9] != IPPROTO_TCP {
+                return None;
+            }
+            parse_tcp_header_len(packet, ihl, total_len).ok()?;
+            let tcp_len = total_len - ihl;
+            let csum_start = u16::try_from(ihl).ok()?;
+            let csum_pos = ihl + usize::from(TCP_CSUM_OFFSET);
+
+            let mut pseudo = [0_u8; 12];
+            pseudo[0..4].copy_from_slice(&packet[12..16]);
+            pseudo[4..8].copy_from_slice(&packet[16..20]);
+            pseudo[9] = IPPROTO_TCP;
+            pseudo[10..12].copy_from_slice(&u16::try_from(tcp_len).ok()?.to_be_bytes());
+            let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
+
+            let hdr = VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start,
+                csum_offset: TCP_CSUM_OFFSET,
+            };
+            Some(VnetTxFrame {
+                hdr: hdr.to_bytes(),
+                patch: Some((csum_pos, pseudo_csum.to_be_bytes())),
+            })
+        }
+        6 => {
+            if packet.len() < 40 {
+                return None;
+            }
+            let payload_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            if payload_len == 0 || 40usize.checked_add(payload_len) != Some(packet.len()) {
+                return None;
+            }
+            let tcp_offset = locate_ipv6_tcp_header(packet).ok()?;
+            parse_tcp_header_len(packet, tcp_offset, packet.len()).ok()?;
+            let tcp_len = packet.len() - tcp_offset;
+            let csum_start = u16::try_from(tcp_offset).ok()?;
+            let csum_pos = tcp_offset + usize::from(TCP_CSUM_OFFSET);
+
+            let mut pseudo = [0_u8; 40];
+            pseudo[0..16].copy_from_slice(&packet[8..24]);
+            pseudo[16..32].copy_from_slice(&packet[24..40]);
+            pseudo[32..36].copy_from_slice(&u32::try_from(tcp_len).ok()?.to_be_bytes());
+            pseudo[39] = IPPROTO_TCP;
+            let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
+
+            let hdr = VirtioNetHdr {
+                flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                gso_type: VIRTIO_NET_HDR_GSO_NONE,
+                hdr_len: 0,
+                gso_size: 0,
+                csum_start,
+                csum_offset: TCP_CSUM_OFFSET,
+            };
+            Some(VnetTxFrame {
+                hdr: hdr.to_bytes(),
+                patch: Some((csum_pos, pseudo_csum.to_be_bytes())),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -163,7 +310,7 @@ pub(super) fn negotiate_offload(
 
 /// Strips the 10-byte `virtio_net_hdr` from `frame`, finishes any deferred L4
 /// checksum, and segments TCPv4/TCPv6 GSO super-frames into valid L3 packets.
-pub(super) fn strip_and_split_vnet_rx(
+pub(crate) fn strip_and_split_vnet_rx(
     frame: &[u8],
     out: &mut impl FnMut(Vec<u8>),
 ) -> Result<(), VnetError> {
@@ -1467,5 +1614,168 @@ mod tests {
         });
         assert_eq!(chosen, None);
         assert_eq!(tried, vec![0x07, 0x01, 0]);
+    }
+
+    fn flatten_tx_slices(slices: &[IoSlice<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for slice in slices {
+            out.extend_from_slice(slice);
+        }
+        out
+    }
+
+    #[test]
+    fn prepare_vnet_tx_tcp_offload_handles_ipv4_and_ipv6_tcp_with_options_and_ext_headers() {
+        // IPv4 TCP with IHL = 20 and IHL = 24 (4-byte IPv4 NOP options), even & odd payloads.
+        let ipv4_cases: &[(&[u8], &[u8])] = &[
+            (&[], b"tx-offload-ipv4-odd"),
+            (&[1, 1, 1, 1], b"tx-offload-ipv4-with-opts-even!!"),
+        ];
+        for (ip_opts, payload) in ipv4_cases {
+            let mut packet = build_ipv4_tcp(99, ip_opts, 42_000, 0x18, &[], payload, false);
+            let ihl = 20 + ip_opts.len();
+            let expected_csum = u16::from_be_bytes([packet[ihl + 16], packet[ihl + 17]]);
+            // Zero out TCP checksum (as smoltcp does with Checksum::None) and also test
+            // overwriting arbitrary non-zero bytes without mutating `packet`.
+            for preset in [[0_u8, 0], [0xde, 0xad]] {
+                packet[ihl + 16..ihl + 18].copy_from_slice(&preset);
+                let tx = prepare_vnet_tx_tcp_offload(&packet);
+                let slices = tx.io_slices(&packet);
+                assert_eq!(slices.as_slice().len(), 4);
+                assert_eq!(slices.as_slice()[1].as_ptr(), packet.as_ptr());
+                assert_eq!(slices.as_slice()[3].as_ptr(), packet[ihl + 18..].as_ptr());
+
+                let wire = flatten_tx_slices(slices.as_slice());
+                assert_eq!(wire.len(), VIRTIO_NET_HDR_LEN + packet.len());
+                let hdr = VirtioNetHdr::parse(&wire).unwrap();
+                assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+                assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+                assert_eq!(hdr.csum_start, ihl as u16);
+                assert_eq!(hdr.csum_offset, TCP_CSUM_OFFSET);
+
+                let mut completed = wire[VIRTIO_NET_HDR_LEN..].to_vec();
+                complete_partial_checksum(
+                    &mut completed,
+                    usize::from(hdr.csum_start),
+                    usize::from(hdr.csum_offset),
+                )
+                .unwrap();
+                let ip = Ipv4Packet::new_checked(&completed).unwrap();
+                assert!(ip.verify_checksum());
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                assert!(tcp.verify_checksum(&IpAddress::Ipv4(V4_SRC), &IpAddress::Ipv4(V4_DST)));
+                let expected = if expected_csum == 0 {
+                    0xffff
+                } else {
+                    expected_csum
+                };
+                assert_eq!(tcp.checksum(), expected);
+            }
+        }
+
+        // IPv6 TCP plain, with Hop-by-Hop ext header (0), and with Dest Options ext header (60).
+        for (ext_hdr_type, payload) in [
+            (None, b"tx-offload-ipv6-plain-odd".as_slice()),
+            (
+                Some(IPV6_EXT_HOP_BY_HOP),
+                b"tx-offload-ipv6-hop-by-hop!!".as_slice(),
+            ),
+            (
+                Some(IPV6_EXT_DEST_OPTIONS),
+                b"tx-offload-ipv6-dest-opts-odd!".as_slice(),
+            ),
+        ] {
+            let mut packet =
+                build_ipv6_tcp(ext_hdr_type.is_some(), 77_000, 0x18, &[], payload, false);
+            if let Some(ext_proto) = ext_hdr_type {
+                packet[6] = ext_proto;
+            }
+            let tcp_offset = if ext_hdr_type.is_some() { 48 } else { 40 };
+            let expected_csum =
+                u16::from_be_bytes([packet[tcp_offset + 16], packet[tcp_offset + 17]]);
+            packet[tcp_offset + 16..tcp_offset + 18].copy_from_slice(&[0, 0]);
+
+            let tx = prepare_vnet_tx_tcp_offload(&packet);
+            let slices = tx.io_slices(&packet);
+            assert_eq!(slices.as_slice().len(), 4);
+            let wire = flatten_tx_slices(slices.as_slice());
+            assert_eq!(wire.len(), VIRTIO_NET_HDR_LEN + packet.len());
+            let hdr = VirtioNetHdr::parse(&wire).unwrap();
+            assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+            assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_NONE);
+            assert_eq!(hdr.csum_start, tcp_offset as u16);
+            assert_eq!(hdr.csum_offset, TCP_CSUM_OFFSET);
+
+            let mut completed = wire[VIRTIO_NET_HDR_LEN..].to_vec();
+            complete_partial_checksum(
+                &mut completed,
+                usize::from(hdr.csum_start),
+                usize::from(hdr.csum_offset),
+            )
+            .unwrap();
+            let tcp = TcpPacket::new_checked(&completed[tcp_offset..]).unwrap();
+            assert!(tcp.verify_checksum(&IpAddress::Ipv6(V6_SRC), &IpAddress::Ipv6(V6_DST)));
+            let expected = if expected_csum == 0 {
+                0xffff
+            } else {
+                expected_csum
+            };
+            assert_eq!(tcp.checksum(), expected);
+        }
+    }
+
+    #[test]
+    fn prepare_vnet_tx_tcp_offload_falls_back_to_zero_header_for_non_tcp_fragments_and_invalid() {
+        let assert_fallback = |packet: &[u8]| {
+            let tx = prepare_vnet_tx_tcp_offload(packet);
+            let slices = tx.io_slices(packet);
+            assert_eq!(slices.as_slice().len(), 2);
+            assert_eq!(&*slices.as_slice()[0], &ZERO_VNET_HDR);
+            assert_eq!(&*slices.as_slice()[1], packet);
+            assert_eq!(slices.as_slice()[1].as_ptr(), packet.as_ptr());
+        };
+
+        // UDP packets keep their own checksums with ZERO_VNET_HDR.
+        assert_fallback(&build_ipv4_udp(b"udp-v4", false));
+        assert_fallback(&build_ipv6_udp(b"udp-v6", false));
+
+        // ICMPv4 and ICMPv6 packets fall back to ZERO_VNET_HDR.
+        let mut icmp_v4 = build_ipv4_udp(b"icmp", false);
+        icmp_v4[9] = 1;
+        assert_fallback(&icmp_v4);
+        let mut icmp_v6 = build_ipv6_udp(b"icmp6", false);
+        icmp_v6[6] = 58;
+        assert_fallback(&icmp_v6);
+
+        // IPv4 fragments (MF bit and non-zero fragment offset).
+        let valid_v4 = build_ipv4_tcp(1, &[], 1, 0x10, &[], b"abcd", false);
+        let mut frag_mf = valid_v4.clone();
+        frag_mf[6] = 0x20;
+        assert_fallback(&frag_mf);
+        let mut frag_off = valid_v4.clone();
+        frag_off[7] = 0x08;
+        assert_fallback(&frag_off);
+
+        // IPv6 fragment header (next_header = 44) and unsupported routing header (43).
+        let valid_v6 = build_ipv6_tcp(true, 1, 0x10, &[], b"abcd", false);
+        let mut frag_v6 = valid_v6.clone();
+        frag_v6[6] = 44;
+        assert_fallback(&frag_v6);
+        let mut routing_v6 = valid_v6.clone();
+        routing_v6[6] = 43;
+        assert_fallback(&routing_v6);
+
+        // Truncated packets, empty packet, bad IP version, and trailing padding.
+        assert_fallback(&[]);
+        assert_fallback(&[0x45; 19]);
+        assert_fallback(&[0x60; 39]);
+        assert_fallback(&[0x50; 40]);
+        assert_fallback(&valid_v4[..39]);
+        let mut padded_v4 = valid_v4.clone();
+        padded_v4.push(0);
+        assert_fallback(&padded_v4);
+        let mut padded_v6 = valid_v6.clone();
+        padded_v6.push(0);
+        assert_fallback(&padded_v6);
     }
 }

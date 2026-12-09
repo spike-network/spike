@@ -252,7 +252,10 @@ impl TunTcpRuntime {
             #[cfg(target_os = "macos")]
             crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics)
                 .set_physical(physical);
-            let shared = Arc::new(SharedStack::new(&config)?);
+            let shared = Arc::new(SharedStack::with_checksum_offload(
+                &config,
+                device.vnet_csum_offload(),
+            )?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
             let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);

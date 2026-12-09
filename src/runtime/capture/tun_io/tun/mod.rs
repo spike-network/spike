@@ -554,6 +554,8 @@ pub struct TunDevice {
     created: bool,
     #[cfg(target_os = "linux")]
     vnet_rx: Option<std::sync::Mutex<vnet::VnetRxBuffer>>,
+    #[cfg(target_os = "linux")]
+    vnet_csum_offload: bool,
     #[cfg(windows)]
     pipe: packet_pipe::PacketPipe,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -577,6 +579,7 @@ impl TunDevice {
                     format!("validate reusable TUN interface {}", config.name)
                 }
             })?;
+            let vnet_csum_offload = vnet_hdr && (vnet_offload & libc::TUN_F_CSUM != 0);
             tracing::info!(
                 interface = %config.name,
                 mtu = config.mtu,
@@ -585,6 +588,7 @@ impl TunDevice {
                 created,
                 vnet_hdr,
                 vnet_offload = format_args!("{vnet_offload:#x}"),
+                vnet_csum_offload,
                 "Linux TUN device ready"
             );
             Ok(Self {
@@ -592,6 +596,7 @@ impl TunDevice {
                 file,
                 created,
                 vnet_rx: vnet_hdr.then(|| std::sync::Mutex::new(vnet::VnetRxBuffer::new())),
+                vnet_csum_offload,
                 framing: TunPacketFraming::RawIp,
                 platform: "Linux",
             })
@@ -782,6 +787,8 @@ impl TunDevice {
             created: false,
             #[cfg(target_os = "linux")]
             vnet_rx: None,
+            #[cfg(target_os = "linux")]
+            vnet_csum_offload: false,
             framing: TunPacketFraming::RawIp,
             platform: "socket pair",
         };
@@ -815,6 +822,18 @@ impl TunDevice {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn platform_name(&self) -> &'static str {
         self.platform
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn vnet_csum_offload(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.vnet_csum_offload
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -862,6 +881,15 @@ impl TunDevice {
 
         #[cfg(target_os = "linux")]
         if self.vnet_rx.is_some() {
+            if self.vnet_csum_offload {
+                let frame = vnet::prepare_vnet_tx_tcp_offload(packet);
+                let slices = frame.io_slices(packet);
+                return write_iovec_slices(
+                    self.as_raw_fd(),
+                    slices.as_slice(),
+                    vnet::VIRTIO_NET_HDR_LEN + packet.len(),
+                );
+            }
             let slices = vnet::prepend_vnet_tx(packet);
             return write_iovec_slices(
                 self.as_raw_fd(),

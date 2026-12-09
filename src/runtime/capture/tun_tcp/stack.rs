@@ -102,8 +102,16 @@ pub(super) struct StackState {
 pub(super) const TCP_WIDE_FLOW_BUFFER_BYTES: usize = TCP_WIDE_RECEIVE_BUFFER_SIZE * 2;
 
 impl StackState {
+    #[cfg(test)]
     pub(super) fn new(config: &TunDeviceConfig) -> Result<Self> {
-        let mut device = QueueDevice::new(config.mtu as usize);
+        Self::with_checksum_offload(config, false)
+    }
+
+    pub(super) fn with_checksum_offload(
+        config: &TunDeviceConfig,
+        checksum_offload: bool,
+    ) -> Result<Self> {
+        let mut device = QueueDevice::with_checksum_offload(config.mtu as usize, checksum_offload);
         let mut interface_config = InterfaceConfig::new(HardwareAddress::Ip);
         interface_config.random_seed = rand::random();
         let mut interface = Interface::new(interface_config, &mut device, SmolInstant::ZERO);
@@ -688,9 +696,17 @@ pub(super) struct SharedStack {
 }
 
 impl SharedStack {
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn new(config: &TunDeviceConfig) -> Result<Self> {
+        Self::with_checksum_offload(config, false)
+    }
+
+    pub(super) fn with_checksum_offload(
+        config: &TunDeviceConfig,
+        checksum_offload: bool,
+    ) -> Result<Self> {
         Ok(Self {
-            state: Mutex::new(StackState::new(config)?),
+            state: Mutex::new(StackState::with_checksum_offload(config, checksum_offload)?),
             notify: tokio::sync::Notify::new(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -920,6 +936,7 @@ pub(super) const MIN_POOLED_PACKET_CAPACITY: usize = 4096;
 
 pub(super) struct QueueDevice {
     pub(super) mtu: usize,
+    pub(super) checksum_offload: bool,
     pub(super) rx: VecDeque<Vec<u8>>,
     pub(super) tx: VecDeque<Vec<u8>>,
     /// Buffers of consumed or written packets, reused so steady traffic
@@ -928,9 +945,15 @@ pub(super) struct QueueDevice {
 }
 
 impl QueueDevice {
+    #[cfg(test)]
     pub(super) fn new(mtu: usize) -> Self {
+        Self::with_checksum_offload(mtu, false)
+    }
+
+    pub(super) fn with_checksum_offload(mtu: usize, checksum_offload: bool) -> Self {
         Self {
             mtu,
+            checksum_offload,
             rx: VecDeque::new(),
             tx: VecDeque::new(),
             pool: RefCell::new(Vec::new()),
@@ -1038,6 +1061,10 @@ impl phy::Device for QueueDevice {
         capabilities.max_transmission_unit = self.mtu;
         capabilities.max_burst_size = Some(64);
         capabilities.medium = Medium::Ip;
+        if self.checksum_offload {
+            capabilities.checksum.tcp = phy::Checksum::None;
+            capabilities.checksum.ipv4 = phy::Checksum::Tx;
+        }
         capabilities
     }
 }
@@ -1587,4 +1614,157 @@ pub(super) fn poll_stack(
 ) -> Result<(Vec<TunAcceptedConnection>, Duration)> {
     let mut state = shared.lock()?;
     Ok(state.poll_turn(shared))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::capture::tun::vnet;
+    use smoltcp::phy::{Checksum, Device};
+    use smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket};
+
+    #[test]
+    fn queue_device_capabilities_reflect_checksum_offload_setting() {
+        let default_caps = QueueDevice::new(1500).capabilities();
+        assert!(matches!(default_caps.checksum.tcp, Checksum::Both));
+        assert!(matches!(default_caps.checksum.ipv4, Checksum::Both));
+        assert!(matches!(default_caps.checksum.udp, Checksum::Both));
+        assert!(matches!(default_caps.checksum.icmpv4, Checksum::Both));
+        assert!(matches!(default_caps.checksum.icmpv6, Checksum::Both));
+
+        let disabled_caps = QueueDevice::with_checksum_offload(1500, false).capabilities();
+        assert!(matches!(disabled_caps.checksum.tcp, Checksum::Both));
+        assert!(matches!(disabled_caps.checksum.ipv4, Checksum::Both));
+        assert!(matches!(disabled_caps.checksum.udp, Checksum::Both));
+        assert!(matches!(disabled_caps.checksum.icmpv4, Checksum::Both));
+        assert!(matches!(disabled_caps.checksum.icmpv6, Checksum::Both));
+
+        let offloaded_caps = QueueDevice::with_checksum_offload(1500, true).capabilities();
+        assert!(matches!(offloaded_caps.checksum.tcp, Checksum::None));
+        assert!(matches!(offloaded_caps.checksum.ipv4, Checksum::Tx));
+        assert!(matches!(offloaded_caps.checksum.udp, Checksum::Both));
+        assert!(matches!(offloaded_caps.checksum.icmpv4, Checksum::Both));
+        assert!(matches!(offloaded_caps.checksum.icmpv6, Checksum::Both));
+    }
+
+    #[test]
+    fn checksum_offload_stack_emits_zero_tcp_checksum_completed_by_vnet_tx_offload() {
+        let config = TunDeviceConfig {
+            ipv6_address: Some("fd00:6152::1/64".parse().unwrap()),
+            ..Default::default()
+        };
+        let shared = Arc::new(SharedStack::with_checksum_offload(&config, true).unwrap());
+        let semaphore = Arc::new(Semaphore::new(4));
+
+        // Build valid IPv4 TCP SYN and feed it into the offloaded stack.
+        let src_v4 = Ipv4Addr::new(198, 18, 0, 2);
+        let dst_v4 = Ipv4Addr::new(192, 0, 2, 10);
+        let mut syn_v4 = vec![0_u8; 40];
+        syn_v4[0] = 0x45;
+        syn_v4[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        syn_v4[6..8].copy_from_slice(&0x4000_u16.to_be_bytes());
+        syn_v4[8] = 64;
+        syn_v4[9] = 6;
+        syn_v4[12..16].copy_from_slice(&src_v4.octets());
+        syn_v4[16..20].copy_from_slice(&dst_v4.octets());
+        let ip_csum = internet_checksum(&[&syn_v4[..20]]);
+        syn_v4[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        syn_v4[20..22].copy_from_slice(&41_000_u16.to_be_bytes());
+        syn_v4[22..24].copy_from_slice(&443_u16.to_be_bytes());
+        syn_v4[24..28].copy_from_slice(&1_000_u32.to_be_bytes());
+        syn_v4[32] = 5 << 4;
+        syn_v4[33] = 0x02; // SYN
+        syn_v4[34..36].copy_from_slice(&65_535_u16.to_be_bytes());
+        let mut pseudo_v4 = [0_u8; 12];
+        pseudo_v4[..4].copy_from_slice(&src_v4.octets());
+        pseudo_v4[4..8].copy_from_slice(&dst_v4.octets());
+        pseudo_v4[9] = 6;
+        pseudo_v4[10..12].copy_from_slice(&20_u16.to_be_bytes());
+        let tcp_csum = internet_checksum(&[&pseudo_v4, &syn_v4[20..]]);
+        syn_v4[36..38].copy_from_slice(&tcp_csum.to_be_bytes());
+
+        let ClassifiedPacket::Tcp(parsed_v4) = classify_packet(&syn_v4).unwrap() else {
+            panic!("expected TCP SYN");
+        };
+        let tx_v4 = {
+            let mut state = shared.lock().unwrap();
+            let now = state.now();
+            state.admit_and_enqueue_tcp(parsed_v4, syn_v4, &semaphore, true, now);
+            let _ = state.poll_turn_at(&shared, now);
+            state.device.pop_tx().expect("expected IPv4 SYN-ACK")
+        };
+
+        // smoltcp kept IPv4 header checksum enabled and skipped TCP payload checksum.
+        let ip = Ipv4Packet::new_checked(&tx_v4).unwrap();
+        assert!(ip.verify_checksum());
+        let raw_tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(raw_tcp.checksum(), 0);
+
+        // Passing through vnet TX offload + RX completion yields a valid RFC 1071 TCP checksum.
+        let frame = vnet::prepare_vnet_tx_tcp_offload(&tx_v4);
+        let slices = frame.io_slices(&tx_v4);
+        assert_eq!(slices.as_slice().len(), 4);
+        let mut wire = Vec::new();
+        for slice in slices.as_slice() {
+            wire.extend_from_slice(slice);
+        }
+        let mut completed = Vec::new();
+        vnet::strip_and_split_vnet_rx(&wire, &mut |pkt| completed.push(pkt)).unwrap();
+        assert_eq!(completed.len(), 1);
+        let completed_ip = Ipv4Packet::new_checked(&completed[0]).unwrap();
+        assert!(completed_ip.verify_checksum());
+        let completed_tcp = TcpPacket::new_checked(completed_ip.payload()).unwrap();
+        assert!(completed_tcp.verify_checksum(&IpAddress::Ipv4(dst_v4), &IpAddress::Ipv4(src_v4),));
+
+        // Repeat with IPv6 TCP SYN.
+        let src_v6 = Ipv6Addr::new(0xfd00, 0x6152, 0, 0, 0, 0, 0, 2);
+        let dst_v6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 10);
+        let mut syn_v6 = vec![0_u8; 60];
+        syn_v6[0] = 0x60;
+        syn_v6[4..6].copy_from_slice(&20_u16.to_be_bytes());
+        syn_v6[6] = 6;
+        syn_v6[7] = 64;
+        syn_v6[8..24].copy_from_slice(&src_v6.octets());
+        syn_v6[24..40].copy_from_slice(&dst_v6.octets());
+        syn_v6[40..42].copy_from_slice(&42_000_u16.to_be_bytes());
+        syn_v6[42..44].copy_from_slice(&443_u16.to_be_bytes());
+        syn_v6[44..48].copy_from_slice(&2_000_u32.to_be_bytes());
+        syn_v6[52] = 5 << 4;
+        syn_v6[53] = 0x02; // SYN
+        syn_v6[54..56].copy_from_slice(&65_535_u16.to_be_bytes());
+        let pseudo_v6 = ipv6_pseudo_header(src_v6, dst_v6, 20, 6).unwrap();
+        let tcp_csum = internet_checksum(&[&pseudo_v6, &syn_v6[40..]]);
+        syn_v6[56..58].copy_from_slice(&tcp_csum.to_be_bytes());
+
+        let ClassifiedPacket::Tcp(parsed_v6) = classify_packet(&syn_v6).unwrap() else {
+            panic!("expected IPv6 TCP SYN");
+        };
+        let tx_v6 = {
+            let mut state = shared.lock().unwrap();
+            let now = state.now();
+            state.admit_and_enqueue_tcp(parsed_v6, syn_v6, &semaphore, true, now);
+            let _ = state.poll_turn_at(&shared, now);
+            state.device.pop_tx().expect("expected IPv6 SYN-ACK")
+        };
+
+        let ip6 = Ipv6Packet::new_checked(&tx_v6).unwrap();
+        let raw_tcp6 = TcpPacket::new_checked(ip6.payload()).unwrap();
+        assert_eq!(raw_tcp6.checksum(), 0);
+
+        let frame6 = vnet::prepare_vnet_tx_tcp_offload(&tx_v6);
+        let slices6 = frame6.io_slices(&tx_v6);
+        assert_eq!(slices6.as_slice().len(), 4);
+        let mut wire6 = Vec::new();
+        for slice in slices6.as_slice() {
+            wire6.extend_from_slice(slice);
+        }
+        completed.clear();
+        vnet::strip_and_split_vnet_rx(&wire6, &mut |pkt| completed.push(pkt)).unwrap();
+        assert_eq!(completed.len(), 1);
+        let completed_ip6 = Ipv6Packet::new_checked(&completed[0]).unwrap();
+        let completed_tcp6 = TcpPacket::new_checked(completed_ip6.payload()).unwrap();
+        assert!(
+            completed_tcp6.verify_checksum(&IpAddress::Ipv6(dst_v6), &IpAddress::Ipv6(src_v6),)
+        );
+    }
 }
