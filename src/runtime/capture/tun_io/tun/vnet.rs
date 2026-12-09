@@ -9,6 +9,9 @@
 //! (`VIRTIO_NET_HDR_GSO_TCPV4` / `VIRTIO_NET_HDR_GSO_TCPV6`).
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use crate::runtime::network::tun_packet::{
+    fold_internet_checksum, internet_checksum, internet_checksum_sum,
+};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSlice};
@@ -311,8 +314,8 @@ fn complete_partial_checksum(
         return Err(VnetError::InvalidChecksumRange);
     }
 
-    let sum = checksum_add_bytes(0, &packet[csum_start..]);
-    let checksum = match !fold_checksum(sum) {
+    let sum = internet_checksum_sum(&packet[csum_start..]);
+    let checksum = match !fold_internet_checksum(sum) {
         0 => 0xffff,
         value => value,
     };
@@ -393,7 +396,7 @@ fn split_tcpv4(
         seg[2..4].copy_from_slice(&seg_total_len.to_be_bytes());
         seg[4..6].copy_from_slice(&base_ip_id.wrapping_add(idx as u16).to_be_bytes());
         seg[10..12].copy_from_slice(&[0, 0]);
-        let ip_csum = !fold_checksum(checksum_add_bytes(0, &seg[..ihl]));
+        let ip_csum = internet_checksum(&[&seg[..ihl]]);
         seg[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
         update_tcp_segment_header(
@@ -541,36 +544,29 @@ fn update_tcp_segment_header(tcp_segment: &mut [u8], seq: u32, flags: u8) {
 }
 
 fn ipv4_tcp_checksum(src: [u8; 4], dst: [u8; 4], tcp_segment: &[u8]) -> u16 {
-    let mut sum = 0_u64;
-    sum = checksum_add_bytes(sum, &src);
-    sum = checksum_add_bytes(sum, &dst);
-    sum += u64::from(IPPROTO_TCP);
-    sum += tcp_segment.len() as u64;
-    sum = checksum_add_bytes(sum, tcp_segment);
-    !fold_checksum(sum)
+    let mut pseudo = [0_u8; 12];
+    pseudo[0..4].copy_from_slice(&src);
+    pseudo[4..8].copy_from_slice(&dst);
+    pseudo[9] = IPPROTO_TCP;
+    pseudo[10..12].copy_from_slice(&(tcp_segment.len() as u16).to_be_bytes());
+    internet_checksum(&[&pseudo, tcp_segment])
 }
 
 fn ipv6_tcp_checksum(src: [u8; 16], dst: [u8; 16], tcp_segment: &[u8]) -> u16 {
-    let mut sum = 0_u64;
-    sum = checksum_add_bytes(sum, &src);
-    sum = checksum_add_bytes(sum, &dst);
-    sum = checksum_add_bytes(sum, &(tcp_segment.len() as u32).to_be_bytes());
-    sum += u64::from(IPPROTO_TCP);
-    sum = checksum_add_bytes(sum, tcp_segment);
-    !fold_checksum(sum)
+    let mut pseudo = [0_u8; 40];
+    pseudo[0..16].copy_from_slice(&src);
+    pseudo[16..32].copy_from_slice(&dst);
+    pseudo[32..36].copy_from_slice(&(tcp_segment.len() as u32).to_be_bytes());
+    pseudo[39] = IPPROTO_TCP;
+    internet_checksum(&[&pseudo, tcp_segment])
 }
 
-fn checksum_add_bytes(mut sum: u64, bytes: &[u8]) -> u64 {
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    for chunk in chunks {
-        sum += u64::from(u16::from_be_bytes(*chunk));
-    }
-    if let [last] = remainder {
-        sum += u64::from(u16::from_be_bytes([*last, 0]));
-    }
-    sum
+#[cfg(any(test, feature = "bench-internals"))]
+fn checksum_add_bytes(sum: u64, bytes: &[u8]) -> u64 {
+    sum + u64::from(fold_internet_checksum(internet_checksum_sum(bytes)))
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 fn fold_checksum(mut sum: u64) -> u16 {
     while sum > 0xffff {
         sum = (sum & 0xffff) + (sum >> 16);

@@ -527,21 +527,313 @@ fn encode_ipv6_udp_admin_prohibited_packet(
     Ok(packet)
 }
 
+/// Adds two native-endian 1's-complement `u64` accumulators with end-around carry.
+#[inline(always)]
+fn add_carry_u64(a: u64, b: u64) -> u64 {
+    let (sum, carry) = a.overflowing_add(b);
+    sum + u64::from(carry)
+}
+
+#[inline]
+fn fold_u64_to_u16_native(sum: u64) -> u16 {
+    let sum = (sum & 0xffff) + ((sum >> 16) & 0xffff) + ((sum >> 32) & 0xffff) + (sum >> 48);
+    let sum = (sum as u32 & 0xffff) + (sum as u32 >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
+}
+
+/// Folds a native-endian 1's-complement accumulator produced by
+/// [`internet_checksum_sum`] into an uncomplemented big-endian `u16` sum.
+#[inline]
+pub(crate) fn fold_internet_checksum(sum: u64) -> u16 {
+    let folded = fold_u64_to_u16_native(sum);
+    #[cfg(target_endian = "little")]
+    {
+        folded.swap_bytes()
+    }
+    #[cfg(target_endian = "big")]
+    {
+        folded
+    }
+}
+
+/// Accumulates `bytes` into a native-endian 1's-complement partial sum.
+///
+/// Adjacent byte pairs are summed as native-endian `u16` words per RFC 1071
+/// §2(B) byte-order independence; an odd trailing byte is zero-padded in the
+/// second byte position (`[last, 0]`). Pass the resulting sum (or the
+/// carry-preserving sum of multiple calls) to [`fold_internet_checksum`].
+#[inline]
+pub(crate) fn internet_checksum_sum(bytes: &[u8]) -> u64 {
+    if bytes.len() < 64 {
+        return checksum_sum_scalar(bytes);
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { checksum_sum_neon(bytes) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        checksum_sum_x86_64(bytes)
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_endian = "little"),
+        target_arch = "x86_64"
+    )))]
+    {
+        checksum_sum_scalar(bytes)
+    }
+}
+
 pub(crate) fn internet_checksum(parts: &[&[u8]]) -> u16 {
-    let mut sum = 0u32;
+    let mut sum = 0_u64;
     for part in parts {
-        let (chunks, remainder) = part.as_chunks::<2>();
-        for chunk in chunks {
-            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
-        }
-        if let Some(byte) = remainder.first() {
-            sum += u32::from(*byte) << 8;
-        }
+        sum = add_carry_u64(sum, internet_checksum_sum(part));
     }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
+    !fold_internet_checksum(sum)
+}
+
+#[inline]
+fn checksum_sum_scalar(bytes: &[u8]) -> u64 {
+    let (qwords, rest) = bytes.as_chunks::<8>();
+    let (quads, rem_qwords) = qwords.as_chunks::<4>();
+    let mut s0 = 0_u64;
+    let mut s1 = 0_u64;
+    let mut s2 = 0_u64;
+    let mut s3 = 0_u64;
+    for [w0, w1, w2, w3] in quads {
+        s0 = add_carry_u64(s0, u64::from_ne_bytes(*w0));
+        s1 = add_carry_u64(s1, u64::from_ne_bytes(*w1));
+        s2 = add_carry_u64(s2, u64::from_ne_bytes(*w2));
+        s3 = add_carry_u64(s3, u64::from_ne_bytes(*w3));
     }
-    !(sum as u16)
+    let mut sum = add_carry_u64(add_carry_u64(s0, s1), add_carry_u64(s2, s3));
+    for chunk in rem_qwords {
+        sum = add_carry_u64(sum, u64::from_ne_bytes(*chunk));
+    }
+    let (dwords, rest) = rest.as_chunks::<4>();
+    for chunk in dwords {
+        sum = add_carry_u64(sum, u64::from(u32::from_ne_bytes(*chunk)));
+    }
+    let (words, rest) = rest.as_chunks::<2>();
+    for chunk in words {
+        sum = add_carry_u64(sum, u64::from(u16::from_ne_bytes(*chunk)));
+    }
+    if let [last] = rest {
+        sum = add_carry_u64(sum, u64::from(u16::from_ne_bytes([*last, 0])));
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn checksum_sum_neon(bytes: &[u8]) -> u64 {
+    use std::arch::aarch64::{
+        vaddq_u32, vdupq_n_u32, vdupq_n_u64, vgetq_lane_u64, vld1q_u8, vpadalq_u16, vpadalq_u32,
+        vreinterpretq_u16_u8,
+    };
+
+    // 256 iterations x 64 B = 16 KiB per drain. Each u32 lane accumulates at
+    // most 256 * 2 * 0xffff = 33_553_920 (plus <= 3 trailing 16 B chunks), so
+    // summing all four uint32x4_t accumulators stays far below u32::MAX.
+    const BLOCK_BYTES: usize = 16 * 1024;
+
+    let mut rest = bytes;
+    // SAFETY: NEON intrinsics are valid under `target_feature(enable = "neon")`,
+    // and every pointer read stays within the live `block`/`rest` slices.
+    unsafe {
+        let mut total64 = vdupq_n_u64(0);
+        while rest.len() >= 64 {
+            let block_len = rest.len().min(BLOCK_BYTES) & !63;
+            let (block, next) = rest.split_at(block_len);
+            rest = next;
+
+            let mut acc0 = vdupq_n_u32(0);
+            let mut acc1 = vdupq_n_u32(0);
+            let mut acc2 = vdupq_n_u32(0);
+            let mut acc3 = vdupq_n_u32(0);
+
+            let mut ptr = block.as_ptr();
+            let end = ptr.add(block.len());
+            while ptr < end {
+                let v0 = vreinterpretq_u16_u8(vld1q_u8(ptr));
+                let v1 = vreinterpretq_u16_u8(vld1q_u8(ptr.add(16)));
+                let v2 = vreinterpretq_u16_u8(vld1q_u8(ptr.add(32)));
+                let v3 = vreinterpretq_u16_u8(vld1q_u8(ptr.add(48)));
+                acc0 = vpadalq_u16(acc0, v0);
+                acc1 = vpadalq_u16(acc1, v1);
+                acc2 = vpadalq_u16(acc2, v2);
+                acc3 = vpadalq_u16(acc3, v3);
+                ptr = ptr.add(64);
+            }
+
+            if rest.len() < 64 {
+                while rest.len() >= 16 {
+                    let v = vreinterpretq_u16_u8(vld1q_u8(rest.as_ptr()));
+                    acc0 = vpadalq_u16(acc0, v);
+                    rest = &rest[16..];
+                }
+            }
+
+            let sum32 = vaddq_u32(vaddq_u32(acc0, acc1), vaddq_u32(acc2, acc3));
+            total64 = vpadalq_u32(total64, sum32);
+        }
+
+        let sum = add_carry_u64(vgetq_lane_u64::<0>(total64), vgetq_lane_u64::<1>(total64));
+        add_carry_u64(sum, checksum_sum_scalar(rest))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn checksum_sum_x86_64(bytes: &[u8]) -> u64 {
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was verified at runtime above.
+        unsafe { checksum_sum_avx2(bytes) }
+    } else {
+        // SAFETY: SSE2 is mandatory on x86_64.
+        unsafe { checksum_sum_sse2(bytes) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn checksum_sum_avx2(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_srli_si128, _mm256_add_epi32,
+        _mm256_add_epi64, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_setzero_si256, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpacklo_epi16,
+        _mm256_unpacklo_epi32,
+    };
+
+    // 256 iterations x 64 B = 16 KiB per drain. Each u32 lane accumulates at
+    // most 256 * 0xffff = 16_776_960 (plus <= 1 trailing 32 B chunk), so the
+    // combined sum32 stays far below u32::MAX.
+    const BLOCK_BYTES: usize = 16 * 1024;
+
+    let mut rest = bytes;
+    // SAFETY: AVX2 intrinsics are valid under `target_feature(enable = "avx2")`,
+    // `_mm256_loadu_si256` permits arbitrary byte alignment, and every read
+    // stays within the live `block`/`rest` slices.
+    unsafe {
+        let zero = _mm256_setzero_si256();
+        let mut total64 = zero;
+
+        while rest.len() >= 64 {
+            let block_len = rest.len().min(BLOCK_BYTES) & !63;
+            let (block, next) = rest.split_at(block_len);
+            rest = next;
+
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+
+            let mut ptr = block.as_ptr();
+            let end = ptr.add(block.len());
+            while ptr < end {
+                let v0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                acc0 = _mm256_add_epi32(acc0, _mm256_unpacklo_epi16(v0, zero));
+                acc1 = _mm256_add_epi32(acc1, _mm256_unpackhi_epi16(v0, zero));
+                acc2 = _mm256_add_epi32(acc2, _mm256_unpacklo_epi16(v1, zero));
+                acc3 = _mm256_add_epi32(acc3, _mm256_unpackhi_epi16(v1, zero));
+                ptr = ptr.add(64);
+            }
+
+            if rest.len() < 64 && rest.len() >= 32 {
+                let v = _mm256_loadu_si256(rest.as_ptr().cast::<__m256i>());
+                acc0 = _mm256_add_epi32(acc0, _mm256_unpacklo_epi16(v, zero));
+                acc1 = _mm256_add_epi32(acc1, _mm256_unpackhi_epi16(v, zero));
+                rest = &rest[32..];
+            }
+
+            let sum32 =
+                _mm256_add_epi32(_mm256_add_epi32(acc0, acc1), _mm256_add_epi32(acc2, acc3));
+            let lo64 = _mm256_unpacklo_epi32(sum32, zero);
+            let hi64 = _mm256_unpackhi_epi32(sum32, zero);
+            total64 = _mm256_add_epi64(total64, _mm256_add_epi64(lo64, hi64));
+        }
+
+        let hi128 = _mm256_extracti128_si256::<1>(total64);
+        let lo128 = _mm256_castsi256_si128(total64);
+        let sum128 = _mm_add_epi64(lo128, hi128);
+        let lane0 = _mm_cvtsi128_si64(sum128).cast_unsigned();
+        let lane1 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(sum128)).cast_unsigned();
+        let sum = add_carry_u64(lane0, lane1);
+        add_carry_u64(sum, checksum_sum_scalar(rest))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn checksum_sum_sse2(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_add_epi64, _mm_cvtsi128_si64, _mm_loadu_si128,
+        _mm_setzero_si128, _mm_srli_si128, _mm_unpackhi_epi16, _mm_unpackhi_epi32,
+        _mm_unpacklo_epi16, _mm_unpacklo_epi32,
+    };
+
+    // 256 iterations x 64 B = 16 KiB per drain. Each u32 lane accumulates at
+    // most 512 * 0xffff = 33_553_920 (plus <= 3 trailing 16 B chunks), so the
+    // combined sum32 stays far below u32::MAX.
+    const BLOCK_BYTES: usize = 16 * 1024;
+
+    let mut rest = bytes;
+    // SAFETY: SSE2 intrinsics are valid on x86_64, `_mm_loadu_si128` permits
+    // arbitrary byte alignment, and every read stays within `block`/`rest`.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let mut total64 = zero;
+
+        while rest.len() >= 64 {
+            let block_len = rest.len().min(BLOCK_BYTES) & !63;
+            let (block, next) = rest.split_at(block_len);
+            rest = next;
+
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            let mut acc2 = zero;
+            let mut acc3 = zero;
+
+            let mut ptr = block.as_ptr();
+            let end = ptr.add(block.len());
+            while ptr < end {
+                let v0 = _mm_loadu_si128(ptr.cast::<__m128i>());
+                let v1 = _mm_loadu_si128(ptr.add(16).cast::<__m128i>());
+                let v2 = _mm_loadu_si128(ptr.add(32).cast::<__m128i>());
+                let v3 = _mm_loadu_si128(ptr.add(48).cast::<__m128i>());
+                acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v0, zero));
+                acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v0, zero));
+                acc2 = _mm_add_epi32(acc2, _mm_unpacklo_epi16(v1, zero));
+                acc3 = _mm_add_epi32(acc3, _mm_unpackhi_epi16(v1, zero));
+                acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v2, zero));
+                acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v2, zero));
+                acc2 = _mm_add_epi32(acc2, _mm_unpacklo_epi16(v3, zero));
+                acc3 = _mm_add_epi32(acc3, _mm_unpackhi_epi16(v3, zero));
+                ptr = ptr.add(64);
+            }
+
+            if rest.len() < 64 {
+                while rest.len() >= 16 {
+                    let v = _mm_loadu_si128(rest.as_ptr().cast::<__m128i>());
+                    acc0 = _mm_add_epi32(acc0, _mm_unpacklo_epi16(v, zero));
+                    acc1 = _mm_add_epi32(acc1, _mm_unpackhi_epi16(v, zero));
+                    rest = &rest[16..];
+                }
+            }
+
+            let sum32 = _mm_add_epi32(_mm_add_epi32(acc0, acc1), _mm_add_epi32(acc2, acc3));
+            let lo64 = _mm_unpacklo_epi32(sum32, zero);
+            let hi64 = _mm_unpackhi_epi32(sum32, zero);
+            total64 = _mm_add_epi64(total64, _mm_add_epi64(lo64, hi64));
+        }
+
+        let lane0 = _mm_cvtsi128_si64(total64).cast_unsigned();
+        let lane1 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(total64)).cast_unsigned();
+        let sum = add_carry_u64(lane0, lane1);
+        add_carry_u64(sum, checksum_sum_scalar(rest))
+    }
 }
 
 #[derive(Debug)]
@@ -762,4 +1054,208 @@ fn parse_ipv6_udp_packet_inner(
         },
         payload: udp[8..].to_vec(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_checksum_sum(bytes: &[u8]) -> u64 {
+        let mut sum = 0_u64;
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        for chunk in chunks {
+            sum += u64::from(u16::from_be_bytes(*chunk));
+        }
+        if let [last] = remainder {
+            sum += u64::from(*last) << 8;
+        }
+        sum
+    }
+
+    fn reference_fold(mut sum: u64) -> u16 {
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        sum as u16
+    }
+
+    fn reference_internet_checksum(parts: &[&[u8]]) -> u16 {
+        let mut sum = 0_u64;
+        for part in parts {
+            sum += reference_checksum_sum(part);
+        }
+        !reference_fold(sum)
+    }
+
+    fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|index| {
+                (index as u8)
+                    .wrapping_mul(37)
+                    .wrapping_add((index >> 8) as u8)
+                    .wrapping_add(seed)
+            })
+            .collect()
+    }
+
+    fn assert_single_slice_matches_reference(bytes: &[u8]) {
+        let expected_sum = reference_fold(reference_checksum_sum(bytes));
+        let expected_csum = !expected_sum;
+
+        assert_eq!(
+            fold_internet_checksum(internet_checksum_sum(bytes)),
+            expected_sum,
+            "sum mismatch for len={}",
+            bytes.len()
+        );
+        assert_eq!(
+            internet_checksum(&[bytes]),
+            expected_csum,
+            "checksum mismatch for len={}",
+            bytes.len()
+        );
+        assert_eq!(
+            fold_internet_checksum(checksum_sum_scalar(bytes)),
+            expected_sum,
+            "scalar sum mismatch for len={}",
+            bytes.len()
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is mandatory on x86_64.
+            let sse2 = unsafe { checksum_sum_sse2(bytes) };
+            assert_eq!(
+                fold_internet_checksum(sse2),
+                expected_sum,
+                "SSE2 sum mismatch for len={}",
+                bytes.len()
+            );
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 was verified at runtime above.
+                let avx2 = unsafe { checksum_sum_avx2(bytes) };
+                assert_eq!(
+                    fold_internet_checksum(avx2),
+                    expected_sum,
+                    "AVX2 sum mismatch for len={}",
+                    bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_checksum_matches_reference_across_lengths_and_overflow_bounds() {
+        for len in 0..=512 {
+            let data = pattern_bytes(len, 11);
+            assert_single_slice_matches_reference(&data);
+        }
+
+        for len in [1400, 1401, 1500, 4096, 16_384, 16_385, 65_535, 200_000] {
+            let data = pattern_bytes(len, 73);
+            assert_single_slice_matches_reference(&data);
+            let all_ff = vec![0xff_u8; len];
+            assert_single_slice_matches_reference(&all_ff);
+        }
+    }
+
+    #[test]
+    fn simd_checksum_matches_reference_across_unaligned_offsets() {
+        let backing = pattern_bytes(16_385 + 64, 19);
+        for offset in 0..32 {
+            for len in [
+                0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 1400, 1401,
+                16_384, 16_385,
+            ] {
+                let slice = &backing[offset..offset + len];
+                assert_single_slice_matches_reference(slice);
+            }
+        }
+    }
+
+    #[test]
+    fn simd_checksum_matches_reference_on_edge_patterns() {
+        for len in [
+            0, 1, 2, 3, 15, 16, 63, 64, 65, 1400, 1401, 16_384, 16_385, 200_001,
+        ] {
+            let zeros = vec![0x00_u8; len];
+            assert_single_slice_matches_reference(&zeros);
+
+            let ones = vec![0xff_u8; len];
+            assert_single_slice_matches_reference(&ones);
+
+            let alt_00_ff: Vec<u8> = (0..len)
+                .map(|index| if index % 2 == 0 { 0x00 } else { 0xff })
+                .collect();
+            assert_single_slice_matches_reference(&alt_00_ff);
+
+            let alt_ff_00: Vec<u8> = (0..len)
+                .map(|index| if index % 2 == 0 { 0xff } else { 0x00 })
+                .collect();
+            assert_single_slice_matches_reference(&alt_ff_00);
+        }
+    }
+
+    #[test]
+    fn simd_checksum_matches_reference_for_multi_slice_inputs() {
+        let ipv4_pseudo = [192, 0, 2, 1, 198, 51, 100, 2, 0, 6, 0x05, 0x8c];
+        let ipv6_pseudo = ipv6_pseudo_header(
+            Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 2),
+            1421,
+            6,
+        )
+        .unwrap();
+
+        for payload_len in [0, 1, 19, 20, 63, 64, 65, 1400, 1401, 16_384, 65_535] {
+            let payload = pattern_bytes(payload_len, 5);
+            assert_eq!(
+                internet_checksum(&[&ipv4_pseudo, &payload]),
+                reference_internet_checksum(&[&ipv4_pseudo, &payload])
+            );
+            assert_eq!(
+                internet_checksum(&[&ipv6_pseudo, &payload]),
+                reference_internet_checksum(&[&ipv6_pseudo, &payload])
+            );
+            assert_eq!(
+                internet_checksum(&[&[], &ipv4_pseudo, &[], &payload, &[]]),
+                reference_internet_checksum(&[&[], &ipv4_pseudo, &[], &payload, &[]])
+            );
+        }
+
+        // Preserve independent per-slice trailing-byte padding compatibility.
+        let odd_a = pattern_bytes(65, 3);
+        let odd_b = pattern_bytes(129, 9);
+        assert_eq!(
+            internet_checksum(&[&odd_a, &odd_b]),
+            reference_internet_checksum(&[&odd_a, &odd_b])
+        );
+        assert_eq!(internet_checksum(&[]), reference_internet_checksum(&[]));
+    }
+
+    #[test]
+    fn fold_u64_to_u16_matches_loop_fold_on_carry_boundaries() {
+        for value in [
+            0_u64,
+            1,
+            0xfffe,
+            0xffff,
+            0x1_0000,
+            0x1_fffe,
+            0x1_ffff,
+            0x2_fffe,
+            0x3_fffc,
+            0xffff_ffff,
+            0x0001_0000_ffff,
+            0x8000_ffff_8000_0000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            assert_eq!(
+                fold_u64_to_u16_native(value),
+                reference_fold(value),
+                "fold mismatch for {value:#x}"
+            );
+        }
+    }
 }
