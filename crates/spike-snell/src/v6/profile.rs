@@ -733,12 +733,14 @@ impl Profile {
     ) {
         let stride = (self.mix_stride + round as usize % 3).max(1);
         if stride == 1 {
-            for i in 0..n {
-                std::mem::swap(&mut padding[i], &mut payload_cipher[i]);
-            }
+            padding[..n].swap_with_slice(&mut payload_cipher[..n]);
             return;
         }
         let mut off = self.mix_offset_base % stride;
+        if stride == 2 {
+            crate::v4_v5::swap_stride2(&mut padding[..n], &mut payload_cipher[..n], off);
+            return;
+        }
         while off < n {
             std::mem::swap(&mut padding[off], &mut payload_cipher[off]);
             off += stride;
@@ -755,9 +757,7 @@ impl Profile {
         let block = self.mix_block;
         let mut off = (round as usize & 1) * block;
         while off + block <= n {
-            for i in off..off + block {
-                std::mem::swap(&mut padding[i], &mut payload_cipher[i]);
-            }
+            padding[off..off + block].swap_with_slice(&mut payload_cipher[off..off + block]);
             off += block * 2;
         }
     }
@@ -775,9 +775,11 @@ impl Profile {
             + self.mix_offset_base as u64)
             % stride as u64;
         if stride == 1 {
-            for i in 0..n {
-                std::mem::swap(&mut padding[i], &mut payload_cipher[i]);
-            }
+            padding[..n].swap_with_slice(&mut payload_cipher[..n]);
+            return;
+        }
+        if stride == 2 {
+            crate::v4_v5::swap_stride2(&mut padding[..n], &mut payload_cipher[..n], off as usize);
             return;
         }
         while (off as usize) < n {

@@ -39,20 +39,336 @@ fn derive_v4_key(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
 }
 
 pub(super) fn swap_padding(padding: &mut [u8], payload_cipher: &mut [u8]) {
-    let limit = padding.len().min(payload_cipher.len());
+    swap_stride2(padding, payload_cipher, 0);
+}
+
+/// Swaps bytes at indices `start_offset, start_offset + 2, ...` (`start_offset`
+/// in `{0, 1}`) between `a` and `b` up to `a.len().min(b.len())`.
+pub(crate) fn swap_stride2(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    debug_assert!(start_offset < 2);
+    let n = a.len().min(b.len());
+    if n <= start_offset {
+        return;
+    }
+    let a = &mut a[..n];
+    let b = &mut b[..n];
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64; `a` and `b` are disjoint
+        // mutable slices of equal length `n`.
+        unsafe { swap_stride2_neon(a, b, start_offset) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified above; `a` and `b` are
+            // disjoint mutable slices of equal length `n`.
+            unsafe { swap_stride2_avx2(a, b, start_offset) };
+            return;
+        }
+        // SAFETY: SSE2 is mandatory on x86_64; `a` and `b` are disjoint
+        // mutable slices of equal length `n`.
+        unsafe { swap_stride2_sse2(a, b, start_offset) };
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        swap_stride2_scalar(a, b, start_offset);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn swap_stride2_neon(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    use std::arch::aarch64::{vbslq_u8, vld1q_u8, vst1q_u8};
+
+    let mask_bytes: [u8; 16] = if start_offset == 0 {
+        [
+            0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00,
+            0xFF, 0x00,
+        ]
+    } else {
+        [
+            0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF,
+            0x00, 0xFF,
+        ]
+    };
+    let n = a.len();
+    let pa = a.as_mut_ptr();
+    let pb = b.as_mut_ptr();
     let mut i = 0;
+    // SAFETY: `mask_bytes` has 16 bytes; loop bounds guarantee all vector
+    // accesses stay within `0..n` on disjoint buffers.
+    unsafe {
+        let mask = vld1q_u8(mask_bytes.as_ptr());
+        while i + 32 <= n {
+            let va0 = vld1q_u8(pa.add(i));
+            let vb0 = vld1q_u8(pb.add(i));
+            let va1 = vld1q_u8(pa.add(i + 16));
+            let vb1 = vld1q_u8(pb.add(i + 16));
+            vst1q_u8(pa.add(i), vbslq_u8(mask, vb0, va0));
+            vst1q_u8(pb.add(i), vbslq_u8(mask, va0, vb0));
+            vst1q_u8(pa.add(i + 16), vbslq_u8(mask, vb1, va1));
+            vst1q_u8(pb.add(i + 16), vbslq_u8(mask, va1, vb1));
+            i += 32;
+        }
+        if i + 16 <= n {
+            let va = vld1q_u8(pa.add(i));
+            let vb = vld1q_u8(pb.add(i));
+            vst1q_u8(pa.add(i), vbslq_u8(mask, vb, va));
+            vst1q_u8(pb.add(i), vbslq_u8(mask, va, vb));
+            i += 16;
+        }
+    }
+    swap_stride2_tail(&mut a[i..], &mut b[i..], start_offset);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn swap_stride2_avx2(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_storeu_si256,
+        _mm256_xor_si256,
+    };
+
+    let pattern = if start_offset == 0 {
+        0x00FF_u16 as i16
+    } else {
+        0xFF00_u16 as i16
+    };
+    let mask = _mm256_set1_epi16(pattern);
+    let n = a.len();
+    let pa = a.as_mut_ptr();
+    let pb = b.as_mut_ptr();
+    let mut i = 0;
+    // SAFETY: AVX2 is active via target_feature; all unaligned 32-byte loads
+    // and stores remain within `0..n` on disjoint slices.
+    unsafe {
+        while i + 64 <= n {
+            let va0 = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+            let vb0 = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+            let va1 = _mm256_loadu_si256(pa.add(i + 32).cast::<__m256i>());
+            let vb1 = _mm256_loadu_si256(pb.add(i + 32).cast::<__m256i>());
+            let diff0 = _mm256_and_si256(_mm256_xor_si256(va0, vb0), mask);
+            let diff1 = _mm256_and_si256(_mm256_xor_si256(va1, vb1), mask);
+            _mm256_storeu_si256(pa.add(i).cast::<__m256i>(), _mm256_xor_si256(va0, diff0));
+            _mm256_storeu_si256(pb.add(i).cast::<__m256i>(), _mm256_xor_si256(vb0, diff0));
+            _mm256_storeu_si256(
+                pa.add(i + 32).cast::<__m256i>(),
+                _mm256_xor_si256(va1, diff1),
+            );
+            _mm256_storeu_si256(
+                pb.add(i + 32).cast::<__m256i>(),
+                _mm256_xor_si256(vb1, diff1),
+            );
+            i += 64;
+        }
+        if i + 32 <= n {
+            let va = _mm256_loadu_si256(pa.add(i).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(pb.add(i).cast::<__m256i>());
+            let diff = _mm256_and_si256(_mm256_xor_si256(va, vb), mask);
+            _mm256_storeu_si256(pa.add(i).cast::<__m256i>(), _mm256_xor_si256(va, diff));
+            _mm256_storeu_si256(pb.add(i).cast::<__m256i>(), _mm256_xor_si256(vb, diff));
+            i += 32;
+        }
+    }
+    if i < n {
+        // SAFETY: SSE2 is mandatory on x86_64.
+        unsafe { swap_stride2_sse2(&mut a[i..], &mut b[i..], start_offset) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn swap_stride2_sse2(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi16, _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    let pattern = if start_offset == 0 {
+        0x00FF_u16 as i16
+    } else {
+        0xFF00_u16 as i16
+    };
+    let n = a.len();
+    let pa = a.as_mut_ptr();
+    let pb = b.as_mut_ptr();
+    let mut i = 0;
+    // SAFETY: SSE2 is mandatory on x86_64; all unaligned 16-byte loads and
+    // stores stay within `0..n` on disjoint slices.
+    unsafe {
+        let mask = _mm_set1_epi16(pattern);
+        while i + 16 <= n {
+            let va = _mm_loadu_si128(pa.add(i).cast::<__m128i>());
+            let vb = _mm_loadu_si128(pb.add(i).cast::<__m128i>());
+            let diff = _mm_and_si128(_mm_xor_si128(va, vb), mask);
+            _mm_storeu_si128(pa.add(i).cast::<__m128i>(), _mm_xor_si128(va, diff));
+            _mm_storeu_si128(pb.add(i).cast::<__m128i>(), _mm_xor_si128(vb, diff));
+            i += 16;
+        }
+    }
+    swap_stride2_tail(&mut a[i..], &mut b[i..], start_offset);
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn swap_stride2_scalar(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    let mask_bytes = if start_offset == 0 {
+        [0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00]
+    } else {
+        [0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF]
+    };
+    let mask = u64::from_ne_bytes(mask_bytes);
+    let (a_chunks, a_rem) = a.as_chunks_mut::<8>();
+    let (b_chunks, b_rem) = b.as_chunks_mut::<8>();
+    for (ac, bc) in a_chunks.iter_mut().zip(b_chunks.iter_mut()) {
+        let va = u64::from_ne_bytes(*ac);
+        let vb = u64::from_ne_bytes(*bc);
+        let diff = (va ^ vb) & mask;
+        *ac = (va ^ diff).to_ne_bytes();
+        *bc = (vb ^ diff).to_ne_bytes();
+    }
+    swap_stride2_tail(a_rem, b_rem, start_offset);
+}
+
+#[inline]
+fn swap_stride2_tail(a: &mut [u8], b: &mut [u8], start_offset: usize) {
+    let limit = a.len().min(b.len());
+    let mut i = start_offset;
     while i < limit {
-        std::mem::swap(&mut padding[i], &mut payload_cipher[i]);
+        std::mem::swap(&mut a[i], &mut b[i]);
         i += 2;
     }
 }
 
 fn count_v4_payload_ones(payload_cipher: &[u8]) -> usize {
     let limit = payload_cipher.len() & !3;
-    payload_cipher[..limit]
-        .iter()
-        .map(|b| b.count_ones() as usize)
-        .sum()
+    let slice = &payload_cipher[..limit];
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { count_ones_neon(slice) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified above.
+            return unsafe { count_ones_avx2(slice) };
+        }
+        if std::arch::is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT availability verified above.
+            return unsafe { count_ones_popcnt(slice) };
+        }
+        count_ones_scalar(slice)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        count_ones_scalar(slice)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn count_ones_neon(bytes: &[u8]) -> usize {
+    use std::arch::aarch64::{
+        vaddlvq_u32, vaddq_u8, vcntq_u8, vdupq_n_u8, vdupq_n_u32, vld1q_u8, vpadalq_u16, vpaddlq_u8,
+    };
+
+    let n = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut i = 0;
+    let mut total = 0usize;
+    // SAFETY: NEON is mandatory on aarch64; all loads stay within `0..n`.
+    // Each `u8` lane in `acc8` gains at most `4 * 8 = 32` per 64-byte step, so
+    // accumulating 7 steps (448 bytes) stays <= 224 < 255 before widening.
+    unsafe {
+        let mut acc32 = vdupq_n_u32(0);
+        while i + 64 <= n {
+            let mut acc8 = vdupq_n_u8(0);
+            let mut steps = 0;
+            while steps < 7 && i + 64 <= n {
+                let c0 = vcntq_u8(vld1q_u8(ptr.add(i)));
+                let c1 = vcntq_u8(vld1q_u8(ptr.add(i + 16)));
+                let c2 = vcntq_u8(vld1q_u8(ptr.add(i + 32)));
+                let c3 = vcntq_u8(vld1q_u8(ptr.add(i + 48)));
+                acc8 = vaddq_u8(acc8, vaddq_u8(vaddq_u8(c0, c1), vaddq_u8(c2, c3)));
+                i += 64;
+                steps += 1;
+            }
+            acc32 = vpadalq_u16(acc32, vpaddlq_u8(acc8));
+        }
+        while i + 16 <= n {
+            let c = vcntq_u8(vld1q_u8(ptr.add(i)));
+            acc32 = vpadalq_u16(acc32, vpaddlq_u8(c));
+            i += 16;
+        }
+        total += vaddlvq_u32(acc32) as usize;
+    }
+    total + count_ones_scalar(&bytes[i..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_ones_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi8, _mm256_add_epi64, _mm256_and_si256, _mm256_extract_epi64,
+        _mm256_loadu_si256, _mm256_sad_epu8, _mm256_set1_epi8, _mm256_setr_epi8,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+    };
+
+    // 4-bit nibble popcount lookup table duplicated across both 128-bit lanes.
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let low_mask = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    let mut acc64 = zero;
+
+    let n = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut i = 0;
+    // SAFETY: AVX2 is active via target_feature; all loads stay within `0..n`.
+    // Each `u8` lane in `local` gains at most 8 per 32-byte vector; 31 vectors
+    // stay <= 248 < 255 before horizontal SAD into 64-bit accumulators.
+    unsafe {
+        while i + 32 <= n {
+            let mut local = zero;
+            let mut iters = 0;
+            while iters < 31 && i + 32 <= n {
+                let v = _mm256_loadu_si256(ptr.add(i).cast::<__m256i>());
+                let lo = _mm256_and_si256(v, low_mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+                let cnt =
+                    _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi));
+                local = _mm256_add_epi8(local, cnt);
+                i += 32;
+                iters += 1;
+            }
+            acc64 = _mm256_add_epi64(acc64, _mm256_sad_epu8(local, zero));
+        }
+    }
+    let total = (_mm256_extract_epi64(acc64, 0) as u64)
+        .wrapping_add(_mm256_extract_epi64(acc64, 1) as u64)
+        .wrapping_add(_mm256_extract_epi64(acc64, 2) as u64)
+        .wrapping_add(_mm256_extract_epi64(acc64, 3) as u64) as usize;
+    total + count_ones_scalar(&bytes[i..])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn count_ones_popcnt(bytes: &[u8]) -> usize {
+    count_ones_scalar(bytes)
+}
+
+#[inline]
+fn count_ones_scalar(bytes: &[u8]) -> usize {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    let mut sum = 0usize;
+    for chunk in chunks {
+        sum += u64::from_ne_bytes(*chunk).count_ones() as usize;
+    }
+    for byte in rem {
+        sum += byte.count_ones() as usize;
+    }
+    sum
 }
 
 fn fill_v4_bit_count_padding(padding: &mut [u8], one_bits: usize) {
@@ -955,5 +1271,63 @@ pub mod bench {
     pub fn swap_padding_bench(padding: &mut [u8], payload: &mut [u8]) -> u8 {
         swap_padding(padding, payload);
         padding.first().copied().unwrap_or(0) ^ payload.first().copied().unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    #[test]
+    fn swap_stride2_matches_scalar_reference() {
+        for start_offset in [0usize, 1] {
+            for len in (0..=135).chain([255, 256, 257, 2048]) {
+                for align in [0usize, 1, 3, 7, 15, 17] {
+                    let mut a_ref: Vec<u8> = (0..len + align)
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                        .collect();
+                    let mut b_ref: Vec<u8> = (0..len + align + 5)
+                        .map(|i| (i as u8).wrapping_mul(53).wrapping_add(7))
+                        .collect();
+                    let mut a_simd = a_ref.clone();
+                    let mut b_simd = b_ref.clone();
+
+                    let mut idx = start_offset;
+                    while idx < len {
+                        std::mem::swap(&mut a_ref[align + idx], &mut b_ref[align + idx]);
+                        idx += 2;
+                    }
+                    swap_stride2(
+                        &mut a_simd[align..align + len],
+                        &mut b_simd[align..align + len],
+                        start_offset,
+                    );
+                    assert_eq!(
+                        a_simd, a_ref,
+                        "offset={start_offset} len={len} align={align}"
+                    );
+                    assert_eq!(
+                        b_simd, b_ref,
+                        "offset={start_offset} len={len} align={align}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_v4_payload_ones_matches_scalar_reference() {
+        for len in (0..=140).chain([447, 448, 452, 1024, 16_384, 16_387]) {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(73).wrapping_add(0x5A))
+                .collect();
+            let expected: usize = data[..(len & !3)]
+                .iter()
+                .map(|b| b.count_ones() as usize)
+                .sum();
+            assert_eq!(count_v4_payload_ones(&data), expected, "len={len}");
+        }
+        let all_ones = vec![0xFFu8; 4096];
+        assert_eq!(count_v4_payload_ones(&all_ones), 4096 * 8);
     }
 }
