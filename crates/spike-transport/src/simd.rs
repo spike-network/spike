@@ -600,12 +600,27 @@ unsafe fn xor_repeating_4_sse2(data: &mut [u8], mut rotated: [u8; 4]) {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
-fn xor_repeating_4_neon(data: &mut [u8], rotated: [u8; 4]) {
+fn xor_repeating_4_neon(data: &mut [u8], mut rotated: [u8; 4]) {
     use std::arch::aarch64::{vdupq_n_u32, veorq_u8, vld1q_u8, vreinterpretq_u8_u32, vst1q_u8};
 
+    let mut ptr = data.as_mut_ptr();
+    let mut len = data.len();
+
+    // Peel to a 16-byte boundary on larger buffers so bulk NEON loads/stores
+    // avoid cache-line splits on unaligned payload slices.
+    let misalign = (ptr as usize) & 15;
+    if misalign != 0 && len >= 32 {
+        let head = 16 - misalign;
+        // SAFETY: `head < 16 <= len` and `ptr` is valid for `len` bytes.
+        unsafe {
+            xor_repeating_4_tail(ptr, head, rotated);
+            ptr = ptr.add(head);
+        }
+        len -= head;
+        rotated = rotate_mask4(rotated, head);
+    }
+
     let mask_vec = vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes(rotated)));
-    let ptr = data.as_mut_ptr();
-    let len = data.len();
     let mut i = 0usize;
 
     while i + 64 <= len {
