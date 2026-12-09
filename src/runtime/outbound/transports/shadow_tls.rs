@@ -7,11 +7,10 @@
 
 use crate::runtime::transport::tls;
 use anyhow::{Context, Result, bail};
-use hmac::{Hmac, Mac};
 use rand::RngExt as _;
+use ring::hmac;
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
-use sha1::Sha1;
 use spike_transport::AnyStream;
 use std::fmt;
 use std::io::{self, Cursor, Read as _};
@@ -40,8 +39,6 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
-
-type HmacSha1 = Hmac<Sha1>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ShadowTlsVersion {
@@ -135,11 +132,12 @@ impl fmt::Debug for ShadowTlsConfig {
 }
 
 #[derive(Clone)]
-struct ShadowHmac(HmacSha1);
+struct ShadowHmac(hmac::Context);
 
 impl ShadowHmac {
     fn new(key: &[u8]) -> Self {
-        Self(<HmacSha1 as hmac::KeyInit>::new_from_slice(key).expect("HMAC accepts any key"))
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+        Self(hmac::Context::with_key(&key))
     }
 
     fn with_initial(key: &[u8], initial: &[&[u8]]) -> Self {
@@ -151,18 +149,27 @@ impl ShadowHmac {
     }
 
     fn update(&mut self, data: &[u8]) {
-        Mac::update(&mut self.0, data);
+        self.0.update(data);
     }
 
     fn truncated<const N: usize>(&self) -> [u8; N] {
-        let bytes = self.0.clone().finalize().into_bytes();
+        let tag = self.0.clone().sign();
         let mut result = [0; N];
-        result.copy_from_slice(&bytes[..N]);
+        result.copy_from_slice(&tag.as_ref()[..N]);
         result
     }
 
     fn verifies(&self, tag: &[u8]) -> bool {
-        self.0.clone().verify_truncated_left(tag).is_ok()
+        let digest = self.0.clone().sign();
+        let bytes = digest.as_ref();
+        if tag.is_empty() || tag.len() > bytes.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&a, &b) in bytes[..tag.len()].iter().zip(tag.iter()) {
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
     }
 
     fn verify_and_truncate<const N: usize>(&self, tag: &[u8]) -> Option<[u8; N]> {
@@ -728,6 +735,7 @@ struct V3ReadState {
     handshake_hmac: Option<ShadowHmac>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum WriteMode {
     V2 {
         signature: Option<[u8; V2_SIGNATURE_LEN]>,
