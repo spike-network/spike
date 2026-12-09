@@ -136,6 +136,8 @@ sha1 = "0.11"
 rand = "0.10"
 # Control API encryption benchmark; the protocol crates use the same ring AEADs.
 ring = { version = "0.17", default-features = false }
+# Only for hardware-accelerated HMAC-SHA1 assembly (ShadowTLS); TLS stays on ring.
+aws-lc-rs = { version = "1", default-features = false, features = ["non-fips", "alloc", "prebuilt-nasm"] }
 # Trojan TLS
 tokio-rustls = { version = "0.26", default-features = false, features = [
   "logging",

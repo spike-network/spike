@@ -7,8 +7,8 @@
 
 use crate::runtime::transport::tls;
 use anyhow::{Context, Result, bail};
+use aws_lc_rs::hmac;
 use rand::RngExt as _;
-use ring::hmac;
 use rustls::ClientConnection;
 use rustls_pki_types::ServerName;
 use spike_transport::AnyStream;
@@ -1731,6 +1731,49 @@ mod tests {
         })
         .await
         .expect("v3 wire_read cursor drain test timed out");
+    }
+
+    #[test]
+    fn shadow_hmac_matches_reference_hmac_sha1_across_streaming_updates() {
+        use ::hmac::{Hmac, KeyInit, Mac};
+        use sha1::Sha1;
+
+        type RefHmac = Hmac<Sha1>;
+
+        let key = b"mock-shadow-tls-hmac-key-0123456789";
+        let server_random = [0x42u8; 32];
+        let mut fast = ShadowHmac::with_initial(key, &[&server_random, b"C"]);
+        let mut reference = <RefHmac as KeyInit>::new_from_slice(key).unwrap();
+        reference.update(&server_random);
+        reference.update(b"C");
+
+        for len in [0usize, 1, 7, 63, 64, 65, 511, 1400, 16_384] {
+            let chunk: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(len as u8))
+                .collect();
+            fast.update(&chunk);
+            reference.update(&chunk);
+
+            let ref_tag = reference.clone().finalize().into_bytes();
+            let fast_v2 = fast.truncated::<V2_SIGNATURE_LEN>();
+            let fast_v3 = fast.truncated::<V3_SIGNATURE_LEN>();
+            assert_eq!(fast_v2.as_slice(), &ref_tag[..V2_SIGNATURE_LEN]);
+            assert_eq!(fast_v3.as_slice(), &ref_tag[..V3_SIGNATURE_LEN]);
+            assert!(fast.verifies(&ref_tag[..V2_SIGNATURE_LEN]));
+            assert!(fast.verifies(&ref_tag[..V3_SIGNATURE_LEN]));
+            assert_eq!(
+                fast.verify_and_truncate::<V3_SIGNATURE_LEN>(&ref_tag[..V3_SIGNATURE_LEN]),
+                Some(fast_v3)
+            );
+            let mut bad = fast_v3;
+            bad[0] ^= 0x01;
+            assert!(!fast.verifies(&bad));
+            assert_eq!(fast.verify_and_truncate::<V3_SIGNATURE_LEN>(&bad), None);
+
+            // Feed the truncated tag back in, matching ShadowTLS v3 record chaining.
+            fast.update(&fast_v3);
+            reference.update(&ref_tag[..V3_SIGNATURE_LEN]);
+        }
     }
 }
 
