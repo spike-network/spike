@@ -171,7 +171,9 @@ fn looks_like_http(prefix: &[u8]) -> bool {
 }
 
 pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|window| window == b"\r\n\r\n")
+    static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\r\n\r\n"));
+    FINDER.find(buf)
 }
 
 pub(crate) fn parse_client_hello_sni(record: &[u8]) -> Option<String> {
@@ -484,5 +486,31 @@ mod tests {
 
         writer.abort();
         let _ = writer.await;
+    }
+
+    #[test]
+    fn find_header_end_handles_edge_cases_and_large_headers() {
+        assert_eq!(find_header_end(b""), None);
+        assert_eq!(find_header_end(b"\r"), None);
+        assert_eq!(find_header_end(b"\r\n"), None);
+        assert_eq!(find_header_end(b"\r\n\r"), None);
+        assert_eq!(find_header_end(b"\r\n\r\n"), Some(0));
+        assert_eq!(find_header_end(b"\r\n\r\nbody\r\n\r\n"), Some(0));
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r"), None);
+        assert_eq!(find_header_end(b"a\r\r\n\nb\n\r\n\rc\r\n\n\r"), None);
+        assert_eq!(
+            find_header_end(b"GET / HTTP/1.1\r\n\r\nfirst\r\n\r\nsecond"),
+            Some(14)
+        );
+
+        for size in [1024usize, 4096] {
+            let mut req = b"GET /items HTTP/1.1\r\nHost: api.example.test\r\n".to_vec();
+            while req.len() + 40 < size {
+                req.extend_from_slice(b"X-Header-Padding: 0123456789abcdef0123\r\n");
+            }
+            let expected = req.len() - 2;
+            req.extend_from_slice(b"\r\n{\"body\":true}\r\n\r\n");
+            assert_eq!(find_header_end(&req), Some(expected));
+        }
     }
 }

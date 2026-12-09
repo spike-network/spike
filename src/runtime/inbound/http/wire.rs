@@ -366,7 +366,7 @@ pub(super) fn response_has_no_body(method: &str, status: u16) -> bool {
 /// Whether the HTTP engine can serve a sniffed transparent request: the
 /// prefix holds a complete request head that parses and is not a tunnel.
 pub(crate) fn accepts_request_head(prefix: &[u8]) -> bool {
-    let Some(end) = prefix.windows(4).position(|window| window == b"\r\n\r\n") else {
+    let Some(end) = crate::runtime::http_inspect::peek::find_header_end(prefix) else {
         return false;
     };
     let Ok(head) = std::str::from_utf8(&prefix[..end]) else {
@@ -1528,7 +1528,7 @@ pub(super) fn escape_html(value: &str) -> String {
 }
 
 pub(super) fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    crate::runtime::http_inspect::peek::find_header_end(buf).map(|i| i + 4)
 }
 
 pub(super) fn first_invalid_authority_character(target: &str) -> Option<(usize, char)> {
@@ -1988,5 +1988,27 @@ mod chunked_wire_tests {
         })
         .await
         .expect("partial write and streaming flush test timed out");
+    }
+
+    #[test]
+    fn find_header_end_and_accepts_request_head_edge_cases() {
+        assert_eq!(find_header_end(b""), None);
+        assert_eq!(find_header_end(b"\r\n\r"), None);
+        assert_eq!(find_header_end(b"\r\n\r\n"), Some(4));
+        assert_eq!(find_header_end(b"a\r\n\r\nb\r\n\r\n"), Some(5));
+        assert_eq!(find_header_end(b"GET / HTTP/1.1\r\nHost: a\r\n\r"), None);
+
+        assert!(!accepts_request_head(b""));
+        assert!(!accepts_request_head(b"\r\n\r"));
+        assert!(!accepts_request_head(b"\r\n\r\n"));
+        assert!(!accepts_request_head(
+            b"GET / HTTP/1.1\r\nHost: example.test\r\n\r"
+        ));
+        assert!(accepts_request_head(
+            b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\nextra\r\n\r\n"
+        ));
+        assert!(!accepts_request_head(
+            b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+        ));
     }
 }

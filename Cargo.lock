@@ -4330,6 +4330,7 @@ dependencies = [
  "libc",
  "mach2",
  "maxminddb",
+ "memchr",
  "notify",
  "p12-keystore",
  "percent-encoding",

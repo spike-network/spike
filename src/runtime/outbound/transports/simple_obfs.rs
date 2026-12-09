@@ -456,7 +456,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for HttpObfs<S> {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\r\n\r\n"));
+    FINDER.find(buf).map(|i| i + 4)
 }
 
 // ---------- TLS simple-obfs (fake ClientHello framing) ----------
@@ -1230,5 +1232,17 @@ mod tests {
         })
         .await
         .expect("tls_obfs direct read and buffer reuse test timed out");
+    }
+
+    #[test]
+    fn find_header_end_edge_cases() {
+        assert_eq!(find_header_end(b""), None);
+        assert_eq!(find_header_end(b"\r\n\r"), None);
+        assert_eq!(find_header_end(b"\r\n\r\n"), Some(4));
+        assert_eq!(find_header_end(b"HTTP/1.1 200 OK\r\n\r"), None);
+        assert_eq!(
+            find_header_end(b"HTTP/1.1 200 OK\r\n\r\npayload\r\n\r\n"),
+            Some(19)
+        );
     }
 }

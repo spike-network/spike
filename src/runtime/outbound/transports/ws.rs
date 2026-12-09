@@ -784,7 +784,9 @@ fn validate_accept_header(header: &str, client_key_b64: &str) -> Result<()> {
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    static FINDER: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"\r\n\r\n"));
+    FINDER.find(buf).map(|i| i + 4)
 }
 
 fn b64_std(input: &[u8]) -> String {
