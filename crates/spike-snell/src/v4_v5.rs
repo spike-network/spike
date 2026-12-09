@@ -947,4 +947,13 @@ pub mod bench {
             }
         }
     }
+
+    pub fn count_ones(payload: &[u8]) -> usize {
+        count_v4_payload_ones(payload)
+    }
+
+    pub fn swap_padding_bench(padding: &mut [u8], payload: &mut [u8]) -> u8 {
+        swap_padding(padding, payload);
+        padding.first().copied().unwrap_or(0) ^ payload.first().copied().unwrap_or(0)
+    }
 }

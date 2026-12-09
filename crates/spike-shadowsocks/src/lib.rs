@@ -1769,4 +1769,55 @@ pub mod bench {
     pub fn ss2022_udp_seal(session: &mut Ss2022UdpSession, payload: &[u8]) -> usize {
         session.seal("203.0.113.10", 8388, payload).unwrap().len()
     }
+
+    pub fn ss2022_udp_xchacha_session() -> Ss2022UdpSession {
+        // 32 zero bytes, base64-encoded: benchmark-only mock PSK.
+        Ss2022UdpSession::new(
+            SsMethod::Blake3Chacha20Poly1305,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .unwrap()
+    }
+
+    pub struct Ss2022UdpXChaChaOpenFixture {
+        cipher: Ss2022UdpCipher,
+        nonce: [u8; 24],
+        ciphertext: Vec<u8>,
+    }
+
+    impl Ss2022UdpXChaChaOpenFixture {
+        pub fn new(payload: &[u8]) -> Self {
+            let key = [0x42u8; 32];
+            let nonce = [0x24u8; 24];
+            let cipher = Ss2022UdpCipher::new(SsMethod::Blake3Chacha20Poly1305, &key).unwrap();
+            let mut ciphertext = payload.to_vec();
+            cipher.seal_appending(&nonce, &mut ciphertext, 0).unwrap();
+            Self {
+                cipher,
+                nonce,
+                ciphertext,
+            }
+        }
+
+        pub fn open(&self) -> usize {
+            self.cipher
+                .open(&self.nonce, &self.ciphertext)
+                .unwrap()
+                .len()
+        }
+    }
+
+    pub fn stream_cipher_apply(method: &str, encrypt: bool, data: &mut [u8]) -> usize {
+        let method = SsMethod::parse(method).unwrap();
+        let key = vec![0x42u8; method.key_len()];
+        let iv = vec![0x24u8; cipher::stream_iv_len(method)];
+        let direction = if encrypt {
+            cipher::Direction::Encrypt
+        } else {
+            cipher::Direction::Decrypt
+        };
+        let mut c = cipher::StreamCipher::new(method, &key, &iv, direction).unwrap();
+        c.apply_keystream(data);
+        data.len()
+    }
 }

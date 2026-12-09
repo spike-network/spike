@@ -7,6 +7,7 @@
 //! `TUNSETOFFLOAD`, the kernel may deliver packets with deferred L4 checksums
 //! (`VIRTIO_NET_HDR_F_NEEDS_CSUM`) and >MTU TCP super-frames
 //! (`VIRTIO_NET_HDR_GSO_TCPV4` / `VIRTIO_NET_HDR_GSO_TCPV6`).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -575,6 +576,98 @@ fn fold_checksum(mut sum: u64) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     sum as u16
+}
+
+#[cfg(feature = "bench-internals")]
+pub mod bench {
+    use super::*;
+
+    pub fn build_partial_csum_ipv4_udp(payload: &[u8]) -> Vec<u8> {
+        let udp_len = 8 + payload.len();
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0_u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        pkt[16..20].copy_from_slice(&[192, 0, 2, 2]);
+        let ip_csum = !fold_checksum(checksum_add_bytes(0, &pkt[..20]));
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        pkt[20..22].copy_from_slice(&53_000_u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443_u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        let mut pseudo = 0_u64;
+        pseudo = checksum_add_bytes(pseudo, &[192, 0, 2, 1]);
+        pseudo = checksum_add_bytes(pseudo, &[192, 0, 2, 2]);
+        pseudo += 17 + udp_len as u64;
+        pkt[26..28].copy_from_slice(&fold_checksum(pseudo).to_be_bytes());
+        pkt
+    }
+
+    pub fn complete_partial_checksum_bench(packet: &mut [u8]) -> u16 {
+        complete_partial_checksum(packet, 20, 6).unwrap();
+        u16::from_be_bytes([packet[26], packet[27]])
+    }
+
+    pub fn build_gso_tcpv4(payload_len: usize) -> Vec<u8> {
+        let total_len = 40 + payload_len;
+        let mut pkt = vec![0_u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[4..6].copy_from_slice(&42_u16.to_be_bytes());
+        pkt[6..8].copy_from_slice(&0x4000_u16.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = IPPROTO_TCP;
+        pkt[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        pkt[16..20].copy_from_slice(&[192, 0, 2, 2]);
+        pkt[20..22].copy_from_slice(&44_321_u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443_u16.to_be_bytes());
+        pkt[24..28].copy_from_slice(&1_000_u32.to_be_bytes());
+        pkt[28..32].copy_from_slice(&100_u32.to_be_bytes());
+        pkt[32] = 5 << 4;
+        pkt[33] = 0x18;
+        pkt[34..36].copy_from_slice(&65_535_u16.to_be_bytes());
+        for (i, byte) in pkt[40..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        pkt
+    }
+
+    pub fn split_tcpv4_bench(packet: &[u8], gso_size: usize) -> usize {
+        let mut total = 0;
+        split_tcpv4(packet, gso_size, &mut |seg| total += seg.len()).unwrap();
+        total
+    }
+
+    pub fn build_gso_tcpv6(payload_len: usize) -> Vec<u8> {
+        let tcp_len = 20 + payload_len;
+        let mut pkt = vec![0_u8; 40 + tcp_len];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());
+        pkt[6] = IPPROTO_TCP;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        pkt[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        pkt[40..42].copy_from_slice(&50_001_u16.to_be_bytes());
+        pkt[42..44].copy_from_slice(&443_u16.to_be_bytes());
+        pkt[44..48].copy_from_slice(&1_000_u32.to_be_bytes());
+        pkt[48..52].copy_from_slice(&100_u32.to_be_bytes());
+        pkt[52] = 5 << 4;
+        pkt[53] = 0x18;
+        pkt[54..56].copy_from_slice(&65_535_u16.to_be_bytes());
+        for (i, byte) in pkt[60..].iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        pkt
+    }
+
+    pub fn split_tcpv6_bench(packet: &[u8], gso_size: usize) -> usize {
+        let mut total = 0;
+        split_tcpv6(packet, gso_size, &mut |seg| total += seg.len()).unwrap();
+        total
+    }
 }
 
 #[cfg(test)]

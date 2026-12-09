@@ -1960,4 +1960,10 @@ pub mod bench {
             }
         }
     }
+
+    pub fn cfb128_apply(data: &mut [u8], encrypt: bool) -> usize {
+        let mut cipher = Cfb128::new(&[0x11; 16], &[0x22; 16]);
+        cipher.apply(data, encrypt);
+        data.len()
+    }
 }

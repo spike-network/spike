@@ -4,6 +4,12 @@ use crate::runtime::network::tun_packet::TunUdpFlow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod driver;
 
+pub use crate::runtime::capture::tun::vnet::bench as vnet;
+
+pub fn internet_checksum(parts: &[&[u8]]) -> u16 {
+    crate::runtime::network::tun_packet::internet_checksum(parts)
+}
+
 /// Encodes one UDP reply for `payload` and returns the bytes produced.
 pub fn encode_udp_reply(payload: &[u8], ipv6: bool) -> usize {
     let flow = if ipv6 {

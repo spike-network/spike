@@ -17,8 +17,8 @@ use std::str::FromStr;
 mod linux;
 #[cfg(any(windows, test))]
 pub(crate) mod packet_pipe;
-#[cfg(any(target_os = "linux", test))]
-mod vnet;
+#[cfg(any(target_os = "linux", test, feature = "bench-internals"))]
+pub(crate) mod vnet;
 
 pub const DEFAULT_TUN_NAME: &str = "spike0";
 pub const DEFAULT_TUN_MTU: u32 = 1500;

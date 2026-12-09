@@ -182,6 +182,15 @@ fn salamander_obfuscate_into(psk: &[u8], plaintext: &[u8], out: &mut Vec<u8>) ->
     Ok(())
 }
 
+#[cfg(feature = "bench-internals")]
+pub(crate) fn bench_salamander_obfuscate_into(
+    psk: &[u8],
+    plaintext: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    salamander_obfuscate_into(psk, plaintext, out)
+}
+
 impl ObfsUdp {
     pub(super) fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, psk: Vec<u8>, gecko: bool) -> Self {
         Self {

@@ -308,6 +308,20 @@ impl HttpInspectConfig {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    pub fn decode_content_coding(coding: &str, body: &[u8], limit: usize) -> usize {
+        super::content_coding::decode(coding, body, limit)
+            .expect("valid compressed benchmark payload")
+            .len()
+    }
+
+    pub fn find_header_end(buf: &[u8]) -> Option<usize> {
+        super::peek::find_header_end(buf)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

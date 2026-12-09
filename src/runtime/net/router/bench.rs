@@ -285,3 +285,47 @@ pub fn match_gateway(table: &GatewayTable, case: GatewayMatchCase) -> String {
         }),
     }
 }
+
+pub struct KeywordTable {
+    router: Router,
+    late_hit: String,
+}
+
+pub fn keyword_table(keyword_count: usize) -> KeywordTable {
+    let mut config = String::from("[Rule]\n");
+    for index in 0..keyword_count {
+        config.push_str(&format!("DOMAIN-KEYWORD,kw-token-{index:04},PROXY\n"));
+    }
+    config.push_str("FINAL,DIRECT\n");
+    let profile = parse_str(
+        &config,
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .expect("keyword benchmark profile");
+    KeywordTable {
+        router: Router::from_profile(&profile, PathBuf::from(".")),
+        late_hit: format!(
+            "edge.cdn.kw-token-{:04}.assets.example.test",
+            keyword_count.saturating_sub(1)
+        ),
+    }
+}
+
+pub fn match_keyword_late(table: &KeywordTable) -> String {
+    table.router.match_policy(&RequestMeta {
+        host: table.late_hit.clone(),
+        port: 443,
+        ..Default::default()
+    })
+}
+
+pub fn match_keyword_miss(table: &KeywordTable) -> String {
+    table.router.match_policy(&RequestMeta {
+        host: "edge.cdn.unmatched-service.assets.example.test".into(),
+        port: 443,
+        ..Default::default()
+    })
+}

@@ -9,6 +9,7 @@ rust-version = "1.100.1"
 repository = "https://github.com/spike-network/spike"
 
 [features]
+bench-internals = []
 test-support = []
 
 [dependencies]

@@ -32,3 +32,20 @@ pub mod session;
 pub mod tuic;
 #[path = "socket/udp_fragment.rs"]
 mod udp_fragment;
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    pub fn salamander_obfuscate_into(psk: &[u8], plaintext: &[u8], out: &mut Vec<u8>) -> usize {
+        crate::hysteria2::obfs_udp::bench_salamander_obfuscate_into(psk, plaintext, out).unwrap();
+        out.len()
+    }
+
+    pub fn salamander_deobfuscate(psk: &[u8], packet: &[u8], out: &mut [u8]) -> usize {
+        crate::salamander::deobfuscate(psk, packet, out).unwrap()
+    }
+
+    pub fn salamander_sample_packet(psk: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        crate::salamander::obfuscate(psk, plaintext).unwrap()
+    }
+}

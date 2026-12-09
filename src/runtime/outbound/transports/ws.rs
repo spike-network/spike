@@ -1672,3 +1672,12 @@ mod tests {
         .expect("ws direct read chunk scaling test timed out");
     }
 }
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    pub fn apply_mask(data: &mut [u8], mask: [u8; 4], offset: usize) -> u8 {
+        super::apply_ws_mask(data, mask, offset);
+        data.first().copied().unwrap_or(0)
+    }
+}

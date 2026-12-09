@@ -1978,3 +1978,15 @@ mod tests {
         .expect("obfuscated stream reuse test should finish within timeout");
     }
 }
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::AesCtr;
+
+    pub fn aes256_ctr_apply(data: &mut [u8]) -> u8 {
+        let mut cipher = AesCtr::new(&[0x42; 32], &[0x24; 16]);
+        cipher.apply_inplace(data);
+        data.first().copied().unwrap_or(0)
+    }
+}

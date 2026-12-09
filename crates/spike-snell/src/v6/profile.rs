@@ -786,4 +786,21 @@ impl Profile {
             off += stride as u64;
         }
     }
+
+    #[cfg(feature = "bench-internals")]
+    pub(crate) fn bench_mix(
+        mode: u32,
+        stride: usize,
+        block: usize,
+        padding: &mut [u8],
+        payload_cipher: &mut [u8],
+    ) {
+        let mut profile = new_profile(b"bench-mix-psk");
+        profile.mix_mode = mode;
+        profile.mix_rounds = 1;
+        profile.mix_stride = stride;
+        profile.mix_offset_base = 0;
+        profile.mix_block = block;
+        profile.mix_padding_payload(0, padding, payload_cipher);
+    }
 }

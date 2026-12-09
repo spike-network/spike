@@ -42,7 +42,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 #[path = "hysteria2/obfs_udp.rs"]
-mod obfs_udp;
+pub(crate) mod obfs_udp;
 
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;

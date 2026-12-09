@@ -132,10 +132,14 @@ pub mod bench {
     pub use crate::runtime::capture::tun_tcp::bench as tun;
     pub use crate::runtime::dns::cache_bench as dns_cache;
     pub use crate::runtime::dns::endpoint_bench as endpoint_dns;
+    pub use crate::runtime::http_inspect::bench as http_inspect;
+    pub use crate::runtime::inbound::mtproto::bench as mtproto;
     pub use crate::runtime::observability::events::bench as event_log;
+    pub use crate::runtime::outbound::shadow_tls::bench as shadow_tls;
     pub use crate::runtime::outbound::snell::bench as snell;
     pub use crate::runtime::outbound::ss::bench as ss;
     pub use crate::runtime::outbound::vmess::bench as vmess;
+    pub use crate::runtime::outbound::ws::bench as ws;
     pub use crate::runtime::policy::bench as policy;
     pub use crate::runtime::process::bench as process_lookup;
     #[cfg(target_os = "linux")]
@@ -144,6 +148,7 @@ pub mod bench {
     pub use crate::runtime::snapshot::transparent_udp_bench as transparent_udp;
     pub use crate::runtime::stats::bench as connection_log;
     pub use crate::runtime::udp_relay::bench as udp_direct;
+    pub use spike_quic::bench as quic;
 }
 
 /// Interoperability-only surface; not a stable API.

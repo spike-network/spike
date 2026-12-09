@@ -1327,4 +1327,15 @@ pub mod bench {
         }
         total
     }
+
+    pub fn mix_padding_payload(
+        mode: u32,
+        stride: usize,
+        block: usize,
+        padding: &mut [u8],
+        payload_cipher: &mut [u8],
+    ) -> u8 {
+        Profile::bench_mix(mode, stride, block, padding, payload_cipher);
+        padding.first().copied().unwrap_or(0) ^ payload_cipher.first().copied().unwrap_or(0)
+    }
 }

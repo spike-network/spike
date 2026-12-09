@@ -170,7 +170,7 @@ fn looks_like_http(prefix: &[u8]) -> bool {
     METHODS.iter().any(|method| prefix.starts_with(method))
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 

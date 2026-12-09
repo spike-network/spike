@@ -63,6 +63,7 @@ version = "0.1.0"
 default = ["jq-rewrite", "scripting"]
 # Exposes private framing/crypto hot paths for criterion benches only.
 bench-internals = [
+  "spike-quic/bench-internals",
   "spike-shadowsocks/bench-internals",
   "spike-snell/bench-internals",
   "spike-vmess/bench-internals",
@@ -294,6 +295,11 @@ required-features = ["bench-internals"]
 
 [[bench]]
 name = "tun_driver"
+harness = false
+required-features = ["bench-internals"]
+
+[[bench]]
+name = "simd_hotpath"
 harness = false
 required-features = ["bench-internals"]
 

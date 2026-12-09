@@ -3,6 +3,10 @@
 pub use crate::v4_v5::bench as v4;
 pub use crate::v6::bench as v6;
 
+pub fn kdf_argon2id(psk: &[u8], salt: &[u8]) -> [u8; 32] {
+    crate::snell_kdf32(psk, salt).unwrap()
+}
+
 use std::future::Future;
 use std::io;
 use std::pin::Pin;

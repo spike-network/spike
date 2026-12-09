@@ -1725,3 +1725,34 @@ mod tests {
         .expect("v3 wire_read cursor drain test timed out");
     }
 }
+
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench {
+    use super::{ShadowHmac, V3_SIGNATURE_LEN};
+
+    pub struct V3RecordHmac {
+        hmac: ShadowHmac,
+    }
+
+    impl V3RecordHmac {
+        pub fn new() -> Self {
+            Self {
+                hmac: ShadowHmac::with_initial(b"mock-secret", &[&[0x55; 32], b"C"]),
+            }
+        }
+
+        pub fn sign_record(&mut self, payload: &[u8]) -> [u8; V3_SIGNATURE_LEN] {
+            self.hmac.update(payload);
+            let digest = self.hmac.truncated::<V3_SIGNATURE_LEN>();
+            self.hmac.update(&digest);
+            digest
+        }
+    }
+
+    impl Default for V3RecordHmac {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+}
