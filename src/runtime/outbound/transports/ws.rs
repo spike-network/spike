@@ -373,45 +373,8 @@ fn parse_frame_header(
     )))
 }
 
-fn apply_ws_mask(data: &mut [u8], mask: [u8; 4], mut offset: usize) {
-    if data.is_empty() {
-        return;
-    }
-    // Peel unaligned leading bytes up to an 8-byte pointer boundary so the
-    // bulk loop operates on naturally aligned 8-byte chunks.
-    let misalign = (data.as_ptr() as usize) & 7;
-    let head_len = if misalign == 0 {
-        0
-    } else {
-        (8 - misalign).min(data.len())
-    };
-    let (head, rest) = data.split_at_mut(head_len);
-    for byte in head {
-        *byte ^= mask[offset & 3];
-        offset += 1;
-    }
-    if rest.is_empty() {
-        return;
-    }
-    let rot = offset & 3;
-    let rotated = [
-        mask[rot],
-        mask[(rot + 1) & 3],
-        mask[(rot + 2) & 3],
-        mask[(rot + 3) & 3],
-    ];
-    let mask64 = u64::from_ne_bytes([
-        rotated[0], rotated[1], rotated[2], rotated[3], rotated[0], rotated[1], rotated[2],
-        rotated[3],
-    ]);
-    let (chunks, remainder) = rest.as_chunks_mut::<8>();
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        *chunk = (word ^ mask64).to_ne_bytes();
-    }
-    for (index, byte) in remainder.iter_mut().enumerate() {
-        *byte ^= rotated[index & 3];
-    }
+fn apply_ws_mask(data: &mut [u8], mask: [u8; 4], offset: usize) {
+    spike_transport::simd::xor_repeating_4_in_place(data, mask, offset);
 }
 
 impl WsStream {
@@ -1559,6 +1522,32 @@ mod tests {
                             "mismatch for mask={mask:02x?} offset={offset} align={align} len={len}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_ws_mask_matches_reference_for_large_aligned_and_unaligned_buffers() {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        for len in [1024usize, 16 * 1024, 16 * 1024 + 5] {
+            let mut backing = vec![0u8; 32 + len];
+            for align in [0usize, 1, 3, 7, 15, 16, 19, 31] {
+                for offset in [0usize, 1, 2, 3, 17] {
+                    let slice = &mut backing[align..align + len];
+                    for (i, byte) in slice.iter_mut().enumerate() {
+                        *byte = ((i.wrapping_mul(29)) ^ align ^ offset) as u8;
+                    }
+                    let mut expected = slice.to_vec();
+                    for (i, byte) in expected.iter_mut().enumerate() {
+                        *byte ^= mask[(offset + i) & 3];
+                    }
+                    apply_ws_mask(slice, mask, offset);
+                    assert_eq!(
+                        slice,
+                        expected.as_slice(),
+                        "mismatch for len={len} align={align} offset={offset}"
+                    );
                 }
             }
         }
