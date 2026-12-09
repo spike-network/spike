@@ -141,6 +141,7 @@ impl ControlPlane {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
+        crate::runtime::network::note_path_change();
         #[cfg(target_os = "macos")]
         crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
             &self.conn_log.runtime_metrics(),

@@ -342,6 +342,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - A MITM HTTP/2 request is no longer sent upstream when its stream is reset or the client
   connection closes while rules are evaluated or the upstream connection is set up.
 
+- MITM hostnames no longer hang after a network change or system wake. Kept-alive upstream
+  connections opened before the change take no new request, which opens a fresh connection
+  instead; requests already in progress on them may finish.
+
 - AnyTLS profiles accept an explicit `tls=true`. TLS remains mandatory, and
   `tls=false` is rejected during validation.
 

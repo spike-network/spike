@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use spike_transport::AnyStream;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
@@ -22,6 +22,8 @@ pub(super) struct MitmOriginPool {
 
 struct OriginPoolInner {
     state: Mutex<PoolState>,
+    /// Network changes and wakes; see `network::PATH_GENERATION`.
+    path: &'static AtomicU64,
     capacity: Arc<Semaphore>,
     pool_activity: Notify,
 }
@@ -55,11 +57,14 @@ struct OriginDriver {
 struct H2OriginConnection {
     sender: hyper::client::conn::http2::SendRequest<OriginRequestBody>,
     driver: Arc<OriginDriver>,
+    /// The path generation the connection was dialed under.
+    path: u64,
 }
 
 struct H1OriginConnection {
     sender: hyper::client::conn::http1::SendRequest<OriginRequestBody>,
     driver: OriginDriver,
+    path: u64,
 }
 
 struct IdleH1Connection {
@@ -236,20 +241,22 @@ impl H1OriginPool {
         slot
     }
 
-    fn prune_idle(&mut self, now: Instant) {
+    fn prune_idle(&mut self, now: Instant, path: u64) {
         self.idle.retain(|idle| {
             !idle.connection.driver.driver.is_finished()
                 && !idle.connection.sender.is_closed()
+                && idle.connection.path == path
                 && now.duration_since(idle.used_at) < MITM_ORIGIN_IDLE_TIMEOUT
         });
     }
 
-    fn reclaim_in_flight(&mut self, sequence: &mut u64, now: Instant) {
+    fn reclaim_in_flight(&mut self, sequence: &mut u64, now: Instant, path: u64) {
         let in_flight = std::mem::take(&mut self.in_flight);
         for entry in in_flight {
             match entry.take_if_ready() {
                 InFlightPoll::Empty => {}
                 InFlightPoll::Busy => self.in_flight.push(entry),
+                InFlightPoll::Ready(connection) if connection.path != path => {}
                 InFlightPoll::Ready(connection) => {
                     *sequence = sequence.saturating_add(1);
                     let seq = *sequence;
@@ -383,7 +390,10 @@ impl PoolState {
         self.sequence
     }
 
-    fn prune_expired(&mut self, now: Instant) {
+    /// Drops connections that may not take a new request. One dialed before
+    /// the latest network change may sit on a path that silently stopped
+    /// delivering; requests already on it keep their own handles.
+    fn prune_expired(&mut self, now: Instant, path: u64) {
         let sequence = &mut self.sequence;
         self.entries.retain(|_, entry| match entry {
             // A connecting task that was cancelled drops its sender without
@@ -396,11 +406,12 @@ impl PoolState {
             } => {
                 !connection.driver.driver.is_finished()
                     && !connection.sender.is_closed()
+                    && connection.path == path
                     && now.duration_since(*used_at) < MITM_ORIGIN_IDLE_TIMEOUT
             }
             OriginEntry::Http1(h1_pool) => {
-                h1_pool.prune_idle(now);
-                h1_pool.reclaim_in_flight(sequence, now);
+                h1_pool.prune_idle(now, path);
+                h1_pool.reclaim_in_flight(sequence, now, path);
                 !h1_pool.is_empty()
             }
         });
@@ -494,7 +505,7 @@ impl PoolState {
         pool: &Arc<OriginPoolInner>,
         now: Instant,
     ) -> PoolAction {
-        self.prune_expired(now);
+        self.prune_expired(now, pool.path.load(Ordering::Acquire));
         let sequence = self.next_sequence();
         match self.entries.get_mut(key) {
             Some(OriginEntry::Connecting { completion }) => PoolAction::Wait(completion.clone()),
@@ -588,8 +599,9 @@ impl PoolState {
         key: &InspectOriginKey,
         connection: H1OriginConnection,
         now: Instant,
+        path: u64,
     ) -> Option<Arc<std::sync::Mutex<InFlightH1Slot>>> {
-        self.prune_expired(now);
+        self.prune_expired(now, path);
         let sequence = self.next_sequence();
         let h1_pool = match self.entries.get_mut(key) {
             Some(OriginEntry::Http1(pool)) => pool,
@@ -611,8 +623,9 @@ impl PoolState {
         key: InspectOriginKey,
         connection: H1OriginConnection,
         now: Instant,
+        path: u64,
     ) -> bool {
-        self.prune_expired(now);
+        self.prune_expired(now, path);
         let sequence = self.next_sequence();
         match self.entries.get_mut(&key) {
             Some(OriginEntry::Http1(h1_pool)) => {
@@ -679,9 +692,16 @@ impl PoolState {
 
 impl MitmOriginPool {
     pub(super) fn new() -> Self {
+        // Unit tests count their own changes, unaffected by parallel tests.
+        let path = if cfg!(test) {
+            Box::leak(Box::new(AtomicU64::new(0)))
+        } else {
+            &crate::runtime::network::PATH_GENERATION
+        };
         Self {
             inner: Arc::new(OriginPoolInner {
                 state: Mutex::new(PoolState::default()),
+                path,
                 capacity: Arc::new(Semaphore::new(MAX_MITM_ORIGIN_CONNECTIONS)),
                 pool_activity: Notify::new(),
             }),
@@ -894,7 +914,7 @@ impl MitmOriginPool {
 
             let evicted = {
                 let mut state = self.inner.state.lock().await;
-                state.prune_expired(Instant::now());
+                state.prune_expired(Instant::now(), self.inner.path.load(Ordering::Acquire));
                 state.evict_one_for_permit()
             };
             if evicted {
@@ -928,7 +948,7 @@ impl MitmOriginPool {
             }
             let step = {
                 let mut state = self.inner.state.lock().await;
-                state.prune_expired(Instant::now());
+                state.prune_expired(Instant::now(), self.inner.path.load(Ordering::Acquire));
                 if let Some(connection) = state.take_idle_h1(key) {
                     Step::Reused(connection)
                 } else if state.evict_one_for_permit() {
@@ -962,6 +982,8 @@ impl MitmOriginPool {
         resolved_addresses: ResolvedAddresses,
         permit: OwnedSemaphorePermit,
     ) -> Result<EstablishedConnection> {
+        // A change during the dial leaves this connection to its first request.
+        let path = self.inner.path.load(Ordering::Acquire);
         let stream = engine
             .dial_with_resolution(
                 &key.policy,
@@ -973,15 +995,18 @@ impl MitmOriginPool {
             )
             .await?;
         let setup_timeout = engine.dial_options().timeout;
-        tokio::time::timeout(setup_timeout, Self::handshake(ctx, key, stream, permit))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "MITM origin {}:{} setup timed out after {setup_timeout:?}",
-                    key.host,
-                    key.port
-                )
-            })?
+        tokio::time::timeout(
+            setup_timeout,
+            Self::handshake(ctx, key, stream, permit, path),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "MITM origin {}:{} setup timed out after {setup_timeout:?}",
+                key.host,
+                key.port
+            )
+        })?
     }
 
     async fn handshake(
@@ -989,6 +1014,7 @@ impl MitmOriginPool {
         key: &InspectOriginKey,
         stream: AnyStream,
         permit: OwnedSemaphorePermit,
+        path: u64,
     ) -> Result<EstablishedConnection> {
         let (stream, negotiated) = crate::runtime::transport::tls::wrap_tls_stream_negotiated(
             stream,
@@ -1015,6 +1041,7 @@ impl MitmOriginPool {
                     driver,
                     _permit: permit,
                 }),
+                path,
             }))
         } else {
             let (sender, connection) = hyper::client::conn::http1::Builder::new()
@@ -1032,6 +1059,7 @@ impl MitmOriginPool {
                     driver,
                     _permit: permit,
                 },
+                path,
             }))
         }
     }
@@ -1057,7 +1085,12 @@ impl OriginPoolInner {
         }
         let slot = {
             let mut state = self.state.lock().await;
-            state.track_in_flight_h1(&key, connection, Instant::now())
+            state.track_in_flight_h1(
+                &key,
+                connection,
+                Instant::now(),
+                self.path.load(Ordering::Acquire),
+            )
         };
         let Some(slot) = slot else {
             return;
@@ -1095,12 +1128,16 @@ impl OriginPoolInner {
     }
 
     async fn return_h1(&self, key: InspectOriginKey, connection: H1OriginConnection) {
-        if connection.driver.driver.is_finished() || connection.sender.is_closed() {
+        let path = self.path.load(Ordering::Acquire);
+        if connection.driver.driver.is_finished()
+            || connection.sender.is_closed()
+            || connection.path != path
+        {
             return;
         }
         let notify = {
             let mut state = self.state.lock().await;
-            state.return_idle_h1(key, connection, Instant::now())
+            state.return_idle_h1(key, connection, Instant::now(), path)
         };
         if notify {
             self.pool_activity.notify_waiters();
@@ -1249,6 +1286,7 @@ mod tests {
             H2OriginConnection {
                 sender,
                 driver: Arc::clone(&driver),
+                path: pool.inner.path.load(Ordering::Acquire),
             },
             Instant::now(),
         );
@@ -1273,8 +1311,10 @@ mod tests {
                     driver,
                     _permit: permit,
                 },
+                path: pool.inner.path.load(Ordering::Acquire),
             },
             Instant::now(),
+            pool.inner.path.load(Ordering::Acquire),
         );
     }
 
@@ -1813,7 +1853,7 @@ mod tests {
             loop {
                 let settled = {
                     let mut state = pool.inner.state.lock().await;
-                    state.prune_expired(Instant::now());
+                    state.prune_expired(Instant::now(), pool.inner.path.load(Ordering::Acquire));
                     state.h1_in_flight_is_empty(&key)
                 };
                 if settled {
@@ -1954,5 +1994,87 @@ mod tests {
         })
         .await
         .expect("H1 pooled keep-alive retry test should complete without timeout");
+    }
+
+    #[tokio::test]
+    async fn network_change_retires_pooled_origins_but_lets_requests_in_progress_finish() {
+        let (ctx, engine) = test_pool_deps();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let release = Arc::new(Notify::new());
+        let server_release = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.unwrap();
+            let mut held = None;
+            while let Some(Ok((_, mut respond))) = conn.accept().await {
+                let mut send = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                send.send_data(Bytes::from_static(b"mock-live-"), false)
+                    .unwrap();
+                let release = Arc::clone(&server_release);
+                held = Some(tokio::spawn(async move {
+                    release.notified().await;
+                    send.send_data(Bytes::from_static(b"done"), true).unwrap();
+                }));
+            }
+            if let Some(task) = held {
+                let _ = task.await;
+            }
+        });
+        let (sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let pool = MitmOriginPool::new();
+        let key = test_key("h2-path.example.test");
+        let pooled = insert_idle_h2(&pool, &key, sender, driver).await;
+        let request = http::Request::builder()
+            .uri("https://h2-path.example.test/stream")
+            .body(full_origin_body(Vec::new()))
+            .unwrap();
+        let live = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.send(
+                &ctx,
+                &engine,
+                key.clone(),
+                ResolvedAddresses::Unresolved,
+                request,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let (h1_client, _h1_server) = tokio::io::duplex(1024);
+        let (h1_sender, h1_connection) =
+            hyper::client::conn::http1::handshake::<_, OriginRequestBody>(TokioIo::new(h1_client))
+                .await
+                .unwrap();
+        let h1_driver = tokio::spawn(async move {
+            let _ = h1_connection.await;
+        });
+        let h1_key = test_key("h1-path.example.test");
+        insert_idle_h1(&pool, &h1_key, h1_sender, h1_driver).await;
+        assert_eq!(pool.inner.state.lock().await.h1_idle_len(&h1_key), Some(1));
+
+        pool.inner.path.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut state = pool.inner.state.lock().await;
+            // New requests open a fresh connection instead of the pooled ones.
+            assert!(matches!(
+                state.try_checkout(&key, &pool.inner, Instant::now()),
+                PoolAction::ConnectInitial(_)
+            ));
+            assert!(!state.has_h2_driver(&key, &pooled));
+            assert!(!state.contains_key(&h1_key));
+        }
+
+        release.notify_one();
+        assert_eq!(collect_body(live).await.as_ref(), b"mock-live-done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

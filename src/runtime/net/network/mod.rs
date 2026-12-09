@@ -235,6 +235,20 @@ fn parse_ping_milliseconds(output: &str) -> Option<u64> {
         .map(|value| value.round() as u64)
 }
 
+/// Counts network changes and system wakes. A kept-alive upstream connection
+/// opened under an older generation may sit on a path that no longer
+/// delivers, so it takes no new request.
+pub(crate) static PATH_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn path_generation() -> u64 {
+    PATH_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn note_path_change() {
+    PATH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 pub(crate) fn current() -> NetworkSnapshot {
     current_with(NETWORK_CACHE.get_or_init(Mutex::default), capture)
 }

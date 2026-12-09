@@ -1226,7 +1226,8 @@ where
     let protocol = if origin_tls { "HTTPS" } else { "HTTP" };
     let mut client = BufferedStream::new(client, &[]);
     let mut first_request = true;
-    let mut reusable_origin: Option<(InspectOriginKey, InspectOriginStream)> = None;
+    // The kept-alive origin, its key and the network path generation it was dialed under.
+    let mut reusable_origin: Option<(InspectOriginKey, u64, InspectOriginStream)> = None;
     loop {
         let Some(header_bytes) = client.read_header_block().await? else {
             if first_request && origin_tls {
@@ -1378,10 +1379,12 @@ where
             tls: origin_tls,
             skip_cert_verify: skip,
         };
+        let network_path = crate::runtime::network::path_generation();
         let reused = match reusable_origin.take() {
-            Some((existing_key, mut remote)) => {
-                if existing_key == origin_key && remote.is_idle() {
-                    Some(remote)
+            Some((existing_key, dialed, mut remote)) => {
+                // After a network change the kept connection may never answer.
+                if existing_key == origin_key && dialed == network_path && remote.is_idle() {
+                    Some((dialed, remote))
                 } else {
                     let _ = remote.shutdown().await;
                     None
@@ -1389,9 +1392,10 @@ where
             }
             None => None,
         };
-        let remote_result: Result<InspectOriginStream> = match reused {
-            Some(remote) => Ok(remote),
-            None => {
+        let (dialed, remote_result): (u64, Result<InspectOriginStream>) = match reused {
+            Some((dialed, remote)) => (dialed, Ok(remote)),
+            None => (
+                network_path,
                 dial_inspect_origin(
                     ctx,
                     engine,
@@ -1399,8 +1403,8 @@ where
                     route.resolved_addresses,
                     route.proxy_target,
                 )
-                .await
-            }
+                .await,
+            ),
         };
         let mut remote = match remote_result {
             Ok(remote) => remote,
@@ -1500,7 +1504,7 @@ where
                 origin_keep_alive,
             } => {
                 if origin_keep_alive {
-                    reusable_origin = Some((origin_key, remote));
+                    reusable_origin = Some((origin_key, dialed, remote));
                 } else {
                     let _ = remote.shutdown().await;
                 }
