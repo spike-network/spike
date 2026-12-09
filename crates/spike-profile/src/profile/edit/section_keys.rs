@@ -175,6 +175,11 @@ pub const TAILSCALE_EDITOR_KEYS: &[TailscaleEditorKeySpec] = &[
         sensitive: false,
     },
     TailscaleEditorKeySpec {
+        key: "peer-passthrough-ports",
+        kind: "string",
+        sensitive: false,
+    },
+    TailscaleEditorKeySpec {
         key: "advertise-exit-node",
         kind: "bool",
         sensitive: false,
@@ -247,6 +252,12 @@ pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
     WireGuardEditorKeySpec {
         key: "listen-port",
         kind: "integer",
+        sensitive: false,
+        default_value: "",
+    },
+    WireGuardEditorKeySpec {
+        key: "peer-passthrough-ports",
+        kind: "string",
         sensitive: false,
         default_value: "",
     },

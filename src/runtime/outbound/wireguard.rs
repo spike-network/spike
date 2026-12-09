@@ -12,6 +12,7 @@ mod driver;
 pub(crate) mod editor;
 mod inbound;
 mod listen;
+mod passthrough;
 #[cfg(test)]
 mod tests;
 
@@ -86,6 +87,7 @@ use driver::*;
 pub(crate) use driver::{
     PeerTransport, WireGuardPeerStatus, WireGuardRuntimeStatus, prepare_direct_transports,
 };
+pub(crate) use passthrough::PassthroughPorts;
 
 #[derive(Debug)]
 struct WireGuardSessionRuntime {

@@ -7,6 +7,16 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- WireGuard and Tailscale sections accept `peer-passthrough-ports`, a
+  comma-separated list of ports and ranges (for example `22, 8000-8003`). With
+  WireGuard peer access on macOS, peer connections to these ports reach the
+  system network stack unchanged and keep the peer's address, and traffic the
+  Mac sends from these ports to a peer it already serves this way is handled
+  the same way. The list applies to TCP and UDP and replaces the default
+  Screen Sharing ports (TCP 5900, UDP 5900-5909). Tailscale validates the list
+  but its daemon already delivers peer connections itself, so it has no effect
+  there.
+
 - Plain aliases of `DIRECT` count as direct traffic while retaining their
   configured names in the request list and policy totals.
 

@@ -122,6 +122,8 @@ pub struct WireGuardConfig {
     pub(super) mtu: usize,
     pub(super) allow_peer_access: bool,
     pub(super) listen_port: Option<u16>,
+    /// None keeps the default Screen Sharing ports.
+    pub(super) passthrough_ports: Option<super::PassthroughPorts>,
     pub(super) peers: Vec<WireGuardPeerConfig>,
     pub(super) identity_digest: [u8; 32],
     pub(super) ignored_underlying_reported: Arc<AtomicBool>,
@@ -139,6 +141,7 @@ impl fmt::Debug for WireGuardConfig {
             .field("mtu", &self.mtu)
             .field("allow_peer_access", &self.allow_peer_access)
             .field("listen_port", &self.listen_port)
+            .field("passthrough_ports", &self.passthrough_ports)
             .field("peers", &self.peers)
             .finish()
     }
@@ -155,6 +158,7 @@ impl WireGuardConfig {
             mtu,
             allow_peer_access,
             listen_port,
+            passthrough_ports,
             peers,
             identity_digest: _,
             ignored_underlying_reported: _,
@@ -210,6 +214,12 @@ impl WireGuardConfig {
             if let Some(port) = listen_port {
                 fields.push(serde_json::json!(["listen-port", port]));
             }
+            if let Some(ports) = passthrough_ports {
+                fields.push(serde_json::json!([
+                    "peer-passthrough-ports",
+                    ports.to_string()
+                ]));
+            }
         }
         super::super::history_digest(fields)
     }
@@ -222,6 +232,11 @@ impl WireGuardConfig {
     /// keeps the session running from profile load.
     pub(crate) fn peer_access(&self) -> bool {
         self.allow_peer_access
+    }
+
+    /// The ports whose peer traffic reaches the host's own network stack.
+    pub(crate) fn passthrough_ports(&self) -> super::PassthroughPorts {
+        self.passthrough_ports.clone().unwrap_or_default()
     }
 
     /// The policy that carries peer datagrams. A section with a listen-port
@@ -331,6 +346,7 @@ pub(crate) fn config_with_keystore(
     let mut mtu = DEFAULT_MTU;
     let mut allow_peer_access = None;
     let mut listen_port = None;
+    let mut passthrough_ports = None;
     let mut peers = Vec::new();
 
     for entry in &section.entries {
@@ -385,6 +401,11 @@ pub(crate) fn config_with_keystore(
                 "allow-peer-access",
             )?,
             "listen-port" => set_once(&mut listen_port, parse_listen_port(value)?, "listen-port")?,
+            "peer-passthrough-ports" => set_once(
+                &mut passthrough_ports,
+                super::PassthroughPorts::parse(value)?,
+                "peer-passthrough-ports",
+            )?,
             "peer" => {
                 for peer in split_peer_groups(value)? {
                     peers.push(parse_peer(&peer)?);
@@ -458,6 +479,7 @@ pub(crate) fn config_with_keystore(
         mtu,
         allow_peer_access,
         listen_port,
+        passthrough_ports: passthrough_ports.flatten(),
         peers,
         identity_digest: [0; 32],
         ignored_underlying_reported: Arc::default(),
@@ -742,6 +764,7 @@ pub(super) fn config_digest(config: &WireGuardConfig) -> [u8; 32] {
         mtu,
         allow_peer_access,
         listen_port,
+        passthrough_ports,
         peers,
         ..
     } = config;
@@ -758,6 +781,9 @@ pub(super) fn config_digest(config: &WireGuardConfig) -> [u8; 32] {
     if let Some(port) = listen_port {
         digest.update(b"listen-port\0");
         digest.update(&port.to_le_bytes());
+    }
+    if let Some(ports) = passthrough_ports {
+        digest.update(format!("peer-passthrough-ports\0{ports}\0").as_bytes());
     }
     for server in dns_servers {
         digest.update(format!("{server:?}\0").as_bytes());

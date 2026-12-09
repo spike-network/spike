@@ -83,12 +83,15 @@ fn only_screen_sharing_to_this_tunnel_is_a_candidate() {
             (17, 5910, false),
         ] {
             let packet = request(protocol, v6, port, 0);
-            assert_eq!(candidate(&packet, &[tunnel]).is_some(), expected);
-            assert!(candidate(&packet, &[]).is_none());
+            assert_eq!(
+                candidate(&packet, &[tunnel], &PassthroughPorts::default()).is_some(),
+                expected
+            );
+            assert!(candidate(&packet, &[], &PassthroughPorts::default()).is_none());
         }
         let mut broken = request(6, v6, 5900, 1);
         *broken.last_mut().unwrap() = 1;
-        assert!(candidate(&broken, &[tunnel]).is_none());
+        assert!(candidate(&broken, &[tunnel], &PassthroughPorts::default()).is_none());
     }
 }
 
@@ -102,7 +105,7 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
         let registration = bridge.register("mock-tun".into(), sink.clone());
         let (replies, _) = TunPacketSink::for_test(1420);
         let bytes = request(6, false, 5900, 0);
-        let info = candidate(&bytes, &[tunnel]).unwrap();
+        let info = candidate(&bytes, &[tunnel], &PassthroughPorts::default()).unwrap();
         let active = bridge.active().unwrap();
         let calls = Cell::new(0);
         let start = Instant::now();
@@ -113,6 +116,7 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
                     header: info,
                 },
                 &active,
+                &PassthroughPorts::default(),
                 || {
                     calls.set(calls.get() + 1);
                     // A changed lookup result must never change an established flow.
@@ -142,6 +146,7 @@ fn decisions_are_looked_up_once_and_pinned_including_negative_results() {
                     header: info
                 },
                 &next,
+                &PassthroughPorts::default(),
                 || {
                     calls.set(calls.get() + 1);
                     Some((!passthrough).then_some(host))
@@ -178,7 +183,7 @@ fn reverse_lookup_precedes_checksum_validation_but_hits_are_validated() {
     assert!(bridge.forward_ready(
         PacketRef {
             bytes: &bytes,
-            header: candidate(&bytes, &[tunnel]).unwrap()
+            header: candidate(&bytes, &[tunnel], &PassthroughPorts::default()).unwrap()
         },
         &bridge.active().unwrap(),
         Some(host),
@@ -211,7 +216,7 @@ fn double_translation_preserves_peer_addresses_ports_and_valid_checksums() {
             assert_eq!(active.interface, "mock-tun");
             let (replies, mut encrypted) = TunPacketSink::for_test(1420);
             let request = request(protocol, v6, 5900, 5);
-            let info = candidate(&request, &[tunnel]).unwrap();
+            let info = candidate(&request, &[tunnel], &PassthroughPorts::default()).unwrap();
             let now = Instant::now();
             assert!(bridge.forward_ready(
                 PacketRef {
@@ -265,6 +270,7 @@ fn no_runtime_tun_never_attempts_host_injection() {
     assert!(!bridge.forward(
         &request(6, false, 5900, 0),
         &[tunnel],
+        &PassthroughPorts::default(),
         &replies,
         Duration::from_secs(60)
     ));
@@ -280,7 +286,7 @@ fn network_refresh_retains_live_flows_until_their_path_is_no_longer_valid() {
     let active = bridge.active().unwrap();
     let (replies, _) = TunPacketSink::for_test(1420);
     let bytes = request(6, false, 5900, 0);
-    let info = candidate(&bytes, &[tunnel]).unwrap();
+    let info = candidate(&bytes, &[tunnel], &PassthroughPorts::default()).unwrap();
     let now = Instant::now();
     assert!(bridge.forward_ready(
         PacketRef {
@@ -334,6 +340,7 @@ fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() 
                 header: info
             },
             &active,
+            &PassthroughPorts::default(),
             || None,
             &replies,
             Instant::now(),
@@ -355,6 +362,7 @@ fn unavailable_context_is_not_pinned_and_unknown_tcp_requires_syn_without_ack() 
                         header: header(&bytes).unwrap()
                     },
                     &active,
+                    &PassthroughPorts::default(),
                     || panic!("midstream lookup"),
                     &replies,
                     Instant::now(),
@@ -422,7 +430,7 @@ fn missing_tun_host_route_or_stale_registration_keeps_the_relay_path() {
     let (_, tunnel, host) = addresses(false);
     let bridge = Arc::new(HostPassthrough::default());
     let request = request(17, false, 5900, 0);
-    let info = candidate(&request, &[tunnel]).unwrap();
+    let info = candidate(&request, &[tunnel], &PassthroughPorts::default()).unwrap();
     assert!(bridge.active().is_none());
     let (sink, mut injected) = TunPacketSink::for_test(1500);
     let first = bridge.register("mock-old".into(), sink);
@@ -632,7 +640,7 @@ fn non_df_ipv4_is_fragmented_and_queue_pressure_does_not_fall_back() {
     assert!(bridge.forward_ready(
         PacketRef {
             bytes: &bytes,
-            header: candidate(&bytes, &[tunnel]).unwrap()
+            header: candidate(&bytes, &[tunnel], &PassthroughPorts::default()).unwrap()
         },
         &active,
         Some(host),
@@ -665,4 +673,160 @@ fn non_df_ipv4_is_fragmented_and_queue_pressure_does_not_fall_back() {
             Duration::from_secs(60)
         ));
     }
+}
+
+fn listed(ports: &str) -> PassthroughPorts {
+    PassthroughPorts::parse(ports).unwrap().unwrap()
+}
+
+#[test]
+fn listed_ports_replace_screen_sharing_for_both_protocols() {
+    let ports = listed("22,8000-8001");
+    for v6 in [false, true] {
+        let (_, tunnel, _) = addresses(v6);
+        for (protocol, port, expected) in [
+            (6, 22, true),
+            (17, 22, true),
+            (6, 8001, true),
+            (17, 8000, true),
+            (6, 5900, false),
+            (17, 5905, false),
+            (17, 8002, false),
+        ] {
+            let packet = request(protocol, v6, port, 0);
+            assert_eq!(
+                candidate(&packet, &[tunnel], &ports).is_some(),
+                expected,
+                "{protocol} {port}"
+            );
+        }
+    }
+}
+
+#[test]
+fn host_traffic_from_passthrough_ports_reaches_peers_it_already_serves() {
+    let ports = listed("22,5353");
+    for v6 in [false, true] {
+        let (peer, tunnel, host) = addresses(v6);
+        let other: IpAddr = if v6 {
+            "2001:db8::9".parse().unwrap()
+        } else {
+            "203.0.113.9".parse().unwrap()
+        };
+        let bridge = Arc::new(HostPassthrough::default());
+        let (sink, mut injected) = TunPacketSink::for_test(1500);
+        let registration = bridge.register("mock-tun".into(), sink);
+        let active = bridge.active().unwrap();
+        let (replies, mut encrypted) = TunPacketSink::for_test(1420);
+        let now = Instant::now();
+        let decide = |bytes: &[u8], lookup: Option<IpAddr>| {
+            bridge.forward_decide(
+                PacketRef {
+                    bytes,
+                    header: candidate(bytes, &[tunnel], &ports).unwrap(),
+                },
+                &active,
+                &ports,
+                || Some(lookup),
+                &replies,
+                now,
+                Duration::from_secs(60),
+            )
+        };
+
+        // Before any peer reaches the host, its traffic is left alone.
+        let started = packet(
+            17,
+            SocketAddr::new(host, 5353),
+            SocketAddr::new(peer, 5353),
+            3,
+        );
+        assert!(!bridge.reply(&started, now));
+
+        assert!(decide(&request(6, v6, 22, 0), Some(host)));
+        injected.try_recv().unwrap();
+
+        assert!(bridge.reply(&started, now));
+        let sent = header(&encrypted.try_recv().unwrap()).expect("valid checksums");
+        assert_eq!(sent.key.source, SocketAddr::new(tunnel, 5353));
+        assert_eq!(sent.key.destination, SocketAddr::new(peer, 5353));
+
+        // The peer's answer reaches the host without a second lookup.
+        let answer = packet(
+            17,
+            SocketAddr::new(peer, 5353),
+            SocketAddr::new(tunnel, 5353),
+            2,
+        );
+        assert!(decide(&answer, None));
+        let delivered = header(&injected.try_recv().unwrap()).unwrap();
+        assert_eq!(delivered.key.source, SocketAddr::new(peer, 5353));
+        assert_eq!(delivered.key.destination, SocketAddr::new(host, 5353));
+
+        // A new TCP connection from a passthrough port starts with a SYN.
+        let connect = packet(
+            6,
+            SocketAddr::new(host, 22),
+            SocketAddr::new(peer, 41000),
+            0,
+        );
+        assert!(bridge.reply(&connect, now));
+        assert_eq!(
+            header(&encrypted.try_recv().unwrap()).unwrap().key.source,
+            SocketAddr::new(tunnel, 22)
+        );
+        let mut stray = packet(
+            6,
+            SocketAddr::new(host, 22),
+            SocketAddr::new(peer, 41001),
+            0,
+        );
+        let offset = header(&stray).unwrap().offset;
+        let mut tcp = TcpPacket::new_unchecked(&mut stray[offset..]);
+        tcp.set_syn(false);
+        tcp.set_ack(true);
+        tcp.fill_checksum(&host.into(), &peer.into());
+        assert!(!bridge.reply(&stray, now));
+
+        // Other ports and peers without a passthrough flow are not touched.
+        for (source, destination) in [
+            (SocketAddr::new(host, 8080), SocketAddr::new(peer, 8080)),
+            (SocketAddr::new(host, 22), SocketAddr::new(other, 22)),
+        ] {
+            assert!(!bridge.reply(&packet(17, source, destination, 1), now));
+        }
+        assert!(encrypted.try_recv().is_err());
+
+        drop(registration);
+        let state = bridge.state.lock().unwrap();
+        assert!(state.flows.is_empty() && state.origins.is_empty());
+    }
+}
+
+#[test]
+fn origins_are_released_with_their_last_flow() {
+    let (peer, _, host) = addresses(false);
+    let bridge = Arc::new(HostPassthrough::default());
+    let (sink, _) = TunPacketSink::for_test(1500);
+    let _registration = bridge.register("mock-tun".into(), sink);
+    let active = bridge.active().unwrap();
+    let (replies, _) = TunPacketSink::for_test(1420);
+    let now = Instant::now();
+    let bytes = request(17, false, 5900, 0);
+    assert!(bridge.forward_ready(
+        PacketRef {
+            bytes: &bytes,
+            header: header(&bytes).unwrap()
+        },
+        &active,
+        Some(host),
+        &replies,
+        now,
+        Duration::from_secs(1)
+    ));
+    assert_eq!(bridge.state.lock().unwrap().origins[&(host, peer)].flows, 1);
+    let later = now + Duration::from_secs(2);
+    let mut state = bridge.state.lock().unwrap();
+    state.expire(later);
+    assert!(state.flows.is_empty() && state.origins.is_empty());
 }

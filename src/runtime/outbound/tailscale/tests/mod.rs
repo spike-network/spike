@@ -1568,3 +1568,27 @@ mod parent_death_tests {
         panic!("Tailscale child {child_pid} survived its runtime parent");
     }
 }
+
+#[test]
+fn passthrough_ports_are_validated_without_changing_the_daemon() {
+    let plain = parse_config("auth-key = mock-auth-key").unwrap();
+    let listed =
+        parse_config("auth-key = mock-auth-key\npeer-passthrough-ports = 22, 5900-5909").unwrap();
+    assert_eq!(listed.peer_access(), plain.peer_access());
+    for value in ["0", "5909-5900", "mock"] {
+        let error = parse_config(&format!(
+            "auth-key = mock-auth-key\npeer-passthrough-ports = {value}"
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("peer-passthrough-ports"),
+            "{value}: {error:#}"
+        );
+    }
+    assert!(
+        parse_config(
+            "auth-key = mock-auth-key\npeer-passthrough-ports = 22\npeer-passthrough-ports = 23"
+        )
+        .is_err()
+    );
+}

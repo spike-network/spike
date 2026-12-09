@@ -1261,6 +1261,53 @@ fn peer_access_defaults_keepalive_and_changes_identity() {
 }
 
 #[test]
+fn passthrough_ports_replace_the_defaults_and_change_identity() {
+    let section = |extra: &str| {
+        profile(&format!(
+            "private-key = {}\nself-ip = 192.0.2.2\nallow-peer-access = true\n{extra}peer = (public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = 203.0.113.2:51820)",
+            key(1),
+            key(2),
+        ))
+    };
+    let plain = config_from_profile(&section(""), "test").unwrap();
+    assert_eq!(plain.passthrough_ports(), PassthroughPorts::default());
+    let empty = config_from_profile(&section("peer-passthrough-ports = \n"), "test").unwrap();
+    assert_eq!(empty.passthrough_ports(), PassthroughPorts::default());
+    assert_eq!(empty.identity_digest, plain.identity_digest);
+    assert_eq!(empty.history_fingerprint(), plain.history_fingerprint());
+
+    let listed =
+        config_from_profile(&section("peer-passthrough-ports = 8000-8003, 22\n"), "test").unwrap();
+    let ports = listed.passthrough_ports();
+    assert_eq!(ports.to_string(), "22,8000-8003");
+    assert!(ports.contains(6, 22) && ports.contains(17, 8003) && !ports.contains(6, 5900));
+    assert_ne!(listed.identity_digest, plain.identity_digest);
+    assert_ne!(listed.history_fingerprint(), plain.history_fingerprint());
+    let reordered =
+        config_from_profile(&section("peer-passthrough-ports = 22,8000-8003\n"), "test").unwrap();
+    assert_eq!(reordered.identity_digest, listed.identity_digest);
+    assert_eq!(
+        reordered.history_fingerprint(),
+        listed.history_fingerprint()
+    );
+
+    for (extra, expected) in [
+        ("peer-passthrough-ports = 0\n", "between 1 and 65535"),
+        ("peer-passthrough-ports = 5909-5900\n", "lower port"),
+        (
+            "peer-passthrough-ports = 22\npeer-passthrough-ports = 23\n",
+            "peer-passthrough-ports",
+        ),
+    ] {
+        let error = config_from_profile(&section(extra), "test").unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{extra}: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn rejects_incomplete_or_unroutable_sections() {
     for (section, expected) in [
         (

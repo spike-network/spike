@@ -1,6 +1,7 @@
 //! Bounded, runtime-owned L3 paths from tunnel peers to host services.
 
 use crate::runtime::network::tun_packet::TunPacketSink;
+use crate::runtime::outbound::wireguard::PassthroughPorts;
 use smoltcp::wire::{IpAddress, IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -15,6 +16,8 @@ mod tests;
 
 const MAX_FLOWS: usize = 1024;
 const TCP_IDLE: Duration = Duration::from_secs(30 * 60);
+/// Host-started UDP flows have no session timeout to inherit.
+const ORIGINATED_UDP_IDLE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct FlowKey {
@@ -106,16 +109,11 @@ fn parse_header(packet: &[u8], verify: bool) -> Option<Header> {
     })
 }
 
-fn candidate(packet: &[u8], local: &[IpAddr]) -> Option<Header> {
+fn candidate(packet: &[u8], local: &[IpAddr], ports: &PassthroughPorts) -> Option<Header> {
     let header = header(packet)?;
-    let port = header.key.destination.port();
     (usable_address(header.key.source.ip())
         && local.contains(&header.key.destination.ip())
-        && match header.key.protocol {
-            6 => port == 5900,
-            17 => (5900..=5909).contains(&port),
-            _ => false,
-        })
+        && ports.contains(header.key.protocol, header.key.destination.port()))
     .then_some(header)
 }
 
@@ -127,8 +125,8 @@ fn usable_address(ip: IpAddr) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn is_candidate(packet: &[u8], local: &[IpAddr]) -> bool {
-    candidate(packet, local).is_some()
+pub(crate) fn is_candidate(packet: &[u8], local: &[IpAddr], ports: &PassthroughPorts) -> bool {
+    candidate(packet, local, ports).is_some()
 }
 
 fn rewrite(packet: &mut [u8], header: Header, source: IpAddr, destination: IpAddr) -> Option<()> {
@@ -168,8 +166,20 @@ struct ActiveTun {
 struct Flow {
     host: Option<SocketAddr>,
     replies: TunPacketSink,
+    /// The session's passthrough ports, which bound the flows the host may start.
+    ports: PassthroughPorts,
     seen: Instant,
     idle: Duration,
+}
+
+/// How the host reaches a peer that already has a passthrough flow to it.
+#[derive(Clone, Debug)]
+struct Origin {
+    /// The tunnel address the peer uses for this node.
+    local: IpAddr,
+    replies: TunPacketSink,
+    ports: PassthroughPorts,
+    flows: usize,
 }
 
 #[derive(Debug, Default)]
@@ -178,6 +188,8 @@ struct State {
     active: Option<ActiveTun>,
     flows: HashMap<FlowKey, Flow>,
     reverse: HashMap<FlowKey, FlowKey>,
+    /// Keyed by host and peer address; holds one count per flow between them.
+    origins: HashMap<(IpAddr, IpAddr), Origin>,
     epoch: u64,
     #[cfg(target_os = "macos")]
     context: Option<Arc<macos::Snapshot>>,
@@ -199,7 +211,43 @@ impl State {
                 source: host,
                 destination: key.source,
             });
+            let pair = (host.ip(), key.source.ip());
+            if let Some(origin) = self.origins.get_mut(&pair) {
+                origin.flows = origin.flows.saturating_sub(1);
+                if origin.flows == 0 {
+                    self.origins.remove(&pair);
+                }
+            }
         }
+    }
+
+    fn insert(&mut self, key: FlowKey, flow: Flow) {
+        if let Some(host) = flow.host {
+            self.reverse.insert(
+                FlowKey {
+                    protocol: key.protocol,
+                    source: host,
+                    destination: key.source,
+                },
+                key,
+            );
+            self.origins
+                .entry((host.ip(), key.source.ip()))
+                .or_insert_with(|| Origin {
+                    local: key.destination.ip(),
+                    replies: flow.replies.clone(),
+                    ports: flow.ports.clone(),
+                    flows: 0,
+                })
+                .flows += 1;
+        }
+        self.flows.insert(key, flow);
+    }
+
+    fn clear(&mut self) {
+        self.flows.clear();
+        self.reverse.clear();
+        self.origins.clear();
     }
     fn expire(&mut self, now: Instant) {
         let old = self
@@ -239,8 +287,7 @@ impl Drop for Registration {
                 .is_some_and(|active| active.generation == self.generation)
             {
                 state.active = None;
-                state.flows.clear();
-                state.reverse.clear();
+                state.clear();
                 owner.has_replies.store(false, Ordering::Release);
                 #[cfg(target_os = "macos")]
                 {
@@ -391,7 +438,8 @@ impl HostPassthrough {
         replies: &TunPacketSink,
         host: Option<IpAddr>,
     ) -> bool {
-        match (candidate(packet, local), self.active()) {
+        let ports = PassthroughPorts::default();
+        match (candidate(packet, local, &ports), self.active()) {
             (Some(header), Some(active)) => self.forward_ready(
                 PacketRef {
                     bytes: packet,
@@ -414,8 +462,7 @@ impl HostPassthrough {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.generation = state.generation.saturating_add(1);
         let generation = state.generation;
-        state.flows.clear();
-        state.reverse.clear();
+        state.clear();
         self.has_replies.store(false, Ordering::Release);
         #[cfg(target_os = "macos")]
         {
@@ -444,10 +491,11 @@ impl HostPassthrough {
         &self,
         packet: &[u8],
         local: &[IpAddr],
+        ports: &PassthroughPorts,
         replies: &TunPacketSink,
         udp_idle: Duration,
     ) -> bool {
-        let Some(header) = candidate(packet, local) else {
+        let Some(header) = candidate(packet, local, ports) else {
             return false;
         };
         let now = Instant::now();
@@ -460,6 +508,7 @@ impl HostPassthrough {
                 header,
             },
             &active,
+            ports,
             || {
                 let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 state
@@ -491,13 +540,24 @@ impl HostPassthrough {
         now: Instant,
         udp_idle: Duration,
     ) -> bool {
-        self.forward_decide(packet, active, || Some(host), replies, now, udp_idle)
+        let ports = PassthroughPorts::default();
+        self.forward_decide(
+            packet,
+            active,
+            &ports,
+            || Some(host),
+            replies,
+            now,
+            udp_idle,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_decide(
         &self,
         packet: PacketRef<'_>,
         active: &ActiveTun,
+        ports: &PassthroughPorts,
         lookup: impl FnOnce() -> Option<Option<IpAddr>>,
         replies: &TunPacketSink,
         now: Instant,
@@ -584,16 +644,12 @@ impl HostPassthrough {
             host
         };
         state.remove(&header.key);
-        if let Some(reverse) = reverse.filter(|_| host.is_some()) {
-            state.reverse.insert(reverse, header.key);
-        }
-        self.has_replies
-            .store(!state.reverse.is_empty(), Ordering::Release);
-        state.flows.insert(
+        state.insert(
             header.key,
             Flow {
                 host,
                 replies: replies.clone(),
+                ports: ports.clone(),
                 seen: now,
                 idle: if header.key.protocol == 6 {
                     TCP_IDLE
@@ -602,6 +658,8 @@ impl HostPassthrough {
                 },
             },
         );
+        self.has_replies
+            .store(!state.reverse.is_empty(), Ordering::Release);
         let Some(host) = host else {
             return false;
         };
@@ -631,7 +689,7 @@ impl HostPassthrough {
         };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let Some(key) = state.reverse.get(&header.key).copied() else {
-            return false;
+            return self.originate(&mut state, packet, header, now);
         };
         let Some(flow) = state.flows.get_mut(&key) else {
             return false;
@@ -659,6 +717,67 @@ impl HostPassthrough {
         )
         .is_none()
         {
+            return true;
+        }
+        deliver(translated, packet, &replies, &active.sink);
+        true
+    }
+
+    /// Starts a flow for a packet the host sends from a passthrough port to a
+    /// peer that already reaches it through a passthrough flow, so the peer
+    /// sees it come from this node's tunnel address.
+    fn originate(&self, state: &mut State, packet: &[u8], header: Header, now: Instant) -> bool {
+        let key = header.key;
+        let Some(origin) = state.origins.get(&(key.source.ip(), key.destination.ip())) else {
+            return false;
+        };
+        if !origin.ports.contains(key.protocol, key.source.port()) || self::header(packet).is_none()
+        {
+            return false;
+        }
+        if key.protocol == 6 {
+            let tcp = TcpPacket::new_unchecked(&packet[header.offset..header.len]);
+            if !tcp.syn() || tcp.ack() {
+                return false;
+            }
+        }
+        let (local, replies, ports) = (origin.local, origin.replies.clone(), origin.ports.clone());
+        let Some(active) = state.active.clone() else {
+            return false;
+        };
+        let flow = FlowKey {
+            protocol: key.protocol,
+            source: key.destination,
+            destination: SocketAddr::new(local, key.source.port()),
+        };
+        if state.flows.contains_key(&flow) {
+            // A pinned decision not to pass this flow through stands.
+            return false;
+        }
+        if state.flows.len() >= MAX_FLOWS {
+            state.expire(now);
+            if state.flows.len() >= MAX_FLOWS {
+                return false;
+            }
+        }
+        state.insert(
+            flow,
+            Flow {
+                host: Some(key.source),
+                replies: replies.clone(),
+                ports,
+                seen: now,
+                idle: if key.protocol == 6 {
+                    TCP_IDLE
+                } else {
+                    ORIGINATED_UDP_IDLE
+                },
+            },
+        );
+        self.has_replies
+            .store(!state.reverse.is_empty(), Ordering::Release);
+        let mut translated = packet[..header.len].to_vec();
+        if rewrite(&mut translated, header, local, key.destination.ip()).is_none() {
             return true;
         }
         deliver(translated, packet, &replies, &active.sink);

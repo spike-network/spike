@@ -163,6 +163,7 @@ pub fn validate_wireguard_editor_fields(
                 super::parse_bool(value, "allow-peer-access").is_ok()
             }
             "listen-port" => super::parse_listen_port(value).is_ok(),
+            "peer-passthrough-ports" => super::PassthroughPorts::parse(value).is_ok(),
             "mtu" => value
                 .trim()
                 .parse::<usize>()
@@ -588,6 +589,40 @@ mod tests {
         ))
         .unwrap();
         assert!(!peers[0].fields.contains_key("endpoint"));
+    }
+
+    #[test]
+    fn passthrough_ports_accept_port_lists_only() {
+        let source = "[WireGuard shared]\nmtu = 1280\n";
+        let blocks = profile::wireguard_editor_blocks(source, "shared", true).unwrap();
+        let change = |value: &str| {
+            [WireGuardBlockChange {
+                header_line: blocks[0].header_line,
+                expected_header_raw: blocks[0].header_raw.clone(),
+                changes: vec![ProfileValueChange {
+                    key: "peer-passthrough-ports".into(),
+                    expected_value: String::new(),
+                    value: Some(value.into()),
+                }],
+                declarations: vec![],
+            }]
+        };
+        let updated = update_wireguard_editor_module_draft(
+            source,
+            "shared",
+            &[],
+            &[],
+            &change("22, 8000-8003"),
+        )
+        .unwrap();
+        assert!(updated.contains("peer-passthrough-ports = 22, 8000-8003"));
+        for invalid in ["0", "8003-8000", "22,,23", "mock-secret"] {
+            assert!(
+                update_wireguard_editor_module_draft(source, "shared", &[], &[], &change(invalid))
+                    .is_err_and(|error| !error.to_string().contains("mock-secret")),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

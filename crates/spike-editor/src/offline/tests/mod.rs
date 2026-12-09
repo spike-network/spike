@@ -1098,7 +1098,7 @@ fn tailscale_form_requests_bind_named_sources_and_reject_cross_section_edits() {
     .unwrap();
     assert_eq!(view.matches("[Tailscale second]").count(), 2);
     let schema = request(r#"{"command":"tailscale_schema"}"#).unwrap();
-    assert_eq!(schema["fields"].as_array().unwrap().len(), 15);
+    assert_eq!(schema["fields"].as_array().unwrap().len(), 16);
     assert!(
         schema["fields"]
             .as_array()

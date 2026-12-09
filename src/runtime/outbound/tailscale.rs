@@ -465,6 +465,17 @@ pub fn config_from_profile(profile: &Profile, section_name: &str) -> Result<Arc<
                 advertise_exit_node = parse_bool(value, "advertise-exit-node")?
             }
             "advertise-routes" => advertise_routes = parse_advertise_routes(value)?,
+            // Validated for profiles shared with WireGuard-style peer access. The
+            // official daemon here hands peer connections to local services
+            // itself, so no port can bypass it.
+            "peer-passthrough-ports" => {
+                if crate::runtime::outbound::wireguard::PassthroughPorts::parse(value)?.is_some() {
+                    tracing::warn!(
+                        section = section_name,
+                        "Tailscale peer-passthrough-ports has no effect with the userspace daemon"
+                    );
+                }
+            }
             other => bail!("unsupported [Tailscale {section_name}] key `{other}`"),
         }
     }

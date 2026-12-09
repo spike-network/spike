@@ -63,6 +63,7 @@ pub(crate) trait PeerInboundHandler: Send + Sync {
         &self,
         _packet: &[u8],
         _local: &[IpAddr],
+        _ports: &super::PassthroughPorts,
         _replies: &TunPacketSink,
     ) -> bool {
         false
@@ -78,8 +79,9 @@ pub(super) struct PeerInbound {
     forward: mpsc::Sender<ForwardPacket>,
     udp: mpsc::Sender<TunUdpDatagram>,
     flows: TrackedFlows,
+    /// The session's handler slot, reply sink and passthrough ports.
     #[cfg(target_os = "macos")]
-    host: (PeerInboundSlot, TunPacketSink),
+    host: (PeerInboundSlot, TunPacketSink, super::PassthroughPorts),
 }
 
 /// Packets that peer access sends back to peers.
@@ -186,7 +188,7 @@ pub(super) async fn start(
     let (reply_tx, replies) = mpsc::channel(NETWORK_PACKET_QUEUE);
     let reply_sink = TunPacketSink::new(reply_tx, config.mtu);
     #[cfg(target_os = "macos")]
-    let host = (slot.clone(), reply_sink.clone());
+    let host = (slot.clone(), reply_sink.clone(), config.passthrough_ports());
     let forwarder = tokio::spawn(run_forwarder(
         command,
         network_pipe.tx,
@@ -266,7 +268,7 @@ impl PeerInbound {
         {
             let handler = self.host.0.borrow().clone();
             if let Some(handler) = handler
-                && handler.forward_host_packet(&packet, &self.local, &self.host.1)
+                && handler.forward_host_packet(&packet, &self.local, &self.host.2, &self.host.1)
             {
                 return None;
             }
@@ -682,7 +684,11 @@ mod tests {
             udp: mpsc::channel(1).0,
             flows: TrackedFlows::default(),
             #[cfg(target_os = "macos")]
-            host: (watch::channel(None).1, TunPacketSink::for_test(1420).0),
+            host: (
+                watch::channel(None).1,
+                TunPacketSink::for_test(1420).0,
+                super::super::PassthroughPorts::default(),
+            ),
         };
         let now = Instant::now();
         let mut sent = udp(40_000);

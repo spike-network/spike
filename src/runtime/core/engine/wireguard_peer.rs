@@ -71,15 +71,16 @@ impl PeerInboundHandler for WireGuardPeerHandler {
         &self,
         packet: &[u8],
         local: &[IpAddr],
+        ports: &crate::runtime::outbound::wireguard::PassthroughPorts,
         replies: &TunPacketSink,
     ) -> bool {
-        if !crate::runtime::capture::peer_host::is_candidate(packet, local) {
+        if !crate::runtime::capture::peer_host::is_candidate(packet, local, ports) {
             return false;
         }
         crate::runtime::capture::peer_host::HostPassthrough::for_metrics(
             &self.conn_log.runtime_metrics(),
         )
-        .forward(packet, local, replies, self.udp_idle_timeout)
+        .forward(packet, local, ports, replies, self.udp_idle_timeout)
     }
 
     fn attach(&self, io: PeerInboundIo) {
