@@ -202,6 +202,7 @@ p12-keystore = "0.4"
 x509-parser = { version = "0.18", default-features = false }
 arc-swap = "1"
 notify = "8"
+aho-corasick = "1"
 regex = "1"
 regex-syntax = "0.8"
 fancy-regex = "0.20"

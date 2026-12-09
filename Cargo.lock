@@ -4292,6 +4292,7 @@ name = "spike-core"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "aho-corasick",
  "anyhow",
  "arc-swap",
  "axum",

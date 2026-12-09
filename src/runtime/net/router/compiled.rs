@@ -7,8 +7,9 @@ use crate::profile::{
 };
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::network::NetworkExpression;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::path::Path;
@@ -33,6 +34,8 @@ pub(super) struct CompiledRules {
     domain_exact: HashMap<String, usize>,
     /// Plain (non-extended) DOMAIN-SUFFIX rules in a reversed-label trie.
     domain_suffix: DomainSuffixTrie,
+    /// Plain (non-extended) DOMAIN-KEYWORD rules in an Aho-Corasick index.
+    domain_keyword: Option<DomainKeywordIndex>,
     /// Plain IP-CIDR/IP-CIDR6 rules indexed by family, prefix, and network.
     cidr: IpCidrIndex,
     /// First indexed CIDR rule which may initiate lazy DNS resolution.
@@ -147,13 +150,23 @@ impl CompiledRules {
             .enumerate()
             .filter_map(|(idx, compiled)| compiled.pre_matching.then_some(idx))
             .collect();
+        let (domain_keyword, keywords_indexed) = match DomainKeywordIndex::build(&rules) {
+            Ok(index) => (index, true),
+            Err(error) => {
+                debug!(
+                    error = %error,
+                    "failed to compile DOMAIN-KEYWORD index; falling back to linear scan"
+                );
+                (None, false)
+            }
+        };
         let address_dependent_unindexed_rules = rules
             .iter()
             .enumerate()
             .filter_map(|(idx, compiled)| {
                 (!compiled.pre_matching
                     && rule_depends_on_destination_ip(&compiled.matcher)
-                    && !is_indexed_rule(&compiled.matcher))
+                    && !is_indexed_rule(&compiled.matcher, keywords_indexed))
                 .then_some(idx)
             })
             .collect();
@@ -194,7 +207,8 @@ impl CompiledRules {
             .iter()
             .enumerate()
             .filter_map(|(idx, compiled)| {
-                (!compiled.pre_matching && !is_indexed_rule(&compiled.matcher)).then_some(idx)
+                (!compiled.pre_matching && !is_indexed_rule(&compiled.matcher, keywords_indexed))
+                    .then_some(idx)
             })
             .collect();
         let observes_process = rules
@@ -209,6 +223,7 @@ impl CompiledRules {
             scripts,
             domain_exact,
             domain_suffix,
+            domain_keyword,
             cidr,
             first_resolving_cidr_rule,
             unindexed_rules,
@@ -216,11 +231,20 @@ impl CompiledRules {
         }
     }
 
-    /// Lowest-index indexed domain rule (exact or suffix) matching `host`.
+    /// Lowest-index indexed domain rule (exact, suffix, or keyword) matching `host`.
     pub(super) fn domain_index_hit(&self, host: &str) -> Option<usize> {
         let exact = self.domain_exact.get(host).copied();
         let suffix = self.domain_suffix.lowest_match(host);
-        match (exact, suffix) {
+        let best = match (exact, suffix) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let keyword = self
+            .domain_keyword
+            .as_ref()
+            .filter(|index| best.is_none_or(|current| index.min_rule_index < current))
+            .and_then(|index| index.lowest_match(host));
+        match (best, keyword) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -369,6 +393,11 @@ impl CompiledRules {
         &self.unindexed_rules
     }
 
+    #[cfg(test)]
+    pub(super) fn has_domain_keyword_index(&self) -> bool {
+        self.domain_keyword.is_some()
+    }
+
     pub(super) fn indexed_hit(
         &self,
         host: &str,
@@ -415,6 +444,97 @@ impl DomainSuffixTrie {
             node = next;
             if let Some(idx) = node.rule {
                 best = Some(best.map_or(idx, |existing| existing.min(idx)));
+            }
+        }
+        best
+    }
+}
+
+/// Multi-pattern substring index mapping hosts to the lowest-index matching
+/// plain `DOMAIN-KEYWORD` rule.
+///
+/// Empty keywords match every host (matching `str::contains("")`) and are
+/// tracked separately so the Aho-Corasick automaton only compiles non-empty
+/// patterns.
+#[derive(Debug, Clone)]
+struct DomainKeywordIndex {
+    matcher: Option<AhoCorasick>,
+    /// Pattern ID -> lowest declaration index for that non-empty keyword.
+    rule_indices: Vec<usize>,
+    /// Lowest declaration index of any plain `DOMAIN-KEYWORD` with an empty
+    /// keyword, which matches every host unconditionally.
+    empty_keyword_rule: Option<usize>,
+    /// Minimum rule index stored anywhere in this index, enabling early exit.
+    min_rule_index: usize,
+}
+
+impl DomainKeywordIndex {
+    fn build(rules: &[CompiledMatchRule]) -> Result<Option<Self>, aho_corasick::BuildError> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut patterns: Vec<&str> = Vec::new();
+        let mut rule_indices: Vec<usize> = Vec::new();
+        let mut empty_keyword_rule: Option<usize> = None;
+
+        for (idx, compiled) in rules.iter().enumerate() {
+            if compiled.pre_matching {
+                continue;
+            }
+            if let MatchRule::DomainKeyword {
+                keyword,
+                extended: false,
+                ..
+            } = &compiled.matcher
+            {
+                if keyword.is_empty() {
+                    empty_keyword_rule.get_or_insert(idx);
+                } else if seen.insert(keyword.as_str()) {
+                    patterns.push(keyword.as_str());
+                    rule_indices.push(idx);
+                }
+            }
+        }
+
+        if patterns.is_empty() && empty_keyword_rule.is_none() {
+            return Ok(None);
+        }
+
+        let matcher = if patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .build(&patterns)?,
+            )
+        };
+        rule_indices.shrink_to_fit();
+        let min_rule_index = [empty_keyword_rule, rule_indices.first().copied()]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("non-empty keyword index has at least one rule");
+
+        Ok(Some(Self {
+            matcher,
+            rule_indices,
+            empty_keyword_rule,
+            min_rule_index,
+        }))
+    }
+
+    /// Lowest rule index among all plain `DOMAIN-KEYWORD` rules matching `host`.
+    fn lowest_match(&self, host: &str) -> Option<usize> {
+        let mut best = self.empty_keyword_rule;
+        if best == Some(self.min_rule_index) {
+            return best;
+        }
+        if let Some(matcher) = &self.matcher {
+            for matched in matcher.find_overlapping_iter(host) {
+                let idx = self.rule_indices[matched.pattern().as_usize()];
+                best = Some(best.map_or(idx, |current| current.min(idx)));
+                if idx == self.min_rule_index {
+                    break;
+                }
             }
         }
         best
@@ -1285,7 +1405,7 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
     }
 }
 
-fn is_indexed_domain_rule(rule: &MatchRule) -> bool {
+fn is_indexed_domain_rule(rule: &MatchRule, keywords_indexed: bool) -> bool {
     matches!(
         rule,
         MatchRule::Domain {
@@ -1295,11 +1415,18 @@ fn is_indexed_domain_rule(rule: &MatchRule) -> bool {
             extended: false,
             ..
         }
-    )
+    ) || (keywords_indexed
+        && matches!(
+            rule,
+            MatchRule::DomainKeyword {
+                extended: false,
+                ..
+            }
+        ))
 }
 
-fn is_indexed_rule(rule: &MatchRule) -> bool {
-    is_indexed_domain_rule(rule) || matches!(rule, MatchRule::IpCidr { .. })
+fn is_indexed_rule(rule: &MatchRule, keywords_indexed: bool) -> bool {
+    is_indexed_domain_rule(rule, keywords_indexed) || matches!(rule, MatchRule::IpCidr { .. })
 }
 
 pub(super) fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {

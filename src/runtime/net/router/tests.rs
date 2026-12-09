@@ -1857,4 +1857,603 @@ async fn failed_resolution_stops_before_later_non_final_rules() {
     assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
 }
 
+fn reference_domain_candidates(meta: &RequestMeta, host: &str, extended: bool) -> Vec<String> {
+    let mut candidates = vec![host.to_string()];
+    if extended {
+        for raw in [meta.tls_sni.as_deref(), meta.http_host.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let normalized = normalize_host(raw);
+            if !normalized.is_empty() && normalized.as_ref() != host {
+                candidates.push(normalized.into_owned());
+            }
+        }
+    }
+    candidates
+}
+
+fn reference_cond_matches(
+    cond: &compiled::MatchCond,
+    meta: &RequestMeta,
+    host: &str,
+    ip: Option<IpAddr>,
+) -> bool {
+    match cond {
+        compiled::MatchCond::Domain {
+            host: expected,
+            extended,
+        } => reference_domain_candidates(meta, host, *extended)
+            .iter()
+            .any(|candidate| candidate == expected),
+        compiled::MatchCond::DomainSuffix { suffix, extended } => {
+            reference_domain_candidates(meta, host, *extended)
+                .iter()
+                .any(|candidate| domain_suffix_match(candidate, suffix))
+        }
+        compiled::MatchCond::DomainKeyword { keyword, extended } => {
+            reference_domain_candidates(meta, host, *extended)
+                .iter()
+                .any(|candidate| candidate.contains(keyword))
+        }
+        compiled::MatchCond::IpCidr { net, .. } => ip.is_some_and(|addr| net.contains(addr)),
+        compiled::MatchCond::DestPort { ports } => ports.contains(meta.port),
+        compiled::MatchCond::And { children } => children
+            .iter()
+            .all(|child| reference_cond_matches(child, meta, host, ip)),
+        compiled::MatchCond::Or { children } => children
+            .iter()
+            .any(|child| reference_cond_matches(child, meta, host, ip)),
+        compiled::MatchCond::Not { child } => !reference_cond_matches(child, meta, host, ip),
+        compiled::MatchCond::Never => false,
+        other => panic!("unexpected condition in reference matcher: {other:?}"),
+    }
+}
+
+fn reference_linear_match(router: &Router, meta: &RequestMeta) -> (Option<usize>, String, String) {
+    let host = normalize_host(&meta.host);
+    let ip = meta.ip.or_else(|| host.parse().ok());
+    for (idx, compiled) in router.compiled.iter_rules() {
+        if compiled.pre_matching {
+            continue;
+        }
+        let matched = match &compiled.matcher {
+            compiled::MatchRule::Domain {
+                host: expected,
+                extended,
+                ..
+            } => reference_domain_candidates(meta, &host, *extended)
+                .iter()
+                .any(|candidate| candidate == expected),
+            compiled::MatchRule::DomainSuffix {
+                suffix, extended, ..
+            } => reference_domain_candidates(meta, &host, *extended)
+                .iter()
+                .any(|candidate| domain_suffix_match(candidate, suffix)),
+            compiled::MatchRule::DomainKeyword {
+                keyword, extended, ..
+            } => reference_domain_candidates(meta, &host, *extended)
+                .iter()
+                .any(|candidate| candidate.contains(keyword)),
+            compiled::MatchRule::IpCidr { net, .. } => ip.is_some_and(|addr| net.contains(addr)),
+            compiled::MatchRule::DestPort { ports, .. } => ports.contains(meta.port),
+            compiled::MatchRule::And { children, .. } => children
+                .iter()
+                .all(|child| reference_cond_matches(child, meta, &host, ip)),
+            compiled::MatchRule::Or { children, .. } => children
+                .iter()
+                .any(|child| reference_cond_matches(child, meta, &host, ip)),
+            compiled::MatchRule::Not { child, .. } => {
+                !reference_cond_matches(child, meta, &host, ip)
+            }
+            compiled::MatchRule::Final {
+                accepts_dns_failure,
+                ..
+            } => !meta.dns_failed || *accepts_dns_failure,
+            compiled::MatchRule::Skip => false,
+            other => panic!("unexpected rule in reference matcher: {other:?}"),
+        };
+        if matched {
+            let policy = compiled::rule_policy(&compiled.matcher)
+                .expect("matching rule has policy")
+                .to_owned();
+            let rule_type = compiled::rule_type_name(&compiled.matcher).to_owned();
+            return (Some(idx), policy, rule_type);
+        }
+    }
+    (None, "DIRECT".into(), "DEFAULT".into())
+}
+
+fn assert_matches_linear(router: &Router, meta: &RequestMeta) {
+    let detail = router.match_detail(meta, None);
+    let expected = reference_linear_match(router, meta);
+    assert_eq!(
+        (detail.rule_index, detail.policy, detail.rule_type),
+        expected,
+        "mismatch for meta={meta:?}"
+    );
+}
+
+#[test]
+fn domain_keyword_index_preserves_declaration_order_for_overlapping_keywords() {
+    let later_start_earlier_rule = router(
+        "[Rule]\n\
+         DOMAIN-KEYWORD,bar,PROXY_A\n\
+         DOMAIN-KEYWORD,foobar,PROXY_B\n\
+         FINAL,DIRECT\n",
+    );
+    assert_eq!(later_start_earlier_rule.compiled.unindexed_rules(), [2]);
+    let foobar = RequestMeta {
+        host: "foobar.example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+    let detail = later_start_earlier_rule.match_detail(&foobar, None);
+    assert_eq!(detail.rule_index, Some(0));
+    assert_eq!(detail.policy, "PROXY_A");
+    assert_matches_linear(&later_start_earlier_rule, &foobar);
+
+    let longer_earlier_rule = router(
+        "[Rule]\n\
+         DOMAIN-KEYWORD,foobar,PROXY_A\n\
+         DOMAIN-KEYWORD,foo,PROXY_B\n\
+         FINAL,DIRECT\n",
+    );
+    let detail = longer_earlier_rule.match_detail(&foobar, None);
+    assert_eq!(detail.rule_index, Some(0));
+    assert_eq!(detail.policy, "PROXY_A");
+    assert_matches_linear(&longer_earlier_rule, &foobar);
+
+    let complex = router(
+        "[Rule]\n\
+         DOMAIN-KEYWORD,zzz,P_ZZZ\n\
+         DOMAIN-KEYWORD,bar,P_BAR\n\
+         DOMAIN-KEYWORD,foobar,P_FOOBAR\n\
+         DOMAIN-KEYWORD,foo,P_FOO\n\
+         DOMAIN-KEYWORD,bc,P_BC\n\
+         DOMAIN-KEYWORD,abc,P_ABC\n\
+         DOMAIN-KEYWORD,ab,P_AB\n\
+         DOMAIN-KEYWORD,a,P_A\n\
+         FINAL,DIRECT\n",
+    );
+    assert_eq!(complex.compiled.unindexed_rules(), [8]);
+    for host in [
+        "foobar.example.test",
+        "foo.example.test",
+        "bar.example.test",
+        "FOOBAR.EXAMPLE.TEST.",
+        "xx-abc-yy.example.test",
+        "xx-ab-yy.example.test",
+        "xx-bc-yy.example.test",
+        "xx-a-yy.example.test",
+        "zzz-foobar.example.test",
+        "unmatched.example.test",
+    ] {
+        assert_matches_linear(
+            &complex,
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn domain_keyword_index_deduplicates_keywords_keeping_lowest_index() {
+    let r = router(
+        "[Rule]\n\
+         DEST-PORT,8443,PORT_EARLY\n\
+         DOMAIN-KEYWORD,CDN,FIRST_CDN\n\
+         DOMAIN-KEYWORD,media,MEDIA\n\
+         DOMAIN-KEYWORD,cdn,SECOND_CDN\n\
+         DOMAIN-KEYWORD,Cdn,THIRD_CDN\n\
+         FINAL,DIRECT\n",
+    );
+    assert!(r.compiled.has_domain_keyword_index());
+    assert_eq!(r.compiled.unindexed_rules(), [0, 5]);
+    for host in [
+        "edge.cdn.example.test",
+        "EDGE.CDN.EXAMPLE.TEST",
+        "media.cdn.example.test",
+        "media.example.test",
+        "other.example.test",
+    ] {
+        assert_matches_linear(
+            &r,
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn domain_keyword_index_handles_empty_keywords() {
+    use crate::profile::{ExpandedRule, ParsedRule};
+
+    let make_keyword = |keyword: &str, policy: &str| ExpandedRule {
+        rule: ParsedRule {
+            rtype: "DOMAIN-KEYWORD".into(),
+            value: Some(keyword.into()),
+            policy: Some(policy.into()),
+            flags: Vec::new(),
+            params: Vec::new(),
+            raw: format!("DOMAIN-KEYWORD,{keyword},{policy}"),
+        },
+        origin: "test".into(),
+        line: None,
+        file: None,
+    };
+    let make_final = |policy: &str| ExpandedRule {
+        rule: ParsedRule {
+            rtype: "FINAL".into(),
+            value: None,
+            policy: Some(policy.into()),
+            flags: Vec::new(),
+            params: Vec::new(),
+            raw: format!("FINAL,{policy}"),
+        },
+        origin: "test".into(),
+        line: None,
+        file: None,
+    };
+
+    // Only empty keyword rules (including duplicate empty keyword).
+    let only_empty = Router::from_compiled(CompiledRules::from_expanded_rules(
+        vec![
+            make_keyword("", "EMPTY_FIRST"),
+            make_keyword("", "EMPTY_SECOND"),
+            make_final("DIRECT"),
+        ],
+        HashMap::new(),
+    ));
+    assert!(only_empty.compiled.has_domain_keyword_index());
+    assert_eq!(only_empty.compiled.unindexed_rules(), [2]);
+    for host in ["", "any.example.test"] {
+        assert_matches_linear(
+            &only_empty,
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+        );
+    }
+
+    // Non-empty keyword before empty keyword.
+    let nonempty_before_empty = Router::from_compiled(CompiledRules::from_expanded_rules(
+        vec![
+            make_keyword("alpha", "ALPHA"),
+            make_keyword("", "EMPTY_CATCH"),
+            make_keyword("beta", "BETA"),
+            make_final("DIRECT"),
+        ],
+        HashMap::new(),
+    ));
+    assert_eq!(nonempty_before_empty.compiled.unindexed_rules(), [3]);
+    for host in [
+        "",
+        "alpha.example.test",
+        "beta.example.test",
+        "other.example.test",
+    ] {
+        assert_matches_linear(
+            &nonempty_before_empty,
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+        );
+    }
+
+    // Empty keyword before non-empty keyword.
+    let empty_before_nonempty = Router::from_compiled(CompiledRules::from_expanded_rules(
+        vec![
+            make_keyword("", "EMPTY_WIN"),
+            make_keyword("alpha", "ALPHA"),
+            make_final("DIRECT"),
+        ],
+        HashMap::new(),
+    ));
+    assert_eq!(empty_before_nonempty.compiled.unindexed_rules(), [2]);
+    for host in ["", "alpha.example.test", "other.example.test"] {
+        assert_matches_linear(
+            &empty_before_nonempty,
+            &RequestMeta {
+                host: host.into(),
+                port: 443,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn domain_keyword_index_matches_linear_scan_with_mixed_rules() {
+    let r = router(
+        "[Rule]\n\
+         DOMAIN-KEYWORD,early-pre,PRE_KW,pre-matching\n\
+         DOMAIN-KEYWORD,ext-only,EXT_KW,extended-matching\n\
+         DOMAIN,exact.example.test,EXACT\n\
+         DOMAIN-SUFFIX,suffix.example.test,SUFFIX\n\
+         DOMAIN-KEYWORD,shared,KW_SHARED\n\
+         IP-CIDR,203.0.113.0/24,CIDR_NO_RESOLVE,no-resolve\n\
+         AND,((DOMAIN-KEYWORD,combo),(DEST-PORT,8443)),AND_COMBO\n\
+         OR,((DOMAIN-KEYWORD,or-hit),(DEST-PORT,9443)),OR_HIT\n\
+         IP-CIDR,198.51.100.0/24,CIDR_RESOLVE\n\
+         DOMAIN-KEYWORD,late-kw,KW_LATE\n\
+         AND,((DEST-PORT,7443),(NOT,((DOMAIN-KEYWORD,skip-not)))),NOT_GATE\n\
+         NOT,((DOMAIN-KEYWORD,allow-final)),TOP_NOT\n\
+         FINAL,FALLBACK\n",
+    );
+
+    assert!(r.compiled.has_domain_keyword_index());
+    assert_eq!(r.compiled.pre_matching_rules, [0]);
+    // Plain DOMAIN(2), DOMAIN-SUFFIX(3), DOMAIN-KEYWORD(4, 9), IP-CIDR(5, 8) are indexed;
+    // pre-matching(0) is extracted separately.
+    assert_eq!(r.compiled.unindexed_rules(), [1, 6, 7, 10, 11, 12]);
+
+    // Pre-matching keyword matches in match_pre_matching, not in match_detail.
+    let pre_meta = RequestMeta {
+        host: "early-pre.allow-final.example.test".into(),
+        port: 443,
+        ..Default::default()
+    };
+    let pre = r
+        .match_pre_matching(&pre_meta, None)
+        .expect("pre-matching keyword must hit");
+    assert_eq!(pre.policy, "PRE_KW");
+    assert_eq!(pre.rule_index, Some(0));
+    assert_matches_linear(&r, &pre_meta);
+
+    let cases = [
+        RequestMeta {
+            host: "exact.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "shared.suffix.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "shared.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "plain.example.test".into(),
+            port: 443,
+            tls_sni: Some("EXT-ONLY.example.test".into()),
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "shared.example.test".into(),
+            port: 443,
+            http_host: Some("ext-only.example.test".into()),
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "late-kw.example.test".into(),
+            port: 443,
+            ip: Some("203.0.113.5".parse().unwrap()),
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "combo.late-kw.example.test".into(),
+            port: 8443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "combo.late-kw.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "or-hit.late-kw.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "late-kw.example.test".into(),
+            port: 9443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "late-kw.example.test".into(),
+            port: 443,
+            ip: Some("198.51.100.9".parse().unwrap()),
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "late-kw.example.test".into(),
+            port: 7443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "allow-final.example.test".into(),
+            port: 7443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "skip-not.allow-final.example.test".into(),
+            port: 7443,
+            ..Default::default()
+        },
+        RequestMeta {
+            host: "unmatched.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+    ];
+    for meta in &cases {
+        assert_matches_linear(&r, meta);
+    }
+}
+
+#[tokio::test]
+async fn domain_keyword_index_preserves_lazy_dns_order_and_address_compatibility() {
+    let mut dns_cfg = crate::runtime::dns::DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    };
+    dns_cfg.static_hosts.insert(
+        "early-kw.example.test".into(),
+        vec!["203.0.113.10".parse().unwrap()],
+    );
+    dns_cfg.static_hosts.insert(
+        "late-kw-mixed.example.test".into(),
+        vec![
+            "198.51.100.10".parse().unwrap(),
+            "203.0.113.10".parse().unwrap(),
+        ],
+    );
+    dns_cfg.static_hosts.insert(
+        "late-kw-cidr.example.test".into(),
+        vec![
+            "203.0.113.20".parse().unwrap(),
+            "198.51.100.20".parse().unwrap(),
+        ],
+    );
+    let dns = DnsResolver::new(dns_cfg);
+
+    let r = router(
+        "[Rule]\n\
+         DOMAIN-KEYWORD,early-kw,EARLY_KW\n\
+         IP-CIDR,203.0.113.0/24,CIDR_PROXY\n\
+         DOMAIN-KEYWORD,late-kw,LATE_KW\n\
+         FINAL,DIRECT\n",
+    );
+
+    // Keyword before resolving CIDR must short-circuit without DNS lookup.
+    let early = r
+        .match_meta_async(
+            RequestMeta {
+                host: "early-kw.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(early.policy, "EARLY_KW");
+    assert_eq!(early.rule_index, Some(0));
+    assert!(early.resolved_addresses.is_unresolved());
+
+    // Resolving CIDR before keyword: first IP misses CIDR -> LATE_KW wins,
+    // and the second IP (which would hit CIDR_PROXY) is filtered out.
+    let late_miss_cidr = r
+        .match_meta_async(
+            RequestMeta {
+                host: "late-kw-mixed.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(late_miss_cidr.policy, "LATE_KW");
+    assert_eq!(late_miss_cidr.rule_index, Some(2));
+    assert_eq!(
+        late_miss_cidr.resolved_addresses.addresses(),
+        Some(["198.51.100.10".parse().unwrap()].as_slice())
+    );
+
+    // Resolving CIDR before keyword: first IP hits CIDR -> CIDR_PROXY wins,
+    // and the second IP (which would fall through to LATE_KW) is filtered out.
+    let late_hit_cidr = r
+        .match_meta_async(
+            RequestMeta {
+                host: "late-kw-cidr.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            Some(dns.as_ref()),
+            None,
+        )
+        .await;
+    assert_eq!(late_hit_cidr.policy, "CIDR_PROXY");
+    assert_eq!(late_hit_cidr.rule_index, Some(1));
+    assert_eq!(
+        late_hit_cidr.resolved_addresses.addresses(),
+        Some(["203.0.113.20".parse().unwrap()].as_slice())
+    );
+}
+
+#[test]
+fn domain_keyword_index_zero_200_and_1000_keyword_tables() {
+    let no_plain_keywords = router(
+        "[Rule]\n\
+         DOMAIN,only.example.test,EXACT\n\
+         DOMAIN-SUFFIX,zone.example.test,SUFFIX\n\
+         DOMAIN-KEYWORD,ext,EXT,extended-matching\n\
+         DOMAIN-KEYWORD,pre,PRE,pre-matching\n\
+         FINAL,DIRECT\n",
+    );
+    assert!(!no_plain_keywords.compiled.has_domain_keyword_index());
+    assert_eq!(no_plain_keywords.compiled.unindexed_rules(), [2, 4]);
+
+    for count in [200usize, 1000] {
+        let mut config = String::from("[Rule]\nDEST-PORT,8443,EARLY\n");
+        for index in 0..count {
+            config.push_str(&format!("DOMAIN-KEYWORD,kw-token-{index:04},KW-{index}\n"));
+        }
+        config.push_str("FINAL,FALLBACK\n");
+        let r = router(&config);
+
+        assert!(r.compiled.has_domain_keyword_index());
+        assert_eq!(r.compiled.unindexed_rules(), [0, count + 1]);
+
+        let probes = [
+            RequestMeta {
+                host: "edge.kw-token-0000.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            RequestMeta {
+                host: format!("edge.kw-token-{:04}.example.test", count / 2),
+                port: 443,
+                ..Default::default()
+            },
+            RequestMeta {
+                host: format!("EDGE.KW-TOKEN-{:04}.EXAMPLE.TEST", count - 1),
+                port: 443,
+                ..Default::default()
+            },
+            // Contains both a later and an earlier keyword; earlier index must win.
+            RequestMeta {
+                host: format!(
+                    "kw-token-{:04}.kw-token-{:04}.example.test",
+                    count - 1,
+                    count / 3
+                ),
+                port: 443,
+                ..Default::default()
+            },
+            // Unindexed earlier DEST-PORT wins over indexed keyword.
+            RequestMeta {
+                host: "edge.kw-token-0000.example.test".into(),
+                port: 8443,
+                ..Default::default()
+            },
+            RequestMeta {
+                host: "unmatched.assets.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+        ];
+        for meta in &probes {
+            assert_matches_linear(&r, meta);
+        }
+    }
+}
+
 mod extra;
