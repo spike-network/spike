@@ -1,7 +1,7 @@
 //! Obfuscated QUIC UDP socket wrapper for Hysteria2 (Salamander XOR + optional Gecko framing).
 
 use crate::gecko::{self, GeckoReassembler};
-use anyhow::{Result, bail};
+use crate::salamander::SalamanderKey;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -98,7 +98,7 @@ fn deliver_obfs_packet(
 /// Quinn UDP socket with optional Gecko framing + Salamander XOR.
 pub(super) struct ObfsUdp {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
-    psk: Vec<u8>,
+    key: Option<SalamanderKey>,
     gecko: bool,
     write_q: std::sync::Mutex<VecDeque<QueuedObfsTransmit>>,
     pub(super) send_scratch: std::sync::Mutex<Vec<u8>>,
@@ -153,49 +153,23 @@ impl std::fmt::Debug for ObfsUdp {
     }
 }
 
-fn salamander_obfuscate_into(psk: &[u8], plaintext: &[u8], out: &mut Vec<u8>) -> Result<()> {
-    use blake2::{Blake2b256, Digest};
-    use rand::Rng;
-
-    if psk.len() < 4 {
-        bail!("salamander PSK must be at least 4 bytes");
-    }
-    let mut salt = [0u8; SALAMANDER_OVERHEAD as usize];
-    rand::rng().fill_bytes(&mut salt);
-    let key: [u8; 32] = Blake2b256::new()
-        .chain_update(psk)
-        .chain_update(salt)
-        .finalize()
-        .into();
-    let total = salt.len() + plaintext.len();
-    out.clear();
-    out.resize(total, 0);
-    out[..salt.len()].copy_from_slice(&salt);
-    for (dst_chunk, src_chunk) in out[salt.len()..]
-        .chunks_mut(key.len())
-        .zip(plaintext.chunks(key.len()))
-    {
-        for ((dst, &src), &k) in dst_chunk.iter_mut().zip(src_chunk.iter()).zip(key.iter()) {
-            *dst = src ^ k;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(feature = "bench-internals")]
 pub(crate) fn bench_salamander_obfuscate_into(
     psk: &[u8],
     plaintext: &[u8],
     out: &mut Vec<u8>,
-) -> Result<()> {
-    salamander_obfuscate_into(psk, plaintext, out)
+) -> anyhow::Result<()> {
+    let key = SalamanderKey::new(psk)?;
+    key.obfuscate_into(plaintext, out);
+    Ok(())
 }
 
 impl ObfsUdp {
     pub(super) fn new(inner: Arc<dyn quinn::AsyncUdpSocket>, psk: Vec<u8>, gecko: bool) -> Self {
+        let key = SalamanderKey::new(&psk).ok();
         Self {
             inner,
-            psk,
+            key,
             gecko,
             write_q: std::sync::Mutex::new(VecDeque::new()),
             send_scratch: std::sync::Mutex::new(Vec::new()),
@@ -259,6 +233,13 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
         self.flush_write_q()?;
 
+        let key = self.key.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "salamander PSK must be at least 4 bytes",
+            )
+        })?;
+
         let is_single_segment = !matches!(
             transmit.segment_size,
             Some(size) if size > 0 && size < transmit.contents.len()
@@ -275,8 +256,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                 .send_scratch
                 .lock()
                 .map_err(|_| std::io::Error::other("obfs send scratch lock"))?;
-            salamander_obfuscate_into(&self.psk, transmit.contents, &mut wire)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            key.obfuscate_into(transmit.contents, &mut wire);
             let single = quinn::udp::Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
@@ -306,8 +286,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                 )
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 for frag in frags {
-                    let wire = crate::salamander::obfuscate(&self.psk, &frag)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    let wire = key.obfuscate(&frag);
                     queued.push_back(QueuedObfsTransmit {
                         destination: transmit.destination,
                         ecn: transmit.ecn,
@@ -316,8 +295,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                     });
                 }
             } else {
-                let wire = crate::salamander::obfuscate(&self.psk, segment)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let wire = key.obfuscate(segment);
                 queued.push_back(QueuedObfsTransmit {
                     destination: transmit.destination,
                     ecn: transmit.ecn,
@@ -452,17 +430,17 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                             got
                         };
                         for segment in scratch_bufs[i][..got].chunks(stride) {
+                            let Some(key) = self.key.as_ref() else {
+                                continue;
+                            };
                             let plain_est =
                                 segment.len().saturating_sub(SALAMANDER_OVERHEAD as usize);
                             if plain_est == 0 {
                                 continue;
                             }
                             if delivered < cap && plain_est <= bufs[delivered].len() {
-                                let Ok(plain_len) = crate::salamander::deobfuscate(
-                                    &self.psk,
-                                    segment,
-                                    &mut bufs[delivered],
-                                ) else {
+                                let Ok(plain_len) = key.deobfuscate(segment, &mut bufs[delivered])
+                                else {
                                     continue;
                                 };
                                 if plain_len == 0 {
@@ -493,11 +471,9 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                             if plain_scratch.len() < plain_est {
                                 plain_scratch.resize(plain_est, 0);
                             }
-                            let Ok(plain_len) = crate::salamander::deobfuscate(
-                                &self.psk,
-                                segment,
-                                &mut plain_scratch[..plain_est],
-                            ) else {
+                            let Ok(plain_len) =
+                                key.deobfuscate(segment, &mut plain_scratch[..plain_est])
+                            else {
                                 continue;
                             };
                             let plain = &plain_scratch[..plain_len];

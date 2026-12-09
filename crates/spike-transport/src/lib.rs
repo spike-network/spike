@@ -22,6 +22,7 @@ mod route_cache;
 #[cfg(target_os = "linux")]
 #[path = "route/route_interface.rs"]
 mod route_interface;
+pub mod simd;
 #[path = "socket/socket.rs"]
 mod socket;
 #[cfg(any(unix, windows))]
