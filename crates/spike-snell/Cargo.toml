@@ -17,10 +17,6 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
-argon2 = { version = "0.6", default-features = false, features = [
-  "alloc",
-  "password-hash",
-] }
 blake2 = "0.11"
 bytes = "1"
 getrandom = "0.4"
@@ -31,5 +27,9 @@ tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] 
 
 [dev-dependencies]
 aes-gcm = { version = "0.11", features = ["aes"] }
+argon2 = { version = "0.6", default-features = false, features = [
+  "alloc",
+  "password-hash",
+] }
 chacha20poly1305 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

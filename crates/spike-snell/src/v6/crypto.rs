@@ -61,13 +61,7 @@ impl V6Aead {
 
 /// Argon2id(psk, salt, t=3, m=8 KiB, p=1) truncated to the first 16 bytes.
 pub(crate) fn derive_key(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
-    let params = argon2::Params::new(8, 3, 1, Some(32))
-        .map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?;
-    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut out = [0u8; 32];
-    argon
-        .hash_password_into(psk, salt, &mut out)
-        .map_err(|e| anyhow::anyhow!("argon2id derive: {e}"))?;
+    let out = crate::snell_kdf32(psk, salt)?;
     Ok(out[..16].try_into().unwrap())
 }
 

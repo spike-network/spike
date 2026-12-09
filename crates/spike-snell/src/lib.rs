@@ -3,6 +3,7 @@
 //! Physical dialing, optional obfuscation, routing, and reuse lifecycle stay
 //! in `spike-core`; this crate owns the wire protocol implementations.
 
+mod argon2_simd;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod bench;
@@ -15,7 +16,6 @@ pub use legacy::SnellLegacyConn;
 pub use v4_v5::SnellConn;
 
 use anyhow::{Context, Result, bail};
-use argon2::{Algorithm, Argon2, Params, Version};
 use rand::Rng;
 use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::error::Unspecified;
@@ -87,14 +87,8 @@ fn snell_kdf(psk: &[u8], salt: &[u8]) -> Result<[u8; 16]> {
 
 /// Argon2id t=3, m=8 KiB, p=1 -> 32-byte key. v1 uses all 32 bytes;
 /// v2+ take the first 16.
-fn snell_kdf32(psk: &[u8], salt: &[u8]) -> Result<[u8; 32]> {
-    let params =
-        Params::new(8, 3, 1, Some(32)).map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?;
-    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
-    a2.hash_password_into(psk, salt, &mut out)
-        .map_err(|e| anyhow::anyhow!("argon2: {e}"))?;
-    Ok(out)
+pub(crate) fn snell_kdf32(psk: &[u8], salt: &[u8]) -> Result<[u8; 32]> {
+    argon2_simd::snell_argon2id_32(psk, salt)
 }
 
 /// AES-128-GCM on ring's assembly, which keeps its speed under the release
