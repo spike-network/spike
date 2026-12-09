@@ -240,7 +240,7 @@ fn encode_ipv6_udp_reply_packet(
     packet[44..46].copy_from_slice(&(udp_len as u16).to_be_bytes());
     packet[48..].copy_from_slice(payload);
     let pseudo = ipv6_pseudo_header(*destination.ip(), *source.ip(), udp_len, 17)?;
-    let checksum = internet_checksum(&[&pseudo, &packet[40..]]);
+    let checksum = internet_checksum(&[&pseudo, &packet[40..48], payload]);
     packet[46..48].copy_from_slice(&if checksum == 0 { u16::MAX } else { checksum }.to_be_bytes());
     fragment_ipv6_packet_to_mtu(packet, mtu, fragment_id)
 }
@@ -342,7 +342,7 @@ fn encode_ipv4_udp_reply_packet(
     pseudo_header[4..8].copy_from_slice(&source.ip().octets());
     pseudo_header[9] = 17;
     pseudo_header[10..12].copy_from_slice(&udp_length.to_be_bytes());
-    let udp_checksum = internet_checksum(&[&pseudo_header, &packet[20..]]);
+    let udp_checksum = internet_checksum(&[&pseudo_header, &packet[20..28], payload]);
     packet[26..28].copy_from_slice(
         &if udp_checksum == 0 {
             u16::MAX
@@ -536,8 +536,8 @@ fn add_carry_u64(a: u64, b: u64) -> u64 {
 
 #[inline]
 fn fold_u64_to_u16_native(sum: u64) -> u16 {
-    let sum = (sum & 0xffff) + ((sum >> 16) & 0xffff) + ((sum >> 32) & 0xffff) + (sum >> 48);
-    let sum = (sum as u32 & 0xffff) + (sum as u32 >> 16);
+    let sum = (sum & 0xffff_ffff) + (sum >> 32);
+    let sum = (sum & 0xffff) + ((sum >> 16) & 0xffff) + (sum >> 32);
     ((sum & 0xffff) + (sum >> 16)) as u16
 }
 
@@ -585,6 +585,7 @@ pub(crate) fn internet_checksum_sum(bytes: &[u8]) -> u64 {
     }
 }
 
+#[inline]
 pub(crate) fn internet_checksum(parts: &[&[u8]]) -> u16 {
     let mut sum = 0_u64;
     for part in parts {
@@ -595,29 +596,38 @@ pub(crate) fn internet_checksum(parts: &[&[u8]]) -> u16 {
 
 #[inline]
 fn checksum_sum_scalar(bytes: &[u8]) -> u64 {
-    let (qwords, rest) = bytes.as_chunks::<8>();
-    let (quads, rem_qwords) = qwords.as_chunks::<4>();
-    let mut s0 = 0_u64;
-    let mut s1 = 0_u64;
-    let mut s2 = 0_u64;
-    let mut s3 = 0_u64;
-    for [w0, w1, w2, w3] in quads {
-        s0 = add_carry_u64(s0, u64::from_ne_bytes(*w0));
-        s1 = add_carry_u64(s1, u64::from_ne_bytes(*w1));
-        s2 = add_carry_u64(s2, u64::from_ne_bytes(*w2));
-        s3 = add_carry_u64(s3, u64::from_ne_bytes(*w3));
-    }
-    let mut sum = add_carry_u64(add_carry_u64(s0, s1), add_carry_u64(s2, s3));
-    for chunk in rem_qwords {
-        sum = add_carry_u64(sum, u64::from_ne_bytes(*chunk));
-    }
-    let (dwords, rest) = rest.as_chunks::<4>();
-    for chunk in dwords {
+    let (qwords, mut rest) = bytes.as_chunks::<8>();
+    let mut sum = if qwords.len() >= 4 {
+        let (quads, rem_qwords) = qwords.as_chunks::<4>();
+        let mut s0 = 0_u64;
+        let mut s1 = 0_u64;
+        let mut s2 = 0_u64;
+        let mut s3 = 0_u64;
+        for [w0, w1, w2, w3] in quads {
+            s0 = add_carry_u64(s0, u64::from_ne_bytes(*w0));
+            s1 = add_carry_u64(s1, u64::from_ne_bytes(*w1));
+            s2 = add_carry_u64(s2, u64::from_ne_bytes(*w2));
+            s3 = add_carry_u64(s3, u64::from_ne_bytes(*w3));
+        }
+        let mut s = add_carry_u64(add_carry_u64(s0, s1), add_carry_u64(s2, s3));
+        for chunk in rem_qwords {
+            s = add_carry_u64(s, u64::from_ne_bytes(*chunk));
+        }
+        s
+    } else {
+        let mut s = 0_u64;
+        for chunk in qwords {
+            s = add_carry_u64(s, u64::from_ne_bytes(*chunk));
+        }
+        s
+    };
+    if let Some((chunk, tail)) = rest.split_first_chunk::<4>() {
         sum = add_carry_u64(sum, u64::from(u32::from_ne_bytes(*chunk)));
+        rest = tail;
     }
-    let (words, rest) = rest.as_chunks::<2>();
-    for chunk in words {
+    if let Some((chunk, tail)) = rest.split_first_chunk::<2>() {
         sum = add_carry_u64(sum, u64::from(u16::from_ne_bytes(*chunk)));
+        rest = tail;
     }
     if let [last] = rest {
         sum = add_carry_u64(sum, u64::from(u16::from_ne_bytes([*last, 0])));
