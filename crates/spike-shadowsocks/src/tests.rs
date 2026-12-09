@@ -1842,3 +1842,94 @@ fn hkdf_sha1_ss_returns_stack_array_and_bounds_output_len() {
     assert_ne!(&k32[..], &[0u8; 32]);
     assert!(hkdf_sha1_ss(&ikm, &salt, 33).is_err());
 }
+
+fn reference_cfb128(key: &[u8], iv: [u8; 16], data: &mut [u8], encrypt: bool) {
+    use aes::cipher::{BlockCipherEncrypt, KeyInit};
+    let mut state_iv = iv;
+    let mut ks = [0u8; 16];
+    let mut pos = 16usize;
+    let encrypt_iv = |iv: &[u8; 16]| -> [u8; 16] {
+        let mut block = aes::Block::from(*iv);
+        match key.len() {
+            16 => aes::Aes128::new_from_slice(key)
+                .unwrap()
+                .encrypt_block(&mut block),
+            24 => aes::Aes192::new_from_slice(key)
+                .unwrap()
+                .encrypt_block(&mut block),
+            32 => aes::Aes256::new_from_slice(key)
+                .unwrap()
+                .encrypt_block(&mut block),
+            _ => unreachable!(),
+        }
+        block.into()
+    };
+    for byte in data {
+        if pos == 16 {
+            ks = encrypt_iv(&state_iv);
+            pos = 0;
+        }
+        let orig = *byte;
+        *byte ^= ks[pos];
+        state_iv[pos] = if encrypt { *byte } else { orig };
+        pos += 1;
+    }
+}
+
+#[test]
+fn pipelined_aes_cfb128_matches_bytewise_reference_across_splits() {
+    let iv = [0x24u8; 16];
+    let splits = [
+        0usize, 1, 3, 15, 16, 17, 31, 32, 255, 256, 257, 513, 13, 7, 1024,
+    ];
+    for (method, key_len) in [
+        (SsMethod::Aes128Cfb, 16),
+        (SsMethod::Aes192Cfb, 24),
+        (SsMethod::Aes256Cfb, 32),
+    ] {
+        let key: Vec<u8> = (0..key_len).map(|i| (i as u8).wrapping_mul(19)).collect();
+        for len in [0usize, 1, 15, 16, 17, 128, 255, 256, 257, 1000, 16_384] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(5))
+                .collect();
+            let mut expected_ct = plain.clone();
+            reference_cfb128(&key, iv, &mut expected_ct, true);
+
+            let mut enc = StreamCipher::new(method, &key, &iv, Direction::Encrypt).unwrap();
+            let mut got_ct = plain.clone();
+            enc.apply_keystream(&mut got_ct);
+            assert_eq!(got_ct, expected_ct, "{method:?} enc len={len}");
+
+            let mut dec = StreamCipher::new(method, &key, &iv, Direction::Decrypt).unwrap();
+            let mut got_pt = got_ct.clone();
+            dec.apply_keystream(&mut got_pt);
+            assert_eq!(got_pt, plain, "{method:?} dec len={len}");
+        }
+
+        // Streaming splits across arbitrary mid-block and multi-batch boundaries.
+        let total: usize = splits.iter().sum();
+        let plain: Vec<u8> = (0..total)
+            .map(|i| (i as u8).wrapping_mul(41).wrapping_add(3))
+            .collect();
+        let mut expected_ct = plain.clone();
+        reference_cfb128(&key, iv, &mut expected_ct, true);
+
+        let mut enc = StreamCipher::new(method, &key, &iv, Direction::Encrypt).unwrap();
+        let mut streamed_ct = plain.clone();
+        let mut offset = 0;
+        for &chunk_len in &splits {
+            enc.apply_keystream(&mut streamed_ct[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        assert_eq!(streamed_ct, expected_ct, "{method:?} streamed enc");
+
+        let mut dec = StreamCipher::new(method, &key, &iv, Direction::Decrypt).unwrap();
+        let mut streamed_pt = streamed_ct.clone();
+        offset = 0;
+        for &chunk_len in &splits {
+            dec.apply_keystream(&mut streamed_pt[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        assert_eq!(streamed_pt, plain, "{method:?} streamed dec");
+    }
+}

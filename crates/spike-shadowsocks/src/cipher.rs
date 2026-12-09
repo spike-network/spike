@@ -61,20 +61,92 @@ impl<C: cipher::KeyInit> CfbCipher<C> {
     where
         C: cipher::BlockCipherEncrypt,
     {
-        for byte in data {
-            if self.pos == 16 {
+        if data.is_empty() {
+            return;
+        }
+        let mut rest = data;
+        // Drain any remaining bytes of the currently buffered keystream block.
+        if self.pos < 16 {
+            let take = (16 - self.pos).min(rest.len());
+            let (head, tail) = rest.split_at_mut(take);
+            for byte in head {
+                let original = *byte;
+                *byte ^= self.buffer[self.pos];
+                self.iv[self.pos] = if encrypt { *byte } else { original };
+                self.pos += 1;
+            }
+            rest = tail;
+            if rest.is_empty() {
+                return;
+            }
+        }
+
+        if encrypt {
+            while rest.len() >= 16 {
+                let (chunk, tail) = rest.split_at_mut(16);
                 let mut block = cipher::Block::<C>::try_from(self.iv.as_slice())
                     .expect("AES has a 16-byte block size");
                 self.cipher.encrypt_block(&mut block);
-                self.buffer.copy_from_slice(&block);
-                self.pos = 0;
+                let ks = u128::from_ne_bytes(
+                    block
+                        .as_slice()
+                        .try_into()
+                        .expect("AES has a 16-byte block size"),
+                );
+                let input = u128::from_ne_bytes(chunk.try_into().expect("16-byte chunk"));
+                let out = (input ^ ks).to_ne_bytes();
+                chunk.copy_from_slice(&out);
+                self.iv = out;
+                rest = tail;
             }
-            let original = *byte;
-            *byte ^= self.buffer[self.pos];
-            // CFB feeds the ciphertext block back into the IV: encryption
-            // produces it, decryption consumes the original cipher byte.
-            self.iv[self.pos] = if encrypt { *byte } else { original };
-            self.pos += 1;
+        } else {
+            // In CFB128 decryption, every ciphertext block is already known, so
+            // we can encrypt up to 16 independent input blocks in parallel to
+            // saturate AES-NI / ARMv8-CE pipelines.
+            const BATCH: usize = 16;
+            while rest.len() >= 16 {
+                let nblocks = (rest.len() / 16).min(BATCH);
+                let (batch_bytes, tail) = rest.split_at_mut(nblocks * 16);
+                let mut blocks: [cipher::Block<C>; BATCH] =
+                    std::array::from_fn(|_| cipher::Block::<C>::default());
+                blocks[0].copy_from_slice(&self.iv);
+                for k in 1..nblocks {
+                    blocks[k].copy_from_slice(&batch_bytes[(k - 1) * 16..k * 16]);
+                }
+                self.iv
+                    .copy_from_slice(&batch_bytes[(nblocks - 1) * 16..nblocks * 16]);
+                self.cipher.encrypt_blocks(&mut blocks[..nblocks]);
+                for (chunk, ks_block) in batch_bytes
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(blocks[..nblocks].iter())
+                {
+                    let ks = u128::from_ne_bytes(
+                        ks_block
+                            .as_slice()
+                            .try_into()
+                            .expect("AES has a 16-byte block size"),
+                    );
+                    let ct = u128::from_ne_bytes(*chunk);
+                    *chunk = (ct ^ ks).to_ne_bytes();
+                }
+                rest = tail;
+            }
+        }
+
+        if !rest.is_empty() {
+            let mut block = cipher::Block::<C>::try_from(self.iv.as_slice())
+                .expect("AES has a 16-byte block size");
+            self.cipher.encrypt_block(&mut block);
+            self.buffer.copy_from_slice(&block);
+            self.pos = 0;
+            for byte in rest {
+                let original = *byte;
+                *byte ^= self.buffer[self.pos];
+                self.iv[self.pos] = if encrypt { *byte } else { original };
+                self.pos += 1;
+            }
         }
     }
 }

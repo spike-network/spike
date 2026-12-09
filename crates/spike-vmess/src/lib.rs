@@ -257,20 +257,79 @@ impl Cfb128 {
     /// source: the ciphertext byte for encryption, the raw input byte for
     /// decryption (both equal the wire byte).
     fn apply(&mut self, data: &mut [u8], encrypt: bool) {
-        for byte in data {
-            if self.pos == 16 {
+        if data.is_empty() {
+            return;
+        }
+        let mut rest = data;
+        if self.pos < 16 {
+            let take = (16 - self.pos).min(rest.len());
+            let (head, tail) = rest.split_at_mut(take);
+            for byte in head {
+                let original = *byte;
+                *byte ^= self.keystream[self.pos];
+                self.iv[self.pos] = if encrypt { *byte } else { original };
+                self.pos += 1;
+            }
+            rest = tail;
+            if rest.is_empty() {
+                return;
+            }
+        }
+
+        if encrypt {
+            while rest.len() >= 16 {
+                let (chunk, tail) = rest.split_at_mut(16);
                 let mut block = self.iv;
                 self.cipher.encrypt_block((&mut block).into());
-                self.keystream = block;
-                self.pos = 0;
+                let ks = u128::from_ne_bytes(block);
+                let input = u128::from_ne_bytes(chunk.try_into().expect("16-byte chunk"));
+                let out = (input ^ ks).to_ne_bytes();
+                chunk.copy_from_slice(&out);
+                self.iv = out;
+                rest = tail;
             }
-            let original = *byte;
-            *byte ^= self.keystream[self.pos];
-            self.pos += 1;
-            if encrypt {
-                self.iv[self.pos - 1] = *byte;
-            } else {
-                self.iv[self.pos - 1] = original;
+        } else {
+            const BATCH: usize = 16;
+            while rest.len() >= 16 {
+                let nblocks = (rest.len() / 16).min(BATCH);
+                let (batch_bytes, tail) = rest.split_at_mut(nblocks * 16);
+                let mut blocks = [aes::Block::default(); BATCH];
+                blocks[0].copy_from_slice(&self.iv);
+                for k in 1..nblocks {
+                    blocks[k].copy_from_slice(&batch_bytes[(k - 1) * 16..k * 16]);
+                }
+                self.iv
+                    .copy_from_slice(&batch_bytes[(nblocks - 1) * 16..nblocks * 16]);
+                self.cipher.encrypt_blocks(&mut blocks[..nblocks]);
+                for (chunk, ks_block) in batch_bytes
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(blocks[..nblocks].iter())
+                {
+                    let ks = u128::from_ne_bytes(
+                        ks_block
+                            .as_slice()
+                            .try_into()
+                            .expect("AES has a 16-byte block size"),
+                    );
+                    let ct = u128::from_ne_bytes(*chunk);
+                    *chunk = (ct ^ ks).to_ne_bytes();
+                }
+                rest = tail;
+            }
+        }
+
+        if !rest.is_empty() {
+            let mut block = self.iv;
+            self.cipher.encrypt_block((&mut block).into());
+            self.keystream = block;
+            self.pos = 0;
+            for byte in rest {
+                let original = *byte;
+                *byte ^= self.keystream[self.pos];
+                self.iv[self.pos] = if encrypt { *byte } else { original };
+                self.pos += 1;
             }
         }
     }
@@ -1965,5 +2024,76 @@ pub mod bench {
         let mut cipher = Cfb128::new(&[0x11; 16], &[0x22; 16]);
         cipher.apply(data, encrypt);
         data.len()
+    }
+}
+
+#[cfg(test)]
+mod cfb128_pipeline_tests {
+    use super::*;
+
+    fn reference_cfb128(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8], encrypt: bool) {
+        let cipher = Aes128::new_from_slice(key).unwrap();
+        let mut state_iv = *iv;
+        let mut ks = [0u8; 16];
+        let mut pos = 16usize;
+        for byte in data {
+            if pos == 16 {
+                let mut block = state_iv;
+                cipher.encrypt_block((&mut block).into());
+                ks = block;
+                pos = 0;
+            }
+            let orig = *byte;
+            *byte ^= ks[pos];
+            state_iv[pos] = if encrypt { *byte } else { orig };
+            pos += 1;
+        }
+    }
+
+    #[test]
+    fn pipelined_cfb128_matches_bytewise_reference() {
+        let key = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        for len in [0usize, 1, 15, 16, 17, 127, 128, 255, 256, 257, 1000, 16_384] {
+            let plain: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(9))
+                .collect();
+            let mut expected = plain.clone();
+            reference_cfb128(&key, &iv, &mut expected, true);
+
+            let mut ct = plain.clone();
+            Cfb128::new(&key, &iv).apply(&mut ct, true);
+            assert_eq!(ct, expected, "enc len={len}");
+
+            let mut pt = ct.clone();
+            Cfb128::new(&key, &iv).apply(&mut pt, false);
+            assert_eq!(pt, plain, "dec len={len}");
+        }
+
+        let splits = [0usize, 1, 3, 15, 16, 17, 255, 256, 257, 5, 100, 13, 512];
+        let total: usize = splits.iter().sum();
+        let plain: Vec<u8> = (0..total)
+            .map(|i| (i as u8).wrapping_mul(59).wrapping_add(1))
+            .collect();
+        let mut expected = plain.clone();
+        reference_cfb128(&key, &iv, &mut expected, true);
+
+        let mut enc = Cfb128::new(&key, &iv);
+        let mut ct = plain.clone();
+        let mut off = 0;
+        for &n in &splits {
+            enc.apply(&mut ct[off..off + n], true);
+            off += n;
+        }
+        assert_eq!(ct, expected);
+
+        let mut dec = Cfb128::new(&key, &iv);
+        let mut pt = ct.clone();
+        off = 0;
+        for &n in &splits {
+            dec.apply(&mut pt[off..off + n], false);
+            off += n;
+        }
+        assert_eq!(pt, plain);
     }
 }
