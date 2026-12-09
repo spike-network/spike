@@ -854,7 +854,7 @@ fn aead2017_udp_roundtrips_all_methods() {
     }
 }
 
-/// Seals with the RustCrypto AEAD that each ring-backed method replaced.
+/// Seals with the RustCrypto AEAD that each assembly-backed method replaced.
 fn reference_seal(method: SsMethod, key: &[u8], nonce: [u8; 12], plain: &[u8]) -> Vec<u8> {
     use aes_gcm::aead::{Aead, KeyInit};
     let nonce = aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::from(nonce);
@@ -862,15 +862,29 @@ fn reference_seal(method: SsMethod, key: &[u8], nonce: [u8; 12], plain: &[u8]) -
         SsMethod::Aes128Gcm => aes_gcm::Aes128Gcm::new_from_slice(key)
             .unwrap()
             .encrypt(&nonce, plain),
+        SsMethod::Aes192Gcm => {
+            aes_gcm::AesGcm::<aes::Aes192, aes_gcm::aead::consts::U12>::new_from_slice(key)
+                .unwrap()
+                .encrypt(&nonce, plain)
+        }
         SsMethod::Aes256Gcm => aes_gcm::Aes256Gcm::new_from_slice(key)
             .unwrap()
             .encrypt(&nonce, plain),
         SsMethod::Chacha20IetfPoly1305 => chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
             .unwrap()
             .encrypt(&nonce, plain),
-        _ => panic!("{method:?} has no ring backend"),
+        _ => panic!("{method:?} has no 12-byte nonce reference backend"),
     }
     .unwrap()
+}
+
+fn reference_xchacha_seal(key: &[u8], xnonce: [u8; 24], plain: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    let xnonce = chacha20poly1305::XNonce::from(xnonce);
+    chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+        .unwrap()
+        .encrypt(&xnonce, plain)
+        .unwrap()
 }
 
 #[test]
@@ -878,6 +892,7 @@ fn ring_ciphers_match_the_reference_implementation() {
     let plain = b"ring must put the same bytes on the wire";
     for (method, key_len) in [
         (SsMethod::Aes128Gcm, 16),
+        (SsMethod::Aes192Gcm, 24),
         (SsMethod::Aes256Gcm, 32),
         (SsMethod::Chacha20IetfPoly1305, 32),
     ] {
@@ -894,6 +909,21 @@ fn ring_ciphers_match_the_reference_implementation() {
         }
     }
 
+    let xkey: Vec<u8> = (1..=32).collect();
+    let xcipher = AeadCipher::new(SsMethod::XChacha20IetfPoly1305, &xkey).unwrap();
+    for len in [0usize, 1, 15, 16, 17, 1400, 16_383] {
+        let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(29)).collect();
+        for counter in [0, 1, (1 << 32) + 7] {
+            let expected = reference_xchacha_seal(&xkey, xnonce_bytes(counter), &payload);
+            assert_eq!(xcipher.seal(counter, &payload).unwrap(), expected);
+            assert_eq!(xcipher.open(counter, &expected).unwrap(), payload);
+            let mut tampered = expected.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 0x80;
+            assert!(xcipher.open(counter, &tampered).is_err());
+        }
+    }
+
     let key: Vec<u8> = (1..=32).collect();
     let nonce = [9u8; 12];
     for (method, reference, key_len) in [
@@ -904,6 +934,18 @@ fn ring_ciphers_match_the_reference_implementation() {
         let expected = reference_seal(reference, &key[..key_len], nonce, plain);
         assert_eq!(cipher.seal(&nonce, plain).unwrap(), expected, "{method:?}");
         assert_eq!(cipher.open(&nonce, &expected).unwrap(), plain);
+    }
+
+    let xnonce = [0x3Cu8; 24];
+    let udp_xchacha = Ss2022UdpCipher::new(SsMethod::Blake3Chacha20Poly1305, &key).unwrap();
+    for len in [0usize, 1, 16, 1400] {
+        let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(17)).collect();
+        let expected = reference_xchacha_seal(&key, xnonce, &payload);
+        assert_eq!(udp_xchacha.seal(&xnonce, &payload).unwrap(), expected);
+        assert_eq!(udp_xchacha.open(&xnonce, &expected).unwrap(), payload);
+        let mut tampered = expected.clone();
+        tampered[0] ^= 1;
+        assert!(udp_xchacha.open(&xnonce, &tampered).is_err());
     }
 }
 

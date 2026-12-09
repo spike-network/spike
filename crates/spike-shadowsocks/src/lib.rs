@@ -1500,12 +1500,11 @@ impl AesEcb {
 enum Ss2022UdpCipher {
     /// AES-128-GCM or AES-256-GCM.
     Aes(Box<ring::aead::LessSafeKey>),
-    XChaCha(Box<chacha20poly1305::XChaCha20Poly1305>),
+    XChaCha([u8; 32]),
 }
 
 impl Ss2022UdpCipher {
     fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
-        use aes_gcm::aead::KeyInit;
         match method {
             SsMethod::Blake3Aes128Gcm => Ok(Self::Aes(Box::new(ring_key(
                 &ring::aead::AES_128_GCM,
@@ -1517,10 +1516,12 @@ impl Ss2022UdpCipher {
                 "aes-256",
                 &key[..32],
             )?))),
-            SsMethod::Blake3Chacha20Poly1305 => Ok(Self::XChaCha(Box::new(
-                chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?,
-            ))),
+            SsMethod::Blake3Chacha20Poly1305 => {
+                let key: [u8; 32] = key
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("xchacha key: invalid length {}", key.len()))?;
+                Ok(Self::XChaCha(key))
+            }
             _ => bail!("ss2022 udp cipher method"),
         }
     }
@@ -1536,7 +1537,7 @@ impl Ss2022UdpCipher {
     fn seal_appending(&self, nonce: &[u8], out: &mut Vec<u8>, body: usize) -> Result<()> {
         match self {
             Self::Aes(key) => ring_seal_appending(key, nonce, out, body),
-            Self::XChaCha(c) => seal_appending(c.as_ref(), nonce, out, body),
+            Self::XChaCha(key) => xchacha_seal_appending(key, nonce, out, body),
         }
     }
 
@@ -1548,7 +1549,7 @@ impl Ss2022UdpCipher {
         let mut plain = body.to_vec();
         match self {
             Self::Aes(key) => ring_open_detached(key, nonce, &mut plain, tag),
-            Self::XChaCha(c) => open_detached(c.as_ref(), nonce, &mut plain, tag),
+            Self::XChaCha(key) => xchacha_open_detached(key, nonce, &mut plain, tag),
         }
         .context("ss2022 open")?;
         Ok(plain)

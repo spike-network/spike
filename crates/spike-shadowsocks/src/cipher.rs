@@ -246,8 +246,9 @@ pub(crate) fn rc4_md5_session_key(key: &[u8], iv: &[u8]) -> [u8; 16] {
 }
 
 /// AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 run on ring, whose assembly
-/// uses the CPU's AES, carry-less multiply and vector units. ring has no
-/// AES-192-GCM or XChaCha20-Poly1305, so those two stay on RustCrypto.
+/// uses the CPU's AES, carry-less multiply and vector units. AES-192-GCM runs
+/// on aws-lc-rs assembly, and XChaCha20-Poly1305 derives its per-nonce subkey
+/// via HChaCha20 before invoking ring's assembly ChaCha20-Poly1305.
 pub(crate) fn ring_key(
     algorithm: &'static ring::aead::Algorithm,
     name: &str,
@@ -256,6 +257,90 @@ pub(crate) fn ring_key(
     ring::aead::UnboundKey::new(algorithm, key)
         .map(ring::aead::LessSafeKey::new)
         .map_err(|_| anyhow::anyhow!("{name} key: invalid length {}", key.len()))
+}
+
+pub(crate) fn aws_lc_aes192_key(key: &[u8]) -> Result<aws_lc_rs::aead::LessSafeKey> {
+    aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_192_GCM, key)
+        .map(aws_lc_rs::aead::LessSafeKey::new)
+        .map_err(|_| anyhow::anyhow!("aes-192 key: invalid length {}", key.len()))
+}
+
+/// Encrypts `out[body..]` in place under `nonce` and appends the tag using aws-lc-rs.
+pub(crate) fn aws_lc_seal_appending(
+    key: &aws_lc_rs::aead::LessSafeKey,
+    nonce: &[u8],
+    out: &mut Vec<u8>,
+    body: usize,
+) -> Result<()> {
+    let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce)
+        .map_err(|_| anyhow::anyhow!("invalid AEAD nonce length"))?;
+    let tag = key
+        .seal_in_place_separate_tag(nonce, aws_lc_rs::aead::Aad::empty(), &mut out[body..])
+        .map_err(|_| anyhow::anyhow!("encrypt failed"))?;
+    out.extend_from_slice(tag.as_ref());
+    Ok(())
+}
+
+/// Decrypts `body` in place against a detached `tag` using aws-lc-rs.
+pub(crate) fn aws_lc_open_detached(
+    key: &aws_lc_rs::aead::LessSafeKey,
+    nonce: &[u8],
+    body: &mut [u8],
+    tag: &[u8],
+) -> Result<()> {
+    let nonce = aws_lc_rs::aead::Nonce::try_assume_unique_for_key(nonce)
+        .map_err(|_| anyhow::anyhow!("invalid AEAD nonce length"))?;
+    if tag.len() != TAG_LEN {
+        bail!("invalid authentication tag length");
+    }
+    key.open_in_place_separate_tag(nonce, aws_lc_rs::aead::Aad::empty(), tag, body)
+        .map_err(|_| anyhow::anyhow!("decrypt failed"))?;
+    Ok(())
+}
+
+/// Derives the IETF ChaCha20-Poly1305 subkey and 12-byte nonce from a 32-byte
+/// key and 24-byte XNonce per draft-irtf-cfrg-xchacha.
+fn xchacha_subkey_and_nonce(
+    key: &[u8; 32],
+    xnonce: &[u8],
+) -> Result<(ring::aead::LessSafeKey, [u8; 12])> {
+    if xnonce.len() != 24 {
+        bail!("invalid AEAD nonce length");
+    }
+    let prefix: &[u8; 16] = xnonce[..16].try_into().expect("checked 24-byte xnonce");
+    let subkey = chacha20::hchacha::<chacha20::R20>(key.into(), prefix.into());
+    let mut ietf_nonce = [0u8; 12];
+    ietf_nonce[4..].copy_from_slice(&xnonce[16..24]);
+    let subkey = ring_key(
+        &ring::aead::CHACHA20_POLY1305,
+        "xchacha-subkey",
+        subkey.as_ref(),
+    )?;
+    Ok((subkey, ietf_nonce))
+}
+
+/// Encrypts `out[body..]` in place under a 24-byte `xnonce` via HChaCha20 + ring
+/// ChaCha20-Poly1305 and appends the 16-byte tag.
+pub(crate) fn xchacha_seal_appending(
+    key: &[u8; 32],
+    xnonce: &[u8],
+    out: &mut Vec<u8>,
+    body: usize,
+) -> Result<()> {
+    let (subkey, ietf_nonce) = xchacha_subkey_and_nonce(key, xnonce)?;
+    ring_seal_appending(&subkey, &ietf_nonce, out, body)
+}
+
+/// Decrypts `body` in place under a 24-byte `xnonce` against a detached `tag`
+/// via HChaCha20 + ring ChaCha20-Poly1305.
+pub(crate) fn xchacha_open_detached(
+    key: &[u8; 32],
+    xnonce: &[u8],
+    body: &mut [u8],
+    tag: &[u8],
+) -> Result<()> {
+    let (subkey, ietf_nonce) = xchacha_subkey_and_nonce(key, xnonce)?;
+    ring_open_detached(&subkey, &ietf_nonce, body, tag)
 }
 
 /// Encrypts `out[body..]` in place under `nonce` and appends the tag.
@@ -294,26 +379,18 @@ pub(crate) fn ring_open_detached(
 #[allow(clippy::large_enum_variant)] // cipher struct sizes differ per AEAD impl
 pub(crate) enum AeadCipher {
     Ring(ring::aead::LessSafeKey, u64),
-    Aes192(
-        aes_gcm::AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>,
-        u64,
-    ),
-    XChaCha(chacha20poly1305::XChaCha20Poly1305, u64),
+    Aes192(aws_lc_rs::aead::LessSafeKey, u64),
+    XChaCha([u8; 32], u64),
 }
 
 impl AeadCipher {
     pub(crate) fn new(method: SsMethod, key: &[u8]) -> Result<Self> {
-        use aes_gcm::aead::KeyInit;
         match method {
             SsMethod::Aes128Gcm | SsMethod::Blake3Aes128Gcm => Ok(Self::Ring(
                 ring_key(&ring::aead::AES_128_GCM, "aes-128", key)?,
                 0,
             )),
-            SsMethod::Aes192Gcm => Ok(Self::Aes192(
-                aes_gcm::AesGcm::<aes::Aes192, _>::new_from_slice(key)
-                    .map_err(|e| anyhow::anyhow!("aes-192 key: {e}"))?,
-                0,
-            )),
+            SsMethod::Aes192Gcm => Ok(Self::Aes192(aws_lc_aes192_key(key)?, 0)),
             SsMethod::Aes256Gcm | SsMethod::Blake3Aes256Gcm => Ok(Self::Ring(
                 ring_key(&ring::aead::AES_256_GCM, "aes-256", key)?,
                 0,
@@ -322,11 +399,12 @@ impl AeadCipher {
                 ring_key(&ring::aead::CHACHA20_POLY1305, "chacha", key)?,
                 0,
             )),
-            SsMethod::XChacha20IetfPoly1305 => Ok(Self::XChaCha(
-                chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-                    .map_err(|e| anyhow::anyhow!("xchacha key: {e}"))?,
-                0,
-            )),
+            SsMethod::XChacha20IetfPoly1305 => {
+                let key: [u8; 32] = key
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("xchacha key: invalid length {}", key.len()))?;
+                Ok(Self::XChaCha(key, 0))
+            }
             SsMethod::None => {
                 bail!("none routed to AEAD path")
             }
@@ -377,8 +455,8 @@ impl AeadCipher {
     pub(crate) fn open_detached(&self, counter: u64, body: &mut [u8], tag: &[u8]) -> Result<()> {
         match self {
             Self::Ring(key, _) => ring_open_detached(key, &nonce_bytes(counter), body, tag),
-            Self::Aes192(c, _) => open_detached(c, &nonce_bytes(counter), body, tag),
-            Self::XChaCha(c, _) => open_detached(c, &xnonce_bytes(counter), body, tag),
+            Self::Aes192(key, _) => aws_lc_open_detached(key, &nonce_bytes(counter), body, tag),
+            Self::XChaCha(key, _) => xchacha_open_detached(key, &xnonce_bytes(counter), body, tag),
         }
     }
 
@@ -391,8 +469,8 @@ impl AeadCipher {
     ) -> Result<()> {
         match self {
             Self::Ring(key, _) => ring_seal_appending(key, &nonce_bytes(counter), out, body),
-            Self::Aes192(c, _) => seal_appending(c, &nonce_bytes(counter), out, body),
-            Self::XChaCha(c, _) => seal_appending(c, &xnonce_bytes(counter), out, body),
+            Self::Aes192(key, _) => aws_lc_seal_appending(key, &nonce_bytes(counter), out, body),
+            Self::XChaCha(key, _) => xchacha_seal_appending(key, &xnonce_bytes(counter), out, body),
         }
     }
 }
@@ -404,42 +482,6 @@ pub(crate) fn xnonce_bytes(counter: u64) -> [u8; 24] {
     let mut n = [0u8; 24];
     n[..8].copy_from_slice(&counter.to_le_bytes());
     n
-}
-
-/// Encrypts `out[body..]` in place under `nonce` and appends the tag, so a
-/// packet's header, plaintext and tag share one buffer.
-pub(crate) fn seal_appending<C: aes_gcm::aead::AeadInOut>(
-    cipher: &C,
-    nonce: &[u8],
-    out: &mut Vec<u8>,
-    body: usize,
-) -> Result<()> {
-    let nonce = nonce
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid AEAD nonce length"))?;
-    let tag = cipher
-        .encrypt_inout_detached(nonce, b"", (&mut out[body..]).into())
-        .map_err(|_| anyhow::anyhow!("encrypt failed"))?;
-    out.extend_from_slice(&tag);
-    Ok(())
-}
-
-/// Decrypts `body` in place under `nonce` against a detached `tag`.
-pub(crate) fn open_detached<C: aes_gcm::aead::AeadInOut>(
-    cipher: &C,
-    nonce: &[u8],
-    body: &mut [u8],
-    tag: &[u8],
-) -> Result<()> {
-    let nonce = nonce
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid AEAD nonce length"))?;
-    let tag = tag
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid authentication tag length"))?;
-    cipher
-        .decrypt_inout_detached(nonce, b"", body.into(), tag)
-        .map_err(|_| anyhow::anyhow!("decrypt failed"))
 }
 
 pub(crate) fn nonce_bytes(counter: u64) -> [u8; 12] {
