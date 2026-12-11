@@ -21,7 +21,12 @@ raise its score and are recorded against the destination. Failed candidates
 remain available after earlier candidates fail, and a successful observation can
 recover them.
 
-Each member keeps its own recent record for each destination and protocol. A
+Each member keeps its own recent record for each destination and protocol.
+A destination is the target host, except that Google search domains in any
+country (`google.<tld>`, `google.com.<cc>`, `google.co.<cc>`), YouTube and the
+other Google service domains Spike lists (such as `ytimg.com`,
+`googlevideo.com` and `gstatic.com`), with their subdomains, are one
+destination: Google judges a proxy address across all of them. A
 member with a failed record for the destination leaves the first tier for the
 second. The member with the fastest successful record is moved to the front
 of the order, from whichever tier it is in. While successful records exist for fewer than 70% of the

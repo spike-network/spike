@@ -526,3 +526,48 @@ fn avoided_members_do_not_set_the_best_score_and_go_last() {
         "with every member avoided the order is computed normally"
     );
 }
+
+/// Google judges a proxy across its country domains and YouTube, so a record
+/// for one of them applies to all.
+#[test]
+fn google_country_domains_and_youtube_share_one_site() {
+    let site = |host: &str| smart_site_key("mock-group", host, "TCP");
+    for host in [
+        "www.google.de",
+        "Google.co.jp",
+        "www.google.com.hk",
+        "google.com.",
+        "m.youtube.com",
+        "youtu.be",
+        "i.ytimg.com",
+        "rr1---sn-mock.googlevideo.com",
+        "fonts.gstatic.com",
+    ] {
+        assert_eq!(site(host), site("www.google.com"), "{host}");
+    }
+    for host in [
+        "google.example.test",
+        "notyoutube.com",
+        "youtube.com.example.test",
+        "mock-google.com",
+        "example.test",
+    ] {
+        assert_ne!(site(host), site("www.google.com"), "{host}");
+    }
+    assert_ne!(site("a.example.test"), site("b.example.test"));
+    assert_ne!(
+        smart_site_key("mock-group", "www.google.de", "UDP"),
+        site("www.google.de")
+    );
+
+    let mut state = GroupRuntimeState::default();
+    let now = Instant::now();
+    state.insert_smart_site(
+        site("www.google.de"),
+        smart_site_record("mock-fast", false, None, now),
+    );
+    let record = state
+        .smart_site(&site("www.youtube.com"), "mock-fast", now)
+        .unwrap();
+    assert!(!record.success);
+}

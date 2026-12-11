@@ -245,12 +245,64 @@ fn push_unique_member(
 }
 
 fn smart_site_key(group: &str, target_host: &str, protocol: &str) -> String {
+    let host = target_host.to_ascii_lowercase();
     format!(
         "{}\0{}\0{}",
         group,
         protocol.to_ascii_uppercase(),
-        target_host.to_ascii_lowercase()
+        if is_google_site(&host) {
+            GOOGLE_SITE
+        } else {
+            &host
+        }
     )
+}
+
+/// Google judges a proxy address across its search country domains and
+/// YouTube, so Smart records all of them as this one site.
+const GOOGLE_SITE: &str = "google.com";
+
+/// Google domains other than `google.<country>`, matched with their subdomains.
+const GOOGLE_SITE_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "ytimg.com",
+    "googlevideo.com",
+    "ggpht.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "gvt1.com",
+    "gvt2.com",
+    "withgoogle.com",
+    "g.co",
+    "goo.gl",
+];
+
+/// Whether lowercase `host` is a Google site: `google.<tld>`,
+/// `google.com.<cc>` or `google.co.<cc>`, a domain in
+/// [`GOOGLE_SITE_DOMAINS`], or a subdomain of one.
+fn is_google_site(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if GOOGLE_SITE_DOMAINS.iter().any(|domain| {
+        host.strip_suffix(domain)
+            .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+    }) {
+        return true;
+    }
+    let labels = host.split('.').collect::<Vec<_>>();
+    let alphabetic = |label: &str| label.bytes().all(|byte| byte.is_ascii_alphabetic());
+    labels
+        .iter()
+        .rposition(|label| *label == "google")
+        .is_some_and(|index| match &labels[index + 1..] {
+            [tld] => tld.len() >= 2 && alphabetic(tld),
+            [second, country] => {
+                matches!(*second, "com" | "co") && country.len() == 2 && alphabetic(country)
+            }
+            _ => false,
+        })
 }
 
 /// Destination records are kept per member, so one destination can hold a
