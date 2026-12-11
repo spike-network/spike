@@ -24,6 +24,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, warn};
 
@@ -52,6 +53,55 @@ pub(super) const MAX_BINARY_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) use crate::runtime::router::{
     DnsScriptResult, HttpScriptRequestResult, HttpScriptResponseResult, MockHttpResponse,
 };
+
+/// Bodies held by HTTP scripts that are waiting for a session or running.
+/// Past this budget a script is skipped and the message passes unchanged, so a
+/// burst of large bodies cannot exhaust memory.
+const MAX_SCRIPT_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+static SCRIPT_BODY_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// A share of the script body budget, returned when dropped.
+struct BodyReservation<'a> {
+    counter: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl<'a> BodyReservation<'a> {
+    fn reserve(counter: &'a AtomicUsize, bytes: usize, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(bytes).filter(|next| *next <= limit)?;
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(Self { counter, bytes }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BodyReservation<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn reserve_script_body(
+    script: &ScriptDefinition,
+    body: Option<&[u8]>,
+) -> Option<BodyReservation<'static>> {
+    let bytes = body.map_or(0, <[u8]>::len);
+    let reservation = BodyReservation::reserve(&SCRIPT_BODY_BYTES, bytes, MAX_SCRIPT_BODY_BYTES);
+    if reservation.is_none() {
+        warn!(
+            script = %script.name,
+            bytes,
+            "Script skipped: bodies waiting for scripts exceed 128 MB"
+        );
+    }
+    reservation
+}
 
 impl ScriptRuntime {
     pub(crate) async fn load(
@@ -134,6 +184,9 @@ impl ScriptRuntime {
             debug!(script = %script.name, error, "Failed to load script");
             return Ok(None);
         }
+        let Some(_reservation) = reserve_script_body(script, body) else {
+            return Ok(None);
+        };
         let input = ScriptInput {
             request: Some(http_request_object(
                 url,
@@ -171,6 +224,9 @@ impl ScriptRuntime {
             debug!(script = %script.name, error, "Failed to load script");
             return Ok(None);
         }
+        let Some(_reservation) = reserve_script_body(script, body) else {
+            return Ok(None);
+        };
         let mut response = http_response_object(
             status,
             headers,
@@ -608,6 +664,22 @@ pub(super) fn binary_envelope(value: &Value) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
+
+    #[test]
+    fn script_bodies_past_the_budget_are_refused_until_released() {
+        let counter = AtomicUsize::new(0);
+        let first = BodyReservation::reserve(&counter, 96, 128).unwrap();
+        assert!(BodyReservation::reserve(&counter, 64, 128).is_none());
+        let second = BodyReservation::reserve(&counter, 32, 128).unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 128);
+        assert!(BodyReservation::reserve(&counter, 1, 128).is_none());
+        // A message without a body still runs when the budget is full.
+        assert!(BodyReservation::reserve(&counter, 0, 128).is_some());
+        drop(first);
+        assert!(BodyReservation::reserve(&counter, 64, 128).is_some());
+        drop(second);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
     use crate::runtime::provider::remote_cache::RemoteCacheOptions;
     use crate::runtime::router::RequestMeta;
 
