@@ -861,6 +861,20 @@ mod tests {
             &[],
         );
         assert!(invalid.is_err());
+        // Loading ignores `system`, but the editor does not write it.
+        for value in ["system", "192.0.2.53, system"] {
+            let invalid = update_wireguard_editor_source(
+                &source,
+                "test",
+                &[ProfileValueChange {
+                    key: "dns-server".into(),
+                    expected_value: "".into(),
+                    value: Some(value.into()),
+                }],
+                &[],
+            );
+            assert!(invalid.is_err(), "{value}");
+        }
     }
 
     #[test]

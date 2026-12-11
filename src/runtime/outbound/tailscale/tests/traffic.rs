@@ -178,6 +178,47 @@ async fn failed_daemon_dials_reject_the_target_not_the_tailnet() {
     .unwrap();
 }
 
+/// Without `dns-server` the daemon resolves names, so the error names the key.
+#[tokio::test]
+async fn failed_daemon_resolution_names_dns_server() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session = session(listener.local_addr().unwrap(), Vec::new());
+        let task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                greeting(&mut socket).await;
+                let mut header = [0; 5];
+                socket.read_exact(&mut header).await.unwrap();
+                // A domain carries its length; an IPv4 address has 3 bytes left.
+                let left = if header[3] == 3 { header[4].into() } else { 3 };
+                let mut rest = vec![0; left + 2];
+                socket.read_exact(&mut rest).await.unwrap();
+                socket
+                    .write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+            }
+        });
+        let error = session
+            .connect("mock-host.example.test", 443, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a failed daemon dial must fail");
+        assert!(format!("{error:#}").contains("no dns-server"), "{error:#}");
+        let error = session
+            .connect("203.0.113.7", 443, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("a failed daemon dial must fail");
+        assert!(!format!("{error:#}").contains("dns-server"), "{error:#}");
+        task.await.unwrap();
+        stop(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn unreachable_daemon_fails_the_tailnet() {
     tokio::time::timeout(Duration::from_secs(5), async {

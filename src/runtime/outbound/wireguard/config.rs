@@ -117,7 +117,7 @@ pub struct WireGuardConfig {
     pub(super) private_key: [u8; 32],
     pub(super) self_ipv4: Option<Ipv4Addr>,
     pub(super) self_ipv6: Option<Ipv6Addr>,
-    pub(super) dns_servers: Vec<DnsServer>,
+    pub(super) dns_servers: Vec<SocketAddr>,
     pub(super) prefer_ipv6: bool,
     pub(super) mtu: usize,
     pub(super) allow_peer_access: bool,
@@ -165,10 +165,7 @@ impl WireGuardConfig {
         } = self;
         let dns = dns_servers
             .iter()
-            .map(|server| match server {
-                DnsServer::Address(address) => serde_json::json!(["address", address]),
-                DnsServer::System => serde_json::json!(["system"]),
-            })
+            .map(|address| serde_json::json!(["address", address]))
             .collect::<Vec<_>>();
         let peers = peers
             .iter()
@@ -298,21 +295,6 @@ impl WireGuardConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DnsServer {
-    Address(SocketAddr),
-    System,
-}
-
-impl fmt::Display for DnsServer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Address(address) => address.fmt(formatter),
-            Self::System => formatter.write_str("system"),
-        }
-    }
-}
-
 /// Compile one Surge `[WireGuard name]` section into a runtime configuration,
 /// resolving `private-key-keystore-name` from the same profile's [Keystore].
 #[cfg(test)]
@@ -382,6 +364,15 @@ pub(crate) fn config_with_keystore(
             }
             "dns-server" => {
                 for value in split_quoted_csv(value)? {
+                    // The device's resolvers are rarely reachable through the
+                    // tunnel, so `system` is not a tunnel DNS server. Profiles
+                    // that list it still load.
+                    if is_system_dns_server(&value) {
+                        tracing::warn!(
+                            "WireGuard dns-server ignores `system`; list DNS servers reachable through the tunnel"
+                        );
+                        continue;
+                    }
                     dns_servers.push(parse_dns_server(&value)?);
                 }
             }
@@ -450,9 +441,6 @@ pub(crate) fn config_with_keystore(
         };
     }
     for server in &dns_servers {
-        let DnsServer::Address(server) = server else {
-            continue;
-        };
         if match server.ip() {
             IpAddr::V4(_) => self_ipv4.is_none(),
             IpAddr::V6(_) => self_ipv6.is_none(),
@@ -516,10 +504,19 @@ pub(super) fn parse_key(value: &str, label: &str) -> Result<[u8; 32]> {
         .with_context(|| format!("{label} must be 32 bytes of Base64 or hexadecimal"))
 }
 
-pub(super) fn parse_dns_server(value: &str) -> Result<DnsServer> {
+fn is_system_dns_server(value: &str) -> bool {
+    value
+        .trim()
+        .trim_matches('"')
+        .eq_ignore_ascii_case("system")
+}
+
+pub(super) fn parse_dns_server(value: &str) -> Result<SocketAddr> {
     let value = value.trim().trim_matches('"');
-    if value.eq_ignore_ascii_case("system") {
-        return Ok(DnsServer::System);
+    if is_system_dns_server(value) {
+        bail!(
+            "WireGuard dns-server does not accept `system`; list DNS servers reachable through the tunnel"
+        );
     }
     let address = if let Ok(address) = value.parse::<SocketAddr>() {
         address
@@ -534,7 +531,7 @@ pub(super) fn parse_dns_server(value: &str) -> Result<DnsServer> {
     if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
         bail!("WireGuard dns-server `{value}` must be a unicast address with a nonzero port");
     }
-    Ok(DnsServer::Address(address))
+    Ok(address)
 }
 
 pub(super) fn split_quoted_csv(value: &str) -> Result<Vec<String>> {
@@ -786,7 +783,7 @@ pub(super) fn config_digest(config: &WireGuardConfig) -> [u8; 32] {
         digest.update(format!("peer-passthrough-ports\0{ports}\0").as_bytes());
     }
     for server in dns_servers {
-        digest.update(format!("{server:?}\0").as_bytes());
+        digest.update(format!("{server}\0").as_bytes());
     }
     for peer in peers {
         digest.update(&peer.public_key);

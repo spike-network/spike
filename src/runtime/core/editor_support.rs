@@ -129,10 +129,10 @@ pub mod outbound {
         pub use crate::runtime::outbound::snell::v6;
     }
     pub mod tailscale {
-        pub use crate::runtime::outbound::tailscale::config_from_profile;
         #[cfg(all(unix, any(test, feature = "test-support")))]
         pub use crate::runtime::outbound::tailscale::registry::fixtures::install_fixture as install_mock_registered_identity;
         pub use crate::runtime::outbound::tailscale::registry::maintenance;
+        pub use crate::runtime::outbound::tailscale::{config_from_profile, is_system_dns_server};
         pub mod authorization {
             pub use crate::runtime::outbound::tailscale::authorization::DraftAuthorization;
             pub use crate::runtime::outbound::tailscale::authorization::{

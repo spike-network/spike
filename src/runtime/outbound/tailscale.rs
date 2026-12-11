@@ -552,13 +552,28 @@ fn parse_idle_keepalive(value: &str) -> Result<Option<Duration>> {
     Ok(Some(Duration::from_secs(seconds)))
 }
 
+/// Whether a `dns-server` entry names the device's resolvers, which a tunnel
+/// section does not use.
+pub fn is_system_dns_server(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("system")
+}
+
 fn parse_dns_servers(value: &str) -> Result<Vec<SocketAddr>> {
     let mut servers = Vec::new();
+    let mut ignored_system = false;
     for value in value
         .split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
+        // Profiles that list `system` still load; the entry is ignored.
+        if is_system_dns_server(value) {
+            tracing::warn!(
+                "Tailscale dns-server ignores `system`; list DNS server addresses instead"
+            );
+            ignored_system = true;
+            continue;
+        }
         let address = if let Ok(address) = value.parse::<SocketAddr>() {
             address
         } else {
@@ -576,7 +591,7 @@ fn parse_dns_servers(value: &str) -> Result<Vec<SocketAddr>> {
         servers.push(address);
     }
     ensure!(
-        !servers.is_empty(),
+        !servers.is_empty() || ignored_system,
         "Tailscale dns-server must not be empty"
     );
     Ok(servers)
@@ -1204,6 +1219,11 @@ impl TailscaleSession {
         let deadline = tokio::time::Instant::now() + timeout;
         let connect = async {
             let resolved = self.resolve_target(target_host).await?;
+            let hint = if resolved.is_empty() {
+                self.daemon_resolution_hint(target_host)
+            } else {
+                ""
+            };
             let candidates = if resolved.is_empty() {
                 vec![strip_ip_brackets(target_host).to_string()]
             } else {
@@ -1257,7 +1277,7 @@ impl TailscaleSession {
                 }
             }
             let message = format!(
-                "Tailscale could not connect to any resolved address for {target_host}:{target_port}: {}",
+                "Tailscale could not connect to any resolved address for {target_host}:{target_port}: {}{hint}",
                 failures.join("; ")
             );
             if daemon_answered_every_attempt && !failures.is_empty() {
@@ -1268,6 +1288,25 @@ impl TailscaleSession {
         tokio::time::timeout_at(deadline, connect)
             .await
             .with_context(|| format!("Tailscale dial to {target_host}:{target_port} timed out"))?
+    }
+
+    /// Names `dns-server` when the daemon resolved `host` because the
+    /// section has none, so a failed dial may be a failed lookup.
+    fn daemon_resolution_hint(&self, host: &str) -> &'static str {
+        let host = strip_ip_brackets(host);
+        let split_dns = self
+            .split_dns
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if host.parse::<IpAddr>().is_err()
+            && self.custom_dns.is_empty()
+            && split_dns_route_for(&split_dns, &host.trim_end_matches('.').to_ascii_lowercase())
+                .is_none()
+        {
+            " (the policy has no dns-server, so the Tailscale daemon resolved the name; set dns-server in its section to use another DNS server)"
+        } else {
+            ""
+        }
     }
 
     pub(crate) async fn resolve_target(&self, host: &str) -> Result<Vec<String>> {

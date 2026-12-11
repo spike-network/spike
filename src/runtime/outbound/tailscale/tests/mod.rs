@@ -232,6 +232,15 @@ fn parses_headless_tailscale_section_without_exposing_auth_key() {
 }
 
 #[test]
+fn dns_server_system_is_ignored() {
+    let only = parse_config("auth-key = mock-auth-key\ndns-server = system").unwrap();
+    assert!(only.dns_servers.is_empty());
+    let mixed = parse_config("auth-key = mock-auth-key\ndns-server = 100.64.0.53, System").unwrap();
+    assert_eq!(mixed.dns_servers, ["100.64.0.53:53".parse().unwrap()]);
+    assert!(parse_config("auth-key = mock-auth-key\ndns-server = ,").is_err());
+}
+
+#[test]
 fn peer_access_is_denied_unless_allowed_or_implied() {
     let closed = parse_config("auth-key = mock-auth-key").unwrap();
     assert!(!closed.peer_access());

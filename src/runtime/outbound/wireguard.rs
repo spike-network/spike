@@ -1509,10 +1509,10 @@ impl WireGuardSession {
         {
             return Ok(entry.addresses.clone());
         }
-        let servers = self.effective_dns_servers()?;
+        let servers = self.effective_dns_servers();
         if servers.is_empty() {
             bail!(
-                "WireGuard policy has no dns-server; hostname destination `{host}` is unavailable"
+                "WireGuard policy has no dns-server; set dns-server in its section to reach hostname destination `{host}`"
             );
         }
         let started = Instant::now();
@@ -1580,28 +1580,15 @@ impl WireGuardSession {
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no tunneled DNS servers available")))
     }
 
-    fn effective_dns_servers(&self) -> Result<Vec<SocketAddr>> {
-        let mut servers = Vec::new();
-        let include_system = self.config.dns_servers.contains(&DnsServer::System);
-        servers.extend(
-            self.config
-                .dns_servers
-                .iter()
-                .filter_map(|server| match server {
-                    DnsServer::Address(address) => Some(*address),
-                    DnsServer::System => None,
-                }),
-        );
-        if include_system {
-            servers.extend(system_dns_servers()?);
-        }
+    fn effective_dns_servers(&self) -> Vec<SocketAddr> {
+        let mut servers = self.config.dns_servers.clone();
         servers.retain(|server| {
             self.config.local_ip_for(server.ip()).is_some()
                 && self.config.peer_for(server.ip()).is_some()
         });
         let mut seen = std::collections::HashSet::new();
         servers.retain(|server| seen.insert(*server));
-        Ok(servers)
+        servers
     }
 
     async fn query_dns(
@@ -1666,28 +1653,6 @@ fn retain_routable_addresses(config: &WireGuardConfig, mut answer: AddressAnswer
         config.local_ip_for(*address).is_some() && config.peer_for(*address).is_some()
     });
     answer
-}
-
-fn system_dns_servers() -> Result<Vec<SocketAddr>> {
-    let contents = std::fs::read_to_string("/etc/resolv.conf")
-        .context("read /etc/resolv.conf for WireGuard dns-server=system")?;
-    let servers = contents
-        .lines()
-        .filter_map(|line| {
-            let line = line.split('#').next()?.trim();
-            let address = line.strip_prefix("nameserver")?.trim();
-            address
-                .split_whitespace()
-                .next()?
-                .parse::<IpAddr>()
-                .ok()
-                .map(|address| SocketAddr::new(address, 53))
-        })
-        .collect::<Vec<_>>();
-    if servers.is_empty() {
-        bail!("/etc/resolv.conf contains no usable nameserver for WireGuard");
-    }
-    Ok(servers)
 }
 
 fn build_dns_query(id: u16, host: &str, query_type: u16) -> Result<Vec<u8>> {

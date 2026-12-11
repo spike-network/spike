@@ -49,6 +49,25 @@ fn compiles_multi_peer_routes_keys_dns_and_client_id() {
     assert!(!config.uses_native_probe());
 }
 
+/// The device's resolvers are rarely reachable through the tunnel, so profiles
+/// that list `system` load without it.
+#[test]
+fn dns_server_system_is_ignored() {
+    let section = |dns: &str| {
+        profile(&format!(
+            "private-key = {}\nself-ip = 10.0.0.2\ndns-server = {dns}\npeer = (public-key = {}, allowed-ips = 10.0.0.0/8, endpoint = 203.0.113.2:51820)",
+            key(1),
+            key(2),
+        ))
+    };
+    let only = config_from_profile(&section("system"), "test").unwrap();
+    assert!(only.dns_servers.is_empty());
+    assert!(only.uses_native_probe());
+    let mixed = config_from_profile(&section("10.0.0.1, SYSTEM"), "test").unwrap();
+    assert_eq!(mixed.dns_servers, ["10.0.0.1:53".parse().unwrap()]);
+    assert!(super::config::parse_dns_server("system").is_err());
+}
+
 #[tokio::test]
 async fn unroutable_family_does_not_consume_the_response_grace() {
     let source = profile(&format!(

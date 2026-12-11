@@ -31,6 +31,16 @@ fn validate_fields(profile: &profile::Profile, name: &str) -> Result<()> {
             {
                 continue;
             }
+            // The runtime ignores `system` so existing profiles load; editors
+            // do not write it.
+            if key.eq_ignore_ascii_case("dns-server")
+                && let Entry::KeyValue { value, .. } = entry
+                && value
+                    .split(',')
+                    .any(crate::runtime::outbound::tailscale::is_system_dns_server)
+            {
+                return Err(anyhow!("Invalid Tailscale field value"));
+            }
             let mut candidate = parse_source("[Tailscale editor]\ninteractive-login = true\n")?;
             if key.eq_ignore_ascii_case("auth-key") || key.eq_ignore_ascii_case("interactive-login")
             {
@@ -230,6 +240,8 @@ mod tests {
             ("control-url", "", "file:///invalid-mock-secret"),
             ("dns-server", "", "invalid-mock-secret"),
             ("dns-server", "", "224.0.0.1"),
+            ("dns-server", "", "system"),
+            ("dns-server", "", "192.0.2.53, System"),
             ("derp-only", "", "invalid-mock-secret"),
             ("idle-keepalive", "", "-2"),
             ("allow-peer-access", "", "invalid-mock-secret"),
