@@ -117,7 +117,7 @@ impl EditorHttpApi<'_> {
             ("GET", "/policy_groups/test_results") => Ok(group_test_results_value(
                 list_context_groups(self.engine).await,
             )),
-            ("GET", "/dns") => Ok(dns_cache_value(self.dns).await),
+            ("GET", "/dns") => Ok(dns_cache_value(self.dns, self.geoip).await),
             ("GET", "/geoip") => {
                 let Some(ip) = http_api_param(&body, &query, "ip") else {
                     return Ok(control_error_value("ip is required"));

@@ -260,9 +260,19 @@ pub(crate) fn group_test_results_value(groups: Vec<crate::runtime::ControlGroup>
     serde_json::json!({ "results": results })
 }
 
-pub(crate) async fn dns_cache_value(dns: &DnsResolver) -> Value {
+/// The DNS cache dump. Each record lists its answer's addresses in order with
+/// the region and network the GeoIP and ASN databases give for each.
+pub(crate) async fn dns_cache_value(
+    dns: &DnsResolver,
+    geoip: &crate::runtime::geoip::GeoDb,
+) -> Value {
     let entries = dns.dump_cache(256).await;
-    let records = dns.dump_records(4096).await;
+    let records = dns
+        .dump_records(4096)
+        .await
+        .into_iter()
+        .map(|record| dns_record_value(record, geoip))
+        .collect::<Vec<_>>();
     serde_json::json!({
         "records": records,
         "dnsCache": entries.into_iter().map(|entry| serde_json::json!({
@@ -271,6 +281,30 @@ pub(crate) async fn dns_cache_value(dns: &DnsResolver) -> Value {
             "expires": entry.expires_in,
         })).collect::<Vec<_>>(),
     })
+}
+
+fn dns_record_value(
+    record: crate::runtime::dns::DnsRecordDumpEntry,
+    geoip: &crate::runtime::geoip::GeoDb,
+) -> Value {
+    let addresses = record
+        .value
+        .iter()
+        .filter_map(|value| value.parse::<std::net::IpAddr>().ok())
+        .map(|ip| {
+            serde_json::json!({
+                "address": ip,
+                "country": geoip.country_code(ip),
+                "asn": geoip.asn(ip),
+                "organization": geoip.aso(ip),
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut value = serde_json::to_value(record).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("addresses".into(), Value::Array(addresses));
+    }
+    value
 }
 
 pub(crate) fn apply_outbound_request(
@@ -469,6 +503,41 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::policy::PolicyTable;
+
+    #[test]
+    fn dns_records_list_each_address_in_answer_order() {
+        let record = crate::runtime::dns::DnsRecordDumpEntry {
+            kind: "dynamic",
+            domain: "mock.example.test".into(),
+            value: vec![
+                "198.51.100.7".into(),
+                "alias.example.test".into(),
+                "2001:db8::7".into(),
+                "192.0.2.7".into(),
+            ],
+            server: Some("192.0.2.53".into()),
+            interface: None,
+            comment: None,
+            expires: Some(30),
+        };
+        let value = dns_record_value(record, &crate::runtime::geoip::GeoDb::empty());
+        assert_eq!(value["domain"], "mock.example.test");
+        assert_eq!(value["value"].as_array().unwrap().len(), 4);
+        let addresses = value["addresses"].as_array().unwrap();
+        let listed = addresses
+            .iter()
+            .map(|entry| entry["address"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, ["198.51.100.7", "2001:db8::7", "192.0.2.7"]);
+        for entry in addresses {
+            for key in ["country", "asn", "organization"] {
+                assert!(entry[key].is_null(), "{key} without a database");
+            }
+        }
+        let decoded: spike_control_types::ControlDnsRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.addresses.len(), 3);
+        assert_eq!(decoded.addresses[1].address, "2001:db8::7");
+    }
 
     #[tokio::test]
     async fn external_policies_are_listed_only_on_request() {

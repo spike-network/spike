@@ -1557,7 +1557,7 @@ impl ControlPlane {
     /// Bounded DNS cache and record dump served by `GET /dns/cache`.
     pub async fn dns_cache(&self) -> Value {
         let snapshot = self.current();
-        crate::runtime::http_api::context::dns_cache_value(&snapshot.dns).await
+        crate::runtime::http_api::context::dns_cache_value(&snapshot.dns, &snapshot.geoip).await
     }
 
     /// Milliseconds a probe query takes through the active resolver.

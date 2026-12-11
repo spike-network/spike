@@ -220,8 +220,7 @@ impl GeoDb {
         None
     }
 
-    /// Autonomous System organization for `$utils.ipaso`.
-    #[cfg_attr(not(feature = "scripting"), allow(dead_code))]
+    /// Autonomous System organization for `$utils.ipaso` and the DNS record table.
     pub fn aso(&self, ip: IpAddr) -> Option<String> {
         let reader = self.asn_reader.as_ref().or(self.reader.as_ref())?;
         if let Ok(result) = reader.lookup(ip)

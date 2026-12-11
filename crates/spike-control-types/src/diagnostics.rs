@@ -620,4 +620,18 @@ pub struct ControlDnsRecord {
     pub comment: Option<String>,
     /// Seconds left before the answer expires; absent for static records.
     pub expires: Option<u64>,
+    /// The IP addresses among `value`, in answer order, with their region and network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<ControlDnsRecordAddress>,
+}
+
+/// A resolved address with the GeoIP country and the ASN database's network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ControlDnsRecordAddress {
+    pub address: String,
+    /// Uppercase ISO country code.
+    pub country: Option<String>,
+    pub asn: Option<u32>,
+    pub organization: Option<String>,
 }

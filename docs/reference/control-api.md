@@ -1104,6 +1104,10 @@ Local records describe configured Host actions; enabled system hosts come from
 the runtime's shared hosts-file snapshot. Dynamic records retain the server
 that supplied the cached answer, including after optimistic refresh. Unknown
 server/interface metadata is null, rather than inferred from current settings.
+`addresses` lists the IP addresses among `value` in answer order, each with
+`address`, `country` (uppercase ISO code from the GeoIP database), `asn` and
+`organization` (from the ASN database); a field is null when no loaded database
+knows the address. An alias contributes no entry.
 
 ## HTTP capture sessions
 
