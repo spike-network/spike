@@ -582,6 +582,19 @@ fn parse_dns_servers(value: &str) -> Result<Vec<SocketAddr>> {
     Ok(servers)
 }
 
+/// Queries a `dns-server` no tailnet route covers over the device's own
+/// network, for both address families.
+async fn query_direct_dns(server: SocketAddr, host: &str) -> Result<ParsedDnsResponse> {
+    let answer = crate::runtime::dns::query_udp_with_pool(server, host, true, None, None)
+        .await
+        .with_context(|| format!("DNS query to {server} over the device's network"))?;
+    Ok(ParsedDnsResponse {
+        addresses: answer.ips,
+        ttl: answer.ttl,
+        truncated: false,
+    })
+}
+
 /// Parse subnet routes to advertise. Each entry is a network prefix without
 /// host bits; default routes belong to `advertise-exit-node`.
 fn parse_advertise_routes(value: &str) -> Result<Vec<String>> {
@@ -904,8 +917,9 @@ pub(crate) struct TailscaleRuntimeStatus {
     pub magic_dns_suffix: Option<String>,
     pub dns_servers: Vec<String>,
     pub split_dns_routes: Vec<SplitDnsRoute>,
-    /// `dns-server` and Split DNS nameservers no peer, subnet route or
-    /// selected exit node reaches.
+    /// Split DNS nameservers no peer, subnet route or selected exit node
+    /// reaches. A `dns-server` outside the tailnet is queried over the
+    /// device's network instead, so it is not listed.
     pub unreachable_dns_servers: Vec<String>,
     pub health_issues: usize,
     pub peers: Vec<TailscalePeerStatus>,
@@ -1451,11 +1465,16 @@ impl TailscaleSession {
         let mut min_ttl: Option<Duration> = None;
         let mut failures = Vec::new();
         for server in servers {
-            let (first, second) = tokio::join!(
-                self.query_custom_dns(*server, host, first_type),
-                self.query_custom_dns(*server, host, second_type),
-            );
-            for result in [first, second] {
+            let results = if self.dns_reachability.outside_tailnet(server.ip()) {
+                vec![query_direct_dns(*server, host).await]
+            } else {
+                let (first, second) = tokio::join!(
+                    self.query_custom_dns(*server, host, first_type),
+                    self.query_custom_dns(*server, host, second_type),
+                );
+                vec![first, second]
+            };
+            for result in results {
                 match result {
                     Ok(mut answer) => {
                         if !answer.addresses.is_empty() {

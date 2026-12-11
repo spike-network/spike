@@ -1,9 +1,11 @@
 //! Nameservers the tailnet cannot carry.
 //!
-//! A `dns-server` or Split DNS nameserver is queried through the daemon. When
-//! no peer address, accepted subnet route or selected exit node covers it, the
-//! daemon drops the query and the lookup only ends at its timeout. The session
-//! names such servers in its status and log until a route appears.
+//! The daemon drops a query to a nameserver no peer address, accepted subnet
+//! route or selected exit node covers, and the lookup only ends at its
+//! timeout. A `dns-server` outside the tailnet is therefore queried over the
+//! device's own network instead. Split DNS nameservers, such as App Connector
+//! DNS endpoints, are only reachable through the tailnet; the session names
+//! those it cannot reach in its status and log until a route appears.
 
 use super::SplitDnsRoute;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -16,6 +18,9 @@ const QUAD100_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0
 
 pub(super) struct DnsReachability {
     custom: Vec<SocketAddr>,
+    /// `dns-server` addresses no tailnet route covers.
+    outside: RwLock<Vec<IpAddr>>,
+    /// Split DNS nameservers no tailnet route covers.
     unreachable: RwLock<Vec<IpAddr>>,
 }
 
@@ -23,6 +28,7 @@ impl DnsReachability {
     pub(super) fn new(custom: Vec<SocketAddr>) -> Self {
         Self {
             custom,
+            outside: RwLock::new(Vec::new()),
             unreachable: RwLock::new(Vec::new()),
         }
     }
@@ -34,14 +40,36 @@ impl DnsReachability {
             .clone()
     }
 
-    /// Recomputes the unreachable servers from a daemon status and logs when
-    /// the set changes.
+    /// Whether a `dns-server` is queried over the device's own network. Until
+    /// the first daemon status, every server goes through the tailnet.
+    pub(super) fn outside_tailnet(&self, server: IpAddr) -> bool {
+        self.outside
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&canonical(server))
+    }
+
+    /// Recomputes both sets from a daemon status and logs when they change.
     pub(super) fn update(&self, status: &serde_json::Value, split_dns: &[SplitDnsRoute]) {
-        let servers = self
-            .custom
+        let outside = unreachable_servers(status, self.custom.iter().map(SocketAddr::ip));
+        {
+            let mut stored = self
+                .outside
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *stored != outside {
+                if !outside.is_empty() {
+                    info!(
+                        servers = %join(&outside),
+                        "Tailscale dns-server is outside the tailnet; querying it over the device's network"
+                    );
+                }
+                *stored = outside;
+            }
+        }
+        let servers = split_dns
             .iter()
-            .copied()
-            .chain(split_dns.iter().flat_map(SplitDnsRoute::socket_resolvers))
+            .flat_map(SplitDnsRoute::socket_resolvers)
             .map(|server| server.ip());
         let current = unreachable_servers(status, servers);
         let mut stored = self
@@ -52,11 +80,11 @@ impl DnsReachability {
             return;
         }
         if current.is_empty() {
-            info!("Tailscale DNS servers are reachable through the tailnet again");
+            info!("Tailscale split DNS servers are reachable through the tailnet again");
         } else {
             warn!(
                 servers = %join(&current),
-                "Tailscale DNS servers are not reachable through any peer, subnet route or exit node; queries to them will time out"
+                "Tailscale split DNS servers are not reachable through any peer, subnet route or exit node; queries to them will time out"
             );
         }
         *stored = current;
@@ -237,8 +265,11 @@ mod tests {
     }
 
     #[test]
-    fn the_unreachable_set_follows_route_changes() {
-        let reachability = DnsReachability::new(vec!["192.0.2.53:53".parse().unwrap()]);
+    fn custom_servers_outside_the_tailnet_go_direct_and_only_split_dns_is_unreachable() {
+        let reachability = DnsReachability::new(vec![
+            "192.0.2.53:53".parse().unwrap(),
+            "100.100.100.100:53".parse().unwrap(),
+        ]);
         let split = [SplitDnsRoute {
             domain: "corp.example.test".into(),
             resolvers: vec![
@@ -246,16 +277,22 @@ mod tests {
                 "https://dns.example.test/dns-query".into(),
             ],
         }];
+        assert!(!reachability.outside_tailnet(ip("192.0.2.53")));
         reachability.update(&serde_json::json!({}), &split);
-        assert_eq!(
-            reachability.unreachable(),
-            [ip("192.0.2.53"), ip("198.51.100.53")]
-        );
+        assert!(reachability.outside_tailnet(ip("192.0.2.53")));
+        assert!(reachability.outside_tailnet(ip("::ffff:192.0.2.53")));
+        assert!(!reachability.outside_tailnet(ip("100.100.100.100")));
+        assert_eq!(reachability.unreachable(), [ip("198.51.100.53")]);
         let routed = serde_json::json!({
             "Peer": {"router": {"AllowedIPs": ["192.0.2.0/24", "198.51.100.0/24"]}}
         });
         reachability.update(&routed, &split);
+        assert!(!reachability.outside_tailnet(ip("192.0.2.53")));
         assert!(reachability.unreachable().is_empty());
+        reachability.update(&serde_json::json!({}), &split);
+        let exit = serde_json::json!({"Peer": {"exit": {"ExitNode": true}}});
+        reachability.update(&exit, &split);
+        assert!(!reachability.outside_tailnet(ip("192.0.2.53")));
     }
 
     #[test]

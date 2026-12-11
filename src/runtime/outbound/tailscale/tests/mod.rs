@@ -1486,6 +1486,61 @@ async fn custom_dns_ignores_forged_udp_sender_and_does_not_cache_zero_ttl() {
     .unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_dns_outside_the_tailnet_is_queried_over_the_device_network() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // The SOCKS listener stands for the tailnet and must stay unused.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = dns.local_addr().unwrap();
+        let session = mock_tailscale_session(listener.local_addr().unwrap(), vec![server]);
+        session.dns_reachability.update(&serde_json::json!({}), &[]);
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut buf = [0u8; 512];
+                let (len, client) = dns.recv_from(&mut buf).await.unwrap();
+                let query = &buf[..len];
+                let mut end = 12;
+                while query[end] != 0 {
+                    end += usize::from(query[end]) + 1;
+                }
+                end += 5;
+                let qtype = u16::from_be_bytes([query[end - 4], query[end - 3]]);
+                let mut reply = query[..12].to_vec();
+                reply[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                reply[6..8].copy_from_slice(&u16::from(qtype == 1).to_be_bytes());
+                reply[8..12].fill(0);
+                reply.extend_from_slice(&query[12..end]);
+                if qtype == 1 {
+                    reply.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+                    reply.extend_from_slice(&60u32.to_be_bytes());
+                    reply.extend_from_slice(&4u16.to_be_bytes());
+                    reply.extend_from_slice(&[10, 20, 0, 7]);
+                }
+                dns.send_to(&reply, client).await.unwrap();
+            }
+        });
+
+        let addresses = session
+            .resolve_target("service.example.test")
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["10.20.0.7".to_string()]);
+        server_task.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "the query must not go through the tailnet"
+        );
+        stop_mock_session(&session).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod parent_death_tests {
     use super::super::*;
