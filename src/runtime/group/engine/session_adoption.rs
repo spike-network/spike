@@ -196,12 +196,17 @@ impl PolicyEngine {
                                     }
                                     session.replace_underlying_transport(peer, datagram).await;
                                 }
-                                // The previous transport stays in use.
-                                Err(error) => debug!(
-                                    policy,
-                                    error = %format!("{error:#}"),
-                                    "WireGuard underlying transport not reopened"
-                                ),
+                                // Every peer goes through the same underlying
+                                // policy, so stop at the first failure; the
+                                // remaining peers keep their previous transports.
+                                Err(error) => {
+                                    debug!(
+                                        policy,
+                                        error = %format!("{error:#}"),
+                                        "WireGuard underlying transports not reopened"
+                                    );
+                                    return;
+                                }
                             }
                         }
                     };

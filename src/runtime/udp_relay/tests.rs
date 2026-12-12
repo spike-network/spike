@@ -10,6 +10,8 @@ use crate::runtime::inbound::socks5_udp::{
 use crate::runtime::policy::PolicyTable;
 use std::net::{IpAddr, Ipv4Addr};
 
+mod wireguard_reopen;
+
 #[test]
 fn quic_initial_detection_handles_v1_and_v2_packet_types() {
     let mut v1 = vec![0xc0, 0, 0, 0, 1];
