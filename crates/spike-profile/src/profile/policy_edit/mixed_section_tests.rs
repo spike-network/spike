@@ -290,3 +290,59 @@ fn new_entries_land_in_the_main_profile_proxy_section() {
         "{main}"
     );
 }
+
+#[test]
+fn a_section_of_only_local_includes_is_editable() {
+    let fixture = Fixture::new();
+    let root = fixture.write(
+        "Main.conf",
+        "[Proxy]\nMain = socks5, 192.0.2.1, 1080\n[Proxy Group]\n#!include One.dconf\n#!include Two.dconf\n[Rule]\nFINAL, First\n",
+    );
+    fixture.write("One.dconf", "[Proxy Group]\nFirst = select, Main\n");
+    fixture.write("Two.dconf", "[Proxy Group]\nSecond = select, Main, First\n");
+    let catalog = profile_section_source_catalog(&root, "Proxy Group", None).unwrap();
+    let listed = mixed_section_entries(&catalog, &root, "Proxy Group").unwrap();
+    assert!(listed.editable, "{:?}", listed.reason);
+    let files: Vec<_> = listed
+        .entries
+        .iter()
+        .map(|entry| entry.display_path.to_str().unwrap())
+        .collect();
+    assert_eq!(files, ["One.dconf", "Two.dconf"]);
+
+    plan(
+        &root,
+        "Proxy Group",
+        MixedSectionMutation::Update {
+            path: fixture.0.join("Two.dconf"),
+            line: 2,
+            expected_raw_line: "Second = select, Main, First\n".into(),
+            definition: group("select, First, Main"),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.read("Two.dconf"),
+        "[Proxy Group]\nSecond = select, First, Main\n"
+    );
+    assert_eq!(
+        fixture.read("One.dconf"),
+        "[Proxy Group]\nFirst = select, Main\n"
+    );
+    plan(
+        &root,
+        "Proxy Group",
+        MixedSectionMutation::Add {
+            name: "Added".into(),
+            definition: group("select, Main"),
+        },
+    )
+    .unwrap();
+    let main = fixture.read("Main.conf");
+    let groups = &main[main.find("[Proxy Group]").unwrap()..main.find("[Rule]").unwrap()];
+    assert!(
+        groups.contains("#!include One.dconf\n#!include Two.dconf\n"),
+        "{main}"
+    );
+    assert!(groups.contains("Added = select, Main\n"), "{main}");
+}
