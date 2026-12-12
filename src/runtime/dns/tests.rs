@@ -15,6 +15,8 @@ mod fake_ip_tests;
 
 mod editor_tests;
 
+mod quic_closed_tests;
+
 #[cfg(target_os = "macos")]
 mod traffic_tests;
 
