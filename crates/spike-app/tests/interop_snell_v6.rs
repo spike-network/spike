@@ -6,14 +6,18 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
-use std::net::{Ipv4Addr, SocketAddr};
+use interop_probes::{
+    Socks5UdpAssociation, Socks5UdpTarget, SpikeProcess, assert_echo_round_trip,
+    encode_socks5_udp_packet, interop_log_dir, open_tcp_tunnel, reserve_tcp_port, unique_name,
+};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
@@ -195,13 +199,6 @@ impl Drop for SnellServer {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    http_port: u16,
-    socks_port: u16,
-}
-
 impl SpikeProcess {
     async fn start(server_port: u16, mode: &str, reuse: bool) -> Self {
         Self::start_with_endpoint("127.0.0.1", server_port, mode, reuse, None, None).await
@@ -231,18 +228,9 @@ impl SpikeProcess {
         http_relay_port: Option<u16>,
         udp_port: Option<u16>,
     ) -> Self {
-        let http_port = reserve_tcp_port();
-        let mut socks_port = reserve_tcp_port();
-        while socks_port == http_port {
-            socks_port = reserve_tcp_port();
-        }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
         let profile = std::env::temp_dir().join(format!(
-            "spike-snell-v6-{}-{mode}-{nonce}.conf",
-            std::process::id()
+            "{}.conf",
+            unique_name(&format!("spike-snell-v6-{mode}"), "")
         ));
         let reuse_param = if reuse { ", reuse=true" } else { "" };
         let udp_param = udp_port
@@ -265,114 +253,25 @@ impl SpikeProcess {
         )
         .unwrap();
         let tag = if reuse { "reuse" } else { "plain" };
-        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        std::fs::create_dir_all(&log_dir).unwrap();
-        let log_path = log_dir.join(format!(
-            "spike-snell-v6-{}-{mode}-{tag}-{nonce}.stdout.log",
-            std::process::id()
+        let log_path = interop_log_dir(None).join(format!(
+            "{}.stdout.log",
+            unique_name(&format!("spike-snell-v6-{mode}-{tag}"), "")
         ));
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(std::fs::File::create(&log_path).unwrap())
-            .stderr(Stdio::inherit())
+        Self::builder(profile)
+            .http()
+            .socks()
+            .stdout_log(log_path)
+            .ready_timeout(Duration::from_secs(10))
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
+            .await
     }
-
-    async fn wait_until_ready(&mut self) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited before listener startup: {status}");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "Spike listener on {address} not ready"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_tcp_port() -> u16 {
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 /// Run one echo round through spike -> snell v6 -> echo server.
 async fn echo_round_trip(spike_http_port: u16, echo_port: u16) {
-    let mut stream = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, spike_http_port)))
-        .await
-        .unwrap();
-    // HTTP CONNECT through spike's HTTP proxy port.
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        stream.write_all(
-            format!(
-                "CONNECT {ECHO_HOST}:{echo_port} HTTP/1.1\r\nHost: {ECHO_HOST}:{echo_port}\r\n\r\n"
-            )
-            .as_bytes(),
-        ),
-    )
-    .await
-    .expect("CONNECT write timeout")
-    .unwrap();
-    let mut response = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut response))
-        .await
-        .expect("CONNECT read timeout")
-        .unwrap();
-    assert!(
-        response[..n].starts_with(b"HTTP/1.1 200"),
-        "CONNECT failed: {:?}",
-        &response[..n.min(64)]
-    );
-
+    let mut stream = open_tcp_tunnel(spike_http_port, ECHO_HOST, echo_port, "Snell v6 echo").await;
     let payload: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(&payload))
-        .await
-        .expect("echo write timeout")
-        .unwrap();
-    let mut received = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut received))
-        .await
-        .expect("echo read timeout")
-        .unwrap();
-    assert_eq!(received, payload, "echo mismatch");
+    assert_echo_round_trip(&mut stream, &payload, "Snell v6 echo").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -556,93 +455,37 @@ fn start_echo_service(network: &DockerNetwork) -> DockerService {
 
 /// UDP datagram echo through spike's SOCKS5 UDP relay into snell v6.
 async fn udp_round_trip(socks_port: u16) {
-    use tokio::net::UdpSocket;
-
-    // SOCKS5 handshake + UDP ASSOCIATE on spike's socks port.
-    let mut tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)))
-        .await
-        .unwrap();
-    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut auth = [0u8; 2];
-    tcp.read_exact(&mut auth).await.unwrap();
-    assert_eq!(&auth, &[0x05, 0x00], "socks5 no-auth");
-    // ASSOCIATE with 0.0.0.0:0 (let the proxy pick a UDP port).
-    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let mut reply = [0u8; 10];
-    tcp.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply[0], 0x05, "socks5 reply version");
-    assert_eq!(reply[1], 0x00, "socks5 associate granted");
-    let udp_port = u16::from_be_bytes([reply[8], reply[9]]);
-    assert!(udp_port > 0, "socks5 udp port assigned");
-
-    // Datagram over the UDP relay socket.
-    let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    // Relay expects datagrams addressed to the SOCKS5 session peer; send the
-    // Host-reachable domain through the relay: 0,0,0, atyp(3), name, port, payload.
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
-    packet.extend_from_slice(ECHO_HOST.as_bytes());
-    packet.extend_from_slice(&ECHO_PORT.to_be_bytes());
+    let association = Socks5UdpAssociation::connect(socks_port, "Snell v6 UDP echo").await;
     let payload: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
-    packet.extend_from_slice(&payload);
-    let response = interop::udp_round_trip_with_loss_retry(
-        &udp,
-        SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)),
-        &packet,
-        "Snell v6 UDP echo",
-    )
-    .await;
-    let n = response.len();
-    // Response envelope: 0,0,0, atyp, addr, port, data (addr family aware).
-    assert!(n >= 8, "short udp reply: {n}");
-    assert_eq!(&response[..3], &[0, 0, 0], "socks5 udp reply fragment");
-    let atyp = response[3];
-    let addr_len = match atyp {
-        0x01 => 4,
-        0x04 => 16,
-        other => panic!("unexpected atyp {other}"),
-    };
-    let header = 4 + addr_len + 2;
-    assert!(n >= header, "short udp reply after header: {n}");
-    let data = &response[header..n];
-    assert_eq!(data, payload.as_slice(), "udp echo mismatch");
+    association
+        .round_trip_payload(
+            Socks5UdpTarget::Domain(ECHO_HOST),
+            ECHO_PORT,
+            &payload,
+            "Snell v6 UDP echo",
+        )
+        .await;
 }
 
 async fn udp_round_trip_fails(socks_port: u16) {
-    use tokio::net::UdpSocket;
-
-    let mut tcp = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, socks_port)))
-        .await
-        .unwrap();
-    tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut auth = [0u8; 2];
-    tcp.read_exact(&mut auth).await.unwrap();
-    assert_eq!(&auth, &[0x05, 0x00], "socks5 no-auth");
-    tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let mut reply = [0u8; 10];
-    tcp.read_exact(&mut reply).await.unwrap();
-    assert_eq!(reply[0], 0x05, "socks5 reply version");
-    assert_eq!(reply[1], 0x00, "socks5 associate granted");
-    let udp_port = u16::from_be_bytes([reply[8], reply[9]]);
-    let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .unwrap();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, ECHO_HOST.len() as u8];
-    packet.extend_from_slice(ECHO_HOST.as_bytes());
-    packet.extend_from_slice(&ECHO_PORT.to_be_bytes());
-    packet.extend_from_slice(b"closed-udp-port");
-    udp.send_to(&packet, SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
+    let association = Socks5UdpAssociation::connect(socks_port, "Snell v6 closed UDP").await;
+    let packet = encode_socks5_udp_packet(
+        Socks5UdpTarget::Domain(ECHO_HOST),
+        ECHO_PORT,
+        b"closed-udp-port",
+    );
+    association
+        .client
+        .send_to(&packet, association.relay_addr())
         .await
         .unwrap();
     let mut buf = [0u8; 4096];
-    let timed_out = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
-        .await
-        .is_err();
+    let timed_out = tokio::time::timeout(
+        Duration::from_secs(2),
+        association.client.recv_from(&mut buf),
+    )
+    .await
+    .is_err();
     assert!(
         timed_out,
         "UDP through a closed Snell udp-port should fail closed"

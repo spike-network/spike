@@ -2,15 +2,22 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use interop_probes::{
+    SpikeProcess, TcpEcho, assert_connect_failure as assert_target_connect_failure_to,
+    assert_echo_round_trip, assert_origin_keepalive_round_trip, assert_origin_round_trip,
+    interop_log_dir, open_connect as open_target_connect_to, read_http_head, reserve_udp_port,
+    unique_temp_path, wait_for_service_log_since_start as wait_for_service_log,
+};
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 const ORIGIN_HOST: &str = "origin.test";
 const TRUST_TUNNEL_HOST: &str = "trust-tunnel.test";
@@ -26,12 +33,6 @@ const CHAINED_H3_PAYLOAD_BYTES: usize = 256 * 1024;
 const BOUNDED_ECHO_PORT: u16 = 8;
 const RESTART_MIN_INTERVAL: Duration = Duration::from_secs(30);
 const QUALIFICATION_LISTENER_TIMEOUT_SECS: u64 = 7_200;
-
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    http_port: u16,
-}
 
 impl SpikeProcess {
     async fn start(server_port: u16, password: &str) -> Self {
@@ -68,7 +69,6 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         underlying_port: Option<u16>,
     ) -> Self {
-        let http_port = reserve_tcp_port();
         let profile = write_h3_profile(
             server_host,
             server_port,
@@ -76,39 +76,14 @@ impl SpikeProcess {
             skip_cert_verify,
             underlying_port,
         );
-        let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let log_dir = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
-        std::fs::create_dir_all(&log_dir).unwrap();
-        let log =
-            std::fs::File::create(log_dir.join(format!("spike-trust-tunnel-h3-{http_port}.log")))
-                .unwrap();
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--tcp-idle-timeout",
-                &tcp_idle_timeout,
-            ])
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
+        let log_path =
+            interop_log_dir(None).join(format!("{}.log", unique_name("spike-trust-tunnel-h3")));
+        Self::builder(profile)
+            .http()
+            .tcp_idle_timeout()
+            .combined_log(log_path, false)
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-        };
-        process.wait_until_ready().await;
-        process
+            .await
     }
 
     async fn start_configured(
@@ -118,7 +93,6 @@ impl SpikeProcess {
         skip_cert_verify: bool,
         underlying_port: Option<u16>,
     ) -> Self {
-        let http_port = reserve_tcp_port();
         let profile = write_profile(
             server_host,
             server_port,
@@ -126,49 +100,11 @@ impl SpikeProcess {
             skip_cert_verify,
             underlying_port,
         );
-        let tcp_idle_timeout = interop::tcp_idle_timeout_seconds();
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--tcp-idle-timeout",
-                &tcp_idle_timeout,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+        Self::builder(profile)
+            .http()
+            .tcp_idle_timeout()
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port));
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                break;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited before listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            TcpStream::connect(address).await.is_ok(),
-            "Spike listener on {address} did not become ready"
-        );
+            .await
     }
 }
 
@@ -389,45 +325,6 @@ impl Drop for OfficialEndpoint {
     fn drop(&mut self) {
         self.stop_child();
         let _ = std::fs::remove_dir_all(&self.config_dir);
-    }
-}
-
-struct TcpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl TcpEcho {
-    async fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buffer = vec![0_u8; 16 * 1024];
-                    while let Ok(length) = stream.read(&mut buffer).await {
-                        if length == 0 || stream.write_all(&buffer[..length]).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for TcpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
     }
 }
 
@@ -1160,60 +1057,8 @@ fn start_container_echo(network: &DockerNetwork) -> DockerService {
     echo
 }
 
-fn wait_for_service_log(service: &DockerService, needle: &str, timeout: Duration) {
-    let started_at = service.started_at().unwrap();
-    let deadline = Instant::now() + timeout;
-    loop {
-        let output = Command::new("docker")
-            .args(["logs", "--since", &started_at, service.container_id()])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "docker logs failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let occurrences = String::from_utf8_lossy(&output.stdout)
-            .matches(needle)
-            .count()
-            + String::from_utf8_lossy(&output.stderr)
-                .matches(needle)
-                .count();
-        if occurrences >= 1 {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for `{needle}` in `{}` logs",
-            service.container_id()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn reserve_udp_port() -> u16 {
-    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn long_lived_idle() -> Duration {
-    std::env::var("SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(1))
+    interop_probes::long_lived_idle("SPIKE_INTEROP_TRUST_TUNNEL_IDLE_SECONDS")
 }
 
 fn write_profile(
@@ -1223,14 +1068,7 @@ fn write_profile(
     skip_cert_verify: bool,
     underlying_port: Option<u16>,
 ) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-trust-tunnel-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path("trust-tunnel", "conf");
     let underlay = underlying_port.map_or_else(String::new, |port| {
         format!("Underlay = http, 127.0.0.1, {port}\n")
     });
@@ -1260,14 +1098,7 @@ fn write_h3_profile(
     skip_cert_verify: bool,
     underlying_port: Option<u16>,
 ) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-trust-tunnel-h3-client-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path("trust-tunnel-h3-client", "conf");
     let underlay = underlying_port.map_or_else(String::new, |port| {
         format!(
             "Underlay = ss, 127.0.0.1, {port}, encrypt-method=chacha20-ietf-poly1305, \
@@ -1384,17 +1215,7 @@ fn assert_chained_h3_log(log: &str) {
 }
 
 async fn open_connect(spike_port: u16) -> TcpStream {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    stream
+    open_target_connect_to(spike_port, ORIGIN_HOST, 80).await
 }
 
 async fn assert_h3_echo_round_trip(spike_port: u16, echo_port: u16, index: usize) {
@@ -1406,16 +1227,7 @@ async fn assert_h3_echo_round_trip(spike_port: u16, echo_port: u16, index: usize
         String::from_utf8_lossy(&head)
     );
     let payload = format!("trust-tunnel-h3-{index}").into_bytes();
-    stream
-        .write_all(&payload)
-        .await
-        .unwrap_or_else(|error| panic!("chained H3 tunnel {index}: write failed: {error}"));
-    let mut echoed = vec![0_u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
-        .await
-        .unwrap_or_else(|_| panic!("H3 tunnel {index}: echo timed out"))
-        .unwrap_or_else(|error| panic!("chained H3 tunnel {index}: echo read failed: {error}"));
-    assert_eq!(echoed, payload);
+    assert_echo_round_trip(&mut stream, &payload, &format!("chained H3 tunnel {index}")).await;
 }
 
 async fn assert_h3_large_echo_round_trip(
@@ -1452,112 +1264,12 @@ async fn assert_h3_large_echo_round_trip(
     );
 }
 
-async fn assert_echo_round_trip(stream: &mut TcpStream, payload: &[u8], case: &str) {
-    stream
-        .write_all(payload)
-        .await
-        .unwrap_or_else(|error| panic!("{case}: write failed: {error}"));
-    let mut echoed = vec![0_u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: echo timed out"))
-        .unwrap_or_else(|error| panic!("{case}: echo read failed: {error}"));
-    assert_eq!(echoed, payload, "{case}");
-}
-
 async fn open_target_connect(spike_port: u16, target_port: u16) -> TcpStream {
     open_target_connect_to(spike_port, "127.0.0.1", target_port).await
 }
 
-async fn open_target_connect_to(spike_port: u16, target_host: &str, target_port: u16) -> TcpStream {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    let authority = format!("{target_host}:{target_port}");
-    stream
-        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    stream
-}
-
 async fn assert_target_connect_failure(spike_port: u16, target_port: u16, case: &str) {
     assert_target_connect_failure_to(spike_port, "127.0.0.1", target_port, case).await;
-}
-
-async fn assert_target_connect_failure_to(
-    spike_port: u16,
-    target_host: &str,
-    target_port: u16,
-    case: &str,
-) {
-    let mut stream = open_target_connect_to(spike_port, target_host, target_port).await;
-    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: response timed out"));
-    assert!(
-        !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: unexpected success: {}",
-        String::from_utf8_lossy(&head)
-    );
-}
-
-async fn assert_origin_round_trip(stream: &mut TcpStream, case: &str) {
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut chunk = [0_u8; 4096];
-            let read = stream.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "{case}: origin closed before the response body");
-            response.extend_from_slice(&chunk[..read]);
-            if response
-                .windows(b"spike-interop\n".len())
-                .any(|window| window == b"spike-interop\n")
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
-    assert!(
-        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&response)
-    );
-}
-
-async fn assert_origin_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut chunk = [0_u8; 4096];
-            let read = stream.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "{case}: origin closed before the response body");
-            response.extend_from_slice(&chunk[..read]);
-            if response
-                .windows(b"spike-interop\n".len())
-                .any(|window| window == b"spike-interop\n")
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
-    assert!(
-        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&response)
-    );
 }
 
 fn successful_clients(log: &str) -> BTreeSet<&str> {
@@ -1571,38 +1283,9 @@ fn successful_clients(log: &str) -> BTreeSet<&str> {
 }
 
 async fn assert_connect_failure(spike_port: u16, case: &str) {
-    let mut stream = open_connect(spike_port).await;
-    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: response timed out"));
-    assert!(
-        !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: unexpected success: {}",
-        String::from_utf8_lossy(&head)
-    );
-}
-
-async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
-    let mut head = Vec::new();
-    loop {
-        let mut chunk = [0_u8; 1024];
-        let read = stream.read(&mut chunk).await.unwrap();
-        assert!(read > 0, "Spike closed before an HTTP response");
-        head.extend_from_slice(&chunk[..read]);
-        if head.windows(4).any(|window| window == b"\r\n\r\n") {
-            return head;
-        }
-        assert!(head.len() <= 16 * 1024, "Spike response head is too large");
-    }
+    interop_probes::assert_connect_failure(spike_port, ORIGIN_HOST, 80, case).await;
 }
 
 fn unique_name(prefix: &str) -> String {
-    format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    interop_probes::unique_name(prefix, "")
 }

@@ -2,16 +2,20 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
+use interop_probes::{
+    Socks5UdpAssociation, Socks5UdpTarget, SpikeProcess, UdpEcho, reserve_tcp_port,
+};
 use spike_core::runtime::h2_connect_interop::{
     ClientFingerprint, DialOptions, H2ConnectConfig, dial_h2_connect_udp,
 };
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use std::time::Duration;
+use tokio::net::TcpStream;
 
 const REFERENCE_GO_VERSION: &str = "go1.26.5";
 
@@ -145,63 +149,10 @@ impl ReferenceServer {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    socks_port: u16,
-}
-
 impl SpikeProcess {
     async fn start(reference_port: u16) -> Self {
         let profile = write_spike_profile(reference_port);
-        let http_port = reserve_tcp_port();
-        let socks_port = reserve_tcp_port();
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port));
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited before listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike SOCKS5 listener on {address} did not become ready");
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
+        Self::builder(profile).http().socks().spawn().await
     }
 }
 
@@ -214,39 +165,12 @@ impl Drop for ReferenceServer {
     }
 }
 
-struct UdpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl UdpEcho {
-    async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut buffer = vec![0_u8; 65_535];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-                if socket.send_to(&buffer[..length], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for UdpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Go 1.26.5; run only in the dedicated HTTP/2 CONNECT interop job"]
 async fn h2_connect_udp_interoperates_with_reference_server() {
     let mut reference = ReferenceServer::start(true, true).await;
-    let first = UdpEcho::start().await;
-    let second = UdpEcho::start().await;
+    let first = UdpEcho::start_loopback().await;
+    let second = UdpEcho::start_loopback().await;
     let config = config(reference.port, "mock-pass");
     let first_tunnel =
         dial_h2_connect_udp(&config, "127.0.0.1", first.port, DialOptions::default())
@@ -297,7 +221,7 @@ async fn h2_connect_udp_interoperates_with_reference_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Go 1.26.5; run only in the dedicated HTTP/2 CONNECT interop job"]
 async fn h2_connect_udp_rejects_auth_and_missing_extended_connect() {
-    let echo = UdpEcho::start().await;
+    let echo = UdpEcho::start_loopback().await;
     let wrong_auth = ReferenceServer::start(true, false).await;
     let error = match dial_h2_connect_udp(
         &config(wrong_auth.port, "wrong-pass"),
@@ -336,7 +260,7 @@ async fn h2_connect_udp_rejects_auth_and_missing_extended_connect() {
 #[ignore = "requires Go 1.26.5; run only through the opt-in endurance runner"]
 async fn h2_connect_udp_endurance() {
     let mut reference = ReferenceServer::start(true, true).await;
-    let echo = UdpEcho::start().await;
+    let echo = UdpEcho::start_loopback().await;
     let process = SpikeProcess::start(reference.port).await;
     let mut schedule = interop::SoakSchedule::start().await;
     let concurrency = interop::soak_concurrency();
@@ -374,53 +298,15 @@ async fn h2_connect_udp_endurance() {
 }
 
 async fn assert_socks5_udp_round_trip(socks_port: u16, echo_port: u16, payload: &[u8]) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
-        .await
-        .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0_u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00]);
-
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    control
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let relay_port = read_socks5_reply_port(&mut control).await;
-    let mut packet = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
-    packet.extend_from_slice(&echo_port.to_be_bytes());
-    packet.extend_from_slice(payload);
-    client
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-        .await
-        .unwrap();
-
-    let mut response = vec![0_u8; 65_535];
-    let length = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
-        .await
-        .expect("h2 CONNECT-UDP response timed out")
-        .unwrap();
-    response.truncate(length);
-    assert!(response.len() >= 10 && response[..4] == [0x00, 0x00, 0x00, 0x01]);
-    assert_eq!(&response[10..], payload);
-}
-
-async fn read_socks5_reply_port(control: &mut TcpStream) -> u16 {
-    let mut head = [0_u8; 4];
-    control.read_exact(&mut head).await.unwrap();
-    assert_eq!(head[..3], [0x05, 0x00, 0x00]);
-    let address_length = match head[3] {
-        0x01 => 4,
-        0x04 => 16,
-        address_type => panic!("unexpected SOCKS5 reply address type {address_type}"),
-    };
-    let mut address_and_port = vec![0_u8; address_length + 2];
-    control.read_exact(&mut address_and_port).await.unwrap();
-    u16::from_be_bytes([
-        address_and_port[address_length],
-        address_and_port[address_length + 1],
-    ])
+    let association = Socks5UdpAssociation::connect(socks_port, "h2 CONNECT-UDP").await;
+    association
+        .round_trip_payload(
+            Socks5UdpTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            echo_port,
+            payload,
+            "h2 CONNECT-UDP",
+        )
+        .await;
 }
 
 fn write_spike_profile(reference_port: u16) -> PathBuf {
@@ -477,21 +363,6 @@ fn connection_reused_for_two_streams(log: &str) -> bool {
     first.iter().any(|connection| second.contains(connection))
 }
 
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn unique_name(suffix: &str) -> String {
-    format!(
-        "spike-interop-h2-connect-udp-{}-{}-{suffix}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    interop_probes::unique_name("spike-interop-h2-connect-udp", suffix)
 }
