@@ -146,6 +146,14 @@ pub(super) fn print_doctor_report(report: &DoctorReport) {
     }
 }
 
+fn join_or_dash(items: &[String]) -> String {
+    if items.is_empty() {
+        "-".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
 pub(super) fn print_capture_plan_report(report: &CapturePlanReport) {
     if let Some(plan) = &report.plan {
         println!("capture-plan: OK");
@@ -298,24 +306,10 @@ pub(super) fn print_control_dns_query(query: &ControlDnsQuery, show_trace: bool)
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            println!(
-                "{label}: {}",
-                if addresses.is_empty() {
-                    "-".into()
-                } else {
-                    addresses.join(", ")
-                }
-            );
+            println!("{label}: {}", join_or_dash(&addresses));
         }
     } else {
-        println!(
-            "addresses: {}",
-            if query.addresses.is_empty() {
-                "-".into()
-            } else {
-                query.addresses.join(", ")
-            }
-        );
+        println!("addresses: {}", join_or_dash(&query.addresses));
     }
     if show_trace {
         for step in &query.steps {
@@ -666,14 +660,7 @@ pub(super) fn print_control_status(status: &ControlStatus) {
             }
         );
     }
-    println!(
-        "dns_servers: {}",
-        if status.dns_servers.is_empty() {
-            "-".to_string()
-        } else {
-            status.dns_servers.join(", ")
-        }
-    );
+    println!("dns_servers: {}", join_or_dash(&status.dns_servers));
     println!(
         "listeners: {}",
         if status.listeners.is_empty() {
@@ -689,21 +676,10 @@ pub(super) fn print_control_status(status: &ControlStatus) {
     );
     if let Some(gateway) = &status.gateway {
         println!("gateway_forwarding: {}", gateway.forwarding_enabled);
-        println!(
-            "gateway_interfaces: {}",
-            if gateway.interfaces.is_empty() {
-                "-".to_string()
-            } else {
-                gateway.interfaces.join(", ")
-            }
-        );
+        println!("gateway_interfaces: {}", join_or_dash(&gateway.interfaces));
         println!(
             "gateway_clients: {} ({})",
-            if gateway.client_cidrs.is_empty() {
-                "-".to_string()
-            } else {
-                gateway.client_cidrs.join(", ")
-            },
+            join_or_dash(&gateway.client_cidrs),
             gateway.client_restriction.as_str()
         );
     }

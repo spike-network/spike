@@ -1,6 +1,7 @@
 mod resources;
 pub(crate) use resources::*;
 
+use super::control_commands::{run_control, with_control_client};
 use super::{ControlClientArgs, raw_requested, report_control_error};
 use anyhow::Result;
 #[cfg(target_os = "macos")]
@@ -25,12 +26,12 @@ use std::{
 };
 
 #[derive(Args, Debug)]
-pub(super) struct QueryArgs {
+pub(crate) struct QueryArgs {
     #[command(flatten)]
-    pub(super) client: ControlClientArgs,
+    pub(crate) client: ControlClientArgs,
     /// Print the complete response as JSON
     #[arg(long)]
-    pub(super) json: bool,
+    pub(crate) json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -208,18 +209,11 @@ impl From<TrafficStatPeriodArg> for spike_control_types::ControlTrafficStatPerio
 pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         DumpCmd::Summary(query) => run_summary(query, runtime_dir),
-        DumpCmd::Performance(query) => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let performance = match client.performance() {
-                Ok(performance) => performance,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&performance)?);
-            } else {
+        DumpCmd::Performance(query) => run_control(
+            query,
+            runtime_dir,
+            |client| client.performance(),
+            |performance| {
                 println!("revision: {}", performance.revision);
                 println!("uptime_seconds: {}", performance.uptime_seconds);
                 println!(
@@ -241,107 +235,76 @@ pub(super) fn run_dump(command: DumpCmd, runtime_dir: &Path) -> Result<ExitCode>
                     "temporary_rule_entries: {}",
                     performance.temporary_rule_entries
                 );
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        DumpCmd::PolicyUsage(query) => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let policies = match client.metrics() {
-                Ok(metrics) => metrics.policy_traffic_totals,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(query.json) {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({ "policies": policies }))?
-                );
-            } else {
+            },
+        ),
+        DumpCmd::PolicyUsage(query) => run_control(
+            query,
+            runtime_dir,
+            |client| Ok(json!({ "policies": client.metrics()?.policy_traffic_totals })),
+            |value| {
                 println!("upload_bytes\tdownload_bytes\tpolicy");
-                for policy in policies {
+                for policy in value["policies"].as_array().into_iter().flatten() {
                     println!(
                         "{}\t{}\t{}",
-                        policy.upload_bytes, policy.download_bytes, policy.label
+                        policy["upload_bytes"],
+                        policy["download_bytes"],
+                        policy["label"].as_str().unwrap_or("")
                     );
                 }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        DumpCmd::RuleUsage { unused, query } => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let mut usage = match client.rule_usage() {
-                Ok(usage) => usage,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if unused {
-                usage.rules.retain(|rule| rule.hits == 0);
-            }
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&usage)?);
-            } else {
+            },
+        ),
+        DumpCmd::RuleUsage { unused, query } => run_control(
+            query,
+            runtime_dir,
+            |client| {
+                let mut usage = client.rule_usage()?;
+                if unused {
+                    usage.rules.retain(|rule| rule.hits == 0);
+                }
+                Ok(usage)
+            },
+            |usage| {
                 println!("hits\tid\trule");
-                for rule in usage.rules {
+                for rule in &usage.rules {
                     println!("{}\t{}\t{}", rule.hits, rule.id, rule.rule);
                 }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        DumpCmd::VirtualIp { target, query } => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let result = match client.virtual_ip_lookup(&target) {
-                Ok(result) => result,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
+            },
+        ),
+        DumpCmd::VirtualIp { target, query } => run_control(
+            query,
+            runtime_dir,
+            |client| client.virtual_ip_lookup(&target),
+            |result| {
                 println!("query: {}", result.query);
                 println!("fake_ip_enabled: {}", result.enabled);
                 if result.entries.is_empty() {
                     println!("no active virtual IP mapping");
                 } else {
-                    for entry in result.entries {
+                    for entry in &result.entries {
                         println!(
                             "{} -> {} ({} ms remaining)",
                             entry.domain, entry.address, entry.expires_in_ms
                         );
                     }
                 }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        DumpCmd::TrafficStatRecords { period, query } => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let records = match client.traffic_stat_records(period.into()) {
-                Ok(records) => records,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&records)?);
-            } else {
+            },
+        ),
+        DumpCmd::TrafficStatRecords { period, query } => run_control(
+            query,
+            runtime_dir,
+            |client| client.traffic_stat_records(period.into()),
+            |records| {
                 println!("period: {}", records.period.as_str());
                 println!("started_at_unix: {}", records.started_at_unix);
                 println!("upload_bytes\tdownload_bytes\tpolicy\thost");
-                for record in records.records {
+                for record in &records.records {
                     println!(
                         "{}\t{}\t{}\t{}",
                         record.upload_bytes, record.download_bytes, record.policy, record.host
                     );
                 }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+            },
+        ),
     }
 }
 
@@ -1575,43 +1538,37 @@ fn urlencoding_query(value: &str) -> String {
 }
 
 pub(super) fn run_geoip(args: GeoIpArgs, runtime_dir: &Path) -> Result<ExitCode> {
-    let client = match args.query.client.into_client(runtime_dir) {
-        Ok(client) => client,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    let lookup = match client.geoip_lookup(args.ip) {
-        Ok(lookup) => lookup,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    if raw_requested(args.query.json) {
-        println!("{}", serde_json::to_string_pretty(&lookup)?);
-    } else {
-        println!("ip: {}", lookup.ip);
-        println!(
-            "database: {}",
-            lookup.database_type.as_deref().unwrap_or("unavailable")
-        );
-        if let Some(build) = lookup.database_build_unix {
-            println!("database_build: {}", format_database_date(build));
-        }
-        println!(
-            "asn_database: {}",
-            lookup.asn_database_type.as_deref().unwrap_or("unavailable")
-        );
-        if let Some(build) = lookup.asn_database_build_unix {
-            println!("asn_database_build: {}", format_database_date(build));
-        }
-        println!("country: {}", lookup.country_code.as_deref().unwrap_or("-"));
-        println!(
-            "asn: {}",
-            lookup.asn.map_or_else(|| "-".into(), |asn| asn.to_string())
-        );
-        println!(
-            "organization: {}",
-            lookup.organization.as_deref().unwrap_or("-")
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    run_control(
+        args.query,
+        runtime_dir,
+        |client| client.geoip_lookup(args.ip),
+        |lookup| {
+            println!("ip: {}", lookup.ip);
+            println!(
+                "database: {}",
+                lookup.database_type.as_deref().unwrap_or("unavailable")
+            );
+            if let Some(build) = lookup.database_build_unix {
+                println!("database_build: {}", format_database_date(build));
+            }
+            println!(
+                "asn_database: {}",
+                lookup.asn_database_type.as_deref().unwrap_or("unavailable")
+            );
+            if let Some(build) = lookup.asn_database_build_unix {
+                println!("asn_database_build: {}", format_database_date(build));
+            }
+            println!("country: {}", lookup.country_code.as_deref().unwrap_or("-"));
+            println!(
+                "asn: {}",
+                lookup.asn.map_or_else(|| "-".into(), |asn| asn.to_string())
+            );
+            println!(
+                "organization: {}",
+                lookup.organization.as_deref().unwrap_or("-")
+            );
+        },
+    )
 }
 
 fn format_database_date(build_unix: u64) -> String {
@@ -1628,21 +1585,9 @@ fn run_value(
     request: impl FnOnce(&ControlApiClient) -> Result<Value, ControlClientError>,
     describe: impl FnOnce(&Value) -> String,
 ) -> Result<ExitCode> {
-    match query
-        .client
-        .into_client(runtime_dir)
-        .and_then(|client| request(&client))
-    {
-        Ok(value) => {
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
-                println!("{}", describe(&value));
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Err(error) => Ok(report_control_error(error)),
-    }
+    run_control(query, runtime_dir, request, |value| {
+        println!("{}", describe(value))
+    })
 }
 
 pub(super) fn run_stop(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
@@ -1662,64 +1607,58 @@ pub(super) fn run_stop(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode>
     )
 }
 
-pub(super) fn run_version(
-    client_args: ControlClientArgs,
-    json_output: bool,
-    runtime_dir: &Path,
-) -> Result<ExitCode> {
-    let client = match client_args.into_client(runtime_dir) {
-        Ok(client) => client,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    let status: ControlStatus = match client.status() {
-        Ok(status) => status,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    let api: ControlApiInfo = match client.get_json("api") {
-        Ok(api) => api,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    if !api.ok || api.api_version < api.minimum_supported_api_version {
-        eprintln!("controller version response is invalid");
-        return Ok(ExitCode::from(1));
-    }
-    let version = json!({
-        "app_version": status.app_version,
-        "core_version": status.core_version,
-        "core_commit": status.core_commit,
-        "cli_version": env!("CARGO_PKG_VERSION"),
-        "cli_commit": env!("SPIKE_BUILD_GIT_REVISION"),
-        "controller_api_version": api.api_version,
-        "minimum_controller_api_version": api.minimum_supported_api_version,
-        "platform_os": status.platform_os,
-        "platform_os_version": status.platform_os_version,
-        "platform_arch": status.platform_arch,
-        "device_model": status.device_model,
-    });
-    if raw_requested(json_output) {
-        println!("{}", serde_json::to_string_pretty(&version)?);
-    } else {
-        for (label, key) in [
-            ("Mac app", "app_version"),
-            ("Core", "core_version"),
-            ("Core commit", "core_commit"),
-            ("CLI", "cli_version"),
-            ("CLI commit", "cli_commit"),
-            ("Controller API", "controller_api_version"),
-            ("OS", "platform_os"),
-            ("OS version", "platform_os_version"),
-            ("Architecture", "platform_arch"),
-            ("Device", "device_model"),
-        ] {
-            let value = version[key]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| version[key].as_u64().map(|value| value.to_string()))
-                .unwrap_or_else(|| "unavailable".into());
-            println!("{label}: {value}");
+pub(super) fn run_version(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCode> {
+    with_control_client(query.client, runtime_dir, |client| {
+        let status: ControlStatus = match client.status() {
+            Ok(status) => status,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        let api: ControlApiInfo = match client.get_json("api") {
+            Ok(api) => api,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        if !api.ok || api.api_version < api.minimum_supported_api_version {
+            eprintln!("controller version response is invalid");
+            return Ok(ExitCode::from(1));
         }
-    }
-    Ok(ExitCode::SUCCESS)
+        let version = json!({
+            "app_version": status.app_version,
+            "core_version": status.core_version,
+            "core_commit": status.core_commit,
+            "cli_version": env!("CARGO_PKG_VERSION"),
+            "cli_commit": env!("SPIKE_BUILD_GIT_REVISION"),
+            "controller_api_version": api.api_version,
+            "minimum_controller_api_version": api.minimum_supported_api_version,
+            "platform_os": status.platform_os,
+            "platform_os_version": status.platform_os_version,
+            "platform_arch": status.platform_arch,
+            "device_model": status.device_model,
+        });
+        if raw_requested(query.json) {
+            println!("{}", serde_json::to_string_pretty(&version)?);
+        } else {
+            for (label, key) in [
+                ("Mac app", "app_version"),
+                ("Core", "core_version"),
+                ("Core commit", "core_commit"),
+                ("CLI", "cli_version"),
+                ("CLI commit", "cli_commit"),
+                ("Controller API", "controller_api_version"),
+                ("OS", "platform_os"),
+                ("OS version", "platform_os_version"),
+                ("Architecture", "platform_arch"),
+                ("Device", "device_model"),
+            ] {
+                let value = version[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| version[key].as_u64().map(|value| value.to_string()))
+                    .unwrap_or_else(|| "unavailable".into());
+                println!("{label}: {value}");
+            }
+        }
+        Ok(ExitCode::SUCCESS)
+    })
 }
 
 #[cfg(test)]

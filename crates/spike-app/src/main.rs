@@ -326,27 +326,13 @@ enum Commands {
         command: GlobalPolicyCmd,
     },
     /// Show status from a running Spike control API
-    Status {
-        #[command(flatten)]
-        client: ControlClientArgs,
-        /// Print the stable status object as JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Status(management_cli::QueryArgs),
     /// Show application, Core, CLI, and controller protocol versions
-    Version {
-        #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
-    },
+    Version(management_cli::QueryArgs),
     /// Transactionally reload a running Spike instance
     Reload {
         #[command(flatten)]
-        client: ControlClientArgs,
-        /// Print the stable reload result as JSON
-        #[arg(long)]
-        json: bool,
+        query: management_cli::QueryArgs,
         /// Compile and classify the candidate without changing the runtime
         #[arg(long)]
         preview: bool,
@@ -367,9 +353,7 @@ enum Commands {
     Kill {
         id: u64,
         #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
+        query: management_cli::QueryArgs,
     },
     /// Query or clear DNS state in a running instance
     Dns {
@@ -415,9 +399,7 @@ enum Commands {
         #[arg(value_name = "GROUP")]
         group: String,
         #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
+        query: management_cli::QueryArgs,
     },
     /// Inspect, validate, or switch profiles in the running instance
     Profile {
@@ -428,9 +410,7 @@ enum Commands {
     SwitchProfile {
         name: String,
         #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
+        query: management_cli::QueryArgs,
     },
     /// Force an update of the active managed profile
     ManagedProfile {
@@ -468,9 +448,7 @@ enum Commands {
         #[arg(value_enum)]
         level: LogLevelArg,
         #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
+        query: management_cli::QueryArgs,
     },
     /// Follow live runtime measurements
     Watch {
@@ -1229,12 +1207,7 @@ fn resolve_control_socket_path(
 #[derive(Subcommand, Debug)]
 enum FlushCmd {
     /// Clear DNS cache and fake-IP mappings
-    Dns {
-        #[command(flatten)]
-        client: ControlClientArgs,
-        #[arg(long)]
-        json: bool,
-    },
+    Dns(management_cli::QueryArgs),
 }
 
 fn main() -> ExitCode {
@@ -1720,83 +1693,55 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             ))?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Status { client, json } => {
-            match client
-                .into_client(&directories.runtime_dir)
-                .and_then(|client| client.status())
-            {
-                Ok(status) => {
-                    if raw_requested(json) {
-                        println!("{}", serde_json::to_string_pretty(&status)?);
-                    } else {
-                        print_control_status(&status);
-                    }
-                    Ok(ExitCode::SUCCESS)
-                }
-                Err(error) => Ok(report_control_error(error)),
-            }
-        }
-        Commands::Version { client, json } => {
-            management_cli::run_version(client, json, &directories.runtime_dir)
-        }
+        Commands::Status(query) => run_control(
+            query,
+            &directories.runtime_dir,
+            |client| client.status(),
+            print_control_status,
+        ),
+        Commands::Version(query) => management_cli::run_version(query, &directories.runtime_dir),
         Commands::Stop(query) => management_cli::run_stop(query, &directories.runtime_dir),
-        Commands::Reload {
-            client,
-            json,
-            preview,
-        } => {
-            let client = match client.into_client(&directories.runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
+        Commands::Reload { query, preview } => {
             if preview {
-                match client.preview_reload() {
-                    Ok(result) => {
-                        if raw_requested(json) {
-                            println!("{}", serde_json::to_string_pretty(&result)?);
-                        } else {
-                            print_control_reload_preview(&result);
-                        }
-                        Ok(if result.ok {
+                run_control_with_exit(
+                    query,
+                    &directories.runtime_dir,
+                    |client| client.preview_reload(),
+                    print_control_reload_preview,
+                    |result| {
+                        if result.ok {
                             ExitCode::SUCCESS
                         } else {
                             ExitCode::from(CONTROL_EXIT_ERROR)
-                        })
-                    }
-                    Err(error) => Ok(report_control_error(error)),
-                }
-            } else {
-                match client.reload() {
-                    Ok(reload) => {
-                        if raw_requested(json) {
-                            println!("{}", serde_json::to_string_pretty(&reload)?);
-                        } else {
-                            print_control_reload(&reload);
                         }
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(error) => Ok(report_control_error(error)),
-                }
+                    },
+                )
+            } else {
+                run_control(
+                    query,
+                    &directories.runtime_dir,
+                    |client| client.reload(),
+                    print_control_reload,
+                )
             }
         }
         Commands::Connections { mut client } => {
             if let Some(url) = client.url.as_mut() {
                 *url = legacy_endpoint_base_url(url, "connections");
             }
-            match client
-                .into_client(&directories.runtime_dir)
-                .and_then(|client| client.connections())
-            {
-                Ok(connections) => {
-                    println!("{}", serde_json::to_string_pretty(&connections)?);
-                    Ok(ExitCode::SUCCESS)
+            with_control_client(client, &directories.runtime_dir, |client| {
+                match client.connections() {
+                    Ok(connections) => {
+                        println!("{}", serde_json::to_string_pretty(&connections)?);
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(error) => Ok(report_control_error(error)),
                 }
-                Err(error) => Ok(report_control_error(error)),
-            }
+            })
         }
         Commands::Connection { command } => run_connection_command(command, &directories),
-        Commands::Kill { id, client, json } => {
-            run_connection_command(ConnectionCmd::Kill { id, client, json }, &directories)
+        Commands::Kill { id, query } => {
+            run_connection_command(ConnectionCmd::Kill { id, query }, &directories)
         }
         Commands::Group { command } => run_group_command(command, &directories),
         Commands::Policy { command } => run_policy_command(command, &directories),
@@ -1804,9 +1749,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::GlobalPolicy { command } => run_global_policy_command(command, &directories),
         Commands::Dns { command } => run_dns_command(command, &directories),
         Commands::Flush { command } => match command {
-            FlushCmd::Dns { client, json } => {
-                run_dns_command(DnsCmd::Flush { client, json }, &directories)
-            }
+            FlushCmd::Dns(query) => run_dns_command(DnsCmd::Flush(query), &directories),
         },
         Commands::Rule { command } => run_rule_command(command, &directories),
         Commands::Throughput { command } => run_throughput_command(command, &directories),
@@ -1818,28 +1761,19 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Test { command } => run_network_test(command, &directories),
         Commands::Diagnostics(args) => diagnostics_cli::run(args, &directories.runtime_dir),
         Commands::TestAllPolicies(args) => run_test_all_policies(args, &directories),
-        Commands::TestGroup {
-            group,
-            client,
-            json,
-        } => run_group_command(
+        Commands::TestGroup { group, query } => run_group_command(
             GroupCmd::Test {
                 group,
                 member: None,
-                client,
-                json,
+                query,
             },
             &directories,
         ),
-        Commands::Profile { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Profile(command),
-            &directories.runtime_dir,
-        ),
-        Commands::SwitchProfile { name, client, json } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Profile(management_cli::ProfileCmd::Switch {
-                name,
-                query: management_cli::QueryArgs { client, json },
-            }),
+        Commands::Profile { command } => {
+            management_cli::run_profile(command, &directories.runtime_dir)
+        }
+        Commands::SwitchProfile { name, query } => management_cli::run_profile(
+            management_cli::ProfileCmd::Switch { name, query },
             &directories.runtime_dir,
         ),
         Commands::ManagedProfile { command } => {
@@ -1848,48 +1782,29 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Benchmark { command } => {
             management_cli::run_benchmark(command, &directories.runtime_dir)
         }
-        Commands::Module { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Module(command),
-            &directories.runtime_dir,
-        ),
-        Commands::Resource { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Resource(command),
-            &directories.runtime_dir,
-        ),
-        Commands::Script { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Script(command),
-            &directories.runtime_dir,
-        ),
-        Commands::Log { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Log(command),
-            &directories.runtime_dir,
-        ),
-        Commands::SetLogLevel {
-            level,
-            client,
-            json,
-        } => management_cli::run_resource_action(
-            management_cli::ResourceAction::SetLogLevel {
-                level: match level {
-                    LogLevelArg::Verbose => "verbose",
-                    LogLevelArg::Info => "info",
-                    LogLevelArg::Notify => "notify",
-                    LogLevelArg::Warning => "warning",
-                },
-                client,
-                json,
+        Commands::Module { command } => {
+            management_cli::run_module(command, &directories.runtime_dir)
+        }
+        Commands::Resource { command } => {
+            management_cli::run_resource(command, &directories.runtime_dir)
+        }
+        Commands::Script { command } => {
+            management_cli::run_script(command, &directories.runtime_dir)
+        }
+        Commands::Log { command } => management_cli::run_log(command, &directories.runtime_dir),
+        Commands::SetLogLevel { level, query } => management_cli::run_set_log_level(
+            match level {
+                LogLevelArg::Verbose => "verbose",
+                LogLevelArg::Info => "info",
+                LogLevelArg::Notify => "notify",
+                LogLevelArg::Warning => "warning",
             },
+            query,
             &directories.runtime_dir,
         ),
-        Commands::Watch { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Watch(command),
-            &directories.runtime_dir,
-        ),
+        Commands::Watch { command } => management_cli::run_watch(command, &directories.runtime_dir),
         Commands::Geoip(args) => management_cli::run_geoip(args, &directories.runtime_dir),
-        Commands::Http { command } => management_cli::run_resource_action(
-            management_cli::ResourceAction::Http(command),
-            &directories.runtime_dir,
-        ),
+        Commands::Http { command } => management_cli::run_http(command, &directories.runtime_dir),
         Commands::Dump { command } => management_cli::run_dump(command, &directories.runtime_dir),
         Commands::Feature { command } => {
             management_cli::run_feature(command, &directories.runtime_dir)

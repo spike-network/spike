@@ -2,7 +2,10 @@ use super::{
     QueryArgs, describe_module, describe_module_line, run_profile_diff, run_value,
     urlencoding_query,
 };
-use crate::{ControlClientArgs, raw_requested, report_control_error};
+use crate::control_commands::{
+    ControlOutput, run_control, run_control_with_exit, with_control_client,
+};
+use crate::{raw_requested, report_control_error};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -10,7 +13,7 @@ use spike_control_client::{ControlApiClient, ControlClientError};
 use spike_control_types::{
     ControlHttpProbeRequest, ControlLogs, ControlModuleUpdateRequest, ControlModuleUpdateStatus,
     ControlModuleUpdateTask, ControlModuleUpdateTasks, ControlProviderRefreshRequest,
-    ControlProviderRefreshTaskStatus, ControlTrafficOverview,
+    ControlProviderRefreshTask, ControlProviderRefreshTaskStatus, ControlTrafficOverview,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -174,7 +177,7 @@ pub(crate) enum HttpCmd {
     },
 }
 
-fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         HttpCmd::Probe {
             target,
@@ -187,43 +190,42 @@ fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 .unwrap_or(5)
                 .saturating_sub(1)
                 .clamp(1, 30);
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let result = match client.http_probe(&ControlHttpProbeRequest {
-                url: target,
-                policy,
-                timeout_seconds: Some(timeout_seconds),
-            }) {
-                Ok(result) => result,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!("policy: {}", result.policy);
-                if let Some(rule) = &result.matched_rule {
-                    println!("matched_rule: {}", rule.id);
-                }
-                if let Some(status) = result.status {
-                    println!("status: {status}");
-                }
-                if let Some(latency_ms) = result.latency_ms {
-                    println!("latency_ms: {latency_ms}");
-                }
-                for (name, value) in &result.headers {
-                    println!("{name}: {value}");
-                }
-                if let Some(error) = &result.error {
-                    eprintln!("probe failed: {error}");
-                }
-            }
-            Ok(if result.ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(1)
-            })
+            run_control_with_exit(
+                query,
+                runtime_dir,
+                |client| {
+                    client.http_probe(&ControlHttpProbeRequest {
+                        url: target,
+                        policy,
+                        timeout_seconds: Some(timeout_seconds),
+                    })
+                },
+                |result| {
+                    println!("policy: {}", result.policy);
+                    if let Some(rule) = &result.matched_rule {
+                        println!("matched_rule: {}", rule.id);
+                    }
+                    if let Some(status) = result.status {
+                        println!("status: {status}");
+                    }
+                    if let Some(latency_ms) = result.latency_ms {
+                        println!("latency_ms: {latency_ms}");
+                    }
+                    for (name, value) in &result.headers {
+                        println!("{name}: {value}");
+                    }
+                    if let Some(error) = &result.error {
+                        eprintln!("probe failed: {error}");
+                    }
+                },
+                |result| {
+                    if result.ok {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    }
+                },
+            )
         }
     }
 }
@@ -255,7 +257,10 @@ pub(crate) enum TemporaryRuleCmd {
     Clear(QueryArgs),
 }
 
-fn run_temporary_rule(command: TemporaryRuleCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_temporary_rule(
+    command: TemporaryRuleCmd,
+    runtime_dir: &Path,
+) -> Result<ExitCode> {
     let (query, request): (QueryArgs, JsonRequest) = match command {
         TemporaryRuleCmd::List(query) => (query, Box::new(|client| client.get_json("rules/temp"))),
         TemporaryRuleCmd::Add { rule, query } => (
@@ -394,7 +399,7 @@ fn write_replacing(path: &Path, text: &str) -> Result<()> {
     written.with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         ProfileCmd::Section {
             file,
@@ -440,7 +445,171 @@ fn run_profile(command: ProfileCmd, runtime_dir: &Path) -> Result<ExitCode> {
     }
 }
 
-fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitCode> {
+trait NamespacedTask: ControlOutput {
+    const KIND: &'static str;
+    fn id_display(&self) -> String;
+    fn task_namespace(&self) -> &str;
+    fn is_running(&self) -> bool;
+    fn is_failed(&self) -> bool;
+    fn render(&self, include_namespace: bool);
+}
+
+impl ControlOutput for ControlModuleUpdateTask {
+    fn to_pretty_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+impl ControlOutput for ControlProviderRefreshTask {
+    fn to_pretty_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+impl NamespacedTask for ControlModuleUpdateTask {
+    const KIND: &'static str = "module";
+
+    fn id_display(&self) -> String {
+        self.id.clone()
+    }
+
+    fn task_namespace(&self) -> &str {
+        &self.task_namespace
+    }
+
+    fn is_running(&self) -> bool {
+        self.status == ControlModuleUpdateStatus::Running
+    }
+
+    fn is_failed(&self) -> bool {
+        self.status == ControlModuleUpdateStatus::Failed
+    }
+
+    fn render(&self, include_namespace: bool) {
+        if include_namespace {
+            println!(
+                "module update {}: {:?} ({})",
+                self.id, self.status, self.task_namespace
+            );
+        } else {
+            println!("module update {}: {:?}", self.id, self.status);
+        }
+        if let Some(error) = &self.error {
+            eprintln!("{error}");
+        }
+    }
+}
+
+impl NamespacedTask for ControlProviderRefreshTask {
+    const KIND: &'static str = "resource";
+
+    fn id_display(&self) -> String {
+        self.id.to_string()
+    }
+
+    fn task_namespace(&self) -> &str {
+        &self.task_namespace
+    }
+
+    fn is_running(&self) -> bool {
+        self.status == ControlProviderRefreshTaskStatus::Running
+    }
+
+    fn is_failed(&self) -> bool {
+        self.status == ControlProviderRefreshTaskStatus::Failed
+    }
+
+    fn render(&self, include_namespace: bool) {
+        if include_namespace {
+            println!(
+                "resource update {}: {:?} ({})",
+                self.id, self.status, self.task_namespace
+            );
+        } else {
+            println!("resource update {}: {:?}", self.id, self.status);
+        }
+        for result in &self.provider_results {
+            println!("  {}: {:?}", result.provider_id, result.status);
+        }
+        if let Some(error) = &self.error {
+            eprintln!("{error}");
+        }
+    }
+}
+
+fn inspect_namespaced_task<T: NamespacedTask>(
+    query: QueryArgs,
+    runtime_dir: &Path,
+    expected_namespace: Option<&str>,
+    fetch: impl FnOnce(&ControlApiClient) -> Result<T, ControlClientError>,
+) -> Result<ExitCode> {
+    with_control_client(query.client, runtime_dir, |client| {
+        let task = match fetch(&client) {
+            Ok(task) => task,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        if expected_namespace.is_some_and(|expected| expected != task.task_namespace()) {
+            eprintln!("{} task belongs to a different runtime namespace", T::KIND);
+            return Ok(ExitCode::from(1));
+        }
+        if raw_requested(query.json) {
+            println!("{}", task.to_pretty_json()?);
+        } else {
+            task.render(true);
+        }
+        Ok(if task.is_failed() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        })
+    })
+}
+
+fn poll_namespaced_task<T: NamespacedTask>(
+    mut task: T,
+    expected_namespace: &str,
+    no_follow: bool,
+    json: bool,
+    mut poll: impl FnMut(&T) -> Result<T, ControlClientError>,
+) -> Result<ExitCode> {
+    if !no_follow {
+        let started = Instant::now();
+        while task.is_running() && started.elapsed() < Duration::from_secs(120) {
+            thread::sleep(Duration::from_millis(250));
+            let next = match poll(&task) {
+                Ok(task) => task,
+                Err(error) => return Ok(report_control_error(error)),
+            };
+            if next.task_namespace() != expected_namespace {
+                eprintln!(
+                    "{} update outcome is unknown after runtime restart",
+                    T::KIND
+                );
+                return Ok(ExitCode::from(1));
+            }
+            task = next;
+        }
+    }
+    if raw_requested(json) {
+        println!("{}", task.to_pretty_json()?);
+    } else {
+        task.render(false);
+    }
+    Ok(if !no_follow && task.is_running() {
+        eprintln!(
+            "{} update is still running; query task {} for the outcome",
+            T::KIND,
+            task.id_display()
+        );
+        ExitCode::from(1)
+    } else if task.is_failed() {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+pub(crate) fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         ModuleCmd::List(query) => run_value(
             query,
@@ -504,109 +673,53 @@ fn run_module(command: ModuleCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 eprintln!("invalid module task ID");
                 return Ok(ExitCode::from(1));
             }
-            let json = query.json;
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let task: ControlModuleUpdateTask =
-                match client.get_json(&format!("module-updates/{id}")) {
-                    Ok(task) => task,
-                    Err(error) => return Ok(report_control_error(error)),
-                };
-            if namespace.is_some_and(|expected| expected != task.task_namespace) {
-                eprintln!("module task belongs to a different runtime namespace");
-                return Ok(ExitCode::from(1));
-            }
-            if raw_requested(json) {
-                println!("{}", serde_json::to_string_pretty(&task)?);
-            } else {
-                println!(
-                    "module update {}: {:?} ({})",
-                    task.id, task.status, task.task_namespace
-                );
-                if let Some(error) = &task.error {
-                    eprintln!("{error}");
-                }
-            }
-            Ok(if task.status == ControlModuleUpdateStatus::Failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            })
+            inspect_namespaced_task::<ControlModuleUpdateTask>(
+                query,
+                runtime_dir,
+                namespace.as_deref(),
+                |client| client.get_json(&format!("module-updates/{id}")),
+            )
         }
     }
 }
 
 fn change_modules(args: ModuleChangeArgs, runtime_dir: &Path, enabled: bool) -> Result<ExitCode> {
-    let client = match args.query.client.into_client(runtime_dir) {
-        Ok(client) => client,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    let task_list: ControlModuleUpdateTasks = match client.get_json("module-updates") {
-        Ok(tasks) => tasks,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    let changes: serde_json::Map<String, Value> = args
-        .names
-        .into_iter()
-        .map(|name| (name, Value::Bool(enabled)))
-        .collect();
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let request = ControlModuleUpdateRequest {
-        id: format!("cli-{}-{nonce}", std::process::id()),
-        task_namespace: task_list.task_namespace.clone(),
-        changes: Value::Object(changes),
-    };
-    let mut task: ControlModuleUpdateTask = match client.post_json_body("module-updates", &request)
-    {
-        Ok(task) => task,
-        Err(error) => return Ok(report_control_error(error)),
-    };
-    if task.id != request.id || task.task_namespace != request.task_namespace {
-        eprintln!("module update response has an unexpected task identity");
-        return Ok(ExitCode::from(1));
-    }
-    if !args.no_follow {
-        let started = Instant::now();
-        while task.status == ControlModuleUpdateStatus::Running
-            && started.elapsed() < Duration::from_secs(120)
+    with_control_client(args.query.client, runtime_dir, |client| {
+        let task_list: ControlModuleUpdateTasks = match client.get_json("module-updates") {
+            Ok(tasks) => tasks,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        let changes: serde_json::Map<String, Value> = args
+            .names
+            .into_iter()
+            .map(|name| (name, Value::Bool(enabled)))
+            .collect();
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let request = ControlModuleUpdateRequest {
+            id: format!("cli-{}-{nonce}", std::process::id()),
+            task_namespace: task_list.task_namespace.clone(),
+            changes: Value::Object(changes),
+        };
+        let task: ControlModuleUpdateTask = match client.post_json_body("module-updates", &request)
         {
-            thread::sleep(Duration::from_millis(250));
-            task = match client.get_json(&format!("module-updates/{}", request.id)) {
-                Ok(task) => task,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if task.task_namespace != request.task_namespace {
-                eprintln!("module update outcome is unknown after runtime restart");
-                return Ok(ExitCode::from(1));
-            }
+            Ok(task) => task,
+            Err(error) => return Ok(report_control_error(error)),
+        };
+        if task.id != request.id || task.task_namespace != request.task_namespace {
+            eprintln!("module update response has an unexpected task identity");
+            return Ok(ExitCode::from(1));
         }
-    }
-    if raw_requested(args.query.json) {
-        println!("{}", serde_json::to_string_pretty(&task)?);
-    } else {
-        println!("module update {}: {:?}", task.id, task.status);
-        if let Some(error) = &task.error {
-            eprintln!("{error}");
-        }
-    }
-    Ok(
-        if !args.no_follow && task.status == ControlModuleUpdateStatus::Running {
-            eprintln!(
-                "module update is still running; query task {} for the outcome",
-                task.id
-            );
-            ExitCode::from(1)
-        } else if task.status == ControlModuleUpdateStatus::Failed {
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        },
-    )
+        poll_namespaced_task(
+            task,
+            &request.task_namespace,
+            args.no_follow,
+            args.query.json,
+            |_| client.get_json(&format!("module-updates/{}", request.id)),
+        )
+    })
 }
 
-fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         ResourceCmd::List(query) => run_value(
             query,
@@ -636,103 +749,31 @@ fn run_resource(command: ResourceCmd, runtime_dir: &Path) -> Result<ExitCode> {
             id,
             no_follow,
             query,
-        } => {
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
+        } => with_control_client(query.client, runtime_dir, |client| {
             let request = ControlProviderRefreshRequest {
                 id: id.filter(|value| value != "all"),
                 ids: None,
             };
-            let mut task = match client.start_provider_refresh_task(&request) {
+            let task = match client.start_provider_refresh_task(&request) {
                 Ok(task) => task,
                 Err(error) => return Ok(report_control_error(error)),
             };
-            if !no_follow {
-                let started = Instant::now();
-                while task.status == ControlProviderRefreshTaskStatus::Running
-                    && started.elapsed() < Duration::from_secs(120)
-                {
-                    thread::sleep(Duration::from_millis(250));
-                    let next = match client.provider_refresh_task(task.id) {
-                        Ok(task) => task,
-                        Err(error) => return Ok(report_control_error(error)),
-                    };
-                    if next.task_namespace != task.task_namespace {
-                        eprintln!("resource update outcome is unknown after runtime restart");
-                        return Ok(ExitCode::from(1));
-                    }
-                    task = next;
-                }
-            }
-            if raw_requested(query.json) {
-                println!("{}", serde_json::to_string_pretty(&task)?);
-            } else {
-                println!("resource update {}: {:?}", task.id, task.status);
-                for result in &task.provider_results {
-                    println!("  {}: {:?}", result.provider_id, result.status);
-                }
-                if let Some(error) = &task.error {
-                    eprintln!("{error}");
-                }
-            }
-            Ok(
-                if !no_follow && task.status == ControlProviderRefreshTaskStatus::Running {
-                    eprintln!(
-                        "resource update is still running; query task {} for the outcome",
-                        task.id
-                    );
-                    ExitCode::from(1)
-                } else if task.status == ControlProviderRefreshTaskStatus::Failed {
-                    ExitCode::from(1)
-                } else {
-                    ExitCode::SUCCESS
-                },
-            )
-        }
+            let expected_namespace = task.task_namespace.clone();
+            poll_namespaced_task(task, &expected_namespace, no_follow, query.json, |task| {
+                client.provider_refresh_task(task.id)
+            })
+        }),
         ResourceCmd::Task {
             id,
             namespace,
             query,
-        } => {
-            let json = query.json;
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let task = match client.provider_refresh_task(id) {
-                Ok(task) => task,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if namespace.is_some_and(|expected| expected != task.task_namespace) {
-                eprintln!("resource task belongs to a different runtime namespace");
-                return Ok(ExitCode::from(1));
-            }
-            if raw_requested(json) {
-                println!("{}", serde_json::to_string_pretty(&task)?);
-            } else {
-                println!(
-                    "resource update {}: {:?} ({})",
-                    task.id, task.status, task.task_namespace
-                );
-                for result in &task.provider_results {
-                    println!("  {}: {:?}", result.provider_id, result.status);
-                }
-                if let Some(error) = &task.error {
-                    eprintln!("{error}");
-                }
-            }
-            Ok(if task.status == ControlProviderRefreshTaskStatus::Failed {
-                ExitCode::from(1)
-            } else {
-                ExitCode::SUCCESS
-            })
-        }
+        } => inspect_namespaced_task(query, runtime_dir, namespace.as_deref(), |client| {
+            client.provider_refresh_task(id)
+        }),
     }
 }
 
-fn run_script(command: ScriptCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_script(command: ScriptCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         ScriptCmd::List(query) => run_value(
             query,
@@ -766,58 +807,36 @@ fn run_script(command: ScriptCmd, runtime_dir: &Path) -> Result<ExitCode> {
     }
 }
 
-fn run_set_log_level(
+pub(crate) fn run_set_log_level(
     level: &str,
-    client: ControlClientArgs,
-    json_output: bool,
+    query: QueryArgs,
     runtime_dir: &Path,
 ) -> Result<ExitCode> {
-    match client.into_client(runtime_dir).and_then(|client| {
-        client.post_json_body::<Value, _>("logs/level", &json!({"level": level}))
-    }) {
-        Ok(value) => {
-            if raw_requested(json_output) {
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
-                println!("log level: {}", value["level"].as_str().unwrap_or(level));
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Err(error) => Ok(report_control_error(error)),
-    }
+    run_value(
+        query,
+        runtime_dir,
+        |client| client.post_json_body("logs/level", &json!({"level": level})),
+        |value| format!("log level: {}", value["level"].as_str().unwrap_or(level)),
+    )
 }
 
-fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
-        LogCmd::List { limit, query } => {
-            let json = query.json;
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            let logs: ControlLogs = match client.get_json(&format!("logs?limit={limit}")) {
-                Ok(logs) => logs,
-                Err(error) => return Ok(report_control_error(error)),
-            };
-            if raw_requested(json) {
-                println!("{}", serde_json::to_string_pretty(&logs)?);
-            } else {
-                for entry in logs.entries {
+        LogCmd::List { limit, query } => run_control(
+            query,
+            runtime_dir,
+            |client| client.get_json::<ControlLogs>(&format!("logs?limit={limit}")),
+            |logs| {
+                for entry in &logs.entries {
                     println!("{}\t{}\t{}", entry.level, entry.target, entry.message);
                 }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+            },
+        ),
         LogCmd::Watch {
             interval,
             count,
             query,
-        } => {
-            let json = query.json;
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
+        } => with_control_client(query.client, runtime_dir, |client| {
             let mut after = 0;
             let mut namespace = String::new();
             let mut polls = 0;
@@ -840,7 +859,7 @@ fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 namespace = logs.event_namespace;
                 after = logs.next_sequence;
                 for entry in logs.entries {
-                    if raw_requested(json) {
+                    if raw_requested(query.json) {
                         println!("{}", serde_json::to_string(&entry)?);
                     } else {
                         println!("{}\t{}\t{}", entry.level, entry.target, entry.message);
@@ -852,22 +871,17 @@ fn run_log(command: LogCmd, runtime_dir: &Path) -> Result<ExitCode> {
                 }
                 thread::sleep(Duration::from_millis(interval));
             }
-        }
+        }),
     }
 }
 
-fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCode> {
+pub(crate) fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCode> {
     match command {
         WatchCmd::Speed {
             interval,
             count,
             query,
-        } => {
-            let json = query.json;
-            let client = match query.client.into_client(runtime_dir) {
-                Ok(client) => client,
-                Err(error) => return Ok(report_control_error(error)),
-            };
+        } => with_control_client(query.client, runtime_dir, |client| {
             let mut previous: ControlTrafficOverview = match client.traffic_overview() {
                 Ok(overview) => overview,
                 Err(error) => return Ok(report_control_error(error)),
@@ -898,7 +912,7 @@ fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCode> {
                     .saturating_mul(1_000)
                     .checked_div(elapsed_ms)
                     .unwrap_or(0);
-                if raw_requested(json) {
+                if raw_requested(query.json) {
                     println!(
                         "{}",
                         json!({
@@ -920,7 +934,7 @@ fn run_watch(command: WatchCmd, runtime_dir: &Path) -> Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
-        }
+        }),
     }
 }
 
@@ -935,40 +949,6 @@ fn format_rate(bytes: u64) -> String {
         (bytes as f64, "B/s")
     };
     format!("{value:.1} {unit}")
-}
-
-pub(crate) enum ResourceAction {
-    Profile(ProfileCmd),
-    Module(ModuleCmd),
-    Resource(ResourceCmd),
-    Script(ScriptCmd),
-    Log(LogCmd),
-    SetLogLevel {
-        level: &'static str,
-        client: ControlClientArgs,
-        json: bool,
-    },
-    Watch(WatchCmd),
-    Http(HttpCmd),
-    TemporaryRule(TemporaryRuleCmd),
-}
-
-pub(crate) fn run_resource_action(action: ResourceAction, runtime_dir: &Path) -> Result<ExitCode> {
-    match action {
-        ResourceAction::Profile(command) => run_profile(command, runtime_dir),
-        ResourceAction::Module(command) => run_module(command, runtime_dir),
-        ResourceAction::Resource(command) => run_resource(command, runtime_dir),
-        ResourceAction::Script(command) => run_script(command, runtime_dir),
-        ResourceAction::Log(command) => run_log(command, runtime_dir),
-        ResourceAction::SetLogLevel {
-            level,
-            client,
-            json,
-        } => run_set_log_level(level, client, json, runtime_dir),
-        ResourceAction::Watch(command) => run_watch(command, runtime_dir),
-        ResourceAction::Http(command) => run_http(command, runtime_dir),
-        ResourceAction::TemporaryRule(command) => run_temporary_rule(command, runtime_dir),
-    }
 }
 
 #[cfg(test)]
