@@ -8,6 +8,7 @@ use crate::runtime::inbound::socks5_udp::{
     udp_session_key,
 };
 use crate::runtime::policy::PolicyTable;
+use crate::runtime::test_harness::TestSnapshotHarness;
 use std::net::{IpAddr, Ipv4Addr};
 
 mod wireguard_reopen;
@@ -62,56 +63,129 @@ fn addr(a: u8, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, a)), port)
 }
 
+async fn with_timeout<F: std::future::Future>(duration: Duration, fut: F) -> F::Output {
+    tokio::time::timeout(duration, fut).await.unwrap()
+}
+
+async fn spawn_udp_echo_once() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = echo.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut packet = [0u8; 2048];
+        let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
+        echo.send_to(&packet[..length], peer).await.unwrap();
+    });
+    (addr, task)
+}
+
+async fn spawn_udp_echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = echo.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut packet = [0u8; 2048];
+        loop {
+            let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..length], peer).await.unwrap();
+        }
+    });
+    (addr, task)
+}
+
+struct UdpRelayTestState {
+    harness: TestSnapshotHarness,
+    conn_log: Arc<ConnectionLog>,
+    ctx: InboundCtx,
+    socket: Arc<UdpSocket>,
+    state: AssociationRuntimeState,
+}
+
+impl UdpRelayTestState {
+    async fn load(prefix: &str, profile_text: &str, socket: UdpSocket) -> Self {
+        let harness = TestSnapshotHarness::load(prefix, profile_text).await;
+        let conn_log = ConnectionLog::new(16);
+        let ctx = harness.inbound_ctx(conn_log.http_capture(), Duration::from_secs(30));
+        Self {
+            harness,
+            conn_log,
+            ctx,
+            socket: Arc::new(socket),
+            state: AssociationRuntimeState::default(),
+        }
+    }
+
+    async fn dispatch_and_drain(
+        &mut self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+        source: SocketAddr,
+    ) {
+        self.state
+            .dispatch_encoded_datagram_for_test(
+                &self.socket,
+                &encode_socks5_udp(host, port, payload).unwrap(),
+                source,
+                &self.ctx,
+                &self.harness.snapshot.engine,
+                &self.conn_log,
+            )
+            .unwrap();
+        with_timeout(
+            Duration::from_secs(5),
+            self.state.drain_background_for_test(
+                &self.socket,
+                &self.ctx,
+                &self.harness.snapshot.engine,
+                &self.conn_log,
+            ),
+        )
+        .await;
+    }
+
+    async fn shutdown(self) -> Arc<ConnectionLog> {
+        self.state.shutdown().await;
+        self.harness.finish().await;
+        self.conn_log
+    }
+}
+
+async fn spawn_snell_v5_quic_proxy_session(
+    capacity: usize,
+    idle_timeout: Duration,
+    limits: SnellV5SessionLimits,
+) -> (
+    UdpSocket,
+    mpsc::Sender<(String, u16, Vec<u8>)>,
+    mpsc::Receiver<(String, u16, Vec<u8>)>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server_port = server.local_addr().unwrap().port();
+    let (reply_tx, reply_rx) = mpsc::channel(capacity);
+    let (sender, receiver) = mpsc::channel(capacity);
+    let metrics = crate::runtime::stats::RuntimeMetrics::new();
+    let session = tokio::spawn(session_snell_v5_auto_quic_proxy_with_limits(
+        UdpReplySink::Channel(reply_tx),
+        SnellUdpServer::for_test("127.0.0.1".into(), server_port, "mock-secret".into(), 5),
+        SnellStreamPath::direct_for_test(DialOptions::default()),
+        Some(SnellV5QuicTransport::Direct(metrics)),
+        receiver,
+        idle_timeout,
+        limits,
+    ));
+    (server, sender, reply_rx, session)
+}
+
 #[tokio::test]
 async fn socks_udp_records_protocol_without_mixing_destinations() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
-    let root = std::env::temp_dir().join(format!("spike-udp-label-{:x}", rand::random::<u64>()));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: root.join("cache"),
-        state_dir: root.join("state"),
-        runtime_dir: root.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = root.join("profile.conf");
-    std::fs::write(
-        &profile,
+    let mut relay = UdpRelayTestState::load(
+        "spike-udp-label",
         "[Rule]\nPROTOCOL,STUN,DIRECT\nPROTOCOL,QUIC,DIRECT\nFINAL,DIRECT\n",
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let conn_log = ConnectionLog::new(16);
-    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity,
-        udp_session_idle_timeout: Duration::from_secs(30),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: conn_log.http_capture(),
-        process: Default::default(),
-    };
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    .await;
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let source = client.local_addr().unwrap();
-    let mut state = AssociationRuntimeState::default();
     let mut stun = vec![0; 20];
     stun[1] = 1;
     stun[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
@@ -129,35 +203,22 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
         let port = target.local_addr().unwrap().port();
         ports.push(port);
         for payload in [first, b"later ordinary packet".to_vec()] {
-            state
-                .dispatch_encoded_datagram_for_test(
-                    &socket,
-                    &encode_socks5_udp("127.0.0.1", port, &payload).unwrap(),
-                    source,
-                    &ctx,
-                    &snapshot.engine,
-                    &conn_log,
-                )
+            relay
+                .dispatch_and_drain("127.0.0.1", port, &payload, source)
+                .await;
+            let (size, peer) = with_timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
+                .await
                 .unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                state.drain_background_for_test(&socket, &ctx, &snapshot.engine, &conn_log),
-            )
-            .await
-            .unwrap();
-            let (size, peer) =
-                tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buffer))
-                    .await
-                    .unwrap()
-                    .unwrap();
             assert_eq!(&buffer[..size], payload);
             target.send_to(&buffer[..size], peer).await.unwrap();
-            let size = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut buffer))
+            let size = with_timeout(Duration::from_secs(5), client.recv(&mut buffer))
                 .await
-                .unwrap()
                 .unwrap();
             assert_eq!(parse_socks5_udp(&buffer[..size]).unwrap().2, payload);
-            let route = state.cached_route_for_test("127.0.0.1", port).unwrap();
+            let route = relay
+                .state
+                .cached_route_for_test("127.0.0.1", port)
+                .unwrap();
             assert_eq!(route.protocol, protocols[index]);
             assert_eq!(
                 route.rule,
@@ -171,11 +232,13 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
                     None
                 }
             );
-            state.expire_cached_route_for_test("127.0.0.1", port, UDP_ROUTE_CACHE_TTL);
+            relay
+                .state
+                .expire_cached_route_for_test("127.0.0.1", port, UDP_ROUTE_CACHE_TTL);
         }
-        assert_eq!(state.session_count_for_test(), [1, 1, 2, 3][index]);
+        assert_eq!(relay.state.session_count_for_test(), [1, 1, 2, 3][index]);
     }
-    let (_, live) = conn_log.snapshot_live().await;
+    let (_, live) = relay.conn_log.snapshot_live().await;
     let mut labels = live
         .iter()
         .map(|row| row.protocol.as_deref())
@@ -191,7 +254,7 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
     let mut expected = [ports[0], ports[2], ports[3]].map(|port| ("127.0.0.1", port));
     expected.sort();
     assert_eq!(destinations, expected);
-    state.shutdown().await;
+    let conn_log = relay.shutdown().await;
     assert_eq!(conn_log.metrics().await.live, 0);
     let (_, recent) = conn_log.snapshot_recent().await;
     let mut labels = recent
@@ -200,8 +263,6 @@ async fn socks_udp_records_protocol_without_mixing_destinations() {
         .collect::<Vec<_>>();
     labels.sort();
     assert_eq!(labels, [None, Some("QUIC"), Some("STUN")]);
-    stores.fake_ip.prepare_retirement().await.commit();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn bind_reserved_udp_socket() -> UdpSocket {
@@ -216,8 +277,6 @@ async fn bind_reserved_udp_socket() -> UdpSocket {
 /// Relays SOCKS-addressed UDP through a plaintext Shadowsocks stub and returns
 /// the destination host each proxied datagram carried, in host order.
 async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String, String)> {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
     let server = bind_reserved_udp_socket().await;
     let server_port = server.local_addr().unwrap().port();
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
@@ -233,85 +292,34 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
         }
     });
 
-    let root = std::env::temp_dir().join(format!("spike-udp-host-{:x}", rand::random::<u64>()));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: root.join("cache"),
-        state_dir: root.join("state"),
-        runtime_dir: root.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = root.join("profile.conf");
-    std::fs::write(
-        &profile,
-        format!(
-            "[General]\nuse-local-host-item-for-proxy = {enabled}\n\
-             [Proxy]\nRelay = ss, 127.0.0.1, {server_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
-             [Host]\nip.example.test = 192.0.2.70\n\
-             alias.example.test = target.example.test\n\
-             named.example.test = target.example.test, server:192.0.2.53\n\
-             *.wild.example.test = wild-target.example.test\n\
-             resolver.example.test = server:192.0.2.53\n\
-             [Rule]\nFINAL,Relay\n"
-        ),
+    let profile_text = format!(
+        "[General]\nuse-local-host-item-for-proxy = {enabled}\n\
+         [Proxy]\nRelay = ss, 127.0.0.1, {server_port}, encrypt-method=none, password=mock-secret, udp-relay=true\n\
+         [Host]\nip.example.test = 192.0.2.70\n\
+         alias.example.test = target.example.test\n\
+         named.example.test = target.example.test, server:192.0.2.53\n\
+         *.wild.example.test = wild-target.example.test\n\
+         resolver.example.test = server:192.0.2.53\n\
+         [Rule]\nFINAL,Relay\n"
+    );
+    let mut relay = UdpRelayTestState::load(
+        "spike-udp-host",
+        &profile_text,
+        bind_reserved_udp_socket().await,
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let conn_log = ConnectionLog::new(16);
-    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity,
-        udp_session_idle_timeout: Duration::from_secs(30),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: conn_log.http_capture(),
-        process: Default::default(),
-    };
-    let socket = Arc::new(bind_reserved_udp_socket().await);
+    .await;
     let source = SocketAddr::from(([127, 0, 0, 1], 19_999));
-    let mut state = AssociationRuntimeState::default();
     let mut seen = Vec::new();
     for host in hosts {
-        state
-            .dispatch_encoded_datagram_for_test(
-                &socket,
-                &encode_socks5_udp(host, 19_053, b"probe").unwrap(),
-                source,
-                &ctx,
-                &snapshot.engine,
-                &conn_log,
-            )
-            .unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            state.drain_background_for_test(&socket, &ctx, &snapshot.engine, &conn_log),
-        )
-        .await
-        .unwrap();
-        let wire = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+        relay
+            .dispatch_and_drain(host, 19_053, b"probe", source)
+            .await;
+        let wire = with_timeout(Duration::from_secs(5), seen_rx.recv())
             .await
-            .unwrap()
             .unwrap();
         seen.push((host.to_string(), wire));
     }
-    let (_, live) = conn_log.snapshot_live().await;
+    let (_, live) = relay.conn_log.snapshot_live().await;
     // Destinations sharing one proxy session share its record; either way
     // the record names an original host, never a mapped target.
     assert!(!live.is_empty());
@@ -319,10 +327,8 @@ async fn proxied_udp_destinations(enabled: bool, hosts: &[&str]) -> Vec<(String,
         live.iter().all(|row| hosts.contains(&row.host.as_str())),
         "connection records keep the original host"
     );
-    state.shutdown().await;
+    let _ = relay.shutdown().await;
     server_task.abort();
-    stores.fake_ip.prepare_retirement().await.commit();
-    std::fs::remove_dir_all(root).unwrap();
     seen
 }
 
@@ -2909,13 +2915,7 @@ async fn quinn_socket_preserves_datagrams_over_a_policy() {
     use std::future::poll_fn;
     use std::io::IoSliceMut;
 
-    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-    let peer = echo.local_addr().unwrap();
-    let echo_task = tokio::spawn(async move {
-        let mut packet = [0u8; 2048];
-        let (length, client) = echo.recv_from(&mut packet).await.unwrap();
-        echo.send_to(&packet[..length], client).await.unwrap();
-    });
+    let (peer, echo_task) = spawn_udp_echo_once().await;
     let engine = engine_from_profile("[Proxy]\n");
     let datagram = open_policy_datagram(
         &engine,
@@ -2980,13 +2980,8 @@ async fn quinn_socket_preserves_datagrams_over_a_policy() {
 
 #[tokio::test]
 async fn datagram_underlying_supports_five_recursive_layers() {
-    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-    let echo_port = echo.local_addr().unwrap().port();
-    let echo_task = tokio::spawn(async move {
-        let mut packet = [0u8; 2048];
-        let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
-        echo.send_to(&packet[..length], peer).await.unwrap();
-    });
+    let (echo_addr, echo_task) = spawn_udp_echo_once().await;
+    let echo_port = echo_addr.port();
 
     let mut ports = Vec::new();
     let mut servers = Vec::new();
@@ -3721,7 +3716,6 @@ async fn a_finished_open_sends_its_queued_packets_in_order() {
 
 #[tokio::test]
 async fn slow_session_open_does_not_hold_other_association_traffic() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::AsyncReadExt;
 
     // The SOCKS5 policy dials its control connection through `Hop` while the
@@ -3737,63 +3731,20 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
         control.read_exact(&mut greeting).await.unwrap();
         let _ = released.await;
     });
-    let echo = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
-    let echo_port = echo.local_addr().unwrap().port();
-    let echo_task = tokio::spawn(async move {
-        let mut packet = [0u8; 2048];
-        loop {
-            let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
-            echo.send_to(&packet[..length], peer).await.unwrap();
-        }
-    });
+    let (echo_addr, echo_task) = spawn_udp_echo().await;
+    let echo_port = echo_addr.port();
 
-    let root =
-        std::env::temp_dir().join(format!("spike-socks-udp-open-{:x}", rand::random::<u64>()));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: root.join("cache"),
-        state_dir: root.join("state"),
-        runtime_dir: root.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = root.join("profile.conf");
-    std::fs::write(
-        &profile,
-        format!(
+    let harness = TestSnapshotHarness::load(
+        "spike-socks-udp-open",
+        &format!(
             "[Proxy]\nHop = socks5, 127.0.0.1, {hop_port}\n\
              Slow = socks5, 127.0.0.1, 9, udp-relay=true, underlying-proxy=Hop\n\
              [Rule]\nDOMAIN,slow.example.test,Slow\nFINAL,DIRECT\n"
         ),
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
+    .await;
     let conn_log = ConnectionLog::new(16);
-    let (activity, _idle) = crate::runtime::inbound::ConnectionActivity::channel();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity,
-        udp_session_idle_timeout: Duration::from_secs(30),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: conn_log.http_capture(),
-        process: crate::runtime::process::ProcessMetadata::default(),
-    };
+    let ctx = harness.inbound_ctx(conn_log.http_capture(), Duration::from_secs(30));
     let association = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
     let association_addr = association.local_addr().unwrap();
     let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
@@ -3804,7 +3755,7 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
         0,
         association,
         ctx,
-        Arc::clone(&snapshot.engine),
+        Arc::clone(&harness.snapshot.engine),
         Arc::clone(&conn_log),
     ));
 
@@ -3844,14 +3795,12 @@ async fn slow_session_open_does_not_hold_other_association_traffic() {
     exchange(b"direct-2").await;
 
     drop(control_client);
-    tokio::time::timeout(Duration::from_secs(2), relay)
+    with_timeout(Duration::from_secs(2), relay)
         .await
-        .unwrap()
         .unwrap()
         .unwrap();
     echo_task.abort();
-    stores.fake_ip.prepare_retirement().await.commit();
-    let _ = std::fs::remove_dir_all(&root);
+    harness.finish().await;
 }
 
 #[tokio::test]
@@ -4274,22 +4223,13 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
 
 #[tokio::test]
 async fn snell_v5_quic_proxy_flow_idles_out_and_releases_flow_slot() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_port = server.local_addr().unwrap().port();
-        let (reply_tx, mut reply_rx) = mpsc::channel(32);
-        let (sender, receiver) = mpsc::channel(32);
-        let metrics = crate::runtime::stats::RuntimeMetrics::new();
-
-        let session = tokio::spawn(session_snell_v5_auto_quic_proxy_with_limits(
-            UdpReplySink::Channel(reply_tx),
-            SnellUdpServer::for_test("127.0.0.1".into(), server_port, "mock-secret".into(), 5),
-            SnellStreamPath::direct_for_test(DialOptions::default()),
-            Some(SnellV5QuicTransport::Direct(metrics)),
-            receiver,
+    with_timeout(Duration::from_secs(5), async {
+        let (server, sender, mut reply_rx, session) = spawn_snell_v5_quic_proxy_session(
+            32,
             Duration::from_millis(80),
             SnellV5SessionLimits::new(4, 2),
-        ));
+        )
+        .await;
 
         let mut initial = vec![0xc0, 0, 0, 0, 1];
         initial.resize(1200, 0);
@@ -4368,8 +4308,7 @@ async fn snell_v5_quic_proxy_flow_idles_out_and_releases_flow_slot() {
         drop(sender);
         session.await.unwrap().unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4773,26 +4712,17 @@ async fn session_ss_survives_transient_icmp_connection_refused() {
 
 #[tokio::test]
 async fn snell_v5_quic_proxy_split_client_hello_uses_single_socket() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(Duration::from_secs(5), async {
         // 1. Direct QUIC Proxy Mode branch.
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_port = server.local_addr().unwrap().port();
-        let (reply_tx, mut reply_rx) = mpsc::channel(16);
-        let (sender, receiver) = mpsc::channel(16);
-        let metrics = crate::runtime::stats::RuntimeMetrics::new();
         let target_host = "split-hello.example.test";
         let envelope_overhead = 61 + target_host.len();
-
-        let session = tokio::spawn(session_snell_v5_auto_quic_proxy_with_limits(
-            UdpReplySink::Channel(reply_tx),
-            SnellUdpServer::for_test("127.0.0.1".into(), server_port, "mock-secret".into(), 5),
-            SnellStreamPath::direct_for_test(DialOptions::default()),
-            Some(SnellV5QuicTransport::Direct(metrics)),
-            receiver,
+        let (server, sender, mut reply_rx, session) = spawn_snell_v5_quic_proxy_session(
+            16,
             Duration::from_secs(2),
             SnellV5SessionLimits::new(4, 2)
                 .with_quic_rebind_delay(Duration::from_secs(1), Duration::from_secs(4)),
-        ));
+        )
+        .await;
 
         let mut initial_part_1 = vec![0xc0, 0, 0, 0, 1, 0x11];
         initial_part_1.resize(1200, 0x11);
@@ -4903,33 +4833,23 @@ async fn snell_v5_quic_proxy_split_client_hello_uses_single_socket() {
             (target_host.into(), 443, b"mock-policy-server-hello".to_vec())
         );
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_after_loss() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let server_port = server.local_addr().unwrap().port();
-        let (reply_tx, mut reply_rx) = mpsc::channel(16);
-        let (sender, receiver) = mpsc::channel(16);
-        let metrics = crate::runtime::stats::RuntimeMetrics::new();
+    with_timeout(Duration::from_secs(5), async {
         let target_host = "retransmit.example.test";
         // Snell v5 QPM envelope overhead: 16B salt + (7B header + 16B tag)
         // + (4B request header + host.len() + 2B port + 16B tag) = 61 + host.len().
         let envelope_overhead = 61 + target_host.len();
-
-        let session = tokio::spawn(session_snell_v5_auto_quic_proxy_with_limits(
-            UdpReplySink::Channel(reply_tx),
-            SnellUdpServer::for_test("127.0.0.1".into(), server_port, "mock-secret".into(), 5),
-            SnellStreamPath::direct_for_test(DialOptions::default()),
-            Some(SnellV5QuicTransport::Direct(metrics)),
-            receiver,
+        let (server, sender, mut reply_rx, session) = spawn_snell_v5_quic_proxy_session(
+            16,
             Duration::from_secs(2),
             SnellV5SessionLimits::new(4, 2)
                 .with_quic_rebind_delay(Duration::from_millis(30), Duration::from_millis(120)),
-        ));
+        )
+        .await;
 
         let mut initial_1 = vec![0xc0, 0, 0, 0, 1, 0x11];
         initial_1.resize(1200, 0x11);
@@ -5041,6 +4961,5 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
         drop(sender);
         session.await.unwrap().unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }

@@ -1,55 +1,113 @@
 use super::*;
 use crate::runtime::inbound::{ActivityStream, ConnectionActivity};
 use crate::runtime::relay::tests::FlushGatedWriter;
+use crate::runtime::test_harness::TestSnapshotHarness;
 
 mod completeness;
 mod wire_edges;
 
-#[tokio::test]
-async fn mapped_h2_head_preserves_representation_length_without_body() {
-    for method in ["GET", "HEAD"] {
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let server = tokio::spawn(async move {
+struct H2DuplexHarness<T = ()> {
+    sender: h2::client::SendRequest<Bytes>,
+    driver: AbortOnDrop,
+    server: tokio::task::JoinHandle<T>,
+}
+
+impl H2DuplexHarness<()> {
+    async fn spawn_mitm<F, Fut>(duplex_buf: usize, handler: F) -> Self
+    where
+        F: FnMut(http::Request<h2::RecvStream>, h2::server::SendResponse<Bytes>) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self::spawn_raw(duplex_buf, move |server_io| async move {
             let mut connection = h2::server::Builder::new()
                 .handshake::<_, Bytes>(server_io)
                 .await
                 .unwrap();
-            serve_mitm_h2_streams(&mut connection, move |request, mut respond| async move {
-                let mapped = crate::runtime::http_inspect::map_local::MappedResponse {
-                    status: 203,
-                    headers: vec![("content-type".into(), "text/plain".into())],
-                    body: b"mock-body".to_vec(),
-                };
-                send_h2_mapped(&mut respond, &mapped, request.method().as_str())
-                    .await
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-        });
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-        let driver = tokio::spawn(async move {
+            serve_mitm_h2_streams(&mut connection, handler)
+                .await
+                .unwrap();
+        })
+        .await
+    }
+}
+
+impl<T: Send + 'static> H2DuplexHarness<T> {
+    async fn spawn_raw<F, Fut>(duplex_buf: usize, serve: F) -> Self
+    where
+        F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+    {
+        let (client_io, server_io) = tokio::io::duplex(duplex_buf);
+        let server = tokio::spawn(serve(server_io));
+        let (sender, connection) = h2::client::handshake(client_io).await.unwrap();
+        let driver = AbortOnDrop(tokio::spawn(async move {
             let _ = connection.await;
-        });
+        }));
+        Self {
+            sender,
+            driver,
+            server,
+        }
+    }
+
+    async fn send_empty(&mut self, request: http::Request<()>) -> http::Response<h2::RecvStream> {
+        let mut sender = self.sender.clone().ready().await.unwrap();
+        let (response, _) = sender.send_request(request, true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn finish(self) -> T {
+        drop(self.sender);
+        drop(self.driver);
+        self.server.await.unwrap()
+    }
+
+    fn abort(self) {
+        drop(self.sender);
+        drop(self.driver);
+        self.server.abort();
+    }
+}
+
+async fn read_h2_body(body: &mut h2::RecvStream) -> Vec<u8> {
+    let mut received = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.unwrap();
+        received.extend_from_slice(&chunk);
+        body.flow_control().release_capacity(chunk.len()).unwrap();
+    }
+    received
+}
+
+#[tokio::test]
+async fn mapped_h2_head_preserves_representation_length_without_body() {
+    for method in ["GET", "HEAD"] {
+        let mut h2 = H2DuplexHarness::spawn_mitm(16 * 1024, |request, mut respond| async move {
+            let mapped = crate::runtime::http_inspect::map_local::MappedResponse {
+                status: 203,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"mock-body".to_vec(),
+            };
+            send_h2_mapped(&mut respond, &mapped, request.method().as_str())
+                .await
+                .unwrap();
+        })
+        .await;
         let request = http::Request::builder()
             .method(method)
             .uri("https://mock.example.test/mapped")
             .body(())
             .unwrap();
-        let (response, _) = sender.send_request(request, true).unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
-            .await
-            .unwrap()
-            .unwrap();
+        let response = h2.send_empty(request).await;
         assert_eq!(response.status(), 203);
         assert_eq!(response.headers()["content-length"], "9");
         let mut body = response.into_body();
-        let mut received = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap();
-            received.extend_from_slice(&chunk);
-            body.flow_control().release_capacity(chunk.len()).unwrap();
-        }
+        let received = read_h2_body(&mut body).await;
         assert_eq!(
             received,
             if method == "HEAD" {
@@ -58,109 +116,71 @@ async fn mapped_h2_head_preserves_representation_length_without_body() {
                 &b"mock-body"[..]
             }
         );
-        drop(sender);
-        driver.abort();
-        server.await.unwrap();
+        h2.finish().await;
     }
 }
 
 #[tokio::test]
 async fn h2_script_mock_sends_grpc_trailers() {
     for body in [Vec::new(), b"\0\0\0\0\0".to_vec()] {
-        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
-        let mock_body = body.clone();
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::Builder::new()
-                .handshake::<_, Bytes>(server_io)
-                .await
-                .unwrap();
-            let mut mock_body = Some(mock_body);
-            serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
-                let body = mock_body.take().unwrap();
-                async move {
-                    let mapped = crate::runtime::script::MockHttpResponse {
-                        status: 200,
-                        headers: vec![("content-type".into(), "application/grpc".into())],
-                        body,
-                        trailers: vec![
-                            ("grpc-status".into(), "12".into()),
-                            ("grpc-message".into(), "mock".into()),
-                        ],
-                    };
-                    send_h2_mock(&mut respond, mapped).await.unwrap();
-                }
-            })
-            .await
-            .unwrap();
-        });
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-        let driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
+        let mut mock_body = Some(body.clone());
+        let mut h2 = H2DuplexHarness::spawn_mitm(16 * 1024, move |_, mut respond| {
+            let body = mock_body.take().unwrap();
+            async move {
+                let mapped = crate::runtime::script::MockHttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/grpc".into())],
+                    body,
+                    trailers: vec![
+                        ("grpc-status".into(), "12".into()),
+                        ("grpc-message".into(), "mock".into()),
+                    ],
+                };
+                send_h2_mock(&mut respond, mapped).await.unwrap();
+            }
+        })
+        .await;
         let request = http::Request::post("https://mock.example.test/svc/Method")
             .body(())
             .unwrap();
-        let (response, _) = sender.send_request(request, true).unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
-            .await
-            .unwrap()
-            .unwrap();
+        let response = h2.send_empty(request).await;
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["content-type"], "application/grpc");
         let mut stream = response.into_body();
-        let mut received = Vec::new();
-        while let Some(chunk) = stream.data().await {
-            let chunk = chunk.unwrap();
-            received.extend_from_slice(&chunk);
-            stream.flow_control().release_capacity(chunk.len()).unwrap();
-        }
+        let received = read_h2_body(&mut stream).await;
         assert_eq!(received, body);
         let trailers = stream.trailers().await.unwrap().expect("trailers");
         assert_eq!(trailers["grpc-status"], "12");
         assert_eq!(trailers["grpc-message"], "mock");
-        drop(sender);
-        drop(driver);
-        server.await.unwrap();
+        h2.finish().await;
     }
 }
 
 #[tokio::test]
 async fn mitm_h2_streams_are_processed_concurrently() {
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
     let release = Arc::new(tokio::sync::Notify::new());
     let server_release = Arc::clone(&release);
-    let server = tokio::spawn(async move {
-        let mut connection = h2::server::Builder::new()
-            .handshake::<_, Bytes>(server_io)
-            .await
-            .unwrap();
-        serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
-            let release = Arc::clone(&server_release);
-            async move {
-                if request.uri().path() == "/stall" {
-                    release.notified().await;
-                }
-                send_h2_response(&mut respond, 200, &[], b"ok".to_vec())
-                    .await
-                    .unwrap();
+    let mut h2 = H2DuplexHarness::spawn_mitm(256 * 1024, move |request, mut respond| {
+        let release = Arc::clone(&server_release);
+        async move {
+            if request.uri().path() == "/stall" {
+                release.notified().await;
             }
-        })
-        .await
-        .unwrap();
-    });
-    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-    let driver = tokio::spawn(async move {
-        let _ = connection.await;
-    });
+            send_h2_response(&mut respond, 200, &[], b"ok".to_vec())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
     let stalled = http::Request::get("https://example.test/stall")
         .body(())
         .unwrap();
-    let (stalled_response, _) = sender.send_request(stalled, true).unwrap();
-    sender = sender.ready().await.unwrap();
+    let (stalled_response, _) = h2.sender.send_request(stalled, true).unwrap();
+    h2.sender = h2.sender.ready().await.unwrap();
     let fast = http::Request::get("https://example.test/fast")
         .body(())
         .unwrap();
-    let (fast_response, _) = sender.send_request(fast, true).unwrap();
+    let (fast_response, _) = h2.sender.send_request(fast, true).unwrap();
     let fast_response = tokio::time::timeout(std::time::Duration::from_millis(250), fast_response)
         .await
         .expect("fast stream was serialized behind stalled stream")
@@ -168,47 +188,26 @@ async fn mitm_h2_streams_are_processed_concurrently() {
     assert_eq!(fast_response.status(), 200);
     release.notify_one();
     assert_eq!(stalled_response.await.unwrap().status(), 200);
-    drop(sender);
-    driver.abort();
-    server.abort();
+    h2.abort();
 }
 
 #[tokio::test]
 async fn h2_response_sends_body_larger_than_rewrite_limit() {
     let size = RESPONSE_REWRITE_BODY + 64 * 1024;
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-    let server = tokio::spawn(async move {
-        let mut connection = h2::server::Builder::new()
-            .handshake::<_, Bytes>(server_io)
+    let mut h2 = H2DuplexHarness::spawn_mitm(256 * 1024, move |_, mut respond| async move {
+        send_h2_response(&mut respond, 200, &[], vec![0x5a; size])
             .await
             .unwrap();
-        serve_mitm_h2_streams(&mut connection, move |_, mut respond| async move {
-            send_h2_response(&mut respond, 200, &[], vec![0x5a; size])
-                .await
-                .unwrap();
-        })
-        .await
-        .unwrap();
-    });
-    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-    let driver = tokio::spawn(async move {
-        let _ = connection.await;
-    });
+    })
+    .await;
     let request = http::Request::get("https://example.test/large")
         .body(())
         .unwrap();
-    let (response, _) = sender.send_request(request, true).unwrap();
-    let mut body = response.await.unwrap().into_body();
-    let mut received = 0usize;
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.unwrap();
-        received += chunk.len();
-        body.flow_control().release_capacity(chunk.len()).unwrap();
-    }
-    assert_eq!(received, size);
-    drop(sender);
-    driver.abort();
-    server.await.unwrap();
+    let response = h2.send_empty(request).await;
+    let mut body = response.into_body();
+    let received = read_h2_body(&mut body).await;
+    assert_eq!(received.len(), size);
+    h2.finish().await;
 }
 
 #[tokio::test]
@@ -549,97 +548,42 @@ async fn forwarded_response(
     Ok((downstream_keep_alive, output))
 }
 
-struct ResponseRewriteFixture(std::path::PathBuf);
-
-impl Drop for ResponseRewriteFixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-async fn response_rewrite_context(with_script: bool) -> (ResponseRewriteFixture, Arc<InboundCtx>) {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-response-rewrite-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    let mut source = "[General]\ndns-server=192.0.2.53\n\
-        [Header Rewrite]\n\
-        http-response ^http://response.example.test/ header-replace X-Step first\n\
-        http-response ^http://response.example.test/ header-replace X-Step second\n\
-        [Body Rewrite]\n\
-        http-response ^http://response.example.test/ original intermediate\n\
-        http-response ^http://response.example.test/ intermediate final\n\
-        http-request ^http://request.example.test/ original final\n\
-        [Rule]\nFINAL,DIRECT\n"
-        .to_string();
-    if with_script {
-        let script = fixture.0.join("Response.js");
-        std::fs::write(&script, r#"
-            const step = Object.keys($response.headers).find(name => name.toLowerCase() === "x-step");
-            if ($response.headers[step] !== "second" || $response.body !== "final") {
-                throw new Error("response rewrite order mismatch");
-            }
-            const result = {body: "final-script", headers: {...$response.headers, "X-Script": "yes"}};
-            const trailer = Object.keys($response.trailers).find(name => name.toLowerCase() === "x-mock-trailer");
-            if (trailer) {
-                result.trailers = {"X-Script-Trailer": "saw-" + $response.trailers[trailer]};
-            }
-            $done(result);
-        "#).unwrap();
-        source.push_str(&format!(
-            "[Script]\nResponse = type=http-response,pattern=^http://response.example.test/,script-path={},requires-body=true\n",
-            script.display()
-        ));
-    }
-    std::fs::write(&profile, &source).unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-        fixture.0.join("capture"),
-    ));
-    capture
-        .configure(crate::runtime::ControlHttpCaptureSettings {
-            enabled: true,
-            capture_bodies: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ctx = Arc::new(InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::clone(&capture),
-        process: Default::default(),
-    });
-    (fixture, ctx)
+async fn response_rewrite_context(with_script: bool) -> (TestSnapshotHarness, Arc<InboundCtx>) {
+    let harness = TestSnapshotHarness::load_with_setup("spike-response-rewrite", |root| {
+        let mut source = "[General]\ndns-server=192.0.2.53\n\
+            [Header Rewrite]\n\
+            http-response ^http://response.example.test/ header-replace X-Step first\n\
+            http-response ^http://response.example.test/ header-replace X-Step second\n\
+            [Body Rewrite]\n\
+            http-response ^http://response.example.test/ original intermediate\n\
+            http-response ^http://response.example.test/ intermediate final\n\
+            http-request ^http://request.example.test/ original final\n\
+            [Rule]\nFINAL,DIRECT\n"
+            .to_string();
+        if with_script {
+            let script = root.join("Response.js");
+            std::fs::write(&script, r#"
+                const step = Object.keys($response.headers).find(name => name.toLowerCase() === "x-step");
+                if ($response.headers[step] !== "second" || $response.body !== "final") {
+                    throw new Error("response rewrite order mismatch");
+                }
+                const result = {body: "final-script", headers: {...$response.headers, "X-Script": "yes"}};
+                const trailer = Object.keys($response.trailers).find(name => name.toLowerCase() === "x-mock-trailer");
+                if (trailer) {
+                    result.trailers = {"X-Script-Trailer": "saw-" + $response.trailers[trailer]};
+                }
+                $done(result);
+            "#).unwrap();
+            source.push_str(&format!(
+                "[Script]\nResponse = type=http-response,pattern=^http://response.example.test/,script-path={},requires-body=true\n",
+                script.display()
+            ));
+        }
+        source
+    })
+    .await;
+    let (ctx, _) = harness.http_inbound_ctx_with_capture(true).await;
+    (harness, Arc::new(ctx))
 }
 
 #[tokio::test]
@@ -720,7 +664,7 @@ async fn response_rewrites_capture_final_headers_and_body_without_consuming_next
     use base64::Engine as _;
 
     let (fixture, ctx) = response_rewrite_context(false).await;
-    let profile = fixture.0.join("Profile.conf");
+    let profile = fixture.root.join("Profile.conf");
     let source = std::fs::read_to_string(&profile).unwrap();
     let capture = &ctx.http_capture;
     let url = "http://response.example.test/check";
@@ -811,7 +755,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
     use hyper_util::rt::TokioIo;
 
     let (fixture, ctx) = response_rewrite_context(true).await;
-    let profile = fixture.0.join("Profile.conf");
+    let profile = fixture.root.join("Profile.conf");
     let original = std::fs::read_to_string(&profile).unwrap();
     let url = "http://response.example.test/check";
     for (method, status) in [("GET", 200), ("HEAD", 200), ("GET", 304)] {
@@ -865,52 +809,35 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
             )
             .await
             .unwrap();
-        let (client_io, server_io) = tokio::io::duplex(4096);
         let server_ctx = Arc::clone(&ctx);
-        let server = tokio::spawn(async move {
-            let mut connection = h2::server::Builder::new()
-                .handshake::<_, Bytes>(server_io)
+        let mut response = Some(response);
+        let mut h2 = H2DuplexHarness::spawn_mitm(4096, move |request, mut respond| {
+            let response = response.take().unwrap();
+            let ctx = Arc::clone(&server_ctx);
+            with_exchange_scope(async move {
+                assert_eq!(request.method().as_str(), method);
+                forward_mitm_h2_origin_response(
+                    &ctx,
+                    url,
+                    method,
+                    response,
+                    &mut respond,
+                    Some(id),
+                )
                 .await
                 .unwrap();
-            let mut response = Some(response);
-            serve_mitm_h2_streams(&mut connection, move |request, mut respond| {
-                let response = response.take().unwrap();
-                let ctx = Arc::clone(&server_ctx);
-                with_exchange_scope(async move {
-                    assert_eq!(request.method().as_str(), method);
-                    forward_mitm_h2_origin_response(
-                        &ctx,
-                        url,
-                        method,
-                        response,
-                        &mut respond,
-                        Some(id),
-                    )
-                    .await
-                    .unwrap();
-                })
             })
-            .await
-            .unwrap();
-        });
-        let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-        let driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = connection.await;
-        }));
-        let (response, _) = sender
-            .send_request(
+        })
+        .await;
+        let response = h2
+            .send_empty(
                 http::Request::builder()
                     .method(method)
                     .uri(url)
                     .body(())
                     .unwrap(),
-                true,
             )
-            .unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
-            .await
-            .unwrap()
-            .unwrap();
+            .await;
         let expected_body = if has_body { "final-script" } else { "" };
         let expected_length = if has_body { "12" } else { "8" };
         assert_eq!(response.status().as_u16(), status);
@@ -918,12 +845,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
         assert_eq!(response.headers().get("x-script").is_some(), has_body);
         assert_eq!(response.headers()["content-length"], expected_length);
         let mut body = response.into_body();
-        let mut received = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.unwrap_or_else(|error| panic!("{method} {status}: {error}"));
-            received.extend_from_slice(&chunk);
-            body.flow_control().release_capacity(chunk.len()).unwrap();
-        }
+        let received = read_h2_body(&mut body).await;
         assert_eq!(received, expected_body.as_bytes());
         let record = capture.record(id).await.unwrap();
         assert!(record.error.is_none());
@@ -943,9 +865,7 @@ async fn h2_origin_response_rewrites_preserve_bodyless_lengths_and_capture_final
                 .unwrap(),
             expected_body.as_bytes(),
         );
-        drop(sender);
-        drop(driver);
-        server.await.unwrap();
+        h2.finish().await;
         origin.await.unwrap();
     }
     assert_eq!(std::fs::read_to_string(profile).unwrap(), original);
@@ -1525,53 +1445,30 @@ async fn h2_origin_response_body_rewrite_decodes_compressed_bodies() {
         )
         .await
         .unwrap();
-    let (client_io, server_io) = tokio::io::duplex(4096);
     let server_ctx = Arc::clone(&ctx);
-    let server = tokio::spawn(async move {
-        let mut connection = h2::server::Builder::new()
-            .handshake::<_, Bytes>(server_io)
-            .await
-            .unwrap();
-        let mut response = Some(response);
-        serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
-            let response = response.take().unwrap();
-            let ctx = Arc::clone(&server_ctx);
-            async move {
-                forward_mitm_h2_origin_response(&ctx, url, "GET", response, &mut respond, None)
-                    .await
-                    .unwrap();
-            }
-        })
-        .await
-        .unwrap();
-    });
-    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-    let driver = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let (response, _) = sender
-        .send_request(http::Request::get(url).body(()).unwrap(), true)
-        .unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), response)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut response = Some(response);
+    let mut h2 = H2DuplexHarness::spawn_mitm(4096, move |_, mut respond| {
+        let response = response.take().unwrap();
+        let ctx = Arc::clone(&server_ctx);
+        async move {
+            forward_mitm_h2_origin_response(&ctx, url, "GET", response, &mut respond, None)
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    let response = h2
+        .send_empty(http::Request::get(url).body(()).unwrap())
+        .await;
     assert!(response.headers().get("content-encoding").is_none());
     assert_eq!(response.headers()["content-length"], "5");
     let mut body = response.into_body();
-    let mut received = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.unwrap();
-        received.extend_from_slice(&chunk);
-        body.flow_control().release_capacity(chunk.len()).unwrap();
-    }
+    let received = read_h2_body(&mut body).await;
     assert_eq!(received, b"final");
     // Buffering the body for the rewrite keeps the origin's trailers.
     let trailers = body.trailers().await.unwrap().unwrap();
     assert_eq!(trailers["x-mock-trailer"], "yes");
-    drop(sender);
-    drop(driver);
-    server.await.unwrap();
+    h2.finish().await;
     origin.await.unwrap();
 }
 
@@ -1680,8 +1577,7 @@ async fn request_body_rewrite_leaves_undecodable_and_oversized_bodies_unread() {
 
 #[tokio::test]
 async fn h2_request_body_overflow_streams_the_buffered_prefix_first() {
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let server = tokio::spawn(async move {
+    let mut h2 = H2DuplexHarness::spawn_raw(64 * 1024, |server_io| async move {
         let mut connection = h2::server::Builder::new()
             .handshake::<_, Bytes>(server_io)
             .await
@@ -1703,12 +1599,10 @@ async fn h2_request_body_overflow_streams_the_buffered_prefix_first() {
             .send_response(http::Response::new(()), true)
             .unwrap();
         (body, AbortOnDrop(driver))
-    });
-    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-    let driver = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
-    let (response, mut stream) = sender
+    })
+    .await;
+    let (response, mut stream) = h2
+        .sender
         .send_request(
             http::Request::post("https://request.example.test/upload")
                 .body(())
@@ -1721,10 +1615,8 @@ async fn h2_request_body_overflow_streams_the_buffered_prefix_first() {
     }
     stream.send_data(Bytes::new(), true).unwrap();
     response.await.unwrap();
-    let (body, _server_driver) = server.await.unwrap();
+    let (body, _server_driver) = h2.finish().await;
     assert_eq!(body, &b"original-tail"[..]);
-    drop(sender);
-    drop(driver);
 }
 
 #[tokio::test]
@@ -1808,64 +1700,22 @@ async fn response_script_receives_decoded_chunked_gzip_body() {
 #[cfg(feature = "scripting")]
 #[tokio::test]
 async fn response_script_changing_only_trailers_marks_exchange_modified() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-trailer-only-script-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let script = fixture.0.join("TrailerOnly.js");
-    std::fs::write(
-        &script,
-        r#"$done({trailers: {"X-Script-Trailer": "changed"}});"#,
-    )
-    .unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load_with_setup("spike-trailer-only-script", |root| {
+        let script = root.join("TrailerOnly.js");
+        std::fs::write(
+            &script,
+            r#"$done({trailers: {"X-Script-Trailer": "changed"}});"#,
+        )
+        .unwrap();
         format!(
             "[General]\ndns-server=192.0.2.53\n\
              [Script]\nTrailerOnly = type=http-response,pattern=^http://trailer-only.example.test/,script-path={},requires-body=true\n\
              [Rule]\nFINAL,DIRECT\n",
             script.display()
-        ),
-    )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+        )
+    })
+    .await;
+    let ctx = harness.http_inbound_ctx();
     let log = ConnectionLog::new(16);
     let connection = log
         .start(
@@ -1916,54 +1766,15 @@ async fn response_script_changing_only_trailers_marks_exchange_modified() {
 
 #[tokio::test]
 async fn retired_engine_closes_idle_keep_alive_client_connections() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-retired-keep-alive-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-retired-keep-alive",
         "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = origin.local_addr().unwrap();
     let origin = tokio::spawn(async move {
@@ -2010,54 +1821,15 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
 
 #[tokio::test]
 async fn inspected_http_dial_failure_returns_error_page() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-inspect-dial-failure-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-inspect-dial-failure",
         "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -2089,7 +1861,6 @@ async fn inspected_http_dial_failure_returns_error_page() {
 
 #[tokio::test]
 async fn inspect_session_redials_after_a_body_sent_with_a_304() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     async fn read_until(stream: &mut (impl AsyncRead + Unpin), marker: &[u8]) -> Vec<u8> {
@@ -2108,51 +1879,13 @@ async fn inspect_session_redials_after_a_body_sent_with_a_304() {
         seen
     }
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-inspect-304-body-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-inspect-304-body",
         "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
 
     // The origin answers a revalidation with a 304 followed by a body, as
     // some embedded web servers do, and keeps the connection open.
@@ -2234,57 +1967,18 @@ async fn inspect_session_redials_after_a_body_sent_with_a_304() {
 
 #[tokio::test]
 async fn decrypted_https_requests_match_url_and_user_agent_rules() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-inspect-http-rules-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-inspect-http-rules",
         "[General]\ndns-server=192.0.2.53\n[Rule]\n\
          URL-REGEX,^https://web\\.example\\.test/url-only,REJECT-DICT\n\
          USER-AGENT,MockAgent*,REJECT-ARRAY\n\
          FINAL,REJECT-TINYGIF\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
 
     for (path, agent, expected) in [
         ("/url-only", "Other/1", "\r\n\r\n{}"),
@@ -2322,68 +2016,21 @@ async fn decrypted_https_requests_match_url_and_user_agent_rules() {
 
 #[tokio::test]
 async fn capture_records_report_modified_exchanges_per_request() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-capture-modified-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(fixture.0.join("mock.txt"), "mock").unwrap();
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load_with_setup("spike-capture-modified", |root| {
+        std::fs::write(root.join("mock.txt"), "mock").unwrap();
         "[General]\ndns-server=192.0.2.53\n\
          [Header Rewrite]\n\
          http-request ^http://127.0.0.1:19483/edited header-add X-Mock yes\n\
          [Map Local]\n\
          ^http://127.0.0.1:19483/mapped data=mock.txt\n\
-         [Rule]\nFINAL,DIRECT\n",
-    )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-        fixture.0.join("capture"),
-    ));
-    capture
-        .configure(crate::runtime::ControlHttpCaptureSettings {
-            enabled: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::clone(&capture),
-        process: Default::default(),
-    };
+         [Rule]\nFINAL,DIRECT\n"
+            .to_string()
+    })
+    .await;
+    let snapshot = &harness.snapshot;
+    let (ctx, capture) = harness.http_inbound_ctx_with_capture(false).await;
     let origin = tokio::net::TcpListener::bind("127.0.0.1:19483")
         .await
         .unwrap();
@@ -2475,54 +2122,15 @@ async fn capture_records_report_modified_exchanges_per_request() {
 
 #[tokio::test]
 async fn connect_tunnel_records_the_protocol_and_application_of_its_first_bytes() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-connect-protocol-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-connect-protocol",
         "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = origin.local_addr().unwrap();
     let origin = tokio::spawn(async move {
@@ -2609,53 +2217,13 @@ fn folded_header_lines_join_the_previous_field() {
 
 #[tokio::test]
 async fn mitm_origin_setup_times_out_when_the_tls_handshake_never_answers() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-mitm-origin-timeout-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
+    let harness = TestSnapshotHarness::load(
+        "spike-mitm-origin-timeout",
         "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: std::time::Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-            fixture.0.join("capture"),
-        )),
-        process: Default::default(),
-    };
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
     let engine = PolicyEngine::with_dial_opts(
         snapshot.engine.table().clone(),
         crate::runtime::outbound::DialOptions {
@@ -2712,7 +2280,6 @@ async fn mitm_origin_setup_times_out_when_the_tls_handshake_never_answers() {
 
 #[tokio::test]
 async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
-    use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
     use std::time::Duration;
 
     // A DNS server that never answers keeps rule evaluation pending.
@@ -2735,66 +2302,18 @@ async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
         }
     }));
 
-    let fixture = ResponseRewriteFixture(std::env::temp_dir().join(format!(
-        "spike-mitm-h2-client-gone-{:032x}",
-        rand::random::<u128>()
-    )));
-    let directories = crate::runtime::RuntimeDirectories {
-        cache_dir: fixture.0.join("cache"),
-        state_dir: fixture.0.join("state"),
-        runtime_dir: fixture.0.join("run"),
-    };
-    directories.prepare().unwrap();
-    let profile = fixture.0.join("Profile.conf");
-    std::fs::write(
-        &profile,
-        format!(
+    let harness = TestSnapshotHarness::load(
+        "spike-mitm-h2-client-gone",
+        &format!(
             "[General]\ndns-server={dns_address}\n\
              [Rule]\nIP-CIDR,198.51.100.0/24,DIRECT\nFINAL,DIRECT\n"
         ),
     )
-    .unwrap();
-    let stores = RuntimeStores::open(&profile, &directories.state_dir).await;
-    let snapshot = load_snapshot(
-        &profile,
-        Vec::new(),
-        &stores,
-        &directories,
-        crate::runtime::snapshot::StartupSnapshotOptions::new(
-            &Default::default(),
-            &crate::runtime::listen::ListenerSecurityConfig::new(Default::default(), false),
-            &crate::runtime::stats::RuntimeMetrics::new(),
-        ),
-    )
-    .await
-    .unwrap();
-    let capture = Arc::new(crate::runtime::http_capture::HttpCaptureStore::new(
-        fixture.0.join("capture"),
-    ));
-    capture
-        .configure(crate::runtime::ControlHttpCaptureSettings {
-            enabled: true,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let ctx = InboundCtx {
-        router: Arc::clone(&snapshot.router),
-        general: Arc::clone(&snapshot.general),
-        dns: Arc::clone(&snapshot.dns),
-        geoip: Arc::clone(&snapshot.geoip),
-        proxy_auth: None,
-        in_port: 0,
-        activity: ConnectionActivity::channel().0,
-        udp_session_idle_timeout: Duration::from_secs(60),
-        http_inspect: Arc::clone(&snapshot.http_inspect),
-        http_capture: Arc::clone(&capture),
-        process: Default::default(),
-    };
-    let engine = Arc::clone(&snapshot.engine);
-    let (client_io, server_io) = tokio::io::duplex(1 << 16);
+    .await;
+    let (ctx, capture) = harness.http_inbound_ctx_with_capture(false).await;
+    let engine = Arc::clone(&harness.snapshot.engine);
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _server = AbortOnDrop(tokio::spawn(async move {
+    let mut h2 = H2DuplexHarness::spawn_raw(1 << 16, move |server_io| async move {
         let origin_pool = MitmOriginPool::new();
         let mut connection = h2::server::handshake(server_io).await.unwrap();
         serve_mitm_h2_streams(&mut connection, |request, respond| {
@@ -2818,17 +2337,14 @@ async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
         })
         .await
         .unwrap();
-    }));
-    let (mut sender, connection) = h2::client::handshake(client_io).await.unwrap();
-    let _driver = AbortOnDrop(tokio::spawn(async move {
-        let _ = connection.await;
-    }));
+    })
+    .await;
 
     // The client resets while its rule waits for a DNS answer.
     let request = http::Request::get("https://mock-rules.example.test/")
         .body(())
         .unwrap();
-    let (_response, mut stream) = sender.send_request(request, true).unwrap();
+    let (_response, mut stream) = h2.sender.send_request(request, true).unwrap();
     tokio::time::timeout(Duration::from_secs(5), query_rx.recv())
         .await
         .expect("the rule's DNS query timed out");
@@ -2843,11 +2359,11 @@ async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
     );
 
     // The client resets while the origin setup is pending.
-    sender = sender.ready().await.unwrap();
+    h2.sender = h2.sender.ready().await.unwrap();
     let request = http::Request::get(format!("https://{origin_address}/mock"))
         .body(())
         .unwrap();
-    let (_response, mut stream) = sender.send_request(request, true).unwrap();
+    let (_response, mut stream) = h2.sender.send_request(request, true).unwrap();
     let mut upstream = tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
         .await
         .expect("the origin connection timed out")
@@ -2866,4 +2382,5 @@ async fn mitm_h2_requests_whose_client_left_are_not_sent_upstream() {
         .await
         .expect("closing the origin setup timed out")
         .unwrap();
+    h2.abort();
 }

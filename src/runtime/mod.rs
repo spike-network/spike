@@ -107,6 +107,8 @@ mod state;
 mod stats;
 #[path = "platform/systemd.rs"]
 mod systemd;
+#[cfg(test)]
+pub(crate) mod test_harness;
 #[path = "core/throughput_tasks.rs"]
 mod throughput_tasks;
 #[path = "net/transport/mod.rs"]
