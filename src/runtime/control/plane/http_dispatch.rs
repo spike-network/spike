@@ -1,5 +1,6 @@
 //! Compatible HTTP API dispatch, policy probes, and profile commands.
 
+use super::views::format_matched_rule_id;
 use super::*;
 
 impl ControlPlane {
@@ -49,12 +50,15 @@ impl ControlPlane {
         let route = normalize_surge_http_api_route(route);
         let query = parse_http_api_query(query);
         match (method.as_str(), route) {
-            ("GET", "/features/mitm") => self.spike_feature_value("mitm"),
-            ("GET", "/features/capture") => self.spike_feature_value("capture"),
-            ("GET", "/features/rewrite") => self.spike_feature_value("rewrite"),
-            ("GET", "/features/scripting") => self.spike_feature_value("scripting"),
-            ("GET", "/features/system_proxy") => self.spike_feature_value("system_proxy"),
-            ("GET", "/features/enhanced_mode") => self.spike_feature_value("enhanced_mode"),
+            (
+                "GET",
+                "/features/mitm"
+                | "/features/capture"
+                | "/features/rewrite"
+                | "/features/scripting"
+                | "/features/system_proxy"
+                | "/features/enhanced_mode",
+            ) => self.spike_feature_value(route.trim_start_matches("/features/")),
             ("POST", route) if route.starts_with("/features/") => {
                 let name = route.trim_start_matches("/features/");
                 let Some(requested) = body.get("enabled").and_then(Value::as_bool) else {
@@ -68,50 +72,17 @@ impl ControlPlane {
             ("GET", "/outbound") => Ok(serde_json::json!({
                 "mode": spike_outbound_mode(self.outbound().mode)
             })),
-            ("POST", "/outbound") => {
-                let Some(mode) = body
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(parse_spike_outbound_mode)
-                else {
-                    return Ok(control_error_value("mode must be direct, proxy, or rule"));
-                };
-                let policy = body
-                    .get("policy")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                match self
-                    .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
-                    .await
-                {
-                    Ok(outbound) => Ok(serde_json::json!({
-                        "mode": spike_outbound_mode(outbound.mode)
-                    })),
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
-                }
-            }
+            ("POST", "/outbound") => Ok(self
+                .compat_set_outbound_value(&body)
+                .await
+                .unwrap_or_else(|error| control_error_value(format!("{error:#}")))),
             ("GET", "/outbound/global") => Ok(serde_json::json!({
                 "policy": self.outbound().global_policy
             })),
-            ("POST", "/outbound/global") => {
-                let Some(policy) = body
-                    .get("policy")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return Ok(control_error_value("policy is required"));
-                };
-                match self
-                    .set_outbound(crate::runtime::ControlOutboundRequest {
-                        mode: crate::runtime::router::OutboundMode::Global,
-                        policy: Some(policy),
-                    })
-                    .await
-                {
-                    Ok(outbound) => Ok(serde_json::json!({ "policy": outbound.global_policy })),
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
-                }
-            }
+            ("POST", "/outbound/global") => Ok(self
+                .compat_set_global_value(&body)
+                .await
+                .unwrap_or_else(|error| control_error_value(format!("{error:#}")))),
             ("GET", "/policies") => {
                 let include_external = crate::runtime::http_api::context::http_api_flag(
                     http_api_param(&body, &query, "include_external"),
@@ -138,23 +109,7 @@ impl ControlPlane {
                 self.test_encrypted_dns_upstreams_http_api().await
             }
             ("POST", "/network/test-v4-router") => Ok(self.test_v4_router_http_api().await),
-            ("GET", "/policy_groups") => {
-                let groups = self.list_groups().await;
-                let policy_groups = groups
-                    .groups
-                    .into_iter()
-                    .map(|group| {
-                        serde_json::json!({
-                            "name": group.name,
-                            "type": group.kind,
-                            "policies": group.members,
-                            "policy": group.selected,
-                            "hidden": group.hidden,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                Ok(serde_json::json!({ "policy_groups": policy_groups }))
-            }
+            ("GET", "/policy_groups") => Ok(self.compat_policy_groups_value().await),
             ("GET", "/policy_groups/test_results") => {
                 Ok(self.surge_policy_group_test_results().await)
             }
@@ -169,17 +124,10 @@ impl ControlPlane {
                 };
                 Ok(serde_json::json!({ "policy": selected }))
             }
-            ("POST", "/policy_groups/select") => {
-                let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
-                let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
-                if group.is_empty() || policy.is_empty() {
-                    return Ok(control_error_value("group_name and policy are required"));
-                }
-                match self.select_group(group, policy).await {
-                    Ok(selection) => Ok(serde_json::json!({ "policy": selection.member })),
-                    Err(error) => Ok(control_error_value(format!("{error:#}"))),
-                }
-            }
+            ("POST", "/policy_groups/select") => Ok(self
+                .compat_select_group_value(&body)
+                .await
+                .unwrap_or_else(|error| control_error_value(format!("{error:#}")))),
             ("POST", "/policy_groups/test") => {
                 let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
                 if group.is_empty() {
@@ -267,6 +215,79 @@ impl ControlPlane {
             )),
             _ => bail!("unsupported $httpAPI route {method} {route}"),
         }
+    }
+
+    pub(in crate::runtime::control) async fn compat_policy_groups_value(&self) -> Value {
+        let groups = self.list_groups().await;
+        let policy_groups = groups
+            .groups
+            .into_iter()
+            .map(|group| {
+                serde_json::json!({
+                    "name": group.name,
+                    "type": group.kind,
+                    "policies": group.members,
+                    "policy": group.selected,
+                    "hidden": group.hidden,
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({ "policy_groups": policy_groups })
+    }
+
+    pub(in crate::runtime::control) async fn compat_set_outbound_value(
+        &self,
+        body: &Value,
+    ) -> Result<Value> {
+        let Some(mode) = body
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(parse_spike_outbound_mode)
+        else {
+            bail!("mode must be direct, proxy, or rule");
+        };
+        let policy = body
+            .get("policy")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let outbound = self
+            .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
+            .await?;
+        Ok(serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }))
+    }
+
+    pub(in crate::runtime::control) async fn compat_set_global_value(
+        &self,
+        body: &Value,
+    ) -> Result<Value> {
+        let Some(policy) = body
+            .get("policy")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            bail!("policy is required");
+        };
+        let outbound = self
+            .set_outbound(crate::runtime::ControlOutboundRequest {
+                mode: crate::runtime::router::OutboundMode::Global,
+                policy: Some(policy),
+            })
+            .await?;
+        Ok(serde_json::json!({ "policy": outbound.global_policy }))
+    }
+
+    pub(in crate::runtime::control) async fn compat_select_group_value(
+        &self,
+        body: &Value,
+    ) -> Result<Value> {
+        let group = body.get("group_name").and_then(Value::as_str).unwrap_or("");
+        let policy = body.get("policy").and_then(Value::as_str).unwrap_or("");
+        ensure!(
+            !group.is_empty() && !policy.is_empty(),
+            "group_name and policy are required"
+        );
+        let selection = self.select_group(group, policy).await?;
+        Ok(serde_json::json!({ "policy": selection.member }))
     }
 
     pub(in crate::runtime::control) fn spike_feature_enabled(&self, name: &str) -> Option<bool> {
@@ -520,36 +541,7 @@ impl ControlPlane {
             Err(error) => return Ok(control_error_value(format!("{error:#}"))),
         };
         let snap = self.state.load_full();
-        match snap
-            .engine
-            .test_policy_nat_type(policy, &host, port, Some(Arc::clone(&snap.dns)))
-            .await
-        {
-            Ok((underlying, result)) => {
-                let nat_type = match (result.mapping_behavior, result.filtering_behavior) {
-                    (Some(mapping), Some(filtering)) => {
-                        format!("{mapping} mapping, {filtering} filtering")
-                    }
-                    _ => "unknown".into(),
-                };
-                Ok(serde_json::json!({
-                    "ok": result.mapped_address.is_some(),
-                    "supported": true,
-                    "revision": snap.revision,
-                    "policy": policy,
-                    "underlying": underlying,
-                    "server": server,
-                    "mapped_address": result.mapped_address,
-                    "nat_type": nat_type,
-                    "mapping_behavior": result.mapping_behavior,
-                    "filtering_behavior": result.filtering_behavior,
-                    "rfc5780_supported": result.rfc5780_supported,
-                    "latency_ms": result.latency_ms,
-                    "error": result.error,
-                }))
-            }
-            Err(error) => Ok(policy_test_error_value(snap.revision, policy, &error)),
-        }
+        Ok(run_nat_type_probe(&snap, policy, None, server, &host, port).await)
     }
 
     pub(crate) async fn test_nat_type_http_api(&self, body: &Value) -> Result<Value> {
@@ -568,46 +560,16 @@ impl ControlPlane {
             .router
             .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
             .await;
-        let matched_rule = if let Some(id) = detail.temporary_rule_id {
-            format!("{}#{id}", detail.rule_type)
-        } else {
-            detail.rule_index.map_or_else(
-                || "DEFAULT".into(),
-                |index| format!("{}#{index}", detail.rule_type),
-            )
-        };
-        let policy = detail.policy;
-        match snap
-            .engine
-            .test_policy_nat_type(&policy, &host, port, Some(Arc::clone(&snap.dns)))
-            .await
-        {
-            Ok((underlying, result)) => {
-                let nat_type = match (result.mapping_behavior, result.filtering_behavior) {
-                    (Some(mapping), Some(filtering)) => {
-                        format!("{mapping} mapping, {filtering} filtering")
-                    }
-                    _ => "unknown".into(),
-                };
-                Ok(serde_json::json!({
-                    "ok": result.mapped_address.is_some(),
-                    "supported": true,
-                    "revision": snap.revision,
-                    "policy": policy,
-                    "matched_rule": matched_rule,
-                    "underlying": underlying,
-                    "server": server,
-                    "mapped_address": result.mapped_address,
-                    "nat_type": nat_type,
-                    "mapping_behavior": result.mapping_behavior,
-                    "filtering_behavior": result.filtering_behavior,
-                    "rfc5780_supported": result.rfc5780_supported,
-                    "latency_ms": result.latency_ms,
-                    "error": result.error,
-                }))
-            }
-            Err(error) => Ok(policy_test_error_value(snap.revision, &policy, &error)),
-        }
+        let matched_rule = format_matched_rule_id(&detail);
+        Ok(run_nat_type_probe(
+            &snap,
+            &detail.policy,
+            Some(matched_rule),
+            server,
+            &host,
+            port,
+        )
+        .await)
     }
 
     pub(crate) async fn test_policy_external_ip_http_api(&self, body: &Value) -> Result<Value> {
@@ -620,23 +582,7 @@ impl ControlPlane {
             .and_then(Value::as_str)
             .unwrap_or(DEFAULT_URL);
         let snap = self.state.load_full();
-        match snap
-            .engine
-            .test_policy_external_ip(policy, url, Arc::clone(&snap.dns))
-            .await
-        {
-            Ok(result) => Ok(serde_json::json!({
-                "ok": result.ip.is_some(),
-                "supported": true,
-                "revision": snap.revision,
-                "policy": policy,
-                "target": url,
-                "ip": result.ip,
-                "latency_ms": result.latency_ms,
-                "error": result.error,
-            })),
-            Err(error) => Ok(policy_test_error_value(snap.revision, policy, &error)),
-        }
+        Ok(run_external_ip_probe(&snap, policy, None, url).await)
     }
 
     pub(crate) async fn test_external_ip_http_api(&self, body: &Value) -> Result<Value> {
@@ -676,33 +622,8 @@ impl ControlPlane {
             .router
             .match_detail_async(&mut meta, Some(&snap.dns), Some(&snap.geoip))
             .await;
-        let matched_rule = if let Some(id) = detail.temporary_rule_id {
-            format!("{}#{id}", detail.rule_type)
-        } else {
-            detail.rule_index.map_or_else(
-                || "DEFAULT".into(),
-                |index| format!("{}#{index}", detail.rule_type),
-            )
-        };
-        let policy = detail.policy;
-        match snap
-            .engine
-            .test_policy_external_ip(&policy, url, Arc::clone(&snap.dns))
-            .await
-        {
-            Ok(result) => Ok(serde_json::json!({
-                "ok": result.ip.is_some(),
-                "supported": true,
-                "revision": snap.revision,
-                "policy": policy,
-                "matched_rule": matched_rule,
-                "target": url,
-                "ip": result.ip,
-                "latency_ms": result.latency_ms,
-                "error": result.error,
-            })),
-            Err(error) => Ok(policy_test_error_value(snap.revision, &policy, &error)),
-        }
+        let matched_rule = format_matched_rule_id(&detail);
+        Ok(run_external_ip_probe(&snap, &detail.policy, Some(matched_rule), url).await)
     }
 
     pub(crate) async fn test_all_policies_http_api(&self, body: &Value) -> Result<Value> {
@@ -881,6 +802,81 @@ impl crate::runtime::control_hooks::ControlHooks for ControlPlane {
         body: Value,
     ) -> crate::runtime::control_hooks::HttpApiFuture {
         Box::pin(async move { self.call_surge_http_api(&method, &path, body).await })
+    }
+}
+
+async fn run_nat_type_probe(
+    snap: &RuntimeSnapshot,
+    policy: &str,
+    matched_rule: Option<String>,
+    server: String,
+    host: &str,
+    port: u16,
+) -> Value {
+    match snap
+        .engine
+        .test_policy_nat_type(policy, host, port, Some(Arc::clone(&snap.dns)))
+        .await
+    {
+        Ok((underlying, result)) => {
+            let nat_type = match (result.mapping_behavior, result.filtering_behavior) {
+                (Some(mapping), Some(filtering)) => {
+                    format!("{mapping} mapping, {filtering} filtering")
+                }
+                _ => "unknown".into(),
+            };
+            let mut value = serde_json::json!({
+                "ok": result.mapped_address.is_some(),
+                "supported": true,
+                "revision": snap.revision,
+                "policy": policy,
+                "underlying": underlying,
+                "server": server,
+                "mapped_address": result.mapped_address,
+                "nat_type": nat_type,
+                "mapping_behavior": result.mapping_behavior,
+                "filtering_behavior": result.filtering_behavior,
+                "rfc5780_supported": result.rfc5780_supported,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+            });
+            if let Some(matched_rule) = matched_rule {
+                value["matched_rule"] = matched_rule.into();
+            }
+            value
+        }
+        Err(error) => policy_test_error_value(snap.revision, policy, &error),
+    }
+}
+
+async fn run_external_ip_probe(
+    snap: &RuntimeSnapshot,
+    policy: &str,
+    matched_rule: Option<String>,
+    url: &str,
+) -> Value {
+    match snap
+        .engine
+        .test_policy_external_ip(policy, url, Arc::clone(&snap.dns))
+        .await
+    {
+        Ok(result) => {
+            let mut value = serde_json::json!({
+                "ok": result.ip.is_some(),
+                "supported": true,
+                "revision": snap.revision,
+                "policy": policy,
+                "target": url,
+                "ip": result.ip,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+            });
+            if let Some(matched_rule) = matched_rule {
+                value["matched_rule"] = matched_rule.into();
+            }
+            value
+        }
+        Err(error) => policy_test_error_value(snap.revision, policy, &error),
     }
 }
 

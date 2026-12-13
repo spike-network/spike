@@ -87,14 +87,7 @@ impl ControlPlane {
             .await;
         let source = snap.router.rule_source(&detail);
         let matched_rule = crate::runtime::ControlMatchedRule {
-            id: if let Some(id) = detail.temporary_rule_id {
-                format!("{}#{id}", detail.rule_type)
-            } else {
-                detail.rule_index.map_or_else(
-                    || "DEFAULT".into(),
-                    |index| format!("{}#{index}", detail.rule_type),
-                )
-            },
+            id: format_matched_rule_id(&detail),
             kind: detail.rule_type,
             index: detail.rule_index,
             temporary_rule_id: detail.temporary_rule_id,
@@ -653,6 +646,17 @@ impl ControlPlane {
                 .take()
                 .expect("script scheduler starts once")
         }
+    }
+}
+
+pub(super) fn format_matched_rule_id(detail: &crate::runtime::router::MatchDetail) -> String {
+    if let Some(id) = detail.temporary_rule_id {
+        format!("{}#{id}", detail.rule_type)
+    } else {
+        detail.rule_index.map_or_else(
+            || "DEFAULT".into(),
+            |index| format!("{}#{index}", detail.rule_type),
+        )
     }
 }
 

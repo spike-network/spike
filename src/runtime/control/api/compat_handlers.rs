@@ -1,5 +1,14 @@
 use super::*;
 
+fn ok_flag_response(value: Value, err_status: StatusCode) -> Response {
+    let status = if value.get("ok") == Some(&Value::Bool(false)) {
+        err_status
+    } else {
+        StatusCode::OK
+    };
+    control_json(status, value)
+}
+
 pub(super) fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Option<bool> {
     let snap = state.plane.current();
     match name {
@@ -42,9 +51,9 @@ pub(super) async fn spike_feature_set(
     AxumPath(name): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
     let Some(requested) = request.get("enabled").and_then(|value| value.as_bool()) else {
         return control_error(StatusCode::BAD_REQUEST, "enabled must be a boolean");
@@ -76,35 +85,14 @@ pub(super) async fn spike_outbound_set(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
-    let Some(mode) = request
-        .get("mode")
-        .and_then(|value| value.as_str())
-        .and_then(parse_spike_outbound_mode)
-    else {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "mode must be direct, proxy, or rule",
-        );
-    };
-    let policy = request
-        .get("policy")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned);
-    match state
-        .plane
-        .set_outbound(crate::runtime::ControlOutboundRequest { mode, policy })
-        .await
-    {
-        Ok(outbound) => control_json(
-            StatusCode::OK,
-            serde_json::json!({ "mode": spike_outbound_mode(outbound.mode) }),
-        ),
-        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
-    }
+    json_or_anyhow(
+        state.plane.compat_set_outbound_value(&request).await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 pub(super) async fn spike_outbound_global(State(state): State<ControlApiState>) -> Response {
@@ -119,31 +107,14 @@ pub(super) async fn spike_outbound_global_set(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
-    let Some(policy) = request
-        .get("policy")
-        .and_then(|value| value.as_str())
-        .map(str::to_owned)
-    else {
-        return control_error(StatusCode::BAD_REQUEST, "policy is required");
-    };
-    match state
-        .plane
-        .set_outbound(crate::runtime::ControlOutboundRequest {
-            mode: crate::runtime::router::OutboundMode::Global,
-            policy: Some(policy),
-        })
-        .await
-    {
-        Ok(outbound) => control_json(
-            StatusCode::OK,
-            serde_json::json!({ "policy": outbound.global_policy }),
-        ),
-        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
-    }
+    json_or_anyhow(
+        state.plane.compat_set_global_value(&request).await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 pub(super) async fn spike_policies(
@@ -160,23 +131,9 @@ pub(super) async fn spike_policies(
 }
 
 pub(super) async fn spike_policy_groups(State(state): State<ControlApiState>) -> Response {
-    let groups = state.plane.list_groups().await;
-    let policy_groups = groups
-        .groups
-        .into_iter()
-        .map(|group| {
-            serde_json::json!({
-                "name": group.name,
-                "type": group.kind,
-                "policies": group.members,
-                "policy": group.selected,
-                "hidden": group.hidden,
-            })
-        })
-        .collect::<Vec<_>>();
     control_json(
         StatusCode::OK,
-        serde_json::json!({ "policy_groups": policy_groups }),
+        state.plane.compat_policy_groups_value().await,
     )
 }
 
@@ -201,31 +158,14 @@ pub(super) async fn spike_policy_group_select_set(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
-    let group = request
-        .get("group_name")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    let policy = request
-        .get("policy")
-        .and_then(|value| value.as_str())
-        .unwrap_or("");
-    if group.is_empty() || policy.is_empty() {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "group_name and policy are required",
-        );
-    }
-    match state.plane.select_group(group, policy).await {
-        Ok(selection) => control_json(
-            StatusCode::OK,
-            serde_json::json!({ "policy": selection.member }),
-        ),
-        Err(error) => anyhow_control_error(StatusCode::BAD_REQUEST, &error),
-    }
+    json_or_anyhow(
+        state.plane.compat_select_group_value(&request).await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 pub(super) async fn surge_policy_detail(
@@ -236,13 +176,10 @@ pub(super) async fn surge_policy_detail(
     let Some(policy_name) = query.get("policy_name") else {
         return control_error(StatusCode::BAD_REQUEST, "policy_name is required");
     };
-    let value = state.plane.surge_policy_detail(policy_name).await;
-    let status = if value.get("ok") == Some(&Value::Bool(false)) {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::OK
-    };
-    control_json(status, value)
+    ok_flag_response(
+        state.plane.surge_policy_detail(policy_name).await,
+        StatusCode::NOT_FOUND,
+    )
 }
 
 pub(super) async fn surge_policy_group_test_results(
@@ -258,9 +195,9 @@ pub(super) async fn surge_policy_group_test(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
     let group = request
         .get("group_name")
@@ -269,13 +206,10 @@ pub(super) async fn surge_policy_group_test(
     if group.is_empty() {
         return control_error(StatusCode::BAD_REQUEST, "group_name is required");
     }
-    let value = state.plane.surge_policy_group_test(group).await;
-    let status = if value.get("ok") == Some(&Value::Bool(false)) {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
-    control_json(status, value)
+    ok_flag_response(
+        state.plane.surge_policy_group_test(group).await,
+        StatusCode::BAD_REQUEST,
+    )
 }
 
 pub(super) async fn surge_requests_recent(State(state): State<ControlApiState>) -> Response {
@@ -290,20 +224,17 @@ pub(super) async fn surge_requests_kill(
     State(state): State<ControlApiState>,
     body: Bytes,
 ) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
     let Some(id) = request.get("id").and_then(Value::as_u64) else {
         return control_error(StatusCode::BAD_REQUEST, "id is required");
     };
-    let value = state.plane.surge_request_kill(id).await;
-    let status = if value.get("ok") == Some(&Value::Bool(false)) {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::OK
-    };
-    control_json(status, value)
+    ok_flag_response(
+        state.plane.surge_request_kill(id).await,
+        StatusCode::NOT_FOUND,
+    )
 }
 
 pub(super) async fn surge_events(
@@ -327,20 +258,14 @@ pub(super) async fn surge_traffic_speed(State(state): State<ControlApiState>) ->
 }
 
 pub(super) async fn surge_log_level(State(state): State<ControlApiState>, body: Bytes) -> Response {
-    let request = match parse_json_value(&body) {
+    let request: Value = match parse_json_body(&body, "invalid JSON body") {
         Ok(value) => value,
-        Err(error) => return control_error(StatusCode::BAD_REQUEST, error),
+        Err(response) => return *response,
     };
     let Some(level) = request.get("level").and_then(Value::as_str) else {
         return control_error(StatusCode::BAD_REQUEST, "level is required");
     };
-    let value = state.plane.surge_log_level(level);
-    let status = if value.get("ok") == Some(&Value::Bool(false)) {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::OK
-    };
-    control_json(status, value)
+    ok_flag_response(state.plane.surge_log_level(level), StatusCode::BAD_REQUEST)
 }
 
 pub(super) async fn surge_unsupported() -> Response {

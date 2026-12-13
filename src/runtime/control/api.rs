@@ -390,152 +390,99 @@ fn native_control_routes() -> AxumRouter<ControlApiState> {
 }
 
 fn surge_compat_routes() -> AxumRouter<ControlApiState> {
-    fn routes_at(prefix: &'static str) -> AxumRouter<ControlApiState> {
-        AxumRouter::new()
-            .route(
-                &format!("{prefix}/features/{{name}}"),
-                get(spike_feature).post(spike_feature_set),
-            )
-            .route(
-                &format!("{prefix}/outbound"),
-                get(spike_outbound).post(spike_outbound_set),
-            )
-            .route(
-                &format!("{prefix}/outbound/global"),
-                get(spike_outbound_global).post(spike_outbound_global_set),
-            )
-            .route(&format!("{prefix}/policies"), get(spike_policies))
-            .route(
-                &format!("{prefix}/policies/detail"),
-                get(surge_policy_detail),
-            )
-            .route(
-                &format!("{prefix}/policies/test"),
-                post(control_policies_test),
-            )
-            .route(
-                &format!("{prefix}/policies/test-udp"),
-                post(control_policies_test_udp),
-            )
-            .route(
-                &format!("{prefix}/policies/test-all-udp"),
-                post(control_policies_test_all_udp),
-            )
-            .route(
-                &format!("{prefix}/policies/test-nat-type"),
-                post(control_policies_test_nat_type),
-            )
-            .route(
-                &format!("{prefix}/policies/test-external-ip"),
-                post(control_policies_test_external_ip),
-            )
-            .route(
-                &format!("{prefix}/network/test-external-ip"),
-                post(control_network_test_external_ip),
-            )
-            .route(
-                &format!("{prefix}/network/test-nat-type"),
-                post(control_network_test_nat_type),
-            )
-            .route(
-                &format!("{prefix}/network/test-dns"),
-                post(control_network_test_dns),
-            )
-            .route(
-                &format!("{prefix}/network/test-encrypted-dns"),
-                post(control_network_test_encrypted_dns),
-            )
-            .route(
-                &format!("{prefix}/network/test-v4-router"),
-                post(control_network_test_v4_router),
-            )
-            .route(&format!("{prefix}/policy_groups"), get(spike_policy_groups))
-            .route(
-                &format!("{prefix}/policy_groups/test_results"),
-                get(surge_policy_group_test_results),
-            )
-            .route(
-                &format!("{prefix}/policy_groups/select"),
-                get(spike_policy_group_select).post(spike_policy_group_select_set),
-            )
-            .route(
-                &format!("{prefix}/policy_groups/test"),
-                post(surge_policy_group_test),
-            )
-            .route(
-                &format!("{prefix}/requests/recent"),
-                get(surge_requests_recent),
-            )
-            .route(
-                &format!("{prefix}/requests/active"),
-                get(surge_requests_active),
-            )
-            .route(
-                &format!("{prefix}/requests/kill"),
-                post(surge_requests_kill),
-            )
-            .route(
-                &format!("{prefix}/profiles/current"),
-                get(control_profiles_current),
-            )
-            .route(&format!("{prefix}/profiles"), get(control_profiles))
-            .route(
-                &format!("{prefix}/profiles/switch"),
-                post(control_profiles_switch),
-            )
-            .route(
-                &format!("{prefix}/profiles/check"),
-                post(control_profiles_check),
-            )
-            .route(&format!("{prefix}/profiles/reload"), post(control_reload))
-            .route(&format!("{prefix}/dns/flush"), post(control_dns_flush))
-            .route(&format!("{prefix}/dns"), get(control_dns_cache))
-            .route(
-                &format!("{prefix}/external_resources"),
-                get(surge_external_resources),
-            )
-            .route(
-                &format!("{prefix}/external_resources/update"),
-                post(surge_external_resources_update),
-            )
-            .route(&format!("{prefix}/geoip"), get(surge_geoip_lookup))
-            .route(&format!("{prefix}/metrics"), get(surge_metrics))
-            .route(&format!("{prefix}/test/dns_delay"), post(control_dns_delay))
-            .route(
-                &format!("{prefix}/modules"),
-                get(control_modules).post(control_modules_update),
-            )
-            .route(
-                &format!("{prefix}/modules/detail"),
-                get(control_module_detail),
-            )
-            .route(&format!("{prefix}/scripting"), get(control_scripts))
-            .route(
-                &format!("{prefix}/scripting/evaluate"),
-                post(control_script_evaluate),
-            )
-            .route(
-                &format!("{prefix}/scripting/cron/evaluate"),
-                post(control_script_cron_evaluate),
-            )
-            .route(
-                &format!("{prefix}/devices"),
-                get(surge_unsupported).post(surge_unsupported),
-            )
-            .route(
-                &format!("{prefix}/resources/devices-icon"),
-                get(surge_unsupported),
-            )
-            .route(&format!("{prefix}/stop"), post(control_stop))
-            .route(&format!("{prefix}/events"), get(surge_events))
-            .route(&format!("{prefix}/rules"), get(surge_rules))
-            .route(&format!("{prefix}/traffic"), get(surge_traffic))
-            .route(&format!("{prefix}/traffic/speed"), get(surge_traffic_speed))
-            .route(&format!("{prefix}/log/level"), post(surge_log_level))
-            .route(&format!("{prefix}/mitm/ca"), get(surge_unsupported))
-    }
+    let routes = AxumRouter::new()
+        .route(
+            "/features/{name}",
+            get(spike_feature).post(spike_feature_set),
+        )
+        .route("/outbound", get(spike_outbound).post(spike_outbound_set))
+        .route(
+            "/outbound/global",
+            get(spike_outbound_global).post(spike_outbound_global_set),
+        )
+        .route("/policies", get(spike_policies))
+        .route("/policies/detail", get(surge_policy_detail))
+        .route("/policies/test", post(control_policies_test))
+        .route("/policies/test-udp", post(control_policies_test_udp))
+        .route(
+            "/policies/test-all-udp",
+            post(control_policies_test_all_udp),
+        )
+        .route(
+            "/policies/test-nat-type",
+            post(control_policies_test_nat_type),
+        )
+        .route(
+            "/policies/test-external-ip",
+            post(control_policies_test_external_ip),
+        )
+        .route(
+            "/network/test-external-ip",
+            post(control_network_test_external_ip),
+        )
+        .route(
+            "/network/test-nat-type",
+            post(control_network_test_nat_type),
+        )
+        .route("/network/test-dns", post(control_network_test_dns))
+        .route(
+            "/network/test-encrypted-dns",
+            post(control_network_test_encrypted_dns),
+        )
+        .route(
+            "/network/test-v4-router",
+            post(control_network_test_v4_router),
+        )
+        .route("/policy_groups", get(spike_policy_groups))
+        .route(
+            "/policy_groups/test_results",
+            get(surge_policy_group_test_results),
+        )
+        .route(
+            "/policy_groups/select",
+            get(spike_policy_group_select).post(spike_policy_group_select_set),
+        )
+        .route("/policy_groups/test", post(surge_policy_group_test))
+        .route("/requests/recent", get(surge_requests_recent))
+        .route("/requests/active", get(surge_requests_active))
+        .route("/requests/kill", post(surge_requests_kill))
+        .route("/profiles/current", get(control_profiles_current))
+        .route("/profiles", get(control_profiles))
+        .route("/profiles/switch", post(control_profiles_switch))
+        .route("/profiles/check", post(control_profiles_check))
+        .route("/profiles/reload", post(control_reload))
+        .route("/dns/flush", post(control_dns_flush))
+        .route("/dns", get(control_dns_cache))
+        .route("/external_resources", get(surge_external_resources))
+        .route(
+            "/external_resources/update",
+            post(surge_external_resources_update),
+        )
+        .route("/geoip", get(surge_geoip_lookup))
+        .route("/metrics", get(surge_metrics))
+        .route("/test/dns_delay", post(control_dns_delay))
+        .route(
+            "/modules",
+            get(control_modules).post(control_modules_update),
+        )
+        .route("/modules/detail", get(control_module_detail))
+        .route("/scripting", get(control_scripts))
+        .route("/scripting/evaluate", post(control_script_evaluate))
+        .route(
+            "/scripting/cron/evaluate",
+            post(control_script_cron_evaluate),
+        )
+        .route("/devices", get(surge_unsupported).post(surge_unsupported))
+        .route("/resources/devices-icon", get(surge_unsupported))
+        .route("/stop", post(control_stop))
+        .route("/events", get(surge_events))
+        .route("/rules", get(surge_rules))
+        .route("/traffic", get(surge_traffic))
+        .route("/traffic/speed", get(surge_traffic_speed))
+        .route("/log/level", post(surge_log_level))
+        .route("/mitm/ca", get(surge_unsupported));
 
-    routes_at("").merge(routes_at("/v1"))
+    routes.clone().nest("/v1", routes)
 }
 
 fn control_router(state: ControlApiState) -> AxumRouter {
