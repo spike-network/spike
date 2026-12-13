@@ -1,55 +1,35 @@
+use super::{PreparationStore, StoreLabels, creations_json};
 use crate::unlink::transaction::CachedProfileGraphCopyPreparation;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 // Independent copies never replace the original root; retain their own phase guard.
-static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
-
-#[derive(Default)]
-struct Preparations {
-    next: u64,
-    entries: BTreeMap<u64, Arc<CachedProfileGraphCopyPreparation>>,
-}
+static PREPARATIONS: PreparationStore<Arc<CachedProfileGraphCopyPreparation>> =
+    PreparationStore::new(StoreLabels {
+        unavailable: "Graph copy store unavailable",
+        full: "Too many retained graph copies",
+        exhausted: "Graph copy ID exhausted",
+        missing: "Graph copy preparation was released",
+    });
 
 pub(super) fn retain(prepared: CachedProfileGraphCopyPreparation) -> Result<Value> {
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Graph copy store unavailable"))?;
-    ensure!(store.entries.len() < 8, "Too many retained graph copies");
-    let id = store
-        .next
-        .checked_add(1)
-        .ok_or_else(|| anyhow!("Graph copy ID exhausted"))?;
-    store.next = id;
-    let result = json!({
-        "id":id,
-        "document":{"path":prepared.target(),"source":prepared.source()},
-        "creations":prepared.creations().iter().map(|document|
-            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
-    });
-    store.entries.insert(id, Arc::new(prepared));
-    Ok(result)
+    PREPARATIONS.insert(|id| {
+        let result = json!({
+            "id": id,
+            "document": {"path": prepared.target(), "source": prepared.source()},
+            "creations": creations_json(prepared.creations()),
+        });
+        (Arc::new(prepared), result)
+    })
 }
 
 pub(super) fn get(id: u64) -> Result<Arc<CachedProfileGraphCopyPreparation>> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Graph copy store unavailable"))?
-        .entries
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| anyhow!("Graph copy preparation was released"))
+    PREPARATIONS.get(id)
 }
 
 pub(super) fn release(id: u64) -> Result<Value> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Graph copy store unavailable"))?
-        .entries
-        .remove(&id);
-    Ok(json!({"released":true}))
+    PREPARATIONS.remove(id)
 }
 
 #[cfg(all(test, unix))]

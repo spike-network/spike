@@ -111,31 +111,9 @@ where
         } else {
             resource_entries(&document.content, "RULE-SET")?
         };
-        let entry = entries
-            .iter()
-            .find(|entry| entry.line == selection.line)
-            .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
-        ensure!(
-            entry.raw_line == selection.expected_raw_line,
-            "nested rule resource declaration changed; reopen the editor"
-        );
-        let definition = entry
-            .definition
-            .as_ref()
-            .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
-        kind = match definition.rule_type.as_str() {
-            "RULE-SET" => "RULE-SET",
-            "DOMAIN-SET" => "DOMAIN-SET",
-            _ => {
-                return Err(anyhow!(
-                    "selected declaration does not reference a rule resource"
-                ));
-            }
-        };
-        value = definition
-            .value
-            .clone()
-            .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+        let (next_kind, next_value) = extract_nested_resource_ref(&entries, selection)?;
+        kind = next_kind;
+        value = next_value.to_owned();
         parent_binding = Some(document.binding);
     }
     unreachable!("bounded navigation always returns its final document")
@@ -194,68 +172,14 @@ pub(crate) fn rule_resource_view_reference(
         )
         .map_err(anyhow::Error::msg)?
     };
-    let (raw, resource_type, value) = if request.section == "Host" {
-        let entry = profile::host_profile_entries(&source)
-            .map_err(anyhow::Error::msg)?
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let (kind, value) = profile::host_set_reference(&entry.definition.name)
-            .ok_or_else(|| anyhow!("selected declaration does not reference a rule resource"))?;
-        (entry.raw_line, kind.to_owned(), value.to_owned())
-    } else if request.section == "Ruleset" {
-        let entry = profile::ruleset_profile_entries(
-            &source,
-            request
-                .arg
-                .as_deref()
-                .ok_or_else(|| anyhow!("ruleset name is required"))?,
-        )
-        .map_err(anyhow::Error::msg)?;
-        let entry = entry
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let definition = entry
-            .definition
-            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
-        (
-            entry.raw_line,
-            definition.rule_type,
-            definition
-                .value
-                .ok_or_else(|| anyhow!("rule resource path is missing"))?,
-        )
-    } else {
-        let entry = profile::rule_profile_entries(&source)
-            .map_err(anyhow::Error::msg)?
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let definition = entry
-            .definition
-            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
-        (
-            entry.raw_line,
-            definition.rule_type,
-            definition
-                .value
-                .ok_or_else(|| anyhow!("rule resource path is missing"))?,
-        )
-    };
-    ensure!(
-        raw == request.expected_raw_line,
-        "rule resource declaration changed; reopen the editor"
-    );
-    let resource_type = match resource_type.to_ascii_uppercase().as_str() {
-        "RULE-SET" => "RULE-SET",
-        "DOMAIN-SET" => "DOMAIN-SET",
-        _ => {
-            return Err(anyhow!(
-                "selected declaration does not reference the requested rule resource type"
-            ));
-        }
-    };
+    let (resource_type, value) = extract_rule_resource_declaration(
+        &source,
+        &request.section,
+        request.arg.as_deref(),
+        request.line,
+        &request.expected_raw_line,
+        None,
+    )?;
     if profile::builtin_ruleset(&value).is_none() && named_ruleset_name(profile, &value)?.is_none()
     {
         ensure!(
@@ -390,19 +314,11 @@ pub(super) fn named_resource_document(
         !catalog.has_remote_sources || bound.is_some(),
         "named rule resource requires a resolved configuration namespace"
     );
-    for source in &catalog.documents {
-        if let Some(existing) = documents
-            .iter()
-            .find(|document| document.path == source.path)
-        {
-            ensure!(
-                existing.original == source.original,
-                "profile sources changed; reopen the editor"
-            );
-        } else {
-            documents.push(source.clone());
-        }
-    }
+    merge_documents(
+        documents,
+        catalog.documents,
+        "profile sources changed; reopen the editor",
+    )?;
     let section = profile
         .sections_named("Ruleset")
         .find(|section| section.arg.as_deref() == Some(name))
@@ -508,24 +424,187 @@ pub(super) fn named_resource_document(
     })
 }
 
-pub(super) fn merge_dependencies(
+pub(super) fn extract_rule_resource_declaration(
+    source: &str,
+    section: &str,
+    arg: Option<&str>,
+    line: usize,
+    expected_raw_line: &str,
+    expected_type: Option<&str>,
+) -> Result<(&'static str, String)> {
+    let (raw_line, rule_type, value) = if section == "Ruleset" {
+        let name = arg.ok_or_else(|| anyhow!("ruleset name is required"))?;
+        let entry = profile::ruleset_profile_entries(source, name)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|entry| entry.line == line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let definition = entry
+            .definition
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
+        (entry.raw_line, definition.rule_type, definition.value)
+    } else if section == "Host" {
+        let entry = profile::host_profile_entries(source)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|entry| entry.line == line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let (set_type, reference) = profile::host_set_reference(&entry.definition.name)
+            .ok_or_else(|| anyhow!("selected declaration does not reference a rule resource"))?;
+        (
+            entry.raw_line,
+            set_type.to_owned(),
+            Some(reference.to_owned()),
+        )
+    } else {
+        let entry = profile::rule_profile_entries(source)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .find(|entry| entry.line == line)
+            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
+        let definition = entry
+            .definition
+            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
+        (entry.raw_line, definition.rule_type, definition.value)
+    };
+    ensure!(
+        raw_line == expected_raw_line,
+        "rule resource declaration changed; reopen the editor"
+    );
+    ensure!(
+        matches!(
+            rule_type.to_ascii_uppercase().as_str(),
+            "DOMAIN-SET" | "RULE-SET"
+        ) && expected_type.is_none_or(|expected| rule_type.eq_ignore_ascii_case(expected)),
+        "selected declaration does not reference the requested rule resource type"
+    );
+    let resource_type = if rule_type.eq_ignore_ascii_case("DOMAIN-SET") {
+        "DOMAIN-SET"
+    } else {
+        "RULE-SET"
+    };
+    let value = value.ok_or_else(|| anyhow!("rule resource path is missing"))?;
+    Ok((resource_type, value))
+}
+
+pub(super) fn extract_nested_resource_ref<'a>(
+    entries: &'a [profile::DomainSetEntry],
+    selection: &RuleResourceSelection,
+) -> Result<(&'static str, &'a str)> {
+    let entry = entries
+        .iter()
+        .find(|entry| entry.line == selection.line)
+        .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
+    ensure!(
+        entry.raw_line == selection.expected_raw_line,
+        "nested rule resource declaration changed; reopen the editor"
+    );
+    let definition = entry
+        .definition
+        .as_ref()
+        .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
+    let kind = match definition.rule_type.as_str() {
+        "RULE-SET" => "RULE-SET",
+        "DOMAIN-SET" => "DOMAIN-SET",
+        _ => {
+            return Err(anyhow!(
+                "selected declaration does not reference a rule resource"
+            ));
+        }
+    };
+    let value = definition
+        .value
+        .as_deref()
+        .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+    Ok((kind, value))
+}
+
+pub(super) fn verify_catalog_and_digest(
+    request: &DomainSetReadRequest,
+    catalog_documents: &[PolicyFileEdit],
+    module_documents: &[PolicyFileEdit],
+    logical_resources: Option<&[PathBuf]>,
+    path: &std::path::Path,
+    content: &str,
+) -> Result<String> {
+    let current = profile::profile_section_source_catalog(
+        &request.path,
+        &request.section,
+        request.arg.as_deref(),
+    )
+    .map_err(|error| anyhow!(error))?;
+    ensure!(
+        catalog_documents.len() == current.documents.len()
+            && catalog_documents
+                .iter()
+                .zip(&current.documents)
+                .all(|(before, after)| before.path == after.path
+                    && before.original == after.original),
+        "profile sources changed; reopen the editor"
+    );
+    if let Some(logical_resources) = logical_resources {
+        ensure!(
+            logical_resources
+                .iter()
+                .all(|logical| logical.canonicalize().is_ok_and(|current| current == path))
+                && read_text(path)? == content,
+            "rule resource changed; reopen the editor"
+        );
+    }
+    let mut digest = Sha256::new();
+    for document in catalog_documents {
+        if logical_resources.is_none() {
+            ensure!(
+                read_text(&document.path)? == document.original,
+                "profile sources changed; reopen the editor"
+            );
+        }
+        digest.update(document.path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(Sha256::digest(document.original.as_bytes()));
+    }
+    for document in module_documents {
+        ensure!(
+            read_text(&document.path)? == document.original,
+            "profile sources changed; reopen the editor"
+        );
+        digest.update(document.path.as_os_str().as_encoded_bytes());
+        digest.update([0]);
+        digest.update(Sha256::digest(document.original.as_bytes()));
+    }
+    digest.update(path.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(Sha256::digest(content.as_bytes()));
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub(super) fn merge_documents(
     documents: &mut Vec<PolicyFileEdit>,
     dependencies: Vec<PolicyFileEdit>,
+    error: &str,
 ) -> Result<()> {
     for dependency in dependencies {
         if let Some(existing) = documents
             .iter()
             .find(|source| source.path == dependency.path)
         {
-            ensure!(
-                existing.original == dependency.original,
-                "rule resource dependencies changed; reopen the editor"
-            );
+            ensure!(existing.original == dependency.original, "{error}");
         } else {
             documents.push(dependency);
         }
     }
     Ok(())
+}
+
+pub(super) fn merge_dependencies(
+    documents: &mut Vec<PolicyFileEdit>,
+    dependencies: Vec<PolicyFileEdit>,
+) -> Result<()> {
+    merge_documents(
+        documents,
+        dependencies,
+        "rule resource dependencies changed; reopen the editor",
+    )
 }
 
 pub(super) fn named_candidate_dependencies(

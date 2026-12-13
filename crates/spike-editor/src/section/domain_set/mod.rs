@@ -203,61 +203,14 @@ fn load_with_namespace(
         .find(|document| document.path == selected)
         .ok_or_else(|| anyhow!("rule resource declaration source is missing"))?
         .original;
-    let (raw_line, rule_type, value) = if request.section == "Ruleset" {
-        let name = request
-            .arg
-            .as_deref()
-            .ok_or_else(|| anyhow!("ruleset name is required"))?;
-        let entry = profile::ruleset_profile_entries(source, name)
-            .map_err(|error| anyhow!(error))?
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let definition = entry
-            .definition
-            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
-        (entry.raw_line, definition.rule_type, definition.value)
-    } else if request.section == "Host" {
-        let entry = profile::host_profile_entries(source)
-            .map_err(|error| anyhow!(error))?
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let (set_type, reference) = profile::host_set_reference(&entry.definition.name)
-            .ok_or_else(|| anyhow!("selected declaration does not reference a rule resource"))?;
-        (
-            entry.raw_line,
-            set_type.to_owned(),
-            Some(reference.to_owned()),
-        )
-    } else {
-        let entry = profile::rule_profile_entries(source)
-            .map_err(|error| anyhow!(error))?
-            .into_iter()
-            .find(|entry| entry.line == request.line)
-            .ok_or_else(|| anyhow!("rule resource declaration moved or was removed"))?;
-        let definition = entry
-            .definition
-            .ok_or_else(|| anyhow!("invalid rule resource declaration"))?;
-        (entry.raw_line, definition.rule_type, definition.value)
-    };
-    ensure!(
-        raw_line == request.expected_raw_line,
-        "rule resource declaration changed; reopen the editor"
-    );
-    ensure!(
-        matches!(
-            rule_type.to_ascii_uppercase().as_str(),
-            "DOMAIN-SET" | "RULE-SET"
-        ) && expected_type.is_none_or(|expected| rule_type.eq_ignore_ascii_case(expected)),
-        "selected declaration does not reference the requested rule resource type"
-    );
-    let resource_type = if rule_type.eq_ignore_ascii_case("DOMAIN-SET") {
-        "DOMAIN-SET"
-    } else {
-        "RULE-SET"
-    };
-    let value = value.ok_or_else(|| anyhow!("rule resource path is missing"))?;
+    let (resource_type, value) = extract_rule_resource_declaration(
+        source,
+        &request.section,
+        request.arg.as_deref(),
+        request.line,
+        &request.expected_raw_line,
+        expected_type,
+    )?;
     ensure!(
         !crate::runtime::provider::remote_cache::looks_like_url(&value),
         "remote rule resources cannot be edited as local files"
@@ -342,42 +295,21 @@ fn load_with_namespace(
     }
     if let Some((name, members)) = profile::builtin_ruleset(&value) {
         let content = format!("{}\n", members.join("\n"));
-        let current = profile::profile_section_source_catalog(
-            &request.path,
-            &request.section,
-            request.arg.as_deref(),
-        )
-        .map_err(|error| anyhow!(error))?;
-        ensure!(
-            catalog.documents.len() == current.documents.len()
-                && catalog
-                    .documents
-                    .iter()
-                    .zip(&current.documents)
-                    .all(|(before, after)| before.path == after.path
-                        && before.original == after.original),
-            "profile sources changed; reopen the editor"
-        );
         let path = PathBuf::from(format!("builtin:{name}"));
-        let mut digest = Sha256::new();
-        for document in catalog.documents.iter().chain(&module_documents) {
-            ensure!(
-                read_text(&document.path)? == document.original,
-                "profile sources changed; reopen the editor"
-            );
-            digest.update(document.path.as_os_str().as_encoded_bytes());
-            digest.update([0]);
-            digest.update(Sha256::digest(document.original.as_bytes()));
-        }
-        digest.update(path.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(Sha256::digest(content.as_bytes()));
+        let binding = verify_catalog_and_digest(
+            request,
+            &catalog.documents,
+            &module_documents,
+            None,
+            &path,
+            &content,
+        )?;
         return Ok((
             RuleResourceDocument {
                 path,
                 entries: resource_entries(&content, "RULE-SET")?,
                 content,
-                binding: hex::encode(digest.finalize()),
+                binding,
                 read_only: true,
                 resource_type: "RULE-SET",
                 ruleset_name: None,
@@ -486,61 +418,25 @@ fn load_with_namespace(
             false,
         )?);
     }
-    let current = profile::profile_section_source_catalog(
-        &request.path,
-        &request.section,
-        request.arg.as_deref(),
-    )
-    .map_err(|error| anyhow!(error))?;
-    ensure!(
-        catalog.documents.len() == current.documents.len()
-            && catalog
-                .documents
-                .iter()
-                .zip(&current.documents)
-                .all(|(before, after)| before.path == after.path
-                    && before.original == after.original),
-        "profile sources changed; reopen the editor"
-    );
-    let mut digest = Sha256::new();
-    ensure!(
-        logical_resources
-            .iter()
-            .all(|logical| logical.canonicalize().is_ok_and(|current| current == path))
-            && read_text(&path)? == content,
-        "rule resource changed; reopen the editor"
-    );
-    for document in &catalog.documents {
-        digest.update(document.path.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(Sha256::digest(document.original.as_bytes()));
-    }
-    for document in &module_documents {
-        ensure!(
-            read_text(&document.path)? == document.original,
-            "profile sources changed; reopen the editor"
-        );
-        digest.update(document.path.as_os_str().as_encoded_bytes());
-        digest.update([0]);
-        digest.update(Sha256::digest(document.original.as_bytes()));
-    }
-    digest.update(path.as_os_str().as_encoded_bytes());
-    digest.update([0]);
-    digest.update(Sha256::digest(content.as_bytes()));
+    let binding = verify_catalog_and_digest(
+        request,
+        &catalog.documents,
+        &module_documents,
+        Some(&logical_resources),
+        &path,
+        &content,
+    )?;
     let read_only = physical.read_only || profile::ManagedConfig::still_managed(&content);
     let mut documents = catalog.documents;
-    for document in module_documents {
-        if !documents
-            .iter()
-            .any(|existing| existing.path == document.path)
-        {
-            documents.push(document);
-        }
-    }
+    merge_documents(
+        &mut documents,
+        module_documents,
+        "profile sources changed; reopen the editor",
+    )?;
     if resource_type == "RULE-SET"
         && let Some(candidate) = candidate
     {
-        for dependency in snapshot_dependencies(
+        let dependencies = snapshot_dependencies(
             &expanded,
             request,
             &declarations,
@@ -548,25 +444,18 @@ fn load_with_namespace(
             &path,
             candidate,
             true,
-        )? {
-            if let Some(existing) = documents
-                .iter()
-                .find(|document| document.path == dependency.path)
-            {
-                ensure!(
-                    existing.original == dependency.original,
-                    "profile sources changed; reopen the editor"
-                );
-            } else {
-                documents.push(dependency);
-            }
-        }
+        )?;
+        merge_documents(
+            &mut documents,
+            dependencies,
+            "profile sources changed; reopen the editor",
+        )?;
     }
     Ok((
         RuleResourceDocument {
             path,
             content,
-            binding: hex::encode(digest.finalize()),
+            binding,
             read_only,
             entries,
             resource_type,
@@ -627,36 +516,12 @@ pub(crate) fn local_remote_reference_with_namespace(
             && !document.path.to_string_lossy().starts_with("builtin:"),
         "selected resource has no nested rule declarations"
     );
-    let entry = document
-        .entries
-        .iter()
-        .find(|entry| entry.line == selected.line)
-        .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
+    let (kind, value) = extract_nested_resource_ref(&document.entries, &selected)?;
+    let value = value.to_owned();
     ensure!(
-        entry.raw_line == selected.expected_raw_line,
-        "nested rule resource declaration changed; reopen the editor"
-    );
-    let definition = entry
-        .definition
-        .as_ref()
-        .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
-    let kind = match definition.rule_type.as_str() {
-        "RULE-SET" => "RULE-SET",
-        "DOMAIN-SET" => "DOMAIN-SET",
-        _ => {
-            return Err(anyhow!(
-                "selected declaration does not reference a rule resource"
-            ));
-        }
-    };
-    let value = definition
-        .value
-        .as_ref()
-        .ok_or_else(|| anyhow!("rule resource path is missing"))?;
-    ensure!(
-        crate::runtime::provider::remote_cache::looks_like_url(value)
-            && profile::builtin_ruleset(value).is_none()
-            && named_ruleset_name(&namespace.profile, value)?.is_none(),
+        crate::runtime::provider::remote_cache::looks_like_url(&value)
+            && profile::builtin_ruleset(&value).is_none()
+            && named_ruleset_name(&namespace.profile, &value)?.is_none(),
         "selected declaration does not reference a remote rule resource"
     );
     selected.expected_binding.clone_from(&document.binding);
@@ -674,7 +539,7 @@ pub(crate) fn local_remote_reference_with_namespace(
             expected_raw_line: prefix.declaration.expected_raw_line,
             selections: request.selections.clone(),
         },
-        reference: (kind, value.clone()),
+        reference: (kind, value),
         binding: hex::encode(digest.finalize()),
         local_selections: selections,
     })
@@ -746,32 +611,7 @@ fn load_nested_with_namespace(
             visited.insert((document.path.clone(), document.ruleset_name.clone())),
             "cyclic rule resource navigation"
         );
-        let entry = document
-            .entries
-            .iter()
-            .find(|entry| entry.line == selection.line)
-            .ok_or_else(|| anyhow!("nested rule resource declaration moved or was removed"))?;
-        ensure!(
-            entry.raw_line == selection.expected_raw_line,
-            "nested rule resource declaration changed; reopen the editor"
-        );
-        let definition = entry
-            .definition
-            .as_ref()
-            .ok_or_else(|| anyhow!("invalid nested rule resource declaration"))?;
-        let mut kind = match definition.rule_type.as_str() {
-            "RULE-SET" => "RULE-SET",
-            "DOMAIN-SET" => "DOMAIN-SET",
-            _ => {
-                return Err(anyhow!(
-                    "selected declaration does not reference a rule resource"
-                ));
-            }
-        };
-        let value = definition
-            .value
-            .as_deref()
-            .ok_or_else(|| anyhow!("rule resource path is missing"))?;
+        let (mut kind, value) = extract_nested_resource_ref(&document.entries, selection)?;
         let parent_binding = document.binding.clone();
         let mut refreshed_selection = selection.clone();
         refreshed_selection
@@ -787,7 +627,7 @@ fn load_nested_with_namespace(
             let index = document
                 .entries
                 .iter()
-                .position(|candidate| candidate.line == entry.line)
+                .position(|candidate| candidate.line == selection.line)
                 .ok_or_else(|| anyhow!("named ruleset declaration moved"))?;
             expanded
                 .sections_named("Ruleset")
@@ -802,7 +642,7 @@ fn load_nested_with_namespace(
                 .sections_named("Ruleset")
                 .filter(|section| section.arg.as_deref() == Some(name))
                 .flat_map(|section| &section.entries)
-                .filter(|candidate| candidate.line() == entry.line)
+                .filter(|candidate| candidate.line() == selection.line)
                 .filter_map(|candidate| candidate.file())
                 .filter(|path| path.canonicalize().is_ok_and(|path| path == document.path))
                 .cloned()
@@ -954,19 +794,7 @@ fn load_nested_with_namespace(
                 candidate,
                 true,
             )?;
-            for dependency in dependencies {
-                if let Some(existing) = documents
-                    .iter()
-                    .find(|source| source.path == dependency.path)
-                {
-                    ensure!(
-                        existing.original == dependency.original,
-                        "rule resource dependencies changed; reopen the editor"
-                    );
-                } else {
-                    documents.push(dependency);
-                }
-            }
+            merge_dependencies(&mut documents, dependencies)?;
         }
     }
     for source in &documents {

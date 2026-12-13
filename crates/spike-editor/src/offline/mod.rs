@@ -19,6 +19,106 @@ use spike_core::profile::{
 pub(crate) static NEXT_TEST_ROOT_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+pub(super) struct StoreLabels {
+    pub(super) unavailable: &'static str,
+    pub(super) full: &'static str,
+    pub(super) exhausted: &'static str,
+    pub(super) missing: &'static str,
+}
+
+struct StoreState<T> {
+    next: u64,
+    entries: std::collections::BTreeMap<u64, T>,
+}
+
+pub(super) struct PreparationStore<T> {
+    labels: StoreLabels,
+    inner: std::sync::Mutex<StoreState<T>>,
+}
+
+impl<T> PreparationStore<T> {
+    pub(super) const fn new(labels: StoreLabels) -> Self {
+        Self {
+            labels,
+            inner: std::sync::Mutex::new(StoreState {
+                next: 0,
+                entries: std::collections::BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, StoreState<T>>> {
+        self.inner
+            .lock()
+            .map_err(|_| anyhow!(self.labels.unavailable))
+    }
+
+    pub(super) fn insert<R>(&self, make: impl FnOnce(u64) -> (T, R)) -> Result<R> {
+        let mut store = self.lock()?;
+        ensure!(store.entries.len() < 8, "{}", self.labels.full);
+        let id = store
+            .next
+            .checked_add(1)
+            .ok_or_else(|| anyhow!(self.labels.exhausted))?;
+        let (entry, result) = make(id);
+        store.next = id;
+        store.entries.insert(id, entry);
+        Ok(result)
+    }
+
+    pub(super) fn get(&self, id: u64) -> Result<T>
+    where
+        T: Clone,
+    {
+        self.lock()?
+            .entries
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| anyhow!(self.labels.missing))
+    }
+
+    pub(super) fn get_mapped<R>(
+        &self,
+        id: u64,
+        extract: impl FnOnce(&T) -> Option<R>,
+        missing: &'static str,
+    ) -> Result<R> {
+        self.lock()?
+            .entries
+            .get(&id)
+            .and_then(extract)
+            .ok_or_else(|| anyhow!(missing))
+    }
+
+    pub(super) fn replace_if<R>(
+        &self,
+        id: u64,
+        guard: impl FnOnce(&T) -> bool,
+        make: impl FnOnce() -> (T, R),
+        error: &'static str,
+    ) -> Result<R> {
+        let mut store = self.lock()?;
+        ensure!(store.entries.get(&id).is_some_and(guard), "{error}");
+        let (entry, result) = make();
+        store.entries.insert(id, entry);
+        Ok(result)
+    }
+
+    pub(super) fn remove(&self, id: u64) -> Result<Value> {
+        self.lock()?.entries.remove(&id);
+        Ok(serde_json::json!({"released": true}))
+    }
+}
+
+pub(super) fn creations_json(
+    documents: &[spike_core::profile::PlannedLinkedSectionDocument],
+) -> Vec<Value> {
+    documents
+        .iter()
+        .map(|document| serde_json::json!({"path": document.path, "source": document.source}))
+        .collect()
+}
+
 pub fn named_tunnel_copy_sources(
     id: u64,
 ) -> Result<std::sync::Arc<crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>> {

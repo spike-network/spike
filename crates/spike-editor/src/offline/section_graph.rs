@@ -1,61 +1,38 @@
+use super::{PreparationStore, StoreLabels, creations_json};
 use crate::unlink::transaction::CachedProfileSectionGraphPreparation;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
 // The host releases each preparation after publication or cancellation.
-static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
-
-#[derive(Default)]
-struct Preparations {
-    next: u64,
-    entries: BTreeMap<u64, Arc<CachedProfileSectionGraphPreparation>>,
-}
+static PREPARATIONS: PreparationStore<Arc<CachedProfileSectionGraphPreparation>> =
+    PreparationStore::new(StoreLabels {
+        unavailable: "Section graph store unavailable",
+        full: "Too many retained section graph preparations",
+        exhausted: "Section graph ID exhausted",
+        missing: "Section graph preparation was released",
+    });
 
 pub(super) fn retain(prepared: CachedProfileSectionGraphPreparation) -> Result<Value> {
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Section graph store unavailable"))?;
-    ensure!(
-        store.entries.len() < 8,
-        "Too many retained section graph preparations"
-    );
-    let id = store
-        .next
-        .checked_add(1)
-        .ok_or_else(|| anyhow!("Section graph ID exhausted"))?;
-    store.next = id;
-    let graph = prepared.graph();
-    let result = json!({
-        "id": id,
-        "document": graph.root,
-        "creations": graph.new_documents.iter().map(|document|
-            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
-        "source_documents": prepared.source_documents(),
-        "root_fingerprint": prepared.root_fingerprint(),
-    });
-    store.entries.insert(id, Arc::new(prepared));
-    Ok(result)
+    PREPARATIONS.insert(|id| {
+        let graph = prepared.graph();
+        let result = json!({
+            "id": id,
+            "document": graph.root,
+            "creations": creations_json(&graph.new_documents),
+            "source_documents": prepared.source_documents(),
+            "root_fingerprint": prepared.root_fingerprint(),
+        });
+        (Arc::new(prepared), result)
+    })
 }
 
 pub(super) fn get(id: u64) -> Result<Arc<CachedProfileSectionGraphPreparation>> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Section graph store unavailable"))?
-        .entries
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| anyhow!("Section graph preparation was released"))
+    PREPARATIONS.get(id)
 }
 
 pub(super) fn release(id: u64) -> Result<Value> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Section graph store unavailable"))?
-        .entries
-        .remove(&id);
-    Ok(json!({"released":true}))
+    PREPARATIONS.remove(id)
 }
 
 #[cfg(all(test, unix))]

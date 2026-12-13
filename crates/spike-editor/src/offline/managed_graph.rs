@@ -1,20 +1,20 @@
+use super::{PreparationStore, StoreLabels, creations_json};
 use crate::profile_source_edit::ProfileSourceEditPhase;
 use crate::unlink::transaction::{
     self as graph, CachedManagedProfileGraphPreparation, ManagedLinkedCacheReceipt,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
-static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
-
-#[derive(Default)]
-struct Preparations {
-    next: u64,
-    entries: BTreeMap<u64, Arc<tokio::sync::Mutex<Preparation>>>,
-}
+static PREPARATIONS: PreparationStore<Arc<tokio::sync::Mutex<Preparation>>> =
+    PreparationStore::new(StoreLabels {
+        unavailable: "Managed graph store unavailable",
+        full: "Too many retained managed graphs",
+        exhausted: "Managed graph ID exhausted",
+        missing: "Managed graph preparation was released",
+    });
 
 pub(super) struct Preparation {
     plan: CachedManagedProfileGraphPreparation,
@@ -33,25 +33,15 @@ pub(super) fn retain(plan: CachedManagedProfileGraphPreparation) -> Result<Value
 }
 
 fn retain_preparation(preparation: Preparation) -> Result<Value> {
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Managed graph store unavailable"))?;
-    ensure!(store.entries.len() < 8, "Too many retained managed graphs");
-    let id = store
-        .next
-        .checked_add(1)
-        .ok_or_else(|| anyhow!("Managed graph ID exhausted"))?;
-    let plan = &preparation.plan;
-    let result = json!({
-        "id": id,
-        "document": {"path": plan.target(), "source": plan.source()},
-        "creations": plan.creations().iter().map(|document| json!({"path": document.path, "source": document.source})).collect::<Vec<_>>(),
-    });
-    store.next = id;
-    store
-        .entries
-        .insert(id, Arc::new(tokio::sync::Mutex::new(preparation)));
-    Ok(result)
+    PREPARATIONS.insert(|id| {
+        let plan = &preparation.plan;
+        let result = json!({
+            "id": id,
+            "document": {"path": plan.target(), "source": plan.source()},
+            "creations": creations_json(plan.creations()),
+        });
+        (Arc::new(tokio::sync::Mutex::new(preparation)), result)
+    })
 }
 
 #[cfg(any(unix, windows))]
@@ -118,22 +108,11 @@ pub(super) async fn restore(path: &Path, kind: CheckpointKind) -> Result<Value> 
 }
 
 pub(super) fn get(id: u64) -> Result<Arc<tokio::sync::Mutex<Preparation>>> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Managed graph store unavailable"))?
-        .entries
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| anyhow!("Managed graph preparation was released"))
+    PREPARATIONS.get(id)
 }
 
 pub(super) fn release(id: u64) -> Result<Value> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Managed graph store unavailable"))?
-        .entries
-        .remove(&id);
-    Ok(json!({"released": true}))
+    PREPARATIONS.remove(id)
 }
 
 impl Preparation {

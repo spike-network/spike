@@ -1,18 +1,17 @@
 //! Retain Core copy preparations across native draft and file-transaction calls.
 
+use super::{PreparationStore, StoreLabels, creations_json};
 use crate::unlink::transaction::{CachedNamedTunnelCopyGraphSources, PreparedNamedTunnelCopySave};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
 
-static PREPARATIONS: LazyLock<Mutex<Preparations>> = LazyLock::new(Mutex::default);
-
-#[derive(Default)]
-struct Preparations {
-    next: u64,
-    entries: BTreeMap<u64, Preparation>,
-}
+static PREPARATIONS: PreparationStore<Preparation> = PreparationStore::new(StoreLabels {
+    unavailable: "Copy store unavailable",
+    full: "Too many retained tunnel copy preparations",
+    exhausted: "Copy ID exhausted",
+    missing: "Tunnel copy sources are no longer available",
+});
 
 enum Preparation {
     Sources(Arc<CachedNamedTunnelCopyGraphSources>),
@@ -21,41 +20,28 @@ enum Preparation {
 
 pub(super) fn retain(prepared: CachedNamedTunnelCopyGraphSources) -> Result<Value> {
     let editor_sources = prepared.editor_sources()?;
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?;
-    ensure!(
-        store.entries.len() < 8,
-        "Too many retained tunnel copy preparations"
-    );
-    let id = store
-        .next
-        .checked_add(1)
-        .ok_or_else(|| anyhow!("Copy ID exhausted"))?;
-    let result = json!({
-        "id":id,
-        "document":prepared.graph().root,
-        "creations":prepared.graph().new_documents.iter().map(|document|
-            json!({"path":document.path,"source":document.source})).collect::<Vec<_>>(),
-        "source_documents":prepared.source_documents(),
-        "namespace_binding":prepared.namespace_binding(),
-        "editor_sources":editor_sources,
-    });
-    store.next = id;
-    store
-        .entries
-        .insert(id, Preparation::Sources(Arc::new(prepared)));
-    Ok(result)
+    PREPARATIONS.insert(|id| {
+        let result = json!({
+            "id": id,
+            "document": prepared.graph().root,
+            "creations": creations_json(&prepared.graph().new_documents),
+            "source_documents": prepared.source_documents(),
+            "namespace_binding": prepared.namespace_binding(),
+            "editor_sources": editor_sources,
+        });
+        (Preparation::Sources(Arc::new(prepared)), result)
+    })
 }
 
 pub(super) fn sources(id: u64) -> Result<Arc<CachedNamedTunnelCopyGraphSources>> {
-    let store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?;
-    match store.entries.get(&id) {
-        Some(Preparation::Sources(sources)) => Ok(sources.clone()),
-        _ => Err(anyhow!("Tunnel copy sources are no longer available")),
-    }
+    PREPARATIONS.get_mapped(
+        id,
+        |entry| match entry {
+            Preparation::Sources(sources) => Some(sources.clone()),
+            Preparation::Save(_) => None,
+        },
+        "Tunnel copy sources are no longer available",
+    )
 }
 
 pub(super) fn freeze(
@@ -63,28 +49,26 @@ pub(super) fn freeze(
     sources: &Arc<CachedNamedTunnelCopyGraphSources>,
     prepared: PreparedNamedTunnelCopySave,
 ) -> Result<Value> {
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?;
-    ensure!(
-        matches!(store.entries.get(&id), Some(Preparation::Sources(current)) if Arc::ptr_eq(current, sources)),
-        "Tunnel copy sources were released or already frozen"
-    );
-    let result = prepared.preview_json(Some(id));
-    store
-        .entries
-        .insert(id, Preparation::Save(Arc::new(prepared)));
-    Ok(result)
+    PREPARATIONS.replace_if(
+        id,
+        |entry| matches!(entry, Preparation::Sources(current) if Arc::ptr_eq(current, sources)),
+        || {
+            let result = prepared.preview_json(Some(id));
+            (Preparation::Save(Arc::new(prepared)), result)
+        },
+        "Tunnel copy sources were released or already frozen",
+    )
 }
 
 pub(super) fn save(id: u64) -> Result<Arc<PreparedNamedTunnelCopySave>> {
-    let store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?;
-    match store.entries.get(&id) {
-        Some(Preparation::Save(prepared)) => Ok(prepared.clone()),
-        _ => Err(anyhow!("Tunnel copy save preparation is unavailable")),
-    }
+    PREPARATIONS.get_mapped(
+        id,
+        |entry| match entry {
+            Preparation::Save(prepared) => Some(prepared.clone()),
+            Preparation::Sources(_) => None,
+        },
+        "Tunnel copy save preparation is unavailable",
+    )
 }
 
 pub(super) fn rebind(
@@ -92,24 +76,14 @@ pub(super) fn rebind(
     previous: &Arc<PreparedNamedTunnelCopySave>,
     fresh: CachedNamedTunnelCopyGraphSources,
 ) -> Result<()> {
-    let mut store = PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?;
-    ensure!(
-        matches!(store.entries.get(&id), Some(Preparation::Save(current)) if Arc::ptr_eq(current, previous)),
-        "Tunnel copy save was released or already rebound"
-    );
-    store
-        .entries
-        .insert(id, Preparation::Sources(Arc::new(fresh)));
-    Ok(())
+    PREPARATIONS.replace_if(
+        id,
+        |entry| matches!(entry, Preparation::Save(current) if Arc::ptr_eq(current, previous)),
+        || (Preparation::Sources(Arc::new(fresh)), ()),
+        "Tunnel copy save was released or already rebound",
+    )
 }
 
 pub(super) fn release(id: u64) -> Result<Value> {
-    PREPARATIONS
-        .lock()
-        .map_err(|_| anyhow!("Copy store unavailable"))?
-        .entries
-        .remove(&id);
-    Ok(json!({"released":true}))
+    PREPARATIONS.remove(id)
 }
