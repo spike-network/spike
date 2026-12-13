@@ -5,12 +5,18 @@
 //! driver lifecycle, bounded session reuse, and a byte-stream adapter for an
 //! accepted CONNECT response body.
 
+#[cfg(test)]
+use crate::common::POLICY_QUIC_MTU;
+use crate::common::{
+    MAX_CACHED_SESSIONS, QuicSessionKey, QuicTlsParams, format_host_port,
+    make_client_config as make_quic_client_config, make_endpoint as make_quic_endpoint,
+    make_transport_config, policy_peer_checked, remaining_budget, resolve_addr,
+};
 use crate::connect_udp::{
     CapsuleDecoder, DATAGRAM_CAPSULE_TYPE, DEFAULT_CONTEXT_ID, decode_datagram_value,
     decode_http_datagram, default_connect_udp_path, encode_http_datagram,
 };
-use crate::ecn_udp::EcnUdpSocket;
-use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
+use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule};
 use crate::proxy_headers::{self, ProxyHeader};
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
@@ -20,14 +26,11 @@ use base64::Engine as _;
 use bytes::{Buf, Bytes};
 use h3::ConnectionState as _;
 use http::Request;
-use quinn::crypto::rustls::QuicClientConfig;
-use spike_transport::{
-    AnyStream, DialOptions, EcnMode, InterfaceBinding, IpVersion, PolicyDatagram,
-    TlsClientIdentity, bind_udp_socket_std, cached_tls_config_alpn_with_identity, resolve_sni,
-};
+use spike_transport::{AnyStream, DialOptions, PolicyDatagram, TlsClientIdentity, resolve_sni};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::pin::Pin;
 #[cfg(test)]
@@ -51,13 +54,8 @@ pub type PolicyDatagramFuture =
 /// Repeatable, no-argument factory for policy-owned UDP datagrams.
 pub type PolicyDatagramDial = Arc<dyn Fn() -> PolicyDatagramFuture + Send + Sync + 'static>;
 
-const MAX_CACHED_SESSIONS: usize = 128;
 const MAX_SESSIONS_PER_POOL: usize = 16;
 const DEFAULT_MAX_STREAMS: usize = 128;
-const POLICY_QUIC_MTU: u16 = 1200;
-const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
 const STREAM_DROP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STREAM_WRITE_CHUNK: usize = 64 * 1024;
@@ -129,17 +127,7 @@ pub struct H3ConnectConfig {
     pub client_random: Option<spike_transport::ClientRandomRule>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct H3SessionKey {
-    scope: String,
-    config: H3ConnectConfig,
-    ipv6: bool,
-    ip_version: IpVersion,
-    interface: Option<InterfaceBinding>,
-    ecn: EcnMode,
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-}
+type H3SessionKey = QuicSessionKey<H3ConnectConfig>;
 
 struct H3Session {
     sender: H3Sender,
@@ -275,7 +263,7 @@ pub fn tcp_connect_request(
     target_port: u16,
     user_agent: Option<&str>,
 ) -> Result<Request<()>> {
-    let authority = format_authority(target_host, target_port);
+    let authority = format_host_port(target_host, target_port);
     let mut request = Request::builder()
         .method(http::Method::CONNECT)
         .uri(format!("https://{authority}/"));
@@ -290,7 +278,7 @@ fn connect_udp_request(
     target_host: &str,
     target_port: u16,
 ) -> Result<Request<()>> {
-    let authority = format_authority(&config.server, config.port);
+    let authority = format_host_port(&config.server, config.port);
     let path = default_connect_udp_path(target_host, target_port);
     let mut request = Request::builder()
         .method(http::Method::CONNECT)
@@ -304,18 +292,6 @@ fn connect_udp_request(
     Ok(request)
 }
 
-fn format_authority(host: &str, port: u16) -> String {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 impl H3Client {
     /// Open a CONNECT stream, optionally over a supplied policy datagram.
     pub async fn open_stream(
@@ -327,16 +303,7 @@ impl H3Client {
         datagram: Option<PolicyDatagram>,
     ) -> Result<AnyStream> {
         let policy_transport = datagram.is_some();
-        let key = H3SessionKey {
-            scope: scope.to_string(),
-            config: config.clone(),
-            ipv6: opts.ipv6,
-            ip_version: opts.ip_version,
-            interface: opts.interface,
-            ecn: opts.ecn,
-            handshake_timeout: opts.quic_handshake_timeout,
-            policy_transport,
-        };
+        let key = QuicSessionKey::new(config, opts, scope, policy_transport);
         let (_, pool) = self
             .sessions
             .get_or_try_init(key, || async {
@@ -364,16 +331,7 @@ impl H3Client {
         dial: Option<PolicyDatagramDial>,
     ) -> Result<H3ConnectUdp> {
         let policy_transport = dial.is_some();
-        let key = H3SessionKey {
-            scope: scope.to_string(),
-            config: config.clone(),
-            ipv6: opts.ipv6,
-            ip_version: opts.ip_version,
-            interface: opts.interface,
-            ecn: opts.ecn,
-            handshake_timeout: opts.quic_handshake_timeout,
-            policy_transport,
-        };
+        let key = QuicSessionKey::new(config, opts, scope, policy_transport);
         let (_, pool) = self
             .sessions
             .get_or_try_init(key, || async {
@@ -821,18 +779,6 @@ fn clone_request(request: &Request<()>) -> Result<Request<()>> {
     Ok(clone)
 }
 
-fn remaining_budget(
-    deadline: tokio::time::Instant,
-    step: &str,
-    total: Duration,
-) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        anyhow::bail!("{step} timed out after {total:?}");
-    }
-    Ok(remaining)
-}
-
 impl H3Session {
     async fn connect_with(
         config: &H3ConnectConfig,
@@ -852,7 +798,7 @@ impl H3Session {
             .map(|schedule| schedule.current_port())
             .unwrap_or(config.port);
         let peer = if policy_transport {
-            policy_peer(&config.server, port, opts)?
+            policy_peer_checked(&config.server, port, opts)?
         } else {
             let resolve_budget = remaining_budget(deadline, "HTTP/3 resolve", opts.timeout)?;
             tokio::time::timeout(
@@ -868,7 +814,8 @@ impl H3Session {
                 PolicyUdpSocket::new(datagram, config.server.clone(), peer);
             socket
         });
-        let mut endpoint = make_endpoint(socket, peer, hopping.clone(), opts)?;
+        let mut endpoint =
+            make_quic_endpoint(socket, peer, hopping.clone(), opts, "HTTP/3", false, Ok)?;
         endpoint.set_default_client_config(make_client_config(
             config,
             disable_sni,
@@ -1368,118 +1315,24 @@ impl H3ConnectUdpRecv {
     }
 }
 
-fn make_endpoint(
-    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
-    peer: SocketAddr,
-    hopping: Option<PortHoppingSchedule>,
-    opts: DialOptions,
-) -> Result<quinn::Endpoint> {
-    let runtime = crate::runtime::default_runtime().context("no async runtime for HTTP/3")?;
-    let policy_transport = socket.is_some();
-    let socket = match socket {
-        Some(socket) => socket,
-        None => {
-            let socket = bind_udp_socket_std(peer.is_ipv6(), opts.for_peer(peer.ip()))
-                .context("bind UDP socket for HTTP/3")?;
-            runtime
-                .wrap_udp_socket(socket)
-                .context("wrap HTTP/3 UDP socket")?
-        }
-    };
-    let socket = EcnUdpSocket::wrap(socket, opts.ecn);
-    let socket = PortHoppingUdp::wrap(socket, peer, hopping);
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    if policy_transport {
-        endpoint_config
-            .max_udp_payload_size(POLICY_QUIC_MTU)
-            .context("configure HTTP/3 policy datagram receive MTU")?;
-    }
-    quinn::Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
-        .context("create HTTP/3 endpoint")
-}
-
 fn make_client_config(
     config: &H3ConnectConfig,
     disable_sni: bool,
     policy_transport: bool,
     handshake_timeout: Option<Duration>,
 ) -> Result<quinn::ClientConfig> {
-    let alpn = if config.alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        config
-            .alpn
-            .iter()
-            .map(|protocol| protocol.as_bytes().to_vec())
-            .collect()
-    };
-    let tls = cached_tls_config_alpn_with_identity(
-        config.skip_cert_verify,
-        config.server_cert_fingerprint_sha256,
-        &alpn,
-        config.server_cert_verify_name.as_deref(),
-        disable_sni,
-        config.client_identity.as_deref(),
-    )?;
-    let mut tls = (*tls).clone();
-    if let Some(rule) = &config.client_random {
-        tls.client_random_hook = Some(rule.hook());
-    }
-    let quic_tls = QuicClientConfig::try_from(tls)
-        .map_err(|error| anyhow::anyhow!("HTTP/3 TLS config: {error}"))?;
-    let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
-    client.transport_config(Arc::new(make_transport_config(
-        policy_transport,
-        handshake_timeout,
-    )));
-    Ok(client)
-}
-
-fn make_transport_config(
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-) -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
-    crate::session::apply_liveness(&mut transport, handshake_timeout);
-    transport
-        .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
-        .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))
-        .send_window(SEND_WINDOW)
-        .max_concurrent_bidi_streams(0u32.into());
-    if policy_transport {
-        transport
-            .initial_mtu(POLICY_QUIC_MTU)
-            .min_mtu(POLICY_QUIC_MTU)
-            .mtu_discovery_config(None);
-    }
-    transport
-}
-
-async fn resolve_addr(
-    resolver: &Resolver,
-    host: &str,
-    port: u16,
-    opts: DialOptions,
-) -> Result<SocketAddr> {
-    let addresses = resolver(host.to_string(), port, opts).await?;
-    addresses
-        .into_iter()
-        .next()
-        .with_context(|| format!("no address for {host}:{port}"))
-}
-
-fn policy_peer(host: &str, port: u16, opts: DialOptions) -> Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !opts.ip_version.allows(ip, opts.ipv6) {
-            anyhow::bail!("address blocked by the policy IP-family setting");
-        }
-        return Ok(SocketAddr::new(ip, port));
-    }
-
-    // Quinn needs a SocketAddr as the connection identity, but the policy UDP
-    // adapter sends by the original hostname so the lower policy owns DNS.
-    // A documentation-only address avoids leaking a redundant local lookup.
-    Ok(SocketAddr::from(([192, 0, 2, 1], port)))
+    make_quic_client_config(
+        QuicTlsParams {
+            skip_cert_verify: config.skip_cert_verify,
+            server_cert_fingerprint_sha256: config.server_cert_fingerprint_sha256,
+            alpn: &config.alpn,
+            disable_sni,
+            verify_name: config.server_cert_verify_name.as_deref(),
+            client_identity: config.client_identity.as_deref(),
+            client_random: config.client_random.as_ref(),
+        },
+        make_transport_config(policy_transport, handshake_timeout),
+    )
 }
 
 enum WriteMessage {

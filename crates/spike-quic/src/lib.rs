@@ -2,6 +2,8 @@
 
 #[path = "obfs/brutal.rs"]
 pub mod brutal;
+#[path = "session/common.rs"]
+pub(crate) mod common;
 #[path = "protocol/connect_udp.rs"]
 pub mod connect_udp;
 #[path = "socket/ecn_udp.rs"]

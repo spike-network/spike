@@ -13,10 +13,17 @@
 //! initial QUIC dial. Salamander (`salamander-password`) and Gecko
 //! (`gecko-password`) obfuscation are supported.
 
-use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
+use crate::common::{
+    MAX_CACHED_SESSIONS, PooledUdpConn, PooledUdpSession, QuicBiStream, QuicSessionKey,
+    QuicTlsParams, QuicUdpLease, UDP_REPLY_QUEUE_CAPACITY, format_host_port, lease_udp_session,
+    make_client_config as make_quic_client_config, make_endpoint as make_quic_endpoint,
+    make_transport_config, policy_peer, remaining_budget, resolve_addr_with_empty_prefix,
+    run_with_budget,
+};
+use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule};
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
-use crate::session::{PoolTelemetry, SessionCache, SessionCell};
+use crate::session::{PoolTelemetry, SessionCache};
 use crate::udp_fragment::{self, Defragmenter, Fragment};
 use anyhow::{Context, Result, bail};
 use bytes::BufMut;
@@ -25,19 +32,15 @@ use http::{Method, Request};
 #[cfg(test)]
 use obfs_udp::SALAMANDER_OVERHEAD;
 use obfs_udp::{ObfsUdp, obfs_mtu_overhead};
-use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint};
 use rand::RngExt;
-use spike_transport::{
-    AnyStream, DialOptions, EcnMode, InterfaceBinding, IpVersion, PolicyDatagram,
-    TlsClientIdentity, bind_udp_socket_std, cached_tls_config_alpn_with_identity, resolve_sni,
-};
+use spike_transport::{AnyStream, DialOptions, PolicyDatagram, TlsClientIdentity, resolve_sni};
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
-use std::task::{Context as TaskContext, Poll};
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -46,12 +49,6 @@ pub(crate) mod obfs_udp;
 
 const FRAME_TCP_REQUEST: u64 = 0x401;
 const AUTH_STATUS_OK: u16 = 233;
-const MAX_CACHED_SESSIONS: usize = 128;
-const POLICY_QUIC_MTU: u16 = 1200;
-const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
-const HY2_STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-const HY2_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const HY2_SEND_WINDOW: u64 = 32 * 1024 * 1024;
 const DEFAULT_MTUD_UPPER_BOUND: u16 = 1452;
 
 /// Dial options specific to Hysteria2.
@@ -78,17 +75,7 @@ pub struct Hy2Config {
     pub upload_bandwidth_bps: Option<u64>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct Hy2SessionKey {
-    scope: String,
-    config: Hy2Config,
-    ipv6: bool,
-    ip_version: IpVersion,
-    interface: Option<InterfaceBinding>,
-    ecn: EcnMode,
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-}
+type Hy2SessionKey = QuicSessionKey<Hy2Config>;
 
 struct Hy2Session {
     conn: Connection,
@@ -143,16 +130,7 @@ fn session_key(
     scope: &str,
     policy_transport: bool,
 ) -> Hy2SessionKey {
-    Hy2SessionKey {
-        scope: scope.to_string(),
-        config: cfg.clone(),
-        ipv6: dial_opts.ipv6,
-        ip_version: dial_opts.ip_version,
-        interface: dial_opts.interface,
-        ecn: dial_opts.ecn,
-        handshake_timeout: dial_opts.quic_handshake_timeout,
-        policy_transport,
-    }
+    QuicSessionKey::new(cfg, dial_opts, scope, policy_transport)
 }
 
 impl Hy2Client {
@@ -253,30 +231,6 @@ impl Hy2Client {
     }
 }
 
-fn remaining_budget(
-    deadline: tokio::time::Instant,
-    step: &str,
-    total: std::time::Duration,
-) -> Result<std::time::Duration> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        bail!("{step} timed out after {} ms", total.as_millis());
-    }
-    Ok(remaining)
-}
-
-fn format_host_port(host: &str, port: u16) -> String {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
 async fn open_tcp_stream(
     session: Arc<Hy2Session>,
     target_host: &str,
@@ -299,20 +253,30 @@ async fn open_tcp_stream(
         return Ok(Hy2TcpOpen::Rejected(msg));
     }
 
-    Ok(Hy2TcpOpen::Connected(AnyStream::new(Hy2Stream {
+    Ok(Hy2TcpOpen::Connected(AnyStream::new(QuicBiStream {
         send,
         recv,
         _session: session,
     })))
 }
 
-async fn connect_session(
+struct AuthenticatedHy2 {
+    conn: Connection,
+    endpoint: Endpoint,
+    auth: H3AuthGuard,
+    #[cfg(test)]
+    brutal_control: Option<crate::brutal::BrutalControl>,
+}
+
+async fn connect_authenticated(
     cfg: &Hy2Config,
     dial_opts: DialOptions,
     datagram: Option<PolicyDatagram>,
     resolver: &Resolver,
     deadline: tokio::time::Instant,
-) -> Result<Hy2Session> {
+    label: &str,
+    require_udp: bool,
+) -> Result<AuthenticatedHy2> {
     let hopping = cfg
         .port_hopping
         .as_ref()
@@ -330,20 +294,15 @@ async fn connect_session(
     let addr = if policy_transport {
         policy_peer(&cfg.server, port)
     } else {
-        let budget = remaining_budget(deadline, "hysteria2 resolve", dial_opts.timeout)?;
-        tokio::time::timeout(
-            budget,
+        run_with_budget(
+            deadline,
+            &format!("{label} resolve"),
+            dial_opts.timeout,
             resolve_udp_addr(resolver, &cfg.server, port, dial_opts),
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "hysteria2 resolve timed out after {} ms",
-                dial_opts.timeout.as_millis()
-            )
-        })??
+        .await??
     };
-    debug!(%addr, sni = %server_name, "hysteria2 quic dial");
+    debug!(%addr, sni = %server_name, "{label} quic dial");
 
     let socket = datagram.map(|datagram| {
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
@@ -375,45 +334,66 @@ async fn connect_session(
 
     let connecting = endpoint
         .connect(addr, server_name)
-        .with_context(|| format!("hysteria2 connect setup {addr}"))?;
-    let handshake_budget =
-        remaining_budget(deadline, "hysteria2 quic handshake", dial_opts.timeout)?;
-    let conn = tokio::time::timeout(handshake_budget, connecting)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "hysteria2 quic handshake {addr} timed out after {} ms",
-                dial_opts.timeout.as_millis()
-            )
-        })?
-        .with_context(|| format!("hysteria2 quic handshake {addr}"))?;
+        .with_context(|| format!("{label} connect setup {addr}"))?;
+    let conn = run_with_budget(
+        deadline,
+        &format!("{label} quic handshake {addr}"),
+        dial_opts.timeout,
+        connecting,
+    )
+    .await?
+    .with_context(|| format!("{label} quic handshake {addr}"))?;
 
     // HTTP/3 auth on this connection
-    let auth_budget = remaining_budget(deadline, "hysteria2 auth", dial_opts.timeout)?;
-    let auth = tokio::time::timeout(
-        auth_budget,
+    let auth = run_with_budget(
+        deadline,
+        &format!("{label} auth"),
+        dial_opts.timeout,
         auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps),
     )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "hysteria2 auth timed out after {} ms",
-            dial_opts.timeout.as_millis()
-        )
-    })??;
+    .await??;
     if let Some(control) = &brutal_control {
         apply_server_cc_rx(control, auth.info.server_cc_rx);
+    }
+    if require_udp && auth.info.udp_enabled == Some(false) {
+        bail!("hysteria2 server disabled UDP relay (Hysteria-UDP: false)");
     }
     if let Some(schedule) = &hopping {
         schedule.activate();
     }
 
-    Ok(Hy2Session {
+    Ok(AuthenticatedHy2 {
         conn,
-        _endpoint: endpoint,
-        _auth: auth,
+        endpoint,
+        auth,
         #[cfg(test)]
         brutal_control,
+    })
+}
+
+async fn connect_session(
+    cfg: &Hy2Config,
+    dial_opts: DialOptions,
+    datagram: Option<PolicyDatagram>,
+    resolver: &Resolver,
+    deadline: tokio::time::Instant,
+) -> Result<Hy2Session> {
+    let authenticated = connect_authenticated(
+        cfg,
+        dial_opts,
+        datagram,
+        resolver,
+        deadline,
+        "hysteria2",
+        false,
+    )
+    .await?;
+    Ok(Hy2Session {
+        conn: authenticated.conn,
+        _endpoint: authenticated.endpoint,
+        _auth: authenticated.auth,
+        #[cfg(test)]
+        brutal_control: authenticated.brutal_control,
     })
 }
 
@@ -428,7 +408,7 @@ pub struct Hy2UdpConn {
 
 type Hy2UdpPacket = (String, u16, Vec<u8>);
 
-struct Hy2UdpSession {
+pub(crate) struct Hy2UdpSession {
     conn: Connection,
     _endpoint: Endpoint,
     _auth: H3AuthGuard,
@@ -443,13 +423,7 @@ struct Hy2UdpRouter {
     routes: std::sync::Mutex<std::collections::HashMap<u32, mpsc::Sender<Hy2UdpPacket>>>,
 }
 
-pub struct Hy2UdpLease {
-    conn: Option<Hy2UdpConn>,
-    key: Option<Hy2SessionKey>,
-    cell: Option<SessionCell<Hy2UdpSession>>,
-    cache: Weak<SessionCache<Hy2SessionKey, Hy2UdpSession>>,
-    failed: bool,
-}
+pub struct Hy2UdpLease(QuicUdpLease<Hy2Config, Hy2UdpSession>);
 
 impl Hy2Client {
     /// Lease a pooled UDP association, resolving only when a new session is needed.
@@ -462,48 +436,22 @@ impl Hy2Client {
     ) -> Result<Hy2UdpLease> {
         let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
-        let cache = Arc::clone(&self.udp_sessions);
+        let config = cfg.clone();
         let resolver = Arc::clone(&self.resolver);
-        let cached = cache.get(&key);
-        let (cell, session) = match cached {
-            Some((cell, session)) if session.is_reusable() => (cell, session),
-            maybe_stale => {
-                if let Some((cell, _)) = maybe_stale {
-                    cache.remove_if(&key, &cell);
-                }
-                let config = cfg.clone();
-                let budget =
-                    remaining_budget(deadline, "hysteria2-udp connect", dial_opts.timeout)?;
-                tokio::time::timeout(
-                    budget,
-                    cache.get_or_try_init(key.clone(), || async move {
-                        Hy2UdpSession::connect(
-                            &config,
-                            dial_opts,
-                            datagram.take(),
-                            &resolver,
-                            deadline,
-                        )
-                        .await
-                        .map(Arc::new)
-                    }),
-                )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "hysteria2-udp connect timed out after {} ms",
-                        dial_opts.timeout.as_millis()
-                    )
-                })??
-            }
-        };
-        Ok(Hy2UdpLease {
-            conn: Some(Hy2UdpConn::new(session)),
-            key: Some(key),
-            cell: Some(cell),
-            cache: Arc::downgrade(&cache),
-            failed: false,
-        })
+        lease_udp_session(
+            &self.udp_sessions,
+            key,
+            deadline,
+            dial_opts.timeout,
+            "hysteria2-udp connect",
+            "Hysteria2",
+            || async move {
+                Hy2UdpSession::connect(&config, dial_opts, datagram.take(), &resolver, deadline)
+                    .await
+            },
+        )
+        .await
+        .map(Hy2UdpLease)
     }
 
     /// Open an unpooled native UDP association for the one-shot relay path.
@@ -517,52 +465,48 @@ impl Hy2Client {
 
 impl Hy2UdpLease {
     pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
-        let result = self
-            .conn
-            .as_mut()
-            .expect("Hysteria2 UDP lease was already released")
-            .send(host, port, payload)
-            .await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.0.send(host, port, payload).await
     }
 
     pub async fn recv(&mut self) -> Result<(String, u16, Vec<u8>)> {
-        let result = self
-            .conn
-            .as_mut()
-            .expect("Hysteria2 UDP lease was already released")
-            .recv()
-            .await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.0.recv().await
     }
 
-    pub fn release(mut self) {
-        self.release_inner();
-    }
-
-    fn release_inner(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        let reusable = !self.failed && conn.release_reusable();
-        if !reusable
-            && let (Some(key), Some(cell)) = (self.key.take(), self.cell.take())
-            && let Some(cache) = self.cache.upgrade()
-        {
-            cache.remove_if(&key, &cell);
-        }
+    pub fn release(self) {
+        self.0.release();
     }
 }
 
-impl Drop for Hy2UdpLease {
-    fn drop(&mut self) {
-        self.release_inner();
+impl PooledUdpSession for Hy2UdpSession {
+    type Conn = Hy2UdpConn;
+
+    fn is_reusable(&self) -> bool {
+        Hy2UdpSession::is_reusable(self)
+    }
+}
+
+impl PooledUdpConn for Hy2UdpConn {
+    type Session = Hy2UdpSession;
+
+    fn new(session: Arc<Self::Session>) -> Self {
+        Hy2UdpConn::new(session)
+    }
+
+    fn release_reusable(self) -> bool {
+        Hy2UdpConn::release_reusable(self)
+    }
+
+    fn send_packet(
+        &mut self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.send(host, port, payload)
+    }
+
+    fn recv_packet(&mut self) -> impl std::future::Future<Output = Result<Hy2UdpPacket>> + Send {
+        self.recv()
     }
 }
 
@@ -650,96 +594,18 @@ impl Hy2UdpSession {
         resolver: &Resolver,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
-        let hopping = cfg
-            .port_hopping
-            .as_ref()
-            .map(PortHoppingConfig::paused_schedule);
-        let port = hopping
-            .as_ref()
-            .map(PortHoppingSchedule::current_port)
-            .unwrap_or(cfg.port);
-        let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
-        let policy_transport = datagram.is_some();
-        let addr = if policy_transport {
-            policy_peer(&cfg.server, port)
-        } else {
-            let budget = remaining_budget(deadline, "hysteria2-udp resolve", dial_opts.timeout)?;
-            tokio::time::timeout(
-                budget,
-                resolve_udp_addr(resolver, &cfg.server, port, dial_opts),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "hysteria2-udp resolve timed out after {} ms",
-                    dial_opts.timeout.as_millis()
-                )
-            })??
-        };
-        let socket = datagram.map(|datagram| {
-            let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
-            socket
-        });
-        let mut endpoint = make_endpoint(
-            cfg.salamander.as_deref(),
-            cfg.gecko.as_deref(),
-            socket,
-            addr,
-            hopping.clone(),
+        let authenticated = connect_authenticated(
+            cfg,
             dial_opts,
-        )?;
-        let obfs_overhead = obfs_mtu_overhead(cfg.salamander.as_deref(), cfg.gecko.as_deref());
-        let (client_cfg, brutal_control) = make_client_config(
-            cfg.skip_cert_verify,
-            cfg.server_cert_fingerprint_sha256,
-            &cfg.alpn,
-            cfg.upload_bandwidth_bps,
-            disable_sni,
-            cfg.server_cert_verify_name.as_deref(),
-            cfg.client_identity.as_deref(),
-            policy_transport,
-            obfs_overhead,
-            dial_opts.quic_handshake_timeout,
-        )?;
-        endpoint.set_default_client_config(client_cfg);
-        let connecting = endpoint
-            .connect(addr, server_name)
-            .with_context(|| format!("hysteria2-udp connect setup {addr}"))?;
-        let handshake_budget =
-            remaining_budget(deadline, "hysteria2-udp quic handshake", dial_opts.timeout)?;
-        let conn = tokio::time::timeout(handshake_budget, connecting)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "hysteria2-udp quic handshake {addr} timed out after {} ms",
-                    dial_opts.timeout.as_millis()
-                )
-            })?
-            .with_context(|| format!("hysteria2-udp quic handshake {addr}"))?;
-        let auth_budget = remaining_budget(deadline, "hysteria2-udp auth", dial_opts.timeout)?;
-        let auth = tokio::time::timeout(
-            auth_budget,
-            auth_h3(&conn, &cfg.password, cfg.download_bandwidth_bps),
+            datagram,
+            resolver,
+            deadline,
+            "hysteria2-udp",
+            true,
         )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "hysteria2-udp auth timed out after {} ms",
-                dial_opts.timeout.as_millis()
-            )
-        })??;
-        if let Some(control) = &brutal_control {
-            apply_server_cc_rx(control, auth.info.server_cc_rx);
-        }
-        if auth.info.udp_enabled == Some(false) {
-            bail!("hysteria2 server disabled UDP relay (Hysteria-UDP: false)");
-        }
-        if let Some(schedule) = &hopping {
-            schedule.activate();
-        }
+        .await?;
         let router = Arc::new(Hy2UdpRouter::default());
-        let reader_conn = conn.clone();
+        let reader_conn = authenticated.conn.clone();
         let reader_router = Arc::clone(&router);
         let reader = spike_transport::tasks::spawn(async move {
             let mut defragmenter = Defragmenter::default();
@@ -771,11 +637,11 @@ impl Hy2UdpSession {
             reader_router.clear();
         });
         Ok(Self {
-            conn,
-            _endpoint: endpoint,
-            _auth: auth,
+            conn: authenticated.conn,
+            _endpoint: authenticated.endpoint,
+            _auth: authenticated.auth,
             #[cfg(test)]
-            brutal_control,
+            brutal_control: authenticated.brutal_control,
             router,
             reader,
         })
@@ -944,17 +810,7 @@ async fn resolve_udp_addr(
     port: u16,
     opts: DialOptions,
 ) -> Result<SocketAddr> {
-    resolver(host.to_string(), port, opts)
-        .await?
-        .into_iter()
-        .next()
-        .with_context(|| format!("no usable address for {host}:{port}"))
-}
-
-fn policy_peer(host: &str, port: u16) -> SocketAddr {
-    host.parse::<std::net::IpAddr>()
-        .map(|address| SocketAddr::new(address, port))
-        .unwrap_or_else(|_| SocketAddr::from(([192, 0, 2, 1], port)))
+    resolve_addr_with_empty_prefix(resolver, host, port, opts, "no usable address").await
 }
 
 fn make_endpoint(
@@ -965,80 +821,38 @@ fn make_endpoint(
     hopping: Option<PortHoppingSchedule>,
     dial_opts: DialOptions,
 ) -> Result<Endpoint> {
-    let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
-    let policy_transport = transport.is_some();
     let obfs_enabled = gecko.is_some() || salamander.is_some();
-    let inner = match transport {
-        Some(transport) => transport,
-        None => {
-            let std_sock = bind_udp_socket_std(peer.is_ipv6(), dial_opts.for_peer(peer.ip()))
-                .context("bind udp for hy2")?;
-            #[cfg(target_os = "linux")]
-            let gro_ctl = if obfs_enabled {
-                std_sock.try_clone().ok()
+    make_quic_endpoint(
+        transport,
+        peer,
+        hopping,
+        dial_opts,
+        "hysteria2",
+        obfs_enabled,
+        |inner| {
+            if let Some(gpsk) = gecko {
+                if gpsk.len() < 4 {
+                    bail!("gecko-password must be at least 4 bytes");
+                }
+                let psk = salamander.unwrap_or(gpsk);
+                if psk.len() < 4 {
+                    bail!("salamander-password must be at least 4 bytes");
+                }
+                Ok(Arc::new(ObfsUdp::new(inner, psk.as_bytes().to_vec(), true)))
+            } else if let Some(psk) = salamander {
+                if psk.len() < 4 {
+                    bail!("salamander-password must be at least 4 bytes");
+                }
+                Ok(Arc::new(ObfsUdp::new(
+                    inner,
+                    psk.as_bytes().to_vec(),
+                    false,
+                )))
             } else {
-                None
-            };
-            let wrapped = runtime
-                .wrap_udp_socket(std_sock)
-                .context("wrap udp socket")?;
-            #[cfg(target_os = "linux")]
-            if let Some(sock) = gro_ctl {
-                disable_udp_gro(&sock);
+                Ok(inner)
             }
-            let _ = obfs_enabled;
-            wrapped
-        }
-    };
-    let inner = crate::ecn_udp::EcnUdpSocket::wrap(inner, dial_opts.ecn);
-    let inner = PortHoppingUdp::wrap(inner, peer, hopping);
-
-    let socket: Arc<dyn quinn::AsyncUdpSocket> = if let Some(gpsk) = gecko {
-        if gpsk.len() < 4 {
-            bail!("gecko-password must be at least 4 bytes");
-        }
-        let psk = salamander.unwrap_or(gpsk);
-        if psk.len() < 4 {
-            bail!("salamander-password must be at least 4 bytes");
-        }
-        Arc::new(ObfsUdp::new(inner, psk.as_bytes().to_vec(), true))
-    } else if let Some(psk) = salamander {
-        if psk.len() < 4 {
-            bail!("salamander-password must be at least 4 bytes");
-        }
-        Arc::new(ObfsUdp::new(inner, psk.as_bytes().to_vec(), false))
-    } else {
-        inner
-    };
-
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    if policy_transport {
-        endpoint_config
-            .max_udp_payload_size(POLICY_QUIC_MTU)
-            .context("configure hysteria2 policy datagram receive MTU")?;
-    }
-    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
-        .context("create quinn endpoint")
-}
-
-#[cfg(target_os = "linux")]
-fn disable_udp_gro(sock: &std::net::UdpSocket) {
-    use std::os::fd::AsRawFd;
-    let off: libc::c_int = 0;
-    // SAFETY: `sock` owns a live UDP file descriptor and `off` is a valid c_int.
-    let rc = unsafe {
-        libc::setsockopt(
-            sock.as_raw_fd(),
-            libc::SOL_UDP,
-            libc::UDP_GRO,
-            (&raw const off).cast(),
-            std::mem::size_of_val(&off) as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        let error = std::io::Error::last_os_error();
-        debug!(%error, "hysteria2 could not disable UDP_GRO on obfuscated socket");
-    }
+        },
+    )
 }
 
 fn build_transport_config(
@@ -1047,19 +861,8 @@ fn build_transport_config(
     obfs_overhead: u16,
     handshake_timeout: Option<Duration>,
 ) -> (quinn::TransportConfig, Option<crate::brutal::BrutalControl>) {
-    let mut transport = quinn::TransportConfig::default();
-    crate::session::apply_liveness(&mut transport, handshake_timeout);
-    transport
-        .stream_receive_window(quinn::VarInt::from_u32(HY2_STREAM_RECEIVE_WINDOW))
-        .receive_window(quinn::VarInt::from_u32(HY2_RECEIVE_WINDOW))
-        .send_window(HY2_SEND_WINDOW)
-        .max_concurrent_bidi_streams(0u32.into());
-    if policy_transport {
-        transport
-            .initial_mtu(POLICY_QUIC_MTU)
-            .min_mtu(POLICY_QUIC_MTU)
-            .mtu_discovery_config(None);
-    } else if obfs_overhead > 0 {
+    let mut transport = make_transport_config(policy_transport, handshake_timeout);
+    if !policy_transport && obfs_overhead > 0 {
         let mut mtud = quinn::MtuDiscoveryConfig::default();
         mtud.upper_bound(DEFAULT_MTUD_UPPER_BOUND.saturating_sub(obfs_overhead));
         transport.mtu_discovery_config(Some(mtud));
@@ -1085,33 +888,24 @@ fn make_client_config(
     obfs_overhead: u16,
     handshake_timeout: Option<Duration>,
 ) -> Result<(ClientConfig, Option<crate::brutal::BrutalControl>)> {
-    let alpn = if configured_alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        configured_alpn
-            .iter()
-            .map(|value| value.as_bytes().to_vec())
-            .collect()
-    };
-    let tls = cached_tls_config_alpn_with_identity(
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        &alpn,
-        verify_name,
-        disable_sni,
-        client_identity,
-    )?;
-    // Hysteria masquerades as HTTP/3
-    let quic_tls = QuicClientConfig::try_from((*tls).clone())
-        .map_err(|e| anyhow::anyhow!("quic tls config: {e}"))?;
-    let mut client = ClientConfig::new(Arc::new(quic_tls));
     let (transport, brutal_control) = build_transport_config(
         upload_bps,
         policy_transport,
         obfs_overhead,
         handshake_timeout,
     );
-    client.transport_config(Arc::new(transport));
+    let client = make_quic_client_config(
+        QuicTlsParams {
+            skip_cert_verify,
+            server_cert_fingerprint_sha256,
+            alpn: configured_alpn,
+            disable_sni,
+            verify_name,
+            client_identity,
+            client_random: None,
+        },
+        transport,
+    )?;
     Ok((client, brutal_control))
 }
 
@@ -1375,48 +1169,6 @@ fn put_varint(buf: &mut Vec<u8>, n: u64) {
         buf.put_u32(0x8000_0000 | (n as u32));
     } else {
         buf.put_u64(0xc000_0000_0000_0000 | n);
-    }
-}
-
-/// Combined QUIC bi-stream as AsyncRead + AsyncWrite.
-struct Hy2Stream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    _session: Arc<Hy2Session>,
-}
-
-impl AsyncRead for Hy2Stream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        // quinn RecvStream::poll_read uses ReadBuf
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Hy2Stream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
 

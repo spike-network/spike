@@ -5,26 +5,27 @@
 //!
 //! Spec v5: https://github.com/tuic-protocol/tuic/blob/master/SPEC.md
 
-use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule, PortHoppingUdp};
+#[cfg(test)]
+use crate::common::POLICY_QUIC_MTU;
+use crate::common::{
+    MAX_CACHED_SESSIONS, PooledUdpConn, PooledUdpSession, QuicBiStream, QuicSessionKey,
+    QuicTlsParams, QuicUdpLease, UDP_REPLY_QUEUE_CAPACITY, lease_udp_session, make_client_config,
+    make_endpoint, make_transport_config, policy_peer, remaining_budget, resolve_addr,
+    run_with_budget,
+};
+use crate::port_hopping::{PortHoppingConfig, PortHoppingSchedule};
 use crate::quinn_datagram::PolicyUdpSocket;
 use crate::resolver::Resolver;
-use crate::session::{PoolTelemetry, SessionCache, SessionCell};
+use crate::session::{PoolTelemetry, SessionCache};
 use crate::udp_fragment::{self, Defragmenter, Fragment};
 use anyhow::{Context, Result, bail};
-use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, Endpoint};
-use spike_transport::{
-    AnyStream, DialOptions, EcnMode, InterfaceBinding, IpVersion, PolicyDatagram,
-    TlsClientIdentity, bind_udp_socket_std, cached_tls_config_alpn_with_identity, resolve_sni,
-};
+use quinn::{Connection, Endpoint};
+use spike_transport::{AnyStream, DialOptions, PolicyDatagram, TlsClientIdentity, resolve_sni};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -41,12 +42,6 @@ const ADDR_DOMAIN: u8 = 0x00; // tuic-core: Domain=0, IPv4=1, IPv6=2
 const ADDR_NONE: u8 = 0xff;
 /// `VER + CMD + ASSOC_ID(2) + PKT_ID(2) + FRAG_TOTAL + FRAG_ID + SIZE(2)`.
 const V5_PACKET_HEADER_LEN: usize = 10;
-const MAX_CACHED_SESSIONS: usize = 128;
-const POLICY_QUIC_MTU: u16 = 1200;
-const STREAM_RECEIVE_WINDOW: u32 = 8 * 1024 * 1024;
-const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const SEND_WINDOW: u64 = 32 * 1024 * 1024;
-const UDP_REPLY_QUEUE_CAPACITY: usize = 64;
 const UDP_DISSOCIATE_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -68,17 +63,7 @@ pub struct TuicConfig {
     pub port_hopping: Option<PortHoppingConfig>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct TuicSessionKey {
-    scope: String,
-    config: TuicConfig,
-    ipv6: bool,
-    ip_version: IpVersion,
-    interface: Option<InterfaceBinding>,
-    ecn: EcnMode,
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-}
+type TuicSessionKey = QuicSessionKey<TuicConfig>;
 
 struct TuicSession {
     conn: Connection,
@@ -112,16 +97,7 @@ fn session_key(
     scope: &str,
     policy_transport: bool,
 ) -> TuicSessionKey {
-    TuicSessionKey {
-        scope: scope.to_string(),
-        config: cfg.clone(),
-        ipv6: dial_opts.ipv6,
-        ip_version: dial_opts.ip_version,
-        interface: dial_opts.interface,
-        ecn: dial_opts.ecn,
-        handshake_timeout: dial_opts.quic_handshake_timeout,
-        policy_transport,
-    }
+    QuicSessionKey::new(cfg, dial_opts, scope, policy_transport)
 }
 
 impl TuicClient {
@@ -306,7 +282,7 @@ impl TuicClient {
                 }
             }
 
-            return Ok(AnyStream::new(TuicStream {
+            return Ok(AnyStream::new(QuicBiStream {
                 send,
                 recv,
                 _session: session,
@@ -323,25 +299,14 @@ fn pooled_open_slice(remaining: std::time::Duration) -> std::time::Duration {
         .min(remaining)
 }
 
-fn remaining_budget(
-    deadline: tokio::time::Instant,
-    step: &str,
-    total: std::time::Duration,
-) -> Result<std::time::Duration> {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        bail!("{step} timed out after {} ms", total.as_millis());
-    }
-    Ok(remaining)
-}
-
-async fn connect_session(
+async fn connect_authenticated(
     cfg: &TuicConfig,
     dial_opts: DialOptions,
     datagram: Option<PolicyDatagram>,
     resolver: &Resolver,
     deadline: tokio::time::Instant,
-) -> Result<TuicSession> {
+    label: &str,
+) -> Result<(Connection, Endpoint, u8)> {
     let hopping = cfg
         .port_hopping
         .as_ref()
@@ -351,81 +316,88 @@ async fn connect_session(
         .map(PortHoppingSchedule::current_port)
         .unwrap_or(cfg.port);
 
-    let addr = if datagram.is_some() {
+    let policy_transport = datagram.is_some();
+    let addr = if policy_transport {
         policy_peer(&cfg.server, port)
     } else {
-        let budget = remaining_budget(deadline, "tuic resolve", dial_opts.timeout)?;
-        tokio::time::timeout(budget, resolve_addr(resolver, &cfg.server, port, dial_opts))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "tuic resolve timed out after {} ms",
-                    dial_opts.timeout.as_millis()
-                )
-            })??
+        run_with_budget(
+            deadline,
+            &format!("{label} resolve"),
+            dial_opts.timeout,
+            resolve_addr(resolver, &cfg.server, port, dial_opts),
+        )
+        .await??
     };
     let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
-    debug!(%addr, sni = %server_name, "tuic quic dial");
+    debug!(%addr, sni = %server_name, "{label} quic dial");
 
-    let policy_transport = datagram.is_some();
     let socket = datagram.map(|datagram| {
         let socket: Arc<dyn quinn::AsyncUdpSocket> =
             PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
         socket
     });
-    let mut endpoint = make_endpoint(socket, addr, hopping.clone(), dial_opts)?;
-    let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
-    };
+    let mut endpoint = make_endpoint(socket, addr, hopping.clone(), dial_opts, "TUIC", false, Ok)?;
+    // TUIC v5 has no CONNECT acknowledgement, so transport liveness must
+    // expire a cached session after a server or network restart.
+    let transport = make_transport_config(policy_transport, dial_opts.quic_handshake_timeout);
     endpoint.set_default_client_config(make_client_config(
-        cfg.skip_cert_verify,
-        cfg.server_cert_fingerprint_sha256,
-        &alpn,
-        disable_sni,
-        cfg.server_cert_verify_name.as_deref(),
-        cfg.client_identity.as_deref(),
-        policy_transport,
-        dial_opts.quic_handshake_timeout,
+        QuicTlsParams {
+            skip_cert_verify: cfg.skip_cert_verify,
+            server_cert_fingerprint_sha256: cfg.server_cert_fingerprint_sha256,
+            alpn: &cfg.alpn,
+            disable_sni,
+            verify_name: cfg.server_cert_verify_name.as_deref(),
+            client_identity: cfg.client_identity.as_deref(),
+            client_random: None,
+        },
+        transport,
     )?);
 
     let connecting = endpoint
         .connect(addr, server_name)
-        .context("tuic connect setup")?;
-    let handshake_budget = remaining_budget(deadline, "tuic quic handshake", dial_opts.timeout)?;
-    let conn = tokio::time::timeout(handshake_budget, connecting)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "tuic quic handshake timed out after {} ms",
-                dial_opts.timeout.as_millis()
-            )
-        })?
-        .context("tuic quic handshake")?;
+        .with_context(|| format!("{label} connect setup"))?;
+    let conn = run_with_budget(
+        deadline,
+        &format!("{label} quic handshake"),
+        dial_opts.timeout,
+        connecting,
+    )
+    .await?
+    .with_context(|| format!("{label} quic handshake"))?;
 
-    // Authenticate on uni stream
-    let auth_budget = remaining_budget(deadline, "tuic auth", dial_opts.timeout)?;
-    tokio::time::timeout(auth_budget, async {
-        if let Some(token) = &cfg.token {
-            auth_v4(&conn, token).await
-        } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
-            auth_v5(&conn, uuid, password).await
-        } else {
-            bail!("tuic requires token= (v4) or uuid=+password= (v5)");
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "tuic auth timed out after {} ms",
-            dial_opts.timeout.as_millis()
-        )
-    })??;
+    let ver = run_with_budget(
+        deadline,
+        &format!("{label} auth"),
+        dial_opts.timeout,
+        async {
+            if let Some(token) = &cfg.token {
+                auth_v4(&conn, token).await?;
+                Ok(VER4)
+            } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
+                auth_v5(&conn, uuid, password).await?;
+                Ok(VER5)
+            } else {
+                bail!("{label} requires token= (v4) or uuid=+password= (v5)");
+            }
+        },
+    )
+    .await??;
     if let Some(schedule) = &hopping {
         schedule.activate();
     }
 
+    Ok((conn, endpoint, ver))
+}
+
+async fn connect_session(
+    cfg: &TuicConfig,
+    dial_opts: DialOptions,
+    datagram: Option<PolicyDatagram>,
+    resolver: &Resolver,
+    deadline: tokio::time::Instant,
+) -> Result<TuicSession> {
+    let (conn, endpoint, _ver) =
+        connect_authenticated(cfg, dial_opts, datagram, resolver, deadline, "tuic").await?;
     Ok(TuicSession {
         conn,
         _endpoint: endpoint,
@@ -443,7 +415,7 @@ pub struct TuicUdpConn {
 
 type TuicUdpPacket = (String, u16, Vec<u8>);
 
-struct TuicUdpSession {
+pub(crate) struct TuicUdpSession {
     conn: Connection,
     _endpoint: Endpoint,
     ver: u8,
@@ -460,13 +432,7 @@ struct TuicUdpRouter {
     next_assoc: AtomicU32,
 }
 
-pub struct TuicUdpLease {
-    conn: Option<TuicUdpConn>,
-    key: Option<TuicSessionKey>,
-    cell: Option<SessionCell<TuicUdpSession>>,
-    cache: Weak<SessionCache<TuicSessionKey, TuicUdpSession>>,
-    failed: bool,
-}
+pub struct TuicUdpLease(QuicUdpLease<TuicConfig, TuicUdpSession>);
 
 impl TuicClient {
     /// Lease a pooled UDP association, resolving only when a new session is needed.
@@ -479,46 +445,22 @@ impl TuicClient {
     ) -> Result<TuicUdpLease> {
         let deadline = tokio::time::Instant::now() + dial_opts.timeout;
         let key = session_key(cfg, dial_opts, scope, datagram.is_some());
-        let cache = Arc::clone(&self.udp_sessions);
+        let config = cfg.clone();
         let resolver = Arc::clone(&self.resolver);
-        let (cell, session) = match cache.get(&key) {
-            Some((cell, session)) if session.is_reusable() => (cell, session),
-            maybe_stale => {
-                if let Some((cell, _)) = maybe_stale {
-                    cache.remove_if(&key, &cell);
-                }
-                let config = cfg.clone();
-                let budget = remaining_budget(deadline, "tuic-udp connect", dial_opts.timeout)?;
-                tokio::time::timeout(
-                    budget,
-                    cache.get_or_try_init(key.clone(), || async move {
-                        TuicUdpSession::connect(
-                            &config,
-                            dial_opts,
-                            datagram.take(),
-                            &resolver,
-                            deadline,
-                        )
-                        .await
-                        .map(Arc::new)
-                    }),
-                )
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "tuic-udp connect timed out after {} ms",
-                        dial_opts.timeout.as_millis()
-                    )
-                })??
-            }
-        };
-        Ok(TuicUdpLease {
-            conn: Some(TuicUdpConn::new(session)),
-            key: Some(key),
-            cell: Some(cell),
-            cache: Arc::downgrade(&cache),
-            failed: false,
-        })
+        lease_udp_session(
+            &self.udp_sessions,
+            key,
+            deadline,
+            dial_opts.timeout,
+            "tuic-udp connect",
+            "TUIC",
+            || async move {
+                TuicUdpSession::connect(&config, dial_opts, datagram.take(), &resolver, deadline)
+                    .await
+            },
+        )
+        .await
+        .map(TuicUdpLease)
     }
 
     /// Open an unpooled native UDP association for the one-shot relay path.
@@ -537,52 +479,48 @@ impl TuicClient {
 
 impl TuicUdpLease {
     pub async fn send(&mut self, host: &str, port: u16, payload: &[u8]) -> Result<()> {
-        let result = self
-            .conn
-            .as_mut()
-            .expect("TUIC UDP lease was already released")
-            .send(host, port, payload)
-            .await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.0.send(host, port, payload).await
     }
 
     pub async fn recv(&mut self) -> Result<TuicUdpPacket> {
-        let result = self
-            .conn
-            .as_mut()
-            .expect("TUIC UDP lease was already released")
-            .recv()
-            .await;
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
+        self.0.recv().await
     }
 
-    pub fn release(mut self) {
-        self.release_inner();
-    }
-
-    fn release_inner(&mut self) {
-        let Some(conn) = self.conn.take() else {
-            return;
-        };
-        let reusable = !self.failed && conn.release_reusable();
-        if !reusable
-            && let (Some(key), Some(cell)) = (self.key.take(), self.cell.take())
-            && let Some(cache) = self.cache.upgrade()
-        {
-            cache.remove_if(&key, &cell);
-        }
+    pub fn release(self) {
+        self.0.release();
     }
 }
 
-impl Drop for TuicUdpLease {
-    fn drop(&mut self) {
-        self.release_inner();
+impl PooledUdpSession for TuicUdpSession {
+    type Conn = TuicUdpConn;
+
+    fn is_reusable(&self) -> bool {
+        TuicUdpSession::is_reusable(self)
+    }
+}
+
+impl PooledUdpConn for TuicUdpConn {
+    type Session = TuicUdpSession;
+
+    fn new(session: Arc<Self::Session>) -> Self {
+        TuicUdpConn::new(session)
+    }
+
+    fn release_reusable(self) -> bool {
+        TuicUdpConn::release_reusable(self)
+    }
+
+    fn send_packet(
+        &mut self,
+        host: &str,
+        port: u16,
+        payload: &[u8],
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        self.send(host, port, payload)
+    }
+
+    fn recv_packet(&mut self) -> impl std::future::Future<Output = Result<TuicUdpPacket>> + Send {
+        self.recv()
     }
 }
 
@@ -707,86 +645,8 @@ impl TuicUdpSession {
         resolver: &Resolver,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
-        let hopping = cfg
-            .port_hopping
-            .as_ref()
-            .map(PortHoppingConfig::paused_schedule);
-        let port = hopping
-            .as_ref()
-            .map(PortHoppingSchedule::current_port)
-            .unwrap_or(cfg.port);
-        let addr = if datagram.is_some() {
-            policy_peer(&cfg.server, port)
-        } else {
-            let budget = remaining_budget(deadline, "tuic-udp resolve", dial_opts.timeout)?;
-            tokio::time::timeout(budget, resolve_addr(resolver, &cfg.server, port, dial_opts))
-                .await
-                .map_err(|_| {
-                    anyhow::anyhow!(
-                        "tuic-udp resolve timed out after {} ms",
-                        dial_opts.timeout.as_millis()
-                    )
-                })??
-        };
-        let (server_name, disable_sni) = resolve_sni(&cfg.server, cfg.sni.as_deref());
-        let policy_transport = datagram.is_some();
-        let socket = datagram.map(|datagram| {
-            let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                PolicyUdpSocket::new(datagram, cfg.server.clone(), addr);
-            socket
-        });
-        let mut endpoint = make_endpoint(socket, addr, hopping.clone(), dial_opts)?;
-        let alpn: Vec<Vec<u8>> = if cfg.alpn.is_empty() {
-            vec![b"h3".to_vec()]
-        } else {
-            cfg.alpn.iter().map(|s| s.as_bytes().to_vec()).collect()
-        };
-        endpoint.set_default_client_config(make_client_config(
-            cfg.skip_cert_verify,
-            cfg.server_cert_fingerprint_sha256,
-            &alpn,
-            disable_sni,
-            cfg.server_cert_verify_name.as_deref(),
-            cfg.client_identity.as_deref(),
-            policy_transport,
-            dial_opts.quic_handshake_timeout,
-        )?);
-        let connecting = endpoint
-            .connect(addr, server_name)
-            .context("tuic-udp connect setup")?;
-        let handshake_budget =
-            remaining_budget(deadline, "tuic-udp quic handshake", dial_opts.timeout)?;
-        let conn = tokio::time::timeout(handshake_budget, connecting)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "tuic-udp quic handshake timed out after {} ms",
-                    dial_opts.timeout.as_millis()
-                )
-            })?
-            .context("tuic-udp quic handshake")?;
-        let auth_budget = remaining_budget(deadline, "tuic-udp auth", dial_opts.timeout)?;
-        let ver = tokio::time::timeout(auth_budget, async {
-            if let Some(token) = &cfg.token {
-                auth_v4(&conn, token).await?;
-                Ok(VER4)
-            } else if let (Some(uuid), Some(password)) = (&cfg.uuid, &cfg.password) {
-                auth_v5(&conn, uuid, password).await?;
-                Ok(VER5)
-            } else {
-                bail!("tuic-udp requires token= (v4) or uuid=+password= (v5)");
-            }
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "tuic-udp auth timed out after {} ms",
-                dial_opts.timeout.as_millis()
-            )
-        })??;
-        if let Some(schedule) = &hopping {
-            schedule.activate();
-        }
+        let (conn, endpoint, ver) =
+            connect_authenticated(cfg, dial_opts, datagram, resolver, deadline, "tuic-udp").await?;
         let router = Arc::new(TuicUdpRouter::default());
         let reader_conn = conn.clone();
         let reader_router = Arc::clone(&router);
@@ -907,36 +767,6 @@ fn dissociate_message(ver: u8, assoc_id: u32) -> Vec<u8> {
         message.extend_from_slice(&assoc_id.to_be_bytes());
     }
     message
-}
-
-fn make_endpoint(
-    socket: Option<Arc<dyn quinn::AsyncUdpSocket>>,
-    peer: SocketAddr,
-    hopping: Option<PortHoppingSchedule>,
-    dial_opts: DialOptions,
-) -> Result<Endpoint> {
-    let runtime = crate::runtime::default_runtime().context("no async runtime for quinn")?;
-    let policy_transport = socket.is_some();
-    let socket = match socket {
-        Some(socket) => socket,
-        None => {
-            let socket = bind_udp_socket_std(peer.is_ipv6(), dial_opts.for_peer(peer.ip()))
-                .context("bind UDP for TUIC")?;
-            runtime
-                .wrap_udp_socket(socket)
-                .context("wrap TUIC UDP socket")?
-        }
-    };
-    let socket = crate::ecn_udp::EcnUdpSocket::wrap(socket, dial_opts.ecn);
-    let socket = PortHoppingUdp::wrap(socket, peer, hopping);
-    let mut endpoint_config = quinn::EndpointConfig::default();
-    if policy_transport {
-        endpoint_config
-            .max_udp_payload_size(POLICY_QUIC_MTU)
-            .context("configure TUIC policy datagram receive MTU")?;
-    }
-    Endpoint::new_with_abstract_socket(endpoint_config, None, socket, runtime)
-        .context("create TUIC quinn endpoint")
 }
 
 /// Encodes one v5 UDP packet, splitting the payload when it does not fit in a
@@ -1138,119 +968,6 @@ fn parse_uuid(s: &str) -> Result<[u8; 16]> {
             .map_err(|_| anyhow::anyhow!("invalid uuid hex"))?;
     }
     Ok(out)
-}
-
-async fn resolve_addr(
-    resolver: &Resolver,
-    host: &str,
-    port: u16,
-    opts: DialOptions,
-) -> Result<SocketAddr> {
-    resolver(host.to_string(), port, opts)
-        .await?
-        .into_iter()
-        .next()
-        .with_context(|| format!("no address for {host}:{port}"))
-}
-
-fn policy_peer(host: &str, port: u16) -> SocketAddr {
-    host.parse::<std::net::IpAddr>()
-        .map(|address| SocketAddr::new(address, port))
-        .unwrap_or_else(|_| SocketAddr::from(([192, 0, 2, 1], port)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_client_config(
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: &[Vec<u8>],
-    disable_sni: bool,
-    verify_name: Option<&str>,
-    client_identity: Option<&TlsClientIdentity>,
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-) -> Result<ClientConfig> {
-    let tls = cached_tls_config_alpn_with_identity(
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        verify_name,
-        disable_sni,
-        client_identity,
-    )?;
-    let quic_tls =
-        QuicClientConfig::try_from((*tls).clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut config = ClientConfig::new(Arc::new(quic_tls));
-    config.transport_config(Arc::new(make_transport_config(
-        policy_transport,
-        handshake_timeout,
-    )));
-    Ok(config)
-}
-
-fn make_transport_config(
-    policy_transport: bool,
-    handshake_timeout: Option<Duration>,
-) -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
-    // TUIC v5 has no CONNECT acknowledgement, so transport liveness must
-    // expire a cached session after a server or network restart.
-    crate::session::apply_liveness(&mut transport, handshake_timeout);
-    transport
-        .stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW))
-        .receive_window(quinn::VarInt::from_u32(RECEIVE_WINDOW))
-        .send_window(SEND_WINDOW)
-        .max_concurrent_bidi_streams(0u32.into());
-    if policy_transport {
-        // The abstract socket cannot discover the physical path after the
-        // lower policy adds its own envelope, so advertise and retain QUIC's
-        // universally safe minimum instead of probing the inner path MTU.
-        transport
-            .initial_mtu(POLICY_QUIC_MTU)
-            .min_mtu(POLICY_QUIC_MTU)
-            .mtu_discovery_config(None);
-    }
-    transport
-}
-
-struct TuicStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    _session: Arc<TuicSession>,
-}
-
-impl AsyncRead for TuicStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TuicStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
-    }
 }
 
 #[cfg(test)]
