@@ -796,6 +796,18 @@ pub async fn authenticate_socks5(
 }
 
 pub async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {
+    read_socks5_reply_port_inner(control, true, case).await
+}
+
+pub async fn read_socks5_reply_port_ip_only(control: &mut TcpStream, case: &str) -> u16 {
+    read_socks5_reply_port_inner(control, false, case).await
+}
+
+async fn read_socks5_reply_port_inner(
+    control: &mut TcpStream,
+    allow_domain: bool,
+    case: &str,
+) -> u16 {
     let mut head = [0_u8; 4];
     control.read_exact(&mut head).await.unwrap();
     assert_eq!(head[..3], [0x05, 0x00, 0x00], "{case}: UDP ASSOCIATE");
@@ -805,7 +817,7 @@ pub async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 
             control.read_exact(&mut address_and_port).await.unwrap();
             u16::from_be_bytes([address_and_port[4], address_and_port[5]])
         }
-        0x03 => {
+        0x03 if allow_domain => {
             let length = control.read_u8().await.unwrap();
             let mut address_and_port = vec![0_u8; usize::from(length) + 2];
             control.read_exact(&mut address_and_port).await.unwrap();
@@ -891,17 +903,36 @@ impl Socks5UdpAssociation {
         credentials: Option<(&str, &str)>,
         case: &str,
     ) -> Self {
+        Self::connect_inner(spike_port, credentials, false, true, case).await
+    }
+
+    pub async fn connect_unspecified_ip_reply(spike_port: u16, case: &str) -> Self {
+        Self::connect_inner(spike_port, None, true, false, case).await
+    }
+
+    async fn connect_inner(
+        spike_port: u16,
+        credentials: Option<(&str, &str)>,
+        unspecified_client: bool,
+        allow_domain_reply: bool,
+        case: &str,
+    ) -> Self {
         let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
             .await
             .unwrap();
         authenticate_socks5(&mut control, credentials, case).await;
 
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let client_port = client.local_addr().unwrap().port();
-        let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
-        associate.extend_from_slice(&client_port.to_be_bytes());
+        let associate = if unspecified_client {
+            vec![0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        } else {
+            let client_port = client.local_addr().unwrap().port();
+            let mut request = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
+            request.extend_from_slice(&client_port.to_be_bytes());
+            request
+        };
         control.write_all(&associate).await.unwrap();
-        let relay_port = read_socks5_reply_port(&mut control, case).await;
+        let relay_port = read_socks5_reply_port_inner(&mut control, allow_domain_reply, case).await;
 
         Self {
             _control: control,
