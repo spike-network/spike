@@ -114,9 +114,11 @@ impl<T: QuicDnsSession> PooledQuicSession<T> {
 }
 
 impl PooledQuicSession<Arc<DoqSession>> {
-    async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>> {
+    async fn exchange(&self, query: &[u8]) -> std::result::Result<Vec<u8>, Doh3ExchangeError> {
         let _guard = self.track_exchange();
-        doq_exchange(&self.inner.connection, query).await
+        doq_exchange(&self.inner.connection, query)
+            .await
+            .map_err(Doh3ExchangeError::Transport)
     }
 }
 
@@ -316,8 +318,8 @@ impl Drop for ReaperRunningGuard {
 }
 
 pub(super) struct QuicDnsPools {
-    doq: QuicDnsPool<DoqSessionKey, Arc<DoqSession>>,
-    doh3: QuicDnsPool<Doh3SessionKey, Arc<Doh3Session>>,
+    doq: QuicDnsPool<QuicDnsSessionKey, Arc<DoqSession>>,
+    doh3: QuicDnsPool<QuicDnsSessionKey, Arc<Doh3Session>>,
     idle_ttl_us: AtomicU64,
     reaper_running: Arc<AtomicBool>,
     reaper_wake_tx: tokio::sync::watch::Sender<u64>,
@@ -457,172 +459,180 @@ impl QuicDnsPools {
         }
     }
 
-    async fn try_reuse_doh3(
+    async fn try_reuse<V, Ex, Fut>(
         &self,
-        key: &Doh3SessionKey,
-        url: &reqwest::Url,
-        query: &[u8],
+        pool: &QuicDnsPool<QuicDnsSessionKey, V>,
+        label: &str,
+        key: &QuicDnsSessionKey,
         timeout: Duration,
-    ) -> Option<Result<Vec<u8>>> {
+        exchange: Ex,
+    ) -> Option<Result<Vec<u8>>>
+    where
+        V: QuicDnsSession,
+        Ex: FnOnce(Arc<PooledQuicSession<V>>) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<Vec<u8>, Doh3ExchangeError>>,
+    {
         let idle_ttl = self.idle_ttl();
-        let (cell, session) = self.doh3.get(key)?;
+        let (cell, session) = pool.get(key)?;
         if session.is_reusable(idle_ttl) {
-            match tokio::time::timeout(timeout, session.exchange(url, query)).await {
+            match tokio::time::timeout(timeout, exchange(session)).await {
                 Ok(Ok(response)) => Some(Ok(response)),
                 Ok(Err(Doh3ExchangeError::Application(error))) => Some(Err(error)),
                 Ok(Err(Doh3ExchangeError::Transport(error))) => {
-                    debug!(%error, "pooled DoH3 outbound exchange failed; redialing");
-                    self.doh3.remove_if(key, &cell);
+                    debug!(%error, "pooled {label} outbound exchange failed; redialing");
+                    pool.remove_if(key, &cell);
                     None
                 }
                 Err(_) => {
                     debug!(
-                        "pooled DoH3 outbound exchange timed out; evicting session and redialing"
+                        "pooled {label} outbound exchange timed out; evicting session and redialing"
                     );
-                    self.doh3.remove_if(key, &cell);
+                    pool.remove_if(key, &cell);
                     None
                 }
             }
         } else {
-            self.doh3.evict_stale(key, &cell, &session);
+            pool.evict_stale(key, &cell, &session);
             None
         }
     }
 
-    async fn exchange_doh3_cached<F, Fut>(
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_cached<V, F, Fut, Ex, ExFut>(
         self: &Arc<Self>,
-        key: Doh3SessionKey,
-        url: &reqwest::Url,
-        query: &[u8],
+        pool: &QuicDnsPool<QuicDnsSessionKey, V>,
+        label: &str,
+        key: QuicDnsSessionKey,
         reuse_timeout: Duration,
         connect: F,
+        exchange: Ex,
     ) -> Result<Vec<u8>>
     where
+        V: QuicDnsSession,
         F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
+        Fut: std::future::Future<Output = Result<V>>,
+        Ex: Fn(Arc<PooledQuicSession<V>>) -> ExFut,
+        ExFut: std::future::Future<Output = std::result::Result<Vec<u8>, Doh3ExchangeError>>,
     {
         let idle_ttl = self.idle_ttl();
         for attempt in 0..2 {
-            let (cell, session, reused) = match self.doh3.get(&key) {
+            let (cell, session, reused) = match pool.get(&key) {
                 Some((cell, session)) if session.is_reusable(idle_ttl) => (cell, session, true),
                 Some((cell, session)) => {
-                    self.doh3.evict_stale(&key, &cell, &session);
-                    let (cell, session) = self.doh3.get_or_try_init(key.clone(), &connect).await?;
+                    pool.evict_stale(&key, &cell, &session);
+                    let (cell, session) = pool.get_or_try_init(key.clone(), &connect).await?;
                     self.ensure_reaper();
                     (cell, session, false)
                 }
                 None => {
-                    let (cell, session) = self.doh3.get_or_try_init(key.clone(), &connect).await?;
+                    let (cell, session) = pool.get_or_try_init(key.clone(), &connect).await?;
                     self.ensure_reaper();
                     (cell, session, false)
                 }
             };
             let result = if reused {
-                match tokio::time::timeout(reuse_timeout, session.exchange(url, query)).await {
+                match tokio::time::timeout(reuse_timeout, exchange(session)).await {
                     Ok(result) => result,
                     Err(_) => Err(Doh3ExchangeError::Transport(anyhow::anyhow!(
-                        "pooled DoH3 session timed out after {reuse_timeout:?}"
+                        "pooled {label} session timed out after {reuse_timeout:?}"
                     ))),
                 }
             } else {
-                session.exchange(url, query).await
+                exchange(session).await
             };
             match result {
                 Ok(response) => return Ok(response),
                 Err(Doh3ExchangeError::Application(error)) => return Err(error),
                 Err(Doh3ExchangeError::Transport(error)) => {
-                    self.doh3.remove_if(&key, &cell);
+                    pool.remove_if(&key, &cell);
                     if attempt == 0 {
-                        debug!(%error, "DoH3 exchange failed; replacing session once");
+                        debug!(%error, "{label} exchange failed; replacing session once");
                     } else {
                         return Err(error);
                     }
                 }
             }
         }
-        unreachable!("DoH3 retry loop always returns")
+        unreachable!("{label} retry loop always returns")
+    }
+}
+
+struct UpstreamChainState {
+    steps: Vec<ControlDnsStep>,
+    ips: Vec<IpAddr>,
+    expires_at: Option<Instant>,
+    source: &'static str,
+    server: Option<String>,
+    upstream_failed: bool,
+    nxdomain: bool,
+    any_responded: bool,
+}
+
+impl UpstreamChainState {
+    fn new() -> Self {
+        Self {
+            steps: Vec::new(),
+            ips: Vec::new(),
+            expires_at: None,
+            source: "none",
+            server: None,
+            upstream_failed: false,
+            nxdomain: false,
+            any_responded: false,
+        }
     }
 
-    async fn try_reuse_doq(
-        &self,
-        key: &DoqSessionKey,
-        query: &[u8],
-        timeout: Duration,
-    ) -> Option<Vec<u8>> {
-        let idle_ttl = self.idle_ttl();
-        let (cell, session) = self.doq.get(key)?;
-        if session.is_reusable(idle_ttl) {
-            match tokio::time::timeout(timeout, session.exchange(query)).await {
-                Ok(Ok(response)) => Some(response),
-                Ok(Err(error)) => {
-                    debug!(%error, "pooled DoQ outbound exchange failed; redialing");
-                    self.doq.remove_if(key, &cell);
-                    None
-                }
-                Err(_) => {
-                    debug!(
-                        "pooled DoQ outbound exchange timed out; evicting session and redialing"
-                    );
-                    self.doq.remove_if(key, &cell);
-                    None
-                }
-            }
+    fn is_resolved(&self) -> bool {
+        !self.ips.is_empty() || self.nxdomain
+    }
+
+    fn record_step(&mut self, tier: &'static str, status: &'static str, started: Instant) {
+        record_dns_step(&mut self.steps, true, tier, status, started);
+    }
+
+    fn apply_race_outcome(
+        &mut self,
+        tier: &'static str,
+        outcome: RaceAddressOutcome,
+        started: Instant,
+        gate_failure_on_responded: bool,
+    ) {
+        self.any_responded |= outcome.responded;
+        self.upstream_failed = if gate_failure_on_responded {
+            outcome.failed && !self.any_responded
         } else {
-            self.doq.evict_stale(key, &cell, &session);
-            None
+            outcome.failed
+        };
+        if let Some(found) = outcome.answer {
+            self.ips = found.ips;
+            self.expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+            self.source = tier;
+            self.server = found.server;
+        } else if outcome.nxdomain {
+            self.nxdomain = true;
         }
+        let status = if !self.ips.is_empty() {
+            "success"
+        } else if outcome.failed {
+            "failed"
+        } else if outcome.nxdomain {
+            "nxdomain"
+        } else {
+            "miss"
+        };
+        self.record_step(tier, status, started);
     }
 
-    async fn exchange_doq_cached<F, Fut>(
-        self: &Arc<Self>,
-        key: DoqSessionKey,
-        query: &[u8],
-        reuse_timeout: Duration,
-        connect: F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
-    {
-        let idle_ttl = self.idle_ttl();
-        for attempt in 0..2 {
-            let (cell, session, reused) = match self.doq.get(&key) {
-                Some((cell, session)) if session.is_reusable(idle_ttl) => (cell, session, true),
-                Some((cell, session)) => {
-                    self.doq.evict_stale(&key, &cell, &session);
-                    let (cell, session) = self.doq.get_or_try_init(key.clone(), &connect).await?;
-                    self.ensure_reaper();
-                    (cell, session, false)
-                }
-                None => {
-                    let (cell, session) = self.doq.get_or_try_init(key.clone(), &connect).await?;
-                    self.ensure_reaper();
-                    (cell, session, false)
-                }
-            };
-            let result = if reused {
-                match tokio::time::timeout(reuse_timeout, session.exchange(query)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "pooled DoQ session timed out after {reuse_timeout:?}"
-                    )),
-                }
-            } else {
-                session.exchange(query).await
-            };
-            match result {
-                Ok(response) => return Ok(response),
-                Err(error) => {
-                    self.doq.remove_if(&key, &cell);
-                    if attempt == 0 {
-                        debug!(%error, "DoQ exchange failed; replacing session once");
-                    } else {
-                        return Err(error);
-                    }
-                }
-            }
+    fn into_outcome(self) -> UpstreamOutcome {
+        UpstreamOutcome {
+            ips: self.ips,
+            expires_at: self.expires_at,
+            source: self.source,
+            server: self.server,
+            failed: self.upstream_failed,
+            nxdomain: self.nxdomain,
+            steps: self.steps,
         }
-        unreachable!("DoQ retry loop always returns")
     }
 }
 
@@ -657,14 +667,7 @@ impl DnsResolver {
         host: &str,
         route: UpstreamRoute<'_>,
     ) -> UpstreamOutcome {
-        let mut steps = Vec::new();
-        let mut ips = Vec::new();
-        let mut expires_at = None;
-        let mut source = "none";
-        let mut server = None;
-        let mut upstream_failed = false;
-        let mut nxdomain = false;
-        let mut any_responded = false;
+        let mut state = UpstreamChainState::new();
 
         // Per-domain DNS from the first matching [Host] item. Legacy
         // programmatic configs without ordered mappings retain suffix lookup.
@@ -688,31 +691,7 @@ impl DnsResolver {
             .flatten();
         if let Some(resolvers) = mapped_resolvers {
             let outcome = self.query_host_resolvers(resolvers, host).await;
-            any_responded |= outcome.responded;
-            upstream_failed = outcome.failed;
-            if let Some(found) = outcome.answer {
-                ips = found.ips;
-                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                source = "domain-server";
-                server = found.server;
-            } else if outcome.nxdomain {
-                nxdomain = true;
-            }
-            record_dns_step(
-                &mut steps,
-                true,
-                "domain-server",
-                if !ips.is_empty() {
-                    "success"
-                } else if outcome.failed {
-                    "failed"
-                } else if outcome.nxdomain {
-                    "nxdomain"
-                } else {
-                    "miss"
-                },
-                started,
-            );
+            state.apply_race_outcome("domain-server", outcome, started, false);
         } else if let Some(servers) = legacy_servers {
             let outcome = race_first_nonempty(
                 servers
@@ -720,33 +699,9 @@ impl DnsResolver {
                     .map(|server| self.query_plain_pooled(*server, host, self.cfg.ipv6)),
             )
             .await;
-            any_responded |= outcome.responded;
-            upstream_failed = outcome.failed;
-            if let Some(found) = outcome.answer {
-                ips = found.ips;
-                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                source = "domain-server";
-                server = found.server;
-            } else if outcome.nxdomain {
-                nxdomain = true;
-            }
-            record_dns_step(
-                &mut steps,
-                true,
-                "domain-server",
-                if !ips.is_empty() {
-                    "success"
-                } else if outcome.failed {
-                    "failed"
-                } else if outcome.nxdomain {
-                    "nxdomain"
-                } else {
-                    "miss"
-                },
-                started,
-            );
+            state.apply_race_outcome("domain-server", outcome, started, false);
         } else {
-            record_dns_step(&mut steps, true, "domain-server", "skipped", started);
+            state.record_step("domain-server", "skipped", started);
         }
 
         // Unqualified names need the system search domain, while `.local`
@@ -755,61 +710,47 @@ impl DnsResolver {
         // This tier is authoritative: local names must not leak to public or
         // dedicated upstreams when the system lookup fails.
         let started = Instant::now();
-        let special_system = ips.is_empty()
-            && !nxdomain
+        let special_system = !state.is_resolved()
             && mapped_resolvers.is_none()
             && legacy_servers.is_none()
             && uses_system_hostname_resolver(host);
         if special_system {
-            upstream_failed = match self.system_addresses(host, self.cfg.ipv6).await {
+            state.upstream_failed = match self.system_addresses(host, self.cfg.ipv6).await {
                 Ok(found) => {
-                    ips = found.ips;
-                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                    server = found.server;
-                    nxdomain = found.nxdomain;
-                    if !ips.is_empty() {
-                        source = "system-special";
+                    state.ips = found.ips;
+                    state.expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+                    state.server = found.server;
+                    state.nxdomain = found.nxdomain;
+                    if !state.ips.is_empty() {
+                        state.source = "system-special";
                     }
-                    record_dns_step(
-                        &mut steps,
-                        true,
-                        "system-special",
-                        if !ips.is_empty() {
-                            "success"
-                        } else if nxdomain {
-                            "nxdomain"
-                        } else {
-                            "miss"
-                        },
-                        started,
-                    );
+                    let status = if !state.ips.is_empty() {
+                        "success"
+                    } else if state.nxdomain {
+                        "nxdomain"
+                    } else {
+                        "miss"
+                    };
+                    state.record_step("system-special", status, started);
                     false
                 }
                 Err(_) => {
-                    record_dns_step(&mut steps, true, "system-special", "failed", started);
+                    state.record_step("system-special", "failed", started);
                     true
                 }
             };
-            return UpstreamOutcome {
-                ips,
-                expires_at,
-                source,
-                server,
-                failed: upstream_failed,
-                nxdomain,
-                steps,
-            };
+            return state.into_outcome();
         }
-        record_dns_step(&mut steps, true, "system-special", "skipped", started);
+        state.record_step("system-special", "skipped", started);
 
         // Dedicated TCP/encrypted DNS first when configured.
         let started = Instant::now();
-        if ips.is_empty() && !nxdomain {
+        if !state.is_resolved() {
             if !self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, true, "encrypted", "skipped", started);
+                state.record_step("encrypted", "skipped", started);
             } else if self.cfg.encrypted.is_empty() {
-                record_dns_step(&mut steps, true, "encrypted", "unavailable", started);
-                upstream_failed = !any_responded;
+                state.record_step("encrypted", "unavailable", started);
+                state.upstream_failed = !state.any_responded;
             } else {
                 let outcome = race_first_nonempty(
                     self.cfg
@@ -818,44 +759,20 @@ impl DnsResolver {
                         .map(|upstream| self.query_encrypted(upstream, host)),
                 )
                 .await;
-                any_responded |= outcome.responded;
-                upstream_failed = outcome.failed && !any_responded;
-                if let Some(found) = outcome.answer {
-                    ips = found.ips;
-                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                    source = "encrypted";
-                    server = found.server;
-                } else if outcome.nxdomain {
-                    nxdomain = true;
-                }
-                record_dns_step(
-                    &mut steps,
-                    true,
-                    "encrypted",
-                    if !ips.is_empty() {
-                        "success"
-                    } else if outcome.failed {
-                        "failed"
-                    } else if outcome.nxdomain {
-                        "nxdomain"
-                    } else {
-                        "miss"
-                    },
-                    started,
-                );
+                state.apply_race_outcome("encrypted", outcome, started, true);
             }
         } else {
-            record_dns_step(&mut steps, true, "encrypted", "skipped", started);
+            state.record_step("encrypted", "skipped", started);
         }
 
         // Global UDP DNS is bootstrap-only once a dedicated upstream is configured.
         // A per-domain `[Host] server:` entry above remains an explicit override.
         let started = Instant::now();
-        if ips.is_empty() && !nxdomain {
+        if !state.is_resolved() {
             if self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, true, "plain", "blocked-encrypted", started);
+                state.record_step("plain", "blocked-encrypted", started);
             } else if self.cfg.servers.is_empty() {
-                record_dns_step(&mut steps, true, "plain", "skipped", started);
+                state.record_step("plain", "skipped", started);
             } else {
                 let outcome = race_first_nonempty(
                     self.cfg
@@ -864,79 +781,51 @@ impl DnsResolver {
                         .map(|server| self.query_plain_pooled(*server, host, self.cfg.ipv6)),
                 )
                 .await;
-                any_responded |= outcome.responded;
-                upstream_failed = outcome.failed && !any_responded;
-                if let Some(found) = outcome.answer {
-                    ips = found.ips;
-                    expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                    source = "plain";
-                    server = found.server;
-                } else if outcome.nxdomain {
-                    nxdomain = true;
-                }
-                record_dns_step(
-                    &mut steps,
-                    true,
-                    "plain",
-                    if !ips.is_empty() {
-                        "success"
-                    } else if outcome.failed {
-                        "failed"
-                    } else if outcome.nxdomain {
-                        "nxdomain"
-                    } else {
-                        "miss"
-                    },
-                    started,
-                );
+                state.apply_race_outcome("plain", outcome, started, true);
             }
         } else {
-            record_dns_step(&mut steps, true, "plain", "skipped", started);
+            state.record_step("plain", "skipped", started);
         }
 
         // The system resolver follows the same fail-closed rule. It may still
         // bootstrap a dedicated endpoint inside
         // `bootstrap_endpoint_addresses`.
         let started = Instant::now();
-        if ips.is_empty() && !nxdomain {
+        if !state.is_resolved() {
             if self.encrypted_dns_enabled() {
-                record_dns_step(&mut steps, true, "system", "blocked-encrypted", started);
+                state.record_step("system", "blocked-encrypted", started);
             } else if !self.cfg.use_system_resolvers {
-                record_dns_step(&mut steps, true, "system", "unconfigured", started);
+                state.record_step("system", "unconfigured", started);
             } else {
                 match self.system_addresses(host, self.cfg.ipv6).await {
                     Ok(found) => {
-                        any_responded = true;
-                        upstream_failed = false;
-                        ips = found.ips;
-                        expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                        server = found.server;
-                        nxdomain = found.nxdomain;
-                        if !ips.is_empty() {
-                            source = "system";
+                        state.any_responded = true;
+                        state.upstream_failed = false;
+                        state.ips = found.ips;
+                        state.expires_at =
+                            found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+                        state.server = found.server;
+                        state.nxdomain = found.nxdomain;
+                        if !state.ips.is_empty() {
+                            state.source = "system";
                         }
-                        record_dns_step(
-                            &mut steps,
-                            true,
-                            "system",
-                            if !ips.is_empty() {
-                                "success"
-                            } else if nxdomain {
-                                "nxdomain"
-                            } else {
-                                "miss"
-                            },
-                            started,
-                        );
+                        let status = if !state.ips.is_empty() {
+                            "success"
+                        } else if state.nxdomain {
+                            "nxdomain"
+                        } else {
+                            "miss"
+                        };
+                        state.record_step("system", status, started);
                     }
                     Err(_) => {
-                        upstream_failed = !any_responded;
-                        record_dns_step(&mut steps, true, "system", "failed", started);
+                        state.upstream_failed = !state.any_responded;
+                        state.record_step("system", "failed", started);
                     }
                 }
             }
         } else {
-            record_dns_step(&mut steps, true, "system", "skipped", started);
+            state.record_step("system", "skipped", started);
         }
 
         // A failed-server endpoint is an explicit last resort for the normal
@@ -945,18 +834,12 @@ impl DnsResolver {
         // An authoritative NXDOMAIN terminates resolution and never falls
         // through to fallback servers.
         let started = Instant::now();
-        if !ips.is_empty() || nxdomain {
-            record_dns_step(&mut steps, true, "failed-server", "skipped", started);
+        if state.is_resolved() {
+            state.record_step("failed-server", "skipped", started);
         } else if self.encrypted_dns_enabled() {
-            record_dns_step(
-                &mut steps,
-                true,
-                "failed-server",
-                "blocked-encrypted",
-                started,
-            );
+            state.record_step("failed-server", "blocked-encrypted", started);
         } else if self.cfg.failed_servers.is_empty() {
-            record_dns_step(&mut steps, true, "failed-server", "unconfigured", started);
+            state.record_step("failed-server", "unconfigured", started);
         } else {
             let outcome = race_first_nonempty(
                 self.cfg
@@ -965,42 +848,10 @@ impl DnsResolver {
                     .map(|server| self.query_failed_server(server, host)),
             )
             .await;
-            any_responded |= outcome.responded;
-            upstream_failed = outcome.failed && !any_responded;
-            if let Some(found) = outcome.answer {
-                ips = found.ips;
-                expires_at = found.ttl.and_then(|ttl| Instant::now().checked_add(ttl));
-                source = "failed-server";
-                server = found.server;
-            } else if outcome.nxdomain {
-                nxdomain = true;
-            }
-            record_dns_step(
-                &mut steps,
-                true,
-                "failed-server",
-                if !ips.is_empty() {
-                    "success"
-                } else if outcome.failed {
-                    "failed"
-                } else if outcome.nxdomain {
-                    "nxdomain"
-                } else {
-                    "miss"
-                },
-                started,
-            );
+            state.apply_race_outcome("failed-server", outcome, started, true);
         }
 
-        UpstreamOutcome {
-            ips,
-            expires_at,
-            source,
-            server,
-            failed: upstream_failed,
-            nxdomain,
-            steps,
-        }
+        state.into_outcome()
     }
 
     async fn query_plain_pooled(
@@ -1305,28 +1156,101 @@ impl DnsResolver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_quic_pooled_over_outbound<V, Connect, ConnectFut, Ex, ExFut>(
+        &self,
+        pool: &QuicDnsPool<QuicDnsSessionKey, V>,
+        label: &str,
+        protocol: &str,
+        host: &str,
+        port: u16,
+        raw_url: Option<&str>,
+        connect: Connect,
+        exchange: Ex,
+    ) -> Result<Vec<u8>>
+    where
+        V: QuicDnsSession,
+        Connect: Fn(Arc<EncryptedEndpointRoute>) -> ConnectFut,
+        ConnectFut: std::future::Future<Output = Result<V>>,
+        Ex: Fn(Arc<PooledQuicSession<V>>) -> ExFut,
+        ExFut: std::future::Future<Output = std::result::Result<Vec<u8>, Doh3ExchangeError>>,
+    {
+        // As with the stream pools, avoid plaintext bootstrap work while a
+        // live session can be validated from the previously recorded route.
+        let normalized_host = normalize_name(host);
+        let lookup = self.route_encrypted_endpoint_unresolved(host, port, protocol, raw_url)?;
+        let lookup_key = QuicDnsSessionKey::policy(
+            normalized_host.clone(),
+            port,
+            self.cfg.skip_cert_verify,
+            lookup.policy.clone(),
+            self.policy_generation_of(&lookup.policy),
+        );
+        if let Some(result) = self
+            .quic_pools
+            .try_reuse(
+                pool,
+                label,
+                &lookup_key,
+                POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                &exchange,
+            )
+            .await
+        {
+            return result;
+        }
+
+        let route = Arc::new(
+            self.route_encrypted_endpoint(host, port, protocol, raw_url)
+                .await?,
+        );
+        let key = QuicDnsSessionKey::policy(
+            normalized_host,
+            port,
+            self.cfg.skip_cert_verify,
+            route.policy.clone(),
+            self.policy_generation_of(&route.policy),
+        );
+        self.quic_pools
+            .exchange_cached(
+                pool,
+                label,
+                key,
+                POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                || connect(Arc::clone(&route)),
+                &exchange,
+            )
+            .await
+    }
+
     async fn doh3_exchange_direct(&self, raw_url: &str, query: &[u8]) -> Result<Vec<u8>> {
         let url = parse_doh3_url(raw_url)?;
         let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
         let port = url.port().unwrap_or(443);
-        let key = Doh3SessionKey {
-            host: host.clone(),
-            port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Direct,
-        };
-        self.doh3_exchange_cached(key, &url, query, || async {
-            let resolved_addresses = self.bootstrap_endpoint_addresses(&host, port).await;
-            connect_doh3_direct(
-                &host,
-                port,
-                self.cfg.skip_cert_verify,
-                resolved_addresses,
-                self.cfg.diagnostic_interface,
+        let key = QuicDnsSessionKey::direct(host.clone(), port, self.cfg.skip_cert_verify);
+        self.quic_pools
+            .exchange_cached(
+                &self.quic_pools.doh3,
+                "DoH3",
+                key,
+                POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                || async {
+                    let resolved_addresses = self.bootstrap_endpoint_addresses(&host, port).await;
+                    connect_doh3_direct(
+                        &host,
+                        port,
+                        self.cfg.skip_cert_verify,
+                        resolved_addresses,
+                        self.cfg.diagnostic_interface,
+                    )
+                    .await
+                },
+                |session| {
+                    let url = &url;
+                    async move { session.exchange(url, query).await }
+                },
             )
             .await
-        })
-        .await
     }
 
     async fn doh3_exchange_pooled_over_outbound(
@@ -1337,101 +1261,48 @@ impl DnsResolver {
         let url = parse_doh3_url(raw_url)?;
         let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
         let port = url.port().unwrap_or(443);
-        let lookup =
-            self.route_encrypted_endpoint_unresolved(&host, port, "DOH3", Some(raw_url))?;
-        let lookup_key = Doh3SessionKey {
-            host: host.clone(),
+        self.exchange_quic_pooled_over_outbound(
+            &self.quic_pools.doh3,
+            "DoH3",
+            "DOH3",
+            &host,
             port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Policy {
-                name: lookup.policy.clone(),
-                generation: self.policy_generation_of(&lookup.policy),
+            Some(raw_url),
+            |route| {
+                let host = &host;
+                async move { self.connect_doh3_via_outbound(host, port, &route).await }
             },
-        };
-        if let Some(result) = self
-            .quic_pools
-            .try_reuse_doh3(&lookup_key, &url, query, POOLED_QUIC_DNS_REUSE_TIMEOUT)
-            .await
-        {
-            return result;
-        }
-
-        let route = self
-            .route_encrypted_endpoint(&host, port, "DOH3", Some(raw_url))
-            .await?;
-        let key = Doh3SessionKey {
-            host: host.clone(),
-            port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Policy {
-                name: route.policy.clone(),
-                generation: self.policy_generation_of(&route.policy),
+            |session| {
+                let url = &url;
+                async move { session.exchange(url, query).await }
             },
-        };
-        self.doh3_exchange_cached(key, &url, query, || {
-            self.connect_doh3_via_outbound(&host, port, &route)
-        })
-        .await
-    }
-
-    async fn doh3_exchange_cached<F, Fut>(
-        &self,
-        key: Doh3SessionKey,
-        url: &reqwest::Url,
-        query: &[u8],
-        connect: F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
-    {
-        self.doh3_exchange_cached_with_reuse_timeout(
-            key,
-            url,
-            query,
-            POOLED_QUIC_DNS_REUSE_TIMEOUT,
-            connect,
         )
         .await
     }
 
-    pub(in crate::runtime::dns) async fn doh3_exchange_cached_with_reuse_timeout<F, Fut>(
-        &self,
-        key: Doh3SessionKey,
-        url: &reqwest::Url,
-        query: &[u8],
-        reuse_timeout: Duration,
-        connect: F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Doh3Session>>>,
-    {
-        self.quic_pools
-            .exchange_doh3_cached(key, url, query, reuse_timeout, connect)
-            .await
-    }
-
     async fn doq_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
         validate_doq_query_length(query)?;
-        let key = DoqSessionKey {
-            host: normalize_name(host),
-            port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Direct,
-        };
-        self.doq_exchange_cached(key, query, || async {
-            let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
-            connect_doq_direct(
-                host,
-                port,
-                self.cfg.skip_cert_verify,
-                resolved_addresses,
-                self.cfg.diagnostic_interface,
+        let key = QuicDnsSessionKey::direct(normalize_name(host), port, self.cfg.skip_cert_verify);
+        self.quic_pools
+            .exchange_cached(
+                &self.quic_pools.doq,
+                "DoQ",
+                key,
+                POOLED_QUIC_DNS_REUSE_TIMEOUT,
+                || async {
+                    let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
+                    connect_doq_direct(
+                        host,
+                        port,
+                        self.cfg.skip_cert_verify,
+                        resolved_addresses,
+                        self.cfg.diagnostic_interface,
+                    )
+                    .await
+                },
+                |session| async move { session.exchange(query).await },
             )
             .await
-        })
-        .await
     }
 
     async fn doq_exchange_pooled_over_outbound(
@@ -1441,77 +1312,17 @@ impl DnsResolver {
         query: &[u8],
     ) -> Result<Vec<u8>> {
         validate_doq_query_length(query)?;
-        // As with the stream pools, avoid plaintext bootstrap work while a
-        // live session can be validated from the previously recorded route.
-        let lookup = self.route_encrypted_endpoint_unresolved(host, port, "DOQ", None)?;
-        let lookup_key = DoqSessionKey {
-            host: normalize_name(host),
+        self.exchange_quic_pooled_over_outbound(
+            &self.quic_pools.doq,
+            "DoQ",
+            "DOQ",
+            host,
             port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Policy {
-                name: lookup.policy.clone(),
-                generation: self.policy_generation_of(&lookup.policy),
-            },
-        };
-        if let Some(response) = self
-            .quic_pools
-            .try_reuse_doq(&lookup_key, query, POOLED_QUIC_DNS_REUSE_TIMEOUT)
-            .await
-        {
-            return Ok(response);
-        }
-
-        let route = self
-            .route_encrypted_endpoint(host, port, "DOQ", None)
-            .await?;
-        let key = DoqSessionKey {
-            host: normalize_name(host),
-            port,
-            skip_cert_verify: self.cfg.skip_cert_verify,
-            route: EncryptedQuicRouteKey::Policy {
-                name: route.policy.clone(),
-                generation: self.policy_generation_of(&route.policy),
-            },
-        };
-        self.doq_exchange_cached(key, query, || {
-            self.connect_doq_via_outbound(host, port, &route)
-        })
-        .await
-    }
-
-    async fn doq_exchange_cached<F, Fut>(
-        &self,
-        key: DoqSessionKey,
-        query: &[u8],
-        connect: F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
-    {
-        self.doq_exchange_cached_with_reuse_timeout(
-            key,
-            query,
-            POOLED_QUIC_DNS_REUSE_TIMEOUT,
-            connect,
+            None,
+            |route| async move { self.connect_doq_via_outbound(host, port, &route).await },
+            |session| async move { session.exchange(query).await },
         )
         .await
-    }
-
-    pub(in crate::runtime::dns) async fn doq_exchange_cached_with_reuse_timeout<F, Fut>(
-        &self,
-        key: DoqSessionKey,
-        query: &[u8],
-        reuse_timeout: Duration,
-        connect: F,
-    ) -> Result<Vec<u8>>
-    where
-        F: Fn() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<DoqSession>>>,
-    {
-        self.quic_pools
-            .exchange_doq_cached(key, query, reuse_timeout, connect)
-            .await
     }
 
     pub(in crate::runtime::dns) async fn bootstrap_endpoint_addresses(

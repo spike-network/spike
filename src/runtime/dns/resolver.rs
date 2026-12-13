@@ -1567,12 +1567,18 @@ impl DnsResolver {
         Ok(response)
     }
 
-    async fn connect_doh3_via_outbound(
+    async fn connect_quic_via_outbound<S, Connect, Fut>(
         &self,
+        label: &str,
         host: &str,
         port: u16,
         route: &EncryptedEndpointRoute,
-    ) -> Result<Arc<Doh3Session>> {
+        connect: Connect,
+    ) -> Result<Arc<S>>
+    where
+        Connect: Fn(SocketAddr, Arc<dyn quinn::AsyncUdpSocket>) -> Fut + Copy,
+        Fut: std::future::Future<Output = Result<S>>,
+    {
         let outbound = self
             .outbound
             .as_ref()
@@ -1580,9 +1586,9 @@ impl DnsResolver {
         let addresses = route
             .resolved_addresses
             .addresses()
-            .context("DoH3 endpoint has no resolved addresses")?;
+            .with_context(|| format!("{label} endpoint has no resolved addresses"))?;
         if addresses.is_empty() {
-            bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
+            bail!("{label} endpoint {host}:{port} resolved to no usable addresses");
         }
 
         race_quic_candidates(
@@ -1600,16 +1606,33 @@ impl DnsResolver {
                         self.capture_bootstrap_resolver(),
                     )
                     .await
-                    .with_context(|| format!("open DoH3 policy datagram via `{}`", route.policy))?;
+                    .with_context(|| {
+                        format!("open {label} policy datagram via `{}`", route.policy)
+                    })?;
                 let socket: Arc<dyn quinn::AsyncUdpSocket> =
                     PolicyUdpSocket::new(datagram, address.to_string(), peer);
-                connect_doh3_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
-                    .await
-                    .map(Arc::new)
+                connect(peer, socket).await.map(Arc::new)
             },
         )
         .await
-        .with_context(|| format!("DoH3 endpoint {host}:{port} via policy `{}`", route.policy))
+        .with_context(|| {
+            format!(
+                "{label} endpoint {host}:{port} via policy `{}`",
+                route.policy
+            )
+        })
+    }
+
+    async fn connect_doh3_via_outbound(
+        &self,
+        host: &str,
+        port: u16,
+        route: &EncryptedEndpointRoute,
+    ) -> Result<Arc<Doh3Session>> {
+        self.connect_quic_via_outbound("DoH3", host, port, route, |peer, socket| {
+            connect_doh3_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
+        })
+        .await
     }
 
     async fn connect_doq_via_outbound(
@@ -1618,43 +1641,10 @@ impl DnsResolver {
         port: u16,
         route: &EncryptedEndpointRoute,
     ) -> Result<Arc<DoqSession>> {
-        let outbound = self
-            .outbound
-            .as_ref()
-            .context("encrypted DNS outbound routing is unavailable")?;
-        let addresses = route
-            .resolved_addresses
-            .addresses()
-            .context("DoQ endpoint has no resolved addresses")?;
-        if addresses.is_empty() {
-            bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
-        }
-
-        race_quic_candidates(
-            addresses,
-            QUIC_CANDIDATE_STAGGER_DELAY,
-            QUIC_MULTI_CANDIDATE_TIMEOUT,
-            |address| async move {
-                let peer = SocketAddr::new(address, port);
-                let datagram = outbound
-                    .open_datagram(
-                        &route.policy,
-                        host,
-                        DEFAULT_UDP_SESSION_IDLE_TIMEOUT,
-                        self.policy_datagram_dial_options(),
-                        self.capture_bootstrap_resolver(),
-                    )
-                    .await
-                    .with_context(|| format!("open DoQ policy datagram via `{}`", route.policy))?;
-                let socket: Arc<dyn quinn::AsyncUdpSocket> =
-                    PolicyUdpSocket::new(datagram, address.to_string(), peer);
-                connect_doq_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
-                    .await
-                    .map(Arc::new)
-            },
-        )
+        self.connect_quic_via_outbound("DoQ", host, port, route, |peer, socket| {
+            connect_doq_session(host, peer, self.cfg.skip_cert_verify, Some(socket))
+        })
         .await
-        .with_context(|| format!("DoQ endpoint {host}:{port} via policy `{}`", route.policy))
     }
 
     /// Bootstrap-free route used only to validate pool entries on lookup.

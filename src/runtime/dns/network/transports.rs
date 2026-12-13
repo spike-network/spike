@@ -401,19 +401,37 @@ pub(in crate::runtime::dns) const POOLED_QUIC_DNS_REUSE_TIMEOUT: Duration =
     Duration::from_millis(1500);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DoqSessionKey {
+pub(crate) struct QuicDnsSessionKey {
     pub(in crate::runtime::dns) host: String,
     pub(in crate::runtime::dns) port: u16,
     pub(in crate::runtime::dns) skip_cert_verify: bool,
     pub(in crate::runtime::dns) route: EncryptedQuicRouteKey,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Doh3SessionKey {
-    pub(in crate::runtime::dns) host: String,
-    pub(in crate::runtime::dns) port: u16,
-    pub(in crate::runtime::dns) skip_cert_verify: bool,
-    pub(in crate::runtime::dns) route: EncryptedQuicRouteKey,
+impl QuicDnsSessionKey {
+    pub(in crate::runtime::dns) fn direct(host: String, port: u16, skip_cert_verify: bool) -> Self {
+        Self {
+            host,
+            port,
+            skip_cert_verify,
+            route: EncryptedQuicRouteKey::Direct,
+        }
+    }
+
+    pub(in crate::runtime::dns) fn policy(
+        host: String,
+        port: u16,
+        skip_cert_verify: bool,
+        name: String,
+        generation: u64,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            skip_cert_verify,
+            route: EncryptedQuicRouteKey::Policy { name, generation },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -445,8 +463,8 @@ pub(crate) struct QuicClientSession {
     endpoint: quinn::Endpoint,
 }
 
-pub(crate) struct PlainTcpConn {
-    stream: super::PhysicalTcpStream,
+struct IdleStreamEntry<V> {
+    stream: V,
     last_used: Instant,
 }
 
@@ -454,12 +472,19 @@ const DNS_STREAM_POOL_MAX_PER_KEY: usize = 4;
 const DNS_STREAM_IDLE_MAX: Duration = Duration::from_secs(20);
 pub(super) const DNS_STREAM_REUSE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
-pub(crate) struct PlainTcpPool {
-    connections: std::sync::Mutex<HashMap<(String, u16), Vec<PlainTcpConn>>>,
+pub(crate) struct IdleStreamPool<K, V> {
+    connections: std::sync::Mutex<HashMap<K, Vec<IdleStreamEntry<V>>>>,
 }
 
-impl PlainTcpPool {
+impl<K, V> Default for IdleStreamPool<K, V> {
+    fn default() -> Self {
+        Self {
+            connections: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V> IdleStreamPool<K, V> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
@@ -468,46 +493,42 @@ impl PlainTcpPool {
             .clear();
     }
 
-    pub(in crate::runtime::dns) fn take(
-        &self,
-        key: &(String, u16),
-    ) -> Option<super::PhysicalTcpStream> {
+    pub(in crate::runtime::dns) fn take(&self, key: &K) -> Option<V> {
         let mut pool = self
             .connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let list = pool.get_mut(key)?;
-        while let Some(connection) = list.pop() {
-            if connection.last_used.elapsed() < DNS_STREAM_IDLE_MAX {
-                return Some(connection.stream);
+        while let Some(entry) = list.pop() {
+            if entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX {
+                return Some(entry.stream);
             }
         }
         pool.remove(key);
         None
     }
 
-    pub(in crate::runtime::dns) fn put(
-        &self,
-        key: (String, u16),
-        stream: super::PhysicalTcpStream,
-    ) {
+    pub(in crate::runtime::dns) fn put(&self, key: K, stream: V) {
         let mut pool = self
             .connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pool.retain(|_, list| {
-            list.retain(|connection| connection.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
+            list.retain(|entry| entry.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
             !list.is_empty()
         });
         let list = pool.entry(key).or_default();
         if list.len() < DNS_STREAM_POOL_MAX_PER_KEY {
-            list.push(PlainTcpConn {
+            list.push(IdleStreamEntry {
                 stream,
                 last_used: Instant::now(),
             });
         }
     }
 }
+
+pub(crate) type PlainTcpPool = IdleStreamPool<(String, u16), super::PhysicalTcpStream>;
+pub(crate) type DotPool = IdleStreamPool<DotKey, DotStream>;
 
 pub(crate) async fn query_udp_with_pool(
     server: SocketAddr,
@@ -726,18 +747,23 @@ where
     }
 }
 
-pub(crate) async fn connect_doh3_direct(
+async fn connect_quic_dns_direct<S, Connect, Fut>(
+    label: &str,
     host: &str,
     port: u16,
-    skip_cert_verify: bool,
     resolved_addresses: ResolvedAddresses,
     interface: Option<spike_transport::InterfaceBinding>,
-) -> Result<Arc<Doh3Session>> {
+    connect: Connect,
+) -> Result<Arc<S>>
+where
+    Connect: Fn(SocketAddr, Option<Arc<dyn quinn::AsyncUdpSocket>>) -> Fut + Copy,
+    Fut: std::future::Future<Output = Result<S>>,
+{
     let addresses = resolved_addresses
         .addresses()
-        .context("DoH3 endpoint has no resolved addresses")?;
+        .with_context(|| format!("{label} endpoint has no resolved addresses"))?;
     if addresses.is_empty() {
-        bail!("DoH3 endpoint {host}:{port} resolved to no usable addresses");
+        bail!("{label} endpoint {host}:{port} resolved to no usable addresses");
     }
 
     race_quic_candidates(
@@ -747,13 +773,29 @@ pub(crate) async fn connect_doh3_direct(
         |address| async move {
             let peer = SocketAddr::new(address, port);
             let socket = direct_quic_socket(peer, interface)?;
-            connect_doh3_session(host, peer, skip_cert_verify, socket)
-                .await
-                .map(Arc::new)
+            connect(peer, socket).await.map(Arc::new)
         },
     )
     .await
-    .with_context(|| format!("connect DoH3 endpoint {host}:{port}"))
+    .with_context(|| format!("connect {label} endpoint {host}:{port}"))
+}
+
+pub(crate) async fn connect_doh3_direct(
+    host: &str,
+    port: u16,
+    skip_cert_verify: bool,
+    resolved_addresses: ResolvedAddresses,
+    interface: Option<spike_transport::InterfaceBinding>,
+) -> Result<Arc<Doh3Session>> {
+    connect_quic_dns_direct(
+        "DoH3",
+        host,
+        port,
+        resolved_addresses,
+        interface,
+        |peer, socket| connect_doh3_session(host, peer, skip_cert_verify, socket),
+    )
+    .await
 }
 
 pub(crate) async fn connect_doh3_session(
@@ -862,27 +904,15 @@ pub(crate) async fn connect_doq_direct(
     resolved_addresses: ResolvedAddresses,
     interface: Option<spike_transport::InterfaceBinding>,
 ) -> Result<Arc<DoqSession>> {
-    let addresses = resolved_addresses
-        .addresses()
-        .context("DoQ endpoint has no resolved addresses")?;
-    if addresses.is_empty() {
-        bail!("DoQ endpoint {host}:{port} resolved to no usable addresses");
-    }
-
-    race_quic_candidates(
-        addresses,
-        QUIC_CANDIDATE_STAGGER_DELAY,
-        QUIC_MULTI_CANDIDATE_TIMEOUT,
-        |address| async move {
-            let peer = SocketAddr::new(address, port);
-            let socket = direct_quic_socket(peer, interface)?;
-            connect_doq_session(host, peer, skip_cert_verify, socket)
-                .await
-                .map(Arc::new)
-        },
+    connect_quic_dns_direct(
+        "DoQ",
+        host,
+        port,
+        resolved_addresses,
+        interface,
+        |peer, socket| connect_doq_session(host, peer, skip_cert_verify, socket),
     )
     .await
-    .with_context(|| format!("connect DoQ endpoint {host}:{port}"))
 }
 
 fn direct_quic_socket(
@@ -1042,59 +1072,6 @@ pub(crate) async fn doq_exchange(connection: &quinn::Connection, query: &[u8]) -
     // ID only on its wire, so restore the caller's ID after enforcing RFC 9250.
     response[0..2].copy_from_slice(&query[0..2]);
     Ok(response)
-}
-
-pub(crate) struct DotConn {
-    tls: DotStream,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-pub(crate) struct DotPool {
-    connections: std::sync::Mutex<HashMap<DotKey, Vec<DotConn>>>,
-}
-
-impl DotPool {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-    pub(in crate::runtime::dns) fn clear(&self) {
-        self.connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
-    pub(in crate::runtime::dns) fn take(&self, key: &DotKey) -> Option<DotStream> {
-        let mut pool = self
-            .connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let list = pool.get_mut(key)?;
-        while let Some(conn) = list.pop() {
-            if conn.last_used.elapsed() < DNS_STREAM_IDLE_MAX {
-                return Some(conn.tls);
-            }
-        }
-        pool.remove(key);
-        None
-    }
-
-    pub(in crate::runtime::dns) fn put(&self, key: DotKey, tls: DotStream) {
-        let mut pool = self
-            .connections
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pool.retain(|_, list| {
-            list.retain(|conn| conn.last_used.elapsed() < DNS_STREAM_IDLE_MAX);
-            !list.is_empty()
-        });
-        let list = pool.entry(key).or_default();
-        if list.len() < DNS_STREAM_POOL_MAX_PER_KEY {
-            list.push(DotConn {
-                tls,
-                last_used: Instant::now(),
-            });
-        }
-    }
 }
 
 /// Pooled encrypted-DNS connections dialed through the outbound policy.
@@ -1600,96 +1577,14 @@ pub(crate) fn build_doh_tls_client(skip_cert: bool) -> Result<Arc<rustls::Client
     cached_tls_config(skip_cert, true)
 }
 
-/// TLS client configs are expensive to build (root-store copy + provider
-/// setup) and their inputs never change at runtime, so cache every variant.
+/// TLS client configs are cached in the shared transport TLS cache.
 pub(crate) fn cached_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
-    static PLAIN_VERIFY: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
-        std::sync::OnceLock::new();
-    static PLAIN_SKIP: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    static ALPN_VERIFY: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    static ALPN_SKIP: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    let slot = match (skip_cert, alpn) {
-        (false, false) => &PLAIN_VERIFY,
-        (true, false) => &PLAIN_SKIP,
-        (false, true) => &ALPN_VERIFY,
-        (true, true) => &ALPN_SKIP,
-    };
-    if let Some(config) = slot.get() {
-        return Ok(Arc::clone(config));
-    }
-    let config = build_tls_config(skip_cert, alpn)?;
-    Ok(Arc::clone(slot.get_or_init(|| config)))
-}
-
-pub(crate) fn build_tls_config(skip_cert: bool, alpn: bool) -> Result<Arc<rustls::ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = if skip_cert {
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipVerify))
-            .with_no_client_auth()
+    let protocols: &[Vec<u8>] = if alpn {
+        &[b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        &[]
     };
-    if alpn {
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    }
-    Ok(Arc::new(cfg))
-}
-
-#[derive(Debug)]
-pub(crate) struct SkipVerify;
-
-impl rustls::client::danger::ServerCertVerifier for SkipVerify {
-    fn verify_server_cert(
-        &self,
-        _e: &rustls_pki_types::CertificateDer<'_>,
-        _i: &[rustls_pki_types::CertificateDer<'_>],
-        _s: &rustls_pki_types::ServerName<'_>,
-        _o: &[u8],
-        _n: rustls_pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        m: &[u8],
-        c: &rustls_pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            m,
-            c,
-            d,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &rustls_pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            m,
-            c,
-            d,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
+    crate::runtime::transport::tls::cached_tls_config_alpn(skip_cert, None, protocols, None, false)
 }
 
 use super::*;
