@@ -1167,8 +1167,12 @@ impl DnsResolver {
         let pool = C::pool(&self.quic_pools);
         // As with the stream pools, avoid plaintext bootstrap work while a
         // live session can be validated from the previously recorded route.
-        let lookup =
-            self.route_encrypted_endpoint_unresolved(host, port, C::PROTOCOL, connector.raw_url())?;
+        let lookup = self.route_encrypted_endpoint_unresolved(
+            connector.route_host(host, &normalized_host),
+            port,
+            C::PROTOCOL,
+            connector.raw_url(),
+        )?;
         let policy_generation = self.policy_generation_of(&lookup.policy);
         let mut key = QuicDnsSessionKey::policy(
             normalized_host,
@@ -1192,7 +1196,12 @@ impl DnsResolver {
         }
 
         let route = self
-            .route_encrypted_endpoint(host, port, C::PROTOCOL, connector.raw_url())
+            .route_encrypted_endpoint(
+                connector.route_host(host, &key.host),
+                port,
+                C::PROTOCOL,
+                connector.raw_url(),
+            )
             .await?;
         let generation = self.policy_generation_of(&route.policy);
         match &mut key.route {
@@ -1379,6 +1388,8 @@ trait QuicDnsOutboundConnector: Sync {
         None
     }
 
+    fn route_host<'a>(&self, raw: &'a str, normalized: &'a str) -> &'a str;
+
     fn connect<'a>(
         &'a self,
         resolver: &'a DnsResolver,
@@ -1413,6 +1424,10 @@ impl QuicDnsOutboundConnector for Doh3OutboundConnector<'_> {
         Some(self.raw_url)
     }
 
+    fn route_host<'a>(&self, _raw: &'a str, normalized: &'a str) -> &'a str {
+        normalized
+    }
+
     fn connect<'a>(
         &'a self,
         resolver: &'a DnsResolver,
@@ -1444,6 +1459,10 @@ impl QuicDnsOutboundConnector for DoqOutboundConnector {
         &pools.doq
     }
 
+    fn route_host<'a>(&self, raw: &'a str, _normalized: &'a str) -> &'a str {
+        raw
+    }
+
     fn connect<'a>(
         &'a self,
         resolver: &'a DnsResolver,
@@ -1461,5 +1480,44 @@ impl QuicDnsOutboundConnector for DoqOutboundConnector {
         query: &[u8],
     ) -> std::result::Result<Vec<u8>, Doh3ExchangeError> {
         session.exchange(query).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_connectors_select_expected_route_hosts() {
+        let ipv6_url = parse_doh3_url("h3://[2001:db8::53]/dns-query").unwrap();
+        let ipv6_raw = ipv6_url.host_str().unwrap();
+        let ipv6_norm = normalize_name(ipv6_raw);
+        let ipv6_connector = Doh3OutboundConnector {
+            raw_url: "h3://[2001:db8::53]/dns-query",
+            url: &ipv6_url,
+        };
+        assert_eq!(ipv6_raw, "[2001:db8::53]");
+        assert_eq!(
+            ipv6_connector.route_host(ipv6_raw, &ipv6_norm),
+            "2001:db8::53"
+        );
+
+        let dot_url = parse_doh3_url("h3://dns.example.test./dns-query").unwrap();
+        let dot_raw = dot_url.host_str().unwrap();
+        let dot_norm = normalize_name(dot_raw);
+        let dot_connector = Doh3OutboundConnector {
+            raw_url: "h3://dns.example.test./dns-query",
+            url: &dot_url,
+        };
+        assert_eq!(dot_raw, "dns.example.test.");
+        assert_eq!(
+            dot_connector.route_host(dot_raw, &dot_norm),
+            "dns.example.test"
+        );
+
+        assert_eq!(
+            DoqOutboundConnector.route_host("dns.example.test.", "dns.example.test"),
+            "dns.example.test."
+        );
     }
 }

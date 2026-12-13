@@ -5852,6 +5852,99 @@ async fn outbound_pooled_doq_and_doh3_evict_blackholed_sessions_and_redial() {
 }
 
 #[tokio::test]
+async fn outbound_doh3_normalizes_ipv6_literal_and_trailing_dot_host_for_routing() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 1. Bracketed IPv6 literal must be routed as `2001:db8::53` so IP-CIDR6 matches
+        //    during unresolved route lookup instead of falling through to FINAL.
+        let ipv6_upstream = EncryptedUpstream::Doh3 {
+            url: "h3://[2001:db8::53]/dns-query".to_string(),
+        };
+        let ipv6_resolver = outbound_resolver(
+            DnsConfig {
+                ipv6: true,
+                follow_outbound: true,
+                skip_cert_verify: true,
+                ..test_encrypted_config(vec![ipv6_upstream.clone()])
+            },
+            "[Rule]\nIP-CIDR6,2001:db8::/32,REJECT,no-resolve\nFINAL,DIRECT\n",
+            None,
+        )
+        .await;
+        let query = build_query("ipv6-doh3-route.example.test", 1).unwrap();
+        let err = ipv6_resolver
+            .exchange_validated(&ipv6_upstream, &query, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("rejected"),
+            "expected IP-CIDR6 REJECT for normalized IPv6 DoH3 literal, got: {err:#}"
+        );
+
+        // 2. Trailing-dot host in DoH3 URL must be routed using the normalized host
+        //    (without the trailing dot), including exact host checks in rule scripts.
+        let endpoint = encrypted_quic_test_endpoint("mock-doh3-dot.example.test", b"h3");
+        let port = endpoint.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let incoming = endpoint.accept().await.unwrap();
+            let conn = incoming.await.unwrap();
+            let mut h3 = h3::server::builder()
+                .build::<_, Bytes>(h3_quinn::Connection::new(conn))
+                .await
+                .unwrap();
+            let resolver = h3.accept().await.unwrap().unwrap();
+            let (_req, mut stream) = resolver.resolve_request().await.unwrap();
+            let mut body = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                body.extend_from_slice(chunk.chunk());
+                chunk.advance(chunk.remaining());
+            }
+            let reply = a_response(&body, Ipv4Addr::new(198, 51, 100, 91));
+            stream
+                .send_response(
+                    hyper::Response::builder()
+                        .status(200)
+                        .header(hyper::header::CONTENT_TYPE, "application/dns-message")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.send_data(Bytes::from(reply)).await.unwrap();
+            stream.finish().await.unwrap();
+            (endpoint, h3)
+        });
+
+        let trailing_dot_upstream = EncryptedUpstream::Doh3 {
+            url: format!("h3://mock-doh3-dot.example.test.:{port}/dns-query"),
+        };
+        let dot_resolver = outbound_resolver(
+            DnsConfig {
+                follow_outbound: true,
+                skip_cert_verify: true,
+                static_hosts: loopback_static_host("mock-doh3-dot.example.test"),
+                ..test_encrypted_config(vec![trailing_dot_upstream.clone()])
+            },
+            "[Rule]\nDOMAIN,mock-doh3-dot.example.test,DIRECT\nFINAL,REJECT\n",
+            None,
+        )
+        .await;
+
+        let dot_query = build_query("trailing-dot-doh3.example.test", 1).unwrap();
+        assert_eq!(
+            dot_resolver
+                .exchange_validated(&trailing_dot_upstream, &dot_query, 1)
+                .await
+                .unwrap()
+                .ips,
+            vec![IpAddr::from([198, 51, 100, 91])]
+        );
+        let _keep = server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let doq_test = async {
