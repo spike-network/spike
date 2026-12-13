@@ -118,388 +118,77 @@ struct Classification {
 }
 
 #[derive(Clone, Copy)]
-struct CapabilityRegistration {
-    name: &'static str,
+struct CapabilitySpec {
+    names: &'static [&'static str],
     status: CapabilityStatus,
+    reason: &'static str,
 }
-
-const fn registered(name: &'static str, status: CapabilityStatus) -> CapabilityRegistration {
-    CapabilityRegistration { name, status }
-}
-
-const GENERAL_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("loglevel", CapabilityStatus::Active),
-    registered("log-file-size-limit", CapabilityStatus::Active),
-    registered("ipv6", CapabilityStatus::Active),
-    registered("ipv6-vif", CapabilityStatus::Active),
-    registered("dns-server", CapabilityStatus::Active),
-    registered("encrypted-dns-server", CapabilityStatus::Active),
-    registered(
-        "encrypted-dns-skip-cert-verification",
-        CapabilityStatus::Active,
-    ),
-    registered(
-        "encrypted-dns-follow-outbound-mode",
-        CapabilityStatus::Active,
-    ),
-    registered("hijack-dns", CapabilityStatus::Active),
-    registered("always-real-ip", CapabilityStatus::Active),
-    registered("allow-dns-svcb", CapabilityStatus::Active),
-    registered("use-local-host-item-for-proxy", CapabilityStatus::Active),
-    registered("skip-proxy", CapabilityStatus::Active),
-    registered("exclude-simple-hostnames", CapabilityStatus::Active),
-    registered("bypass-system", CapabilityStatus::ParseOnly),
-    registered("bypass-tun", CapabilityStatus::Partial),
-    registered("tun-excluded-routes", CapabilityStatus::Partial),
-    registered("tun-included-routes", CapabilityStatus::Partial),
-    registered("replica", CapabilityStatus::ParseOnly),
-    registered("force-http-engine-hosts", CapabilityStatus::Active),
-    registered("always-raw-tcp-hosts", CapabilityStatus::Active),
-    registered("always-raw-tcp-keywords", CapabilityStatus::Active),
-    registered("http-rewrite-enabled", CapabilityStatus::Active),
-    registered("internet-test-url", CapabilityStatus::Active),
-    registered("proxy-test-url", CapabilityStatus::Active),
-    registered("test-timeout", CapabilityStatus::Active),
-    registered("proxy-test-udp", CapabilityStatus::Active),
-    registered("external-controller-access", CapabilityStatus::Active),
-    registered("http-api", CapabilityStatus::Active),
-    registered("http-api-tls", CapabilityStatus::Active),
-    registered("http-api-web-dashboard", CapabilityStatus::Active),
-    registered("show-error-page", CapabilityStatus::Active),
-    registered("show-error-page-for-reject", CapabilityStatus::Active),
-    registered("full-header-mode", CapabilityStatus::Active),
-    registered("geoip-maxmind-url", CapabilityStatus::Active),
-    registered("asn-maxmind-url", CapabilityStatus::Active),
-    registered("disable-geoip-db-auto-update", CapabilityStatus::Active),
-    registered(
-        "udp-policy-not-supported-behaviour",
-        CapabilityStatus::Active,
-    ),
-    registered("udp-priority", CapabilityStatus::Active),
-    registered("block-quic", CapabilityStatus::Active),
-    registered("icmp-forwarding", CapabilityStatus::Active),
-    registered("proxy-restricted-to-lan", CapabilityStatus::Active),
-    registered("gateway-restricted-to-lan", CapabilityStatus::Active),
-    registered("allow-wifi-access", CapabilityStatus::Active),
-    registered("allow-hotspot-access", CapabilityStatus::ParseOnly),
-    registered("wifi-access-http-port", CapabilityStatus::Active),
-    registered("wifi-access-socks5-port", CapabilityStatus::Active),
-    registered("wifi-access-http-auth", CapabilityStatus::Active),
-    registered("wifi-assist", CapabilityStatus::ParseOnly),
-    registered("all-networks", CapabilityStatus::ParseOnly),
-    registered("all-hybrid", CapabilityStatus::ParseOnly),
-    registered("compatibility-mode", CapabilityStatus::ParseOnly),
-    registered("auto-suspend", CapabilityStatus::ParseOnly),
-    registered(
-        "use-default-policy-if-wifi-not-primary",
-        CapabilityStatus::ParseOnly,
-    ),
-    registered(
-        "show-primary-interface-changed-notification",
-        CapabilityStatus::ParseOnly,
-    ),
-    registered("proxy-settings-interface", CapabilityStatus::ParseOnly),
-    registered("network-framework", CapabilityStatus::ParseOnly),
-    registered("read-etc-hosts", CapabilityStatus::Active),
-    registered("set-system-socks-proxy", CapabilityStatus::ParseOnly),
-    registered("subnet-exp-wifi-always-match", CapabilityStatus::ParseOnly),
-    registered("http-listen", CapabilityStatus::Active),
-    registered("interface", CapabilityStatus::Active),
-    registered("socks-interface", CapabilityStatus::Active),
-    registered("socks5-listen", CapabilityStatus::Active),
-    registered("port", CapabilityStatus::Active),
-    registered("socks-port", CapabilityStatus::Active),
-    registered("http-port", CapabilityStatus::Active),
-    registered("socks5-port", CapabilityStatus::Active),
-    registered("debug-cpu-usage", CapabilityStatus::ParseOnly),
-    registered("debug-memory-usage", CapabilityStatus::ParseOnly),
-    registered("mixed-port", CapabilityStatus::Active),
-    registered("http-listen-port", CapabilityStatus::Active),
-    registered("socks-listen-port", CapabilityStatus::Active),
-    registered("dns-failed-server", CapabilityStatus::Active),
-    registered("doh-server", CapabilityStatus::Active),
-    registered("doh-skip-cert-verification", CapabilityStatus::Active),
-    registered("doh-follow-outbound-mode", CapabilityStatus::Active),
-    registered("include-all-networks", CapabilityStatus::ParseOnly),
-    registered("include-local-networks", CapabilityStatus::ParseOnly),
-    registered("include-apns", CapabilityStatus::ParseOnly),
-    registered("include-cellular-services", CapabilityStatus::ParseOnly),
-    registered("hide-vpn-icon", CapabilityStatus::ParseOnly),
-];
-
-const RULE_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("DOMAIN", CapabilityStatus::Active),
-    registered("DOMAIN-SUFFIX", CapabilityStatus::Active),
-    registered("DOMAIN-KEYWORD", CapabilityStatus::Active),
-    registered("DOMAIN-WILDCARD", CapabilityStatus::Active),
-    registered("DOMAIN-SET", CapabilityStatus::Active),
-    registered("IP-CIDR", CapabilityStatus::Active),
-    registered("IP-CIDR6", CapabilityStatus::Active),
-    registered("GEOIP", CapabilityStatus::Active),
-    registered("IP-ASN", CapabilityStatus::Active),
-    registered("USER-AGENT", CapabilityStatus::Active),
-    registered("URL-REGEX", CapabilityStatus::Active),
-    registered("PROCESS-NAME", CapabilityStatus::Active),
-    registered("PROCESS-PATH", CapabilityStatus::Active),
-    registered("PROCESS-CGROUP", CapabilityStatus::Active),
-    registered("MAC-ADDRESS", CapabilityStatus::Active),
-    registered("DEVICE-NAME", CapabilityStatus::Active),
-    registered("SRC-IP", CapabilityStatus::Active),
-    registered("SRC-PORT", CapabilityStatus::Active),
-    registered("IN-PORT", CapabilityStatus::Active),
-    registered("DEST-PORT", CapabilityStatus::Active),
-    registered("PROTOCOL", CapabilityStatus::Active),
-    registered("HOSTNAME-TYPE", CapabilityStatus::Active),
-    registered("CELLULAR-RADIO", CapabilityStatus::Active),
-    registered("CELLULAR-CARRIER", CapabilityStatus::Active),
-    registered("SUBNET", CapabilityStatus::Active),
-    registered("SCRIPT", CapabilityStatus::Active),
-    registered("RULE-SET", CapabilityStatus::Active),
-    registered("AND", CapabilityStatus::Active),
-    registered("OR", CapabilityStatus::Active),
-    registered("NOT", CapabilityStatus::Active),
-    registered("FINAL", CapabilityStatus::Active),
-];
-
-const GROUP_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("select", CapabilityStatus::Active),
-    registered("url-test", CapabilityStatus::Active),
-    registered("fallback", CapabilityStatus::Active),
-    registered("load-balance", CapabilityStatus::Active),
-    registered("subnet", CapabilityStatus::Active),
-    registered("ssid", CapabilityStatus::Active),
-    registered("smart", CapabilityStatus::Active),
-    registered("url", CapabilityStatus::Active),
-];
-
-const PROXY_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("http", CapabilityStatus::Active),
-    registered("https", CapabilityStatus::Active),
-    registered("h2-connect", CapabilityStatus::Active),
-    registered("masque", CapabilityStatus::Active),
-    registered("socks5", CapabilityStatus::Active),
-    registered("socks5-tls", CapabilityStatus::Active),
-    registered("ss", CapabilityStatus::Active),
-    registered("snell", CapabilityStatus::Active),
-    registered("vmess", CapabilityStatus::Active),
-    registered("vless", CapabilityStatus::Partial),
-    registered("trojan", CapabilityStatus::Active),
-    registered("tuic", CapabilityStatus::Active),
-    registered("tuic-v5", CapabilityStatus::Active),
-    registered("hysteria2", CapabilityStatus::Active),
-    registered("anytls", CapabilityStatus::Active),
-    registered("trust-tunnel", CapabilityStatus::Active),
-    registered("ssh", CapabilityStatus::Active),
-    registered("wireguard", CapabilityStatus::Active),
-    registered("tailscale", CapabilityStatus::Active),
-    registered("direct", CapabilityStatus::Active),
-    registered("reject", CapabilityStatus::Active),
-    registered("reject-drop", CapabilityStatus::Active),
-    registered("reject-no-drop", CapabilityStatus::Active),
-    registered("reject-tinygif", CapabilityStatus::Active),
-    registered("external", CapabilityStatus::Active),
-];
-
-const PROXY_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("interface", CapabilityStatus::Active),
-    registered("allow-other-interface", CapabilityStatus::Active),
-    registered("dns-follow-interface", CapabilityStatus::Active),
-    registered("no-error-alert", CapabilityStatus::ParseOnly),
-    registered("ip-version", CapabilityStatus::Active),
-    registered("hybrid", CapabilityStatus::ParseOnly),
-    registered("tfo", CapabilityStatus::Active),
-    registered("tos", CapabilityStatus::Active),
-    registered("ecn", CapabilityStatus::Partial),
-    registered("block-quic", CapabilityStatus::Active),
-    registered("test-url", CapabilityStatus::Active),
-    registered("test-timeout", CapabilityStatus::Active),
-    registered("test-udp", CapabilityStatus::Active),
-    registered("underlying-proxy", CapabilityStatus::Active),
-    registered("skip-cert-verify", CapabilityStatus::Partial),
-    registered("skip-server-cert-verify", CapabilityStatus::Partial),
-    registered("sni", CapabilityStatus::Partial),
-    registered("server-cert-fingerprint-sha256", CapabilityStatus::Partial),
-    registered("server-cert-verify-name", CapabilityStatus::Active),
-    registered("alpn", CapabilityStatus::Partial),
-    registered("client-cert", CapabilityStatus::Partial),
-    registered("shadow-tls-password", CapabilityStatus::Partial),
-    registered("shadow-tls-sni", CapabilityStatus::Partial),
-    registered("shadow-tls-version", CapabilityStatus::Partial),
-    registered("always-use-connect", CapabilityStatus::Active),
-    registered("headers", CapabilityStatus::Active),
-    registered("max-streams", CapabilityStatus::Active),
-    registered("udp-relay", CapabilityStatus::Partial),
-    registered("skip-common-name-verify", CapabilityStatus::Active),
-    registered("encrypt-method", CapabilityStatus::Partial),
-    registered("password", CapabilityStatus::Active),
-    registered("obfs", CapabilityStatus::Partial),
-    registered("ech-config", CapabilityStatus::Partial),
-    registered("obfs-host", CapabilityStatus::Active),
-    registered("obfs-uri", CapabilityStatus::Active),
-    registered("plugin", CapabilityStatus::Active),
-    registered("plugin-opts", CapabilityStatus::Active),
-    registered("udp-port", CapabilityStatus::Active),
-    registered("psk", CapabilityStatus::Active),
-    registered("version", CapabilityStatus::Partial),
-    registered("reuse", CapabilityStatus::Active),
-    registered("mode", CapabilityStatus::Active),
-    registered("user-key", CapabilityStatus::Active),
-    registered("username", CapabilityStatus::Active),
-    registered("ws", CapabilityStatus::Active),
-    registered("ws-path", CapabilityStatus::Active),
-    registered("ws-headers", CapabilityStatus::Active),
-    registered("ws-http-upgrade", CapabilityStatus::Active),
-    registered("vmess-aead", CapabilityStatus::Partial),
-    registered("encryption", CapabilityStatus::Partial),
-    registered("tls", CapabilityStatus::Active),
-    registered("reality-public-key", CapabilityStatus::Active),
-    registered("reality-mldsa65-verify", CapabilityStatus::Active),
-    registered("reality-short-id", CapabilityStatus::Active),
-    registered("client-fingerprint", CapabilityStatus::Active),
-    registered("h3", CapabilityStatus::Active),
-    registered("client-random-auth-key", CapabilityStatus::Active),
-    registered("client-random-prefix", CapabilityStatus::Active),
-    registered("token", CapabilityStatus::Active),
-    registered("port-hopping", CapabilityStatus::Active),
-    registered("port-hopping-interval", CapabilityStatus::Active),
-    registered("uuid", CapabilityStatus::Active),
-    registered("download-bandwidth", CapabilityStatus::Active),
-    registered("upload-bandwidth", CapabilityStatus::Active),
-    registered("salamander-password", CapabilityStatus::Active),
-    registered("gecko-password", CapabilityStatus::Active),
-    registered("private-key", CapabilityStatus::Active),
-    registered("idle-timeout", CapabilityStatus::Active),
-    registered("server-fingerprint", CapabilityStatus::Active),
-    registered("section-name", CapabilityStatus::Partial),
-    registered("exec", CapabilityStatus::Active),
-    registered("local-port", CapabilityStatus::Active),
-    registered("addresses", CapabilityStatus::Active),
-    registered("args", CapabilityStatus::Active),
-];
-
-const GROUP_PARAMETER_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("include-all-proxies", CapabilityStatus::Active),
-    registered("include-other-group", CapabilityStatus::Active),
-    registered("policy-regex-filter", CapabilityStatus::Active),
-    registered("policy-path", CapabilityStatus::Active),
-    registered("policy-path-regex-filter", CapabilityStatus::Active),
-    registered("external-policy-modifier", CapabilityStatus::Active),
-    registered("external-policy-name-prefix", CapabilityStatus::Active),
-    registered("update-interval", CapabilityStatus::Active),
-    registered("hidden", CapabilityStatus::Active),
-    registered("category", CapabilityStatus::Active),
-    registered("no-alert", CapabilityStatus::ParseOnly),
-    registered("icon-url", CapabilityStatus::ParseOnly),
-    registered("url", CapabilityStatus::ParseOnly),
-    registered("interval", CapabilityStatus::Active),
-    registered("timeout", CapabilityStatus::Active),
-    registered("evaluate-before-use", CapabilityStatus::Active),
-    registered("underlying-proxy", CapabilityStatus::Active),
-    registered("tolerance", CapabilityStatus::Active),
-    registered("persistent", CapabilityStatus::Active),
-    registered("default", CapabilityStatus::Active),
-    registered("cellular", CapabilityStatus::Active),
-    registered("policy-priority", CapabilityStatus::Active),
-];
-
-const RULE_MODIFIER_CAPABILITIES: &[CapabilityRegistration] = &[
-    registered("no-resolve", CapabilityStatus::Active),
-    registered("extended-matching", CapabilityStatus::Active),
-    registered("requires-resolve", CapabilityStatus::Partial),
-    registered("force-remote-dns", CapabilityStatus::ParseOnly),
-    registered("dns-failed", CapabilityStatus::Active),
-    registered("pre-matching", CapabilityStatus::Active),
-    // Processes working for an app are known on macOS and Linux, not Windows.
-    registered("include-children", CapabilityStatus::Active),
-];
 
 const fn classified(status: CapabilityStatus, reason: &'static str) -> Classification {
     Classification { status, reason }
 }
 
+const fn active(reason: &'static str) -> Classification {
+    classified(CapabilityStatus::Active, reason)
+}
+
+const fn partial(reason: &'static str) -> Classification {
+    classified(CapabilityStatus::Partial, reason)
+}
+
+const fn parse_only(reason: &'static str) -> Classification {
+    classified(CapabilityStatus::ParseOnly, reason)
+}
+
+const fn unsupported(reason: &'static str) -> Classification {
+    classified(CapabilityStatus::Unsupported, reason)
+}
+
+const fn spec(
+    names: &'static [&'static str],
+    status: CapabilityStatus,
+    reason: &'static str,
+) -> CapabilitySpec {
+    CapabilitySpec {
+        names,
+        status,
+        reason,
+    }
+}
+
 const MISSING_REGISTRY_ENTRY: &str =
     "known schema item is missing an explicit capability registry entry";
-const REGISTRY_STATUS_MISMATCH: &str =
-    "capability registry status does not match the runtime classifier";
 
 /// Return the complete schema-backed capability inventory used by documentation guards.
 pub fn capability_inventory() -> Vec<CapabilityInventoryEntry> {
-    let mut inventory = Vec::with_capacity(
-        GENERAL_CAPABILITIES.len()
-            + RULE_CAPABILITIES.len()
-            + RULE_MODIFIER_CAPABILITIES.len()
-            + GROUP_CAPABILITIES.len()
-            + GROUP_PARAMETER_CAPABILITIES.len()
-            + PROXY_CAPABILITIES.len()
-            + PROXY_PARAMETER_CAPABILITIES.len(),
-    );
-    inventory.extend(GENERAL_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::GeneralKey,
-            *registration,
-            general_key_classification(registration.name),
-        )
-    }));
-    inventory.extend(RULE_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::Rule,
-            *registration,
-            rule_classification(registration.name),
-        )
-    }));
-    inventory.extend(RULE_MODIFIER_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::RuleModifier,
-            *registration,
-            rule_modifier_inventory_classification(registration.name),
-        )
-    }));
-    inventory.extend(GROUP_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::Group,
-            *registration,
-            group_classification(registration.name),
-        )
-    }));
-    inventory.extend(GROUP_PARAMETER_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::GroupParameter,
-            *registration,
-            group_parameter_inventory_classification(registration.name),
-        )
-    }));
-    inventory.extend(PROXY_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::ProxyType,
-            *registration,
-            proxy_type_classification(registration.name),
-        )
-    }));
-    inventory.extend(PROXY_PARAMETER_CAPABILITIES.iter().map(|registration| {
-        inventory_entry(
-            CapabilityCategory::ProxyParameter,
-            *registration,
-            proxy_parameter_inventory_classification(registration.name),
-        )
-    }));
-    inventory
-}
-
-fn inventory_entry(
-    category: CapabilityCategory,
-    registration: CapabilityRegistration,
-    classification: Classification,
-) -> CapabilityInventoryEntry {
-    CapabilityInventoryEntry {
-        category,
-        name: registration.name,
-        status: registration.status,
-        reason: if registration.status == classification.status {
-            classification.reason
-        } else {
-            REGISTRY_STATUS_MISMATCH
-        },
+    let tables = [
+        (CapabilityCategory::GeneralKey, GENERAL_SPECS),
+        (CapabilityCategory::Rule, RULE_SPECS),
+        (CapabilityCategory::RuleModifier, RULE_MODIFIER_SPECS),
+        (CapabilityCategory::Group, GROUP_SPECS),
+        (CapabilityCategory::GroupParameter, GROUP_PARAMETER_SPECS),
+        (CapabilityCategory::ProxyType, PROXY_SPECS),
+        (CapabilityCategory::ProxyParameter, PROXY_PARAMETER_SPECS),
+    ];
+    let total = tables
+        .iter()
+        .flat_map(|(_, specs)| specs.iter())
+        .map(|spec| spec.names.len())
+        .sum();
+    let mut inventory = Vec::with_capacity(total);
+    for (category, specs) in tables {
+        for spec in specs {
+            for &name in spec.names {
+                inventory.push(CapabilityInventoryEntry {
+                    category,
+                    name,
+                    status: spec.status,
+                    reason: spec.reason,
+                });
+            }
+        }
     }
+    inventory
 }
 
 /// Scan only capabilities that are present in the effective parsed profile.
@@ -766,8 +455,7 @@ fn scan_proxy_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry, profil
     let base = if type_name == "snell"
         && proxy_obfs_mode(&parsed).is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"))
     {
-        classified(
-            CapabilityStatus::Partial,
+        partial(
             "v4 ECH-TLS is implemented and tested offline; external interoperability is not qualified",
         )
     } else {
@@ -876,13 +564,11 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
             let builtin = if rule.rtype.eq_ignore_ascii_case("RULE-SET") {
                 rule.value.as_deref().and_then(|name| {
                     if name.eq_ignore_ascii_case("LAN") {
-                        Some(classified(
-                            CapabilityStatus::Active,
+                        Some(active(
                             "built-in LAN rules expand to .local and the published IPv4/IPv6 local ranges",
                         ))
                     } else if name.eq_ignore_ascii_case("SYSTEM") {
-                        Some(classified(
-                            CapabilityStatus::Partial,
+                        Some(partial(
                             "built-in SYSTEM rules expand to the published domain and process rules; process rules require same-host metadata",
                         ))
                     } else {
@@ -941,48 +627,34 @@ fn scan_rule_entry(findings: &mut Vec<CapabilityFinding>, entry: &Entry) {
 fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Classification {
     if name == "update-interval" && matches!(rule_type, "RULE-SET" | "DOMAIN-SET") {
         return match value.trim().parse::<i64>() {
-            Ok(seconds) if seconds < 0 => classified(
-                CapabilityStatus::Active,
+            Ok(seconds) if seconds < 0 => active(
                 "negative interval disables automatic refresh while retaining manual refresh",
             ),
-            Ok(_) => classified(
-                CapabilityStatus::Active,
-                "parameter configures the cached remote set refresh interval",
-            ),
-            Err(_) => classified(
-                CapabilityStatus::Unsupported,
-                "remote set update interval must be an integer number of seconds",
-            ),
+            Ok(_) => active("parameter configures the cached remote set refresh interval"),
+            Err(_) => {
+                unsupported("remote set update interval must be an integer number of seconds")
+            }
         };
     }
     if matches!(name, "notification-text" | "notification-interval") {
         if name == "notification-interval" && value.trim().parse::<u64>().is_err() {
-            return classified(
-                CapabilityStatus::Unsupported,
+            return unsupported(
                 "notification interval must be a non-negative integer number of seconds",
             );
         }
-        return classified(
-            CapabilityStatus::Active,
+        return active(
             "used rules publish throttled rule.notification events and notification script events; macOS host clients deliver system notifications",
         );
     }
     if name == "always-capture" {
         if value.trim().is_empty() {
-            return classified(
-                CapabilityStatus::Unsupported,
-                "always-capture requires a non-empty session name",
-            );
+            return unsupported("always-capture requires a non-empty session name");
         }
-        return classified(
-            CapabilityStatus::Active,
+        return active(
             "matched HTTP requests are captured under the named session even when global capture is disabled",
         );
     }
-    classified(
-        CapabilityStatus::Unsupported,
-        "key=value rule parameter is preserved but has no registered runtime semantics",
-    )
+    unsupported("key=value rule parameter is preserved but has no registered runtime semantics")
 }
 
 fn push_classified(
