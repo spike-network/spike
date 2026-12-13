@@ -347,12 +347,32 @@ pub(crate) fn read_private_json_journal<T: DeserializeOwned>(
     Ok(Some(journal))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentSync {
+    BestEffort,
+    Strict,
+}
+
 pub(crate) fn write_json_journal<T: Serialize>(
     path: &Path,
     journal: &T,
     max_bytes: usize,
     pretty: bool,
     label: &str,
+    parent_sync: ParentSync,
+) -> Result<()> {
+    write_json_journal_with_sync(path, journal, max_bytes, pretty, label, |parent| {
+        apply_parent_sync(parent, parent_sync, label)
+    })
+}
+
+fn write_json_journal_with_sync<T: Serialize>(
+    path: &Path,
+    journal: &T,
+    max_bytes: usize,
+    pretty: bool,
+    label: &str,
+    sync: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let mut bytes = if pretty {
         let mut encoded = serde_json::to_vec_pretty(journal)?;
@@ -396,7 +416,7 @@ pub(crate) fn write_json_journal<T: Serialize>(
         file.sync_all()
             .with_context(|| format!("sync {}", temporary.display()))?;
         std::fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-        sync_parent(parent);
+        sync(parent)?;
         Ok(())
     })();
     if result.is_err() {
@@ -407,12 +427,31 @@ pub(crate) fn write_json_journal<T: Serialize>(
     result
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn remove_state_file(path: &Path) -> Result<()> {
+    remove_state_file_with_sync(path, |parent| {
+        if let Some(parent) = parent {
+            sync_parent(parent);
+        }
+        Ok(())
+    })
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn remove_state_file_strict(path: &Path, label: &str) -> Result<()> {
+    remove_state_file_with_sync(path, |parent| {
+        let parent = parent.context("state path has no parent")?;
+        sync_parent_strict(parent, label)
+    })
+}
+
+fn remove_state_file_with_sync(
+    path: &Path,
+    sync: impl FnOnce(Option<&Path>) -> Result<()>,
+) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
-            if let Some(parent) = path.parent() {
-                sync_parent(parent);
-            }
+            sync(path.parent())?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -420,8 +459,91 @@ pub(crate) fn remove_state_file(path: &Path) -> Result<()> {
     }
 }
 
+fn apply_parent_sync(parent: &Path, mode: ParentSync, label: &str) -> Result<()> {
+    match mode {
+        ParentSync::BestEffort => {
+            sync_parent(parent);
+            Ok(())
+        }
+        ParentSync::Strict => sync_parent_strict(parent, label),
+    }
+}
+
 pub(crate) fn sync_parent(parent: &Path) {
     if let Ok(directory) = std::fs::File::open(parent) {
         let _ = directory.sync_all();
+    }
+}
+
+pub(crate) fn sync_parent_strict(parent: &Path, label: &str) -> Result<()> {
+    let dir_label = label.strip_suffix(" journal").unwrap_or(label);
+    std::fs::File::open(parent)
+        .with_context(|| format!("open {dir_label} state directory"))?
+        .sync_all()
+        .with_context(|| format!("sync {dir_label} state directory"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_temp_dir(prefix: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "spike-state-journal-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sync_parent_strict_propagates_open_failure() {
+        let missing = test_temp_dir("missing-parent").join("does-not-exist");
+        let err = sync_parent_strict(&missing, "macOS route journal").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("open macOS route state directory"),
+            "unexpected error: {err:#}"
+        );
+        let _ = std::fs::remove_dir_all(missing.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_parent_strict_propagates_sync_failure() {
+        // `/dev/null` opens cleanly but rejects fsync with EINVAL on Unix.
+        let err = sync_parent_strict(Path::new("/dev/null"), "macOS route journal").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("sync macOS route state directory"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn journal_write_and_remove_propagate_injected_parent_sync_failure() {
+        let dir = test_temp_dir("injected-sync");
+        let path = dir.join("route.json");
+
+        let write_err = write_json_journal_with_sync(
+            &path,
+            &serde_json::json!({"ok": true}),
+            4096,
+            false,
+            "macOS route journal",
+            |_| anyhow::bail!("injected parent sync failure"),
+        )
+        .unwrap_err();
+        assert!(format!("{write_err:#}").contains("injected parent sync failure"));
+
+        let remove_err = remove_state_file_with_sync(&path, |_| {
+            anyhow::bail!("injected remove parent sync failure")
+        })
+        .unwrap_err();
+        assert!(format!("{remove_err:#}").contains("injected remove parent sync failure"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

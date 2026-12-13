@@ -5,8 +5,8 @@ use crate::profile::Profile;
 use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::state_journal::{
-    AddressFamily, IpPrefix, ensure_valid_interface, linux_scoped_state_path, read_json_journal,
-    remove_state_file, write_json_journal,
+    AddressFamily, IpPrefix, ParentSync, ensure_valid_interface, linux_scoped_state_path,
+    read_json_journal, remove_state_file, write_json_journal,
 };
 #[cfg(target_os = "linux")]
 use crate::runtime::capture::state_journal::{
@@ -784,7 +784,14 @@ fn read_journal(path: &Path) -> Result<Option<RouteJournal>> {
 }
 
 fn write_journal(path: &Path, journal: &RouteJournal) -> Result<()> {
-    write_json_journal(path, journal, MAX_ROUTE_STATE_BYTES, true, "route state")
+    write_json_journal(
+        path,
+        journal,
+        MAX_ROUTE_STATE_BYTES,
+        true,
+        "route state",
+        ParentSync::BestEffort,
+    )
 }
 
 #[cfg(target_os = "linux")]

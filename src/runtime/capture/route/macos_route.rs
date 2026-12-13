@@ -6,8 +6,9 @@ use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::linux_route::LinuxRouteConfig;
 use crate::runtime::capture::state_journal::{
-    AddressFamily, IpPrefix, acquire_state_lock as acquire_journal_lock, effective_uid,
-    ensure_valid_interface, read_private_json_journal, remove_state_file, write_json_journal,
+    AddressFamily, IpPrefix, ParentSync, acquire_state_lock as acquire_journal_lock, effective_uid,
+    ensure_valid_interface, read_private_json_journal, remove_state_file_strict,
+    write_json_journal,
 };
 use crate::runtime::capture::tun::TunDeviceConfig;
 use anyhow::{Context, Result, bail, ensure};
@@ -754,7 +755,7 @@ impl MacosRouteManager {
     }
 
     fn clear_journal(&self) -> Result<()> {
-        remove_state_file(&self.state_path)
+        remove_state_file_strict(&self.state_path, "macOS route")
     }
 }
 
@@ -840,6 +841,7 @@ fn write_journal(path: &Path, journal: &RouteJournal) -> Result<()> {
         MAX_ROUTE_STATE_BYTES,
         false,
         "macOS route journal",
+        ParentSync::Strict,
     )
 }
 

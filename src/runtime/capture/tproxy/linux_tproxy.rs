@@ -14,7 +14,7 @@ use crate::runtime::capture::state_journal::{
     network_namespace_inode,
 };
 use crate::runtime::capture::state_journal::{
-    linux_scoped_state_path, read_json_journal, remove_state_file, write_json_journal,
+    ParentSync, linux_scoped_state_path, read_json_journal, remove_state_file, write_json_journal,
 };
 use crate::runtime::capture::tproxy::{
     TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyMode, TproxyPlanReport,
@@ -460,7 +460,14 @@ fn read_journal(path: &Path) -> Result<Option<TproxyJournal>> {
 }
 
 fn write_journal(path: &Path, journal: &TproxyJournal) -> Result<()> {
-    write_json_journal(path, journal, MAX_TPROXY_STATE_BYTES, true, "TPROXY state")
+    write_json_journal(
+        path,
+        journal,
+        MAX_TPROXY_STATE_BYTES,
+        true,
+        "TPROXY state",
+        ParentSync::BestEffort,
+    )
 }
 
 #[cfg(target_os = "linux")]
