@@ -1,73 +1,26 @@
-use base64::Engine as _;
-use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
-use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, reserve_port, spike_command, test_ca};
+use std::process::Stdio;
+use std::time::Duration;
 
 const PASSWORD: &str = "mock-secret";
-
-struct RunningSpike {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn test_ca() -> (String, reqwest::Certificate) {
-    let mut params = CertificateParams::new(vec!["Spike Test CA".into()]).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-    ];
-    let key = KeyPair::generate().unwrap();
-    let ca = CertifiedIssuer::self_signed(params, key).unwrap();
-    let chain = PrivateKeyChain::new(
-        "control-ca",
-        PrivateKey::from_der(&ca.key().serialize_der()).unwrap(),
-        [Certificate::from_der(ca.der()).unwrap()],
-    );
-    let mut store = KeyStore::new();
-    store.add_entry("control-ca", KeyStoreEntry::PrivateKeyChain(chain));
-    let encoded =
-        base64::engine::general_purpose::STANDARD.encode(store.writer(PASSWORD).write().unwrap());
-    (encoded, reqwest::Certificate::from_der(ca.der()).unwrap())
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serves_authenticated_https_with_mitm_ca() {
     spike_core::runtime::ensure_rustls_provider();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let (encoded, ca) = test_ca();
-    let profile = std::env::temp_dir().join(format!(
-        "spike-control-tls-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+    let port = reserve_port();
+    let ca = test_ca("Spike Test CA", "control-ca", PASSWORD);
+    let root = TempRoot::new("spike-control-tls");
+    let profile = root.write_profile(format!(
+        "[General]\nhttp-api = {PASSWORD}@127.0.0.1:{port}\nhttp-api-tls = true\n\
+         [MITM]\nca-p12 = {}\nca-passphrase = {PASSWORD}\n\
+         [Rule]\nFINAL,DIRECT\n",
+        ca.p12_base64
     ));
-    std::fs::write(
-        &profile,
-        format!(
-            "[General]\nhttp-api = {PASSWORD}@127.0.0.1:{port}\nhttp-api-tls = true\n\
-             [MITM]\nca-p12 = {encoded}\nca-passphrase = {PASSWORD}\n\
-             [Rule]\nFINAL,DIRECT\n"
-        ),
-    )
-    .unwrap();
-    let child = spike_command()
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -76,12 +29,10 @@ async fn serves_authenticated_https_with_mitm_ca() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut runtime = RunningSpike { child, profile };
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
     let client = reqwest::Client::builder()
-        .add_root_certificate(ca)
+        .add_root_certificate(ca.reqwest_certificate())
         .no_proxy()
         .build()
         .unwrap();
@@ -100,7 +51,7 @@ async fn serves_authenticated_https_with_mitm_ca() {
             }
             Err(error) => {
                 last_error = Some(format!("{error:?}"));
-                if let Some(status) = runtime.child.try_wait().unwrap() {
+                if let Some(status) = runtime.try_wait().unwrap() {
                     panic!("Spike exited before HTTPS startup: {status}");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -108,16 +59,4 @@ async fn serves_authenticated_https_with_mitm_ca() {
         }
     }
     panic!("HTTPS control API did not become ready: {last_error:?}");
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

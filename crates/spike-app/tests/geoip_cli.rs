@@ -1,17 +1,16 @@
 #![cfg(unix)]
 
-use serde_json::Value;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
 
-static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+use runtime::{ReadyMode, RunningSpike as SharedRunningSpike, TempRoot, spike_binary};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
 
 struct RunningSpike {
-    child: Child,
-    root: PathBuf,
+    _inner: SharedRunningSpike,
     socket: PathBuf,
 }
 
@@ -21,81 +20,42 @@ impl RunningSpike {
     }
 
     fn start_with_databases(load_databases: bool) -> Self {
-        spike_core::runtime::ensure_rustls_provider();
-        // Tests in this file run in parallel, and the clock alone can repeat
-        // within a microsecond.
-        let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "sgc-{}-{id}-{:x}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.conf");
-        std::fs::write(
-            &profile,
-            "[General]\nmixed-port = 0\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
+        let root = TempRoot::new("sgc");
         let socket = root.join("control.sock");
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../testdata/fixtures")
             .canonicalize()
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(["run", "--file"])
-            .arg(&profile)
-            .args(["--mixed-port", "0", "--no-profile-watch", "--api-socket"])
-            .arg(&socket)
-            .arg("--cache-dir")
-            .arg(root.join("cache"))
-            .arg("--state-dir")
-            .arg(root.join("state"))
-            .arg("--runtime-dir")
-            .arg(root.join("run"))
-            .env(
-                "SPIKE_GEOIP_DB",
-                if load_databases {
-                    fixtures.join("GeoLite2-Country-Test.mmdb")
-                } else {
-                    root.join("missing-country.mmdb")
-                },
-            )
-            .env(
-                "SPIKE_ASN_DB",
-                if load_databases {
-                    fixtures.join("GeoLite2-ASN-Test.mmdb")
-                } else {
-                    root.join("missing-asn.mmdb")
-                },
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child,
-            root,
-            socket,
+        let geoip_db = if load_databases {
+            fixtures.join("GeoLite2-Country-Test.mmdb")
+        } else {
+            root.join("missing-country.mmdb")
         };
-        for _ in 0..200 {
-            if UnixStream::connect(&runtime.socket).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control socket startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        let asn_db = if load_databases {
+            fixtures.join("GeoLite2-ASN-Test.mmdb")
+        } else {
+            root.join("missing-asn.mmdb")
+        };
+        let inner = SharedRunningSpike::builder("sgc")
+            .root(root)
+            .profile("[General]\nmixed-port = 0\n[Rule]\nFINAL,DIRECT\n")
+            .listen(None)
+            .mixed_port(Some(0))
+            .no_api_port()
+            .no_profile_watch()
+            .api_socket(&socket)
+            .env("SPIKE_GEOIP_DB", geoip_db)
+            .env("SPIKE_ASN_DB", asn_db)
+            .ready_mode(ReadyMode::UnixSocket)
+            .start();
+        Self {
+            _inner: inner,
+            socket,
         }
-        panic!("Spike control socket did not become ready");
     }
 
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_spike"))
+        Command::new(spike_binary())
             .args(args)
             .arg("--socket")
             .arg(&self.socket)
@@ -199,16 +159,6 @@ fn geoip_compat_api_keeps_null_fields_without_databases() {
             "address":"203.0.113.7", "country":null, "asn":null, "organization":null, "geoip-db-date":null, "asn-db-date":null
         })
     );
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        if self.child.try_wait().unwrap().is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
 }
 
 #[test]

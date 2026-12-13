@@ -1,50 +1,17 @@
-use std::net::{Ipv4Addr, TcpListener as StdTcpListener};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, reserve_ports, spike_command};
+use std::net::Ipv4Addr;
+use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct RunningSpike {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<_> = (0..count)
-        .map(|_| StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect()
-}
-
-async fn wait_for_listener(runtime: &mut RunningSpike, port: u16) {
-    for _ in 0..120 {
-        if TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        if let Some(status) = runtime.child.try_wait().unwrap() {
-            panic!("Spike exited before port forward became ready: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("port forward on {port} did not become ready");
+async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    runtime
+        .wait_for_tcp_async((Ipv4Addr::LOCALHOST, port), Duration::from_secs(3))
+        .await;
 }
 
 async fn assert_round_trip(port: u16, payload: &[u8]) {
@@ -82,28 +49,17 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
         }
     });
 
-    let profile = std::env::temp_dir().join(format!(
-        "spike-port-forward-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    let root = TempRoot::new("spike-port-forward");
+    let profile = root.write_profile(format!(
+        "[General]\nloglevel = error\nhttp-api=mock-secret@127.0.0.1:1\n\
+         [Port Forwarding]\n\
+         127.0.0.1:{} 127.0.0.1:{target_port} policy=DIRECT\n\
+         127.0.0.1:{} 127.0.0.1:{target_port}\n\
+         [Rule]\nDEST-PORT,{target_port},DIRECT\nFINAL,REJECT\n",
+        ports[0], ports[1]
     ));
-    std::fs::write(
-        &profile,
-        format!(
-            "[General]\nloglevel = error\nhttp-api=mock-secret@127.0.0.1:1\n\
-             [Port Forwarding]\n\
-             127.0.0.1:{} 127.0.0.1:{target_port} policy=DIRECT\n\
-             127.0.0.1:{} 127.0.0.1:{target_port}\n\
-             [Rule]\nDEST-PORT,{target_port},DIRECT\nFINAL,REJECT\n",
-            ports[0], ports[1]
-        ),
-    )
-    .unwrap();
-    let child = spike_command()
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -118,10 +74,8 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut runtime = RunningSpike { child, profile };
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
     wait_for_listener(&mut runtime, ports[0]).await;
     wait_for_listener(&mut runtime, ports[1]).await;
 
@@ -161,23 +115,11 @@ async fn forwards_with_fixed_policy_and_rule_matching() {
 #[test]
 fn effective_config_lists_port_forward_listener() {
     let ports = reserve_ports(2);
-    let profile = std::env::temp_dir().join(format!(
-        "spike-port-forward-effective-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    let root = TempRoot::new("spike-port-forward-effective");
+    let profile = root.write_profile(format!(
+        "[Port Forwarding]\n127.0.0.1:{} service.example.test:443 policy=DIRECT\n[Rule]\nFINAL,DIRECT\n",
+        ports[0]
     ));
-    std::fs::write(
-        &profile,
-        format!(
-            "[Port Forwarding]\n127.0.0.1:{} service.example.test:443 policy=DIRECT\n[Rule]\nFINAL,DIRECT\n",
-            ports[0]
-        ),
-    )
-    .unwrap();
     let output = spike_command()
         .args([
             "effective",
@@ -190,7 +132,6 @@ fn effective_config_lists_port_forward_listener() {
         ])
         .output()
         .unwrap();
-    let _ = std::fs::remove_file(&profile);
     assert!(
         output.status.success(),
         "{}",
@@ -207,16 +148,4 @@ fn effective_config_lists_port_forward_listener() {
                     && listener["address"] == format!("127.0.0.1:{}", ports[0])
             })
     );
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

@@ -1,107 +1,14 @@
+#[path = "support/mock_api.rs"]
+mod mock_api;
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use mock_api::MockApi;
+use runtime::spike_binary;
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-type DynamicResponse = Box<dyn Fn(&str) -> String + Send>;
-
-struct MockApi {
-    url: String,
-    requests: Receiver<String>,
-    worker: JoinHandle<()>,
-    count: usize,
-}
-
-impl MockApi {
-    fn start(responses: Vec<String>) -> Self {
-        Self::start_dynamic(
-            responses
-                .into_iter()
-                .map(|response| Box::new(move |_: &str| response.clone()) as DynamicResponse)
-                .collect(),
-        )
-    }
-
-    fn start_dynamic(responses: Vec<DynamicResponse>) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let count = responses.len();
-        let (sender, requests) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            for response_for_request in responses {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "CLI did not make a request");
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => panic!("accept failed: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(15)))
-                    .unwrap();
-                let mut bytes = Vec::new();
-                let mut header_end = None;
-                loop {
-                    let mut chunk = [0u8; 2048];
-                    let size = stream.read(&mut chunk).unwrap();
-                    assert!(size > 0, "client closed before sending the request");
-                    bytes.extend_from_slice(&chunk[..size]);
-                    if header_end.is_none() {
-                        header_end = bytes
-                            .windows(4)
-                            .position(|part| part == b"\r\n\r\n")
-                            .map(|index| index + 4);
-                    }
-                    if let Some(end) = header_end {
-                        let headers = String::from_utf8_lossy(&bytes[..end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|value| value.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if bytes.len() >= end + length {
-                            break;
-                        }
-                    }
-                }
-                let request = String::from_utf8(bytes).unwrap();
-                let response_body = response_for_request(&request);
-                sender.send(request).unwrap();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                    response_body.len()
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-        });
-        Self {
-            url,
-            requests,
-            worker,
-            count,
-        }
-    }
-
-    fn finish(self) -> Vec<String> {
-        let requests = (0..self.count)
-            .map(|_| self.requests.recv_timeout(Duration::from_secs(15)).unwrap())
-            .collect();
-        self.worker.join().unwrap();
-        requests
-    }
-}
+use std::process::{Command, Output, Stdio};
 
 #[test]
 fn module_enable_uses_a_namespaced_task_and_boolean_changes() {
@@ -122,7 +29,7 @@ fn module_enable_uses_a_namespaced_task_and_boolean_changes() {
             .to_string()
         }),
     ]);
-    let output = run(&[
+    let task = run_json(&[
         "module",
         "enable",
         "Ads",
@@ -131,12 +38,6 @@ fn module_enable_uses_a_namespaced_task_and_boolean_changes() {
         &api.url,
         "--json",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let task: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(task["status"], "running");
     let requests = api.finish();
     assert!(requests[0].starts_with("GET /spike/module-updates HTTP/1.1"));
@@ -161,15 +62,9 @@ fn module_show_encodes_the_name_and_prints_loaded_sections_and_source() {
         })
         .to_string(),
     ]);
-    let output = run(&[
+    let stdout = run_ok(&[
         "module", "show", "Mock Ads", "--source", "local", "--url", &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.starts_with("Mock Ads (local, on)\n#!name=Mock Ads\narguments: host\n"));
     assert!(stdout.contains("[Rule]\n  DOMAIN,mock.example.test,REJECT\n--- source ---\n"));
     assert!(stdout.contains("DOMAIN,{{{host}}},REJECT"));
@@ -195,25 +90,37 @@ fn module_list_prints_source_type_state_and_description() {
         })
         .to_string(),
     ]);
-    let output = run(&["module", "list", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stdout = run_ok(&["module", "list", "--url", &api.url]);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        stdout,
         "[on]  Mock Ads (local, local) version=2 modified=7 sections=Rule:2,Host:1 - Blocks mock ads\n\
          [off] Mock Remote (installed, remote) [shadowed] error=mock\n"
     );
     assert!(api.finish()[0].starts_with("GET /spike/modules HTTP/1.1"));
 }
 
-fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args(args)
-        .output()
-        .unwrap()
+fn run(args: &[&str]) -> Output {
+    Command::new(spike_binary()).args(args).output().unwrap()
+}
+
+fn run_ok(args: &[&str]) -> String {
+    let output = run(args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_json(args: &[&str]) -> Value {
+    let output = run(args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -352,13 +259,7 @@ fn global_raw_works_before_and_after_nested_commands() {
         vec!["--raw", "dump", "summary", "--url", &api.url],
         vec!["dump", "summary", "--raw", "--url", &api.url],
     ] {
-        let output = run(&args);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let value = run_json(&args);
         assert_eq!(value["interfaces"], serde_json::json!(["en0"]));
     }
     for request in api.finish() {
@@ -413,13 +314,7 @@ fn environment_aggregates_live_routing_groups_and_features() {
         r#"{"schema_version":1,"ok":true,"features":[{"name":"rewrite","label":"Rewrite","enabled":true,"mutable":true,"available":true}]}"#,
     ];
     let api = MockApi::start(responses.iter().map(ToString::to_string).collect());
-    let output = run(&["environment", "--url", &api.url, "--raw"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let environment: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let environment = run_json(&["environment", "--url", &api.url, "--raw"]);
     assert_eq!(environment["profile"], "Default.conf");
     assert_eq!(environment["profile_revision"], 7);
     assert_eq!(environment["outbound"]["mode"], "rule");
@@ -437,9 +332,7 @@ fn environment_aggregates_live_routing_groups_and_features() {
     }
 
     let api = MockApi::start(responses.iter().map(ToString::to_string).collect());
-    let output = run(&["environment", "--url", &api.url]);
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = run_ok(&["environment", "--url", &api.url]);
     assert!(text.contains("mode: rule"), "{text}");
     assert!(text.contains("group Proxy: Node"), "{text}");
     assert!(text.contains("feature rewrite: on"), "{text}");
@@ -455,7 +348,7 @@ fn set_applies_validated_environment_changes_through_native_routes() {
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","member":"Node","override_active":true}"#.into(),
         r#"{"ok":true,"name":"rewrite","enabled":true}"#.into(),
     ]);
-    let output = run(&[
+    let result = run_json(&[
         "set",
         "ProxyMode=1",
         "AllProxyModePolicyNameKey=Proxy",
@@ -465,12 +358,6 @@ fn set_applies_validated_environment_changes_through_native_routes() {
         &api.url,
         "--raw",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["applied"].as_array().unwrap().len(), 4);
     assert_eq!(result["applied"][0]["key"], "outbound.mode");
     assert_eq!(result["applied"][1]["value"], "Proxy");
@@ -580,22 +467,19 @@ fn security_ban_commands_use_authenticated_control_routes() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"bans":[{"address":"192.0.2.10","expires_at_unix_ms":12345}]}"#.into(),
     ]);
-    let output = run(&[
+    let bans = run_json(&[
         "security", "ban", "list", "--url", &api.url, "--bearer", "secret", "--raw",
     ]);
-    assert!(output.status.success());
-    let bans: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(bans["bans"][0]["address"], "192.0.2.10");
     let request = api.finish().remove(0);
     assert!(request.starts_with("GET /spike/security/bans HTTP/1.1"));
     assert!(request.contains("Bearer secret"));
 
     let api = MockApi::start(vec![r#"{"schema_version":1,"ok":true,"cleared":2}"#.into()]);
-    let output = run(&[
+    let output = run_ok(&[
         "security", "ban", "clear", "--url", &api.url, "--bearer", "secret",
     ]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("cleared 2"));
+    assert!(output.contains("cleared 2"));
     let request = api.finish().remove(0);
     assert!(request.starts_with("DELETE /spike/security/bans HTTP/1.1"));
     assert!(request.contains("Bearer secret"));
@@ -604,7 +488,7 @@ fn security_ban_commands_use_authenticated_control_routes() {
 #[test]
 fn profile_switch_and_script_run_use_authenticated_control_requests() {
     let profile = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":3}"#.into()]);
-    let output = run(&[
+    let output = run_ok(&[
         "profile",
         "switch",
         "Work",
@@ -613,12 +497,7 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
         "--bearer",
         "secret",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("active profile: Work"));
+    assert!(output.contains("active profile: Work"));
     let request = profile.finish().remove(0);
     assert!(request.starts_with("POST /spike/profiles/switch HTTP/1.1"));
     assert!(
@@ -628,7 +507,7 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
     assert!(request.contains(r#""name":"Work""#));
 
     let alias = MockApi::start(vec![r#"{"ok":true,"name":"Work","revision":4}"#.into()]);
-    let output = run(&[
+    let output = run_ok(&[
         "switch-profile",
         "Work",
         "--url",
@@ -636,24 +515,13 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
         "--bearer",
         "secret",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("active profile: Work"));
+    assert!(output.contains("active profile: Work"));
     let request = alias.finish().remove(0);
     assert!(request.starts_with("POST /spike/profiles/switch HTTP/1.1"));
     assert!(request.contains(r#""name":"Work""#));
 
     let script = MockApi::start(vec![r#"{"ok":true,"result":"done"}"#.into()]);
-    let output = run(&["script", "run", "Refresh", "--url", &script.url, "--json"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let response = run_json(&["script", "run", "Refresh", "--url", &script.url, "--json"]);
     assert_eq!(response["result"], "done");
     let request = script.finish().remove(0);
     assert!(request.starts_with("POST /spike/scripts/cron/evaluate HTTP/1.1"));
@@ -663,9 +531,8 @@ fn profile_switch_and_script_run_use_authenticated_control_requests() {
 #[test]
 fn stop_requests_graceful_shutdown_over_the_control_api() {
     let api = MockApi::start(vec![r#"{"ok":true,"stopping":true}"#.into()]);
-    let output = run(&["stop", "--url", &api.url, "--bearer", "secret"]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("shutdown requested"));
+    let output = run_ok(&["stop", "--url", &api.url, "--bearer", "secret"]);
+    assert!(output.contains("shutdown requested"));
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/stop HTTP/1.1"));
     assert!(
@@ -704,19 +571,15 @@ fn profile_diff_falls_back_to_older_control_response() {
         r#"{"ok":true,"changed":true,"changes":[{"op":"add","text":"[Rule] DOMAIN,a.test,Proxy"}]}"#
             .into(),
     ]);
-    let output = run(&["profile", "diff", "--url", &api.url]);
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim_end(),
-        "add [Rule] DOMAIN,a.test,Proxy"
-    );
+    let output = run_ok(&["profile", "diff", "--url", &api.url]);
+    assert_eq!(output.trim_end(), "add [Rule] DOMAIN,a.test,Proxy");
     api.finish();
 }
 
 #[test]
 fn managed_profile_update_uses_authenticated_control_request() {
     let api = MockApi::start(vec![r#"{"updated":true,"revision":4}"#.into()]);
-    let output = run(&[
+    let output = run_ok(&[
         "managed-profile",
         "update",
         "--url",
@@ -724,15 +587,7 @@ fn managed_profile_update_uses_authenticated_control_request() {
         "--bearer",
         "secret",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "managed profile updated (revision 4)"
-    );
+    assert_eq!(output.trim(), "managed profile updated (revision 4)");
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/managed-profile/update HTTP/1.1"));
     assert!(
@@ -746,13 +601,8 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     let features = MockApi::start(vec![
         r#"{"ok":true,"features":[{"name":"mitm","enabled":true,"mutable":true,"available":true}]}"#.into(),
     ]);
-    let output = run(&["feature", "list", "--url", &features.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("mitm\ton"));
+    let output = run_ok(&["feature", "list", "--url", &features.url]);
+    assert!(output.contains("mitm\ton"));
     assert!(
         features
             .finish()
@@ -763,11 +613,8 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     let feature = MockApi::start(vec![
         r#"{"ok":true,"features":[{"name":"system_proxy","enabled":false,"mutable":false,"available":false}]}"#.into(),
     ]);
-    let output = run(&["feature", "get", "system-proxy", "--url", &feature.url]);
-    assert!(output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("system_proxy: off (fixed, unavailable)")
-    );
+    let output = run_ok(&["feature", "get", "system-proxy", "--url", &feature.url]);
+    assert!(output.contains("system_proxy: off (fixed, unavailable)"));
     feature.finish();
 
     let unknown = MockApi::start(vec![r#"{"ok":true,"features":[]}"#.into()]);
@@ -778,12 +625,7 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     let update = MockApi::start(vec![
         r#"{"ok":true,"name":"rewrite","enabled":false}"#.into(),
     ]);
-    let output = run(&["feature", "set", "rewrite", "off", "--url", &update.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_ok(&["feature", "set", "rewrite", "off", "--url", &update.url]);
     let request = update.finish().remove(0);
     assert!(request.starts_with("POST /spike/features HTTP/1.1"));
     assert!(request.contains(r#""name":"rewrite""#));
@@ -792,7 +634,7 @@ fn feature_summary_and_script_log_use_native_control_routes() {
     let capture = MockApi::start(vec![
         r#"{"ok":true,"name":"http_capture","enabled":true}"#.into(),
     ]);
-    let output = run(&[
+    run_ok(&[
         "feature",
         "set",
         "http-capture",
@@ -800,23 +642,17 @@ fn feature_summary_and_script_log_use_native_control_routes() {
         "--url",
         &capture.url,
     ]);
-    assert!(output.status.success());
     let request = capture.finish().remove(0);
     assert!(request.contains(r#""name":"http_capture""#));
 
     let summary = MockApi::start(vec![
         r#"{"ok":true,"interfaces":["en0"],"addresses":["192.0.2.2"],"network_type":"wifi","ssid":"Office","routers":["192.0.2.1"],"dns_servers":["1.1.1.1:53"],"warnings":[]}"#.into(),
     ]);
-    let output = run(&["summary", "--url", &summary.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("interfaces: en0"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("addresses: 192.0.2.2"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("network_type: wifi"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("ssid: Office"));
+    let output = run_ok(&["summary", "--url", &summary.url]);
+    assert!(output.contains("interfaces: en0"));
+    assert!(output.contains("addresses: 192.0.2.2"));
+    assert!(output.contains("network_type: wifi"));
+    assert!(output.contains("ssid: Office"));
     assert!(
         summary
             .finish()
@@ -828,13 +664,8 @@ fn feature_summary_and_script_log_use_native_control_routes() {
         r#"{"ok":true,"events":[{"kind":"script.log","data":{"script":"Refresh","content":"done"}}]}"#
             .into(),
     ]);
-    let output = run(&["script-log", "--script", "Refresh", "--url", &records.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("script.log\tRefresh\tdone"));
+    let output = run_ok(&["script-log", "--script", "Refresh", "--url", &records.url]);
+    assert!(output.contains("script.log\tRefresh\tdone"));
     assert!(
         records
             .finish()
@@ -849,7 +680,7 @@ fn logbook_filters_by_script_and_uses_native_control_route() {
         r#"{"ok":true,"events":[{"kind":"script.logbook","data":{"script":"Daily","content":"complete"}}]}"#
             .into(),
     ]);
-    let output = run(&[
+    let output = run_ok(&[
         "logbook",
         "--script",
         "Daily",
@@ -858,12 +689,7 @@ fn logbook_filters_by_script_and_uses_native_control_route() {
         "--url",
         &records.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("script.logbook\tDaily\tcomplete"));
+    assert!(output.contains("script.logbook\tDaily\tcomplete"));
     assert!(
         records
             .finish()
@@ -876,13 +702,8 @@ fn logbook_filters_by_script_and_uses_native_control_route() {
 fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
     let response = r#"{"schema_version":1,"ok":true,"revision":7,"policies":[{"name":"DIRECT","type":"direct","udp":true},{"name":"Tunnel","type":"wireguard","udp":true,"wireguard":{"state":"ready","transport":"direct","active_tcp":2,"active_udp":1,"peers":[{"endpoint":"example.test:51820","transport":"direct","allowed_ip_routes":1,"handshake_state":"ready"}]}}]}"#;
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["proxy-runtime-status", "Tunnel", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let output = run_ok(&["proxy-runtime-status", "Tunnel", "--url", &api.url]);
+    let stdout = output;
     assert!(stdout.contains("Tunnel\twireguard\tready\t2 active TCP\t1 active UDP"));
     assert!(stdout.contains("example.test:51820\tready"));
     assert!(api.finish()[0].starts_with("GET /spike/policies HTTP/1.1"));
@@ -897,18 +718,14 @@ fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
     api.finish();
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["proxy-runtime-status", "--raw", "--url", &api.url]);
-    assert!(output.status.success());
-    let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let inventory = run_json(&["proxy-runtime-status", "--raw", "--url", &api.url]);
     assert_eq!(inventory["revision"], 7);
     assert_eq!(inventory["policies"].as_array().unwrap().len(), 1);
     assert_eq!(inventory["policies"][0]["name"], "Tunnel");
     api.finish();
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["policy", "list", "--raw", "--url", &api.url]);
-    assert!(output.status.success());
-    let inventory: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let inventory = run_json(&["policy", "list", "--raw", "--url", &api.url]);
     assert_eq!(inventory["policies"].as_array().unwrap().len(), 2);
     api.finish();
 }
@@ -917,13 +734,8 @@ fn proxy_runtime_status_reports_protocol_state_and_rejects_plain_policies() {
 fn policy_avoid_commands_use_the_avoidance_route() {
     let response = r#"{"schema_version":1,"ok":true,"revision":3,"policies":["A"]}"#;
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["policy", "avoid", "add", "A", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "A\n");
+    let output = run_ok(&["policy", "avoid", "add", "A", "--url", &api.url]);
+    assert_eq!(output, "A\n");
     let request = &api.finish()[0];
     assert!(request.starts_with("POST /spike/policies/avoided HTTP/1.1"));
     let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -933,9 +745,7 @@ fn policy_avoid_commands_use_the_avoidance_route() {
     );
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["policy", "avoid", "--raw", "--url", &api.url]);
-    assert!(output.status.success());
-    let avoidance: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let avoidance = run_json(&["policy", "avoid", "--raw", "--url", &api.url]);
     assert_eq!(avoidance["policies"], serde_json::json!(["A"]));
     assert!(api.finish()[0].starts_with("GET /spike/policies/avoided HTTP/1.1"));
 
@@ -960,13 +770,12 @@ fn profile_section_reads_and_replaces_the_file_holding_the_section() {
     std::fs::write(&proxies, "[Proxy]\nA = direct\n").unwrap();
     let main_arg = main.to_str().unwrap();
 
-    let output = run(&["profile", "section", "-f", main_arg, "proxy"]);
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "A = direct\n");
+    let output = run_ok(&["profile", "section", "-f", main_arg, "proxy"]);
+    assert_eq!(output, "A = direct\n");
 
     let body = root.join("body.txt");
     std::fs::write(&body, "B = direct\n").unwrap();
-    let output = run(&[
+    run_ok(&[
         "profile",
         "section",
         "-f",
@@ -975,11 +784,6 @@ fn profile_section_reads_and_replaces_the_file_holding_the_section() {
         "--replace",
         body.to_str().unwrap(),
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(
         std::fs::read_to_string(&proxies).unwrap(),
         "[Proxy]\nB = direct\n"
@@ -1017,7 +821,7 @@ fn capture_filter_command_merges_flags_into_the_current_filter() {
         status("none", ""),
         status("include", r#""example.test""#),
     ]);
-    let output = run(&[
+    let output = run_ok(&[
         "capture",
         "filter",
         "--mode",
@@ -1027,12 +831,7 @@ fn capture_filter_command_merges_flags_into_the_current_filter() {
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = output;
     assert!(
         stdout.contains("mode: include\nkeywords: example.test\n"),
         "{stdout}"
@@ -1053,8 +852,7 @@ fn capture_filter_command_merges_flags_into_the_current_filter() {
     );
 
     let api = MockApi::start(vec![status("none", ""), status("none", "")]);
-    let output = run(&["capture", "stop", "--url", &api.url]);
-    assert!(output.status.success());
+    run_ok(&["capture", "stop", "--url", &api.url]);
     let requests = api.finish();
     assert!(requests[1].starts_with("PUT /spike/http-capture HTTP/1.1"));
     let body: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
@@ -1062,8 +860,7 @@ fn capture_filter_command_merges_flags_into_the_current_filter() {
     assert_eq!(body["capture_filter"]["hide_udp"], true);
 
     let api = MockApi::start(vec![status("none", "")]);
-    let output = run(&["capture", "filter", "--url", &api.url]);
-    assert!(output.status.success());
+    run_ok(&["capture", "filter", "--url", &api.url]);
     assert_eq!(api.finish().len(), 1, "no flags only reads the filter");
 }
 
@@ -1071,19 +868,12 @@ fn capture_filter_command_merges_flags_into_the_current_filter() {
 fn device_commands_use_validated_inventory_and_override_routes() {
     let response = r#"{"schema_version":1,"ok":true,"revision":4,"devices":[{"mac_address":"AA:BB:CC:DD:EE:FF","name":"Laptop","source":"override"}]}"#;
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["device", "list", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("AA:BB:CC:DD:EE:FF\tLaptop\toverride")
-    );
+    let output = run_ok(&["device", "list", "--url", &api.url]);
+    assert!(output.contains("AA:BB:CC:DD:EE:FF\tLaptop\toverride"));
     assert!(api.finish()[0].starts_with("GET /spike/devices HTTP/1.1"));
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&[
+    let device = run_json(&[
         "device",
         "show",
         "aa:bb:cc:dd:ee:ff",
@@ -1091,13 +881,11 @@ fn device_commands_use_validated_inventory_and_override_routes() {
         "--url",
         &api.url,
     ]);
-    assert!(output.status.success());
-    let device: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(device["name"], "Laptop");
     api.finish();
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&[
+    run_ok(&[
         "device",
         "set",
         "aa:bb:cc:dd:ee:ff",
@@ -1105,14 +893,12 @@ fn device_commands_use_validated_inventory_and_override_routes() {
         "--url",
         &api.url,
     ]);
-    assert!(output.status.success());
     let request = api.finish().remove(0);
     assert!(request.starts_with("PUT /spike/devices/AA:BB:CC:DD:EE:FF HTTP/1.1"));
     assert!(request.contains(r#""name":"Laptop""#));
 
     let api = MockApi::start(vec![response.into()]);
-    let output = run(&["device", "clear", "aa:bb:cc:dd:ee:ff", "--url", &api.url]);
-    assert!(output.status.success());
+    run_ok(&["device", "clear", "aa:bb:cc:dd:ee:ff", "--url", &api.url]);
     assert!(api.finish()[0].starts_with("DELETE /spike/devices/AA:BB:CC:DD:EE:FF HTTP/1.1"));
 }
 
@@ -1141,7 +927,7 @@ fn policy_bandwidth_command_waits_and_emits_one_final_json_result() {
     completed["bytes"] = 1000.into();
     completed["bytes_per_second"] = 500.into();
     let api = MockApi::start(vec![queued.to_string(), completed.to_string()]);
-    let output = run(&[
+    let result = run_json(&[
         "test-policy-bandwidth",
         "download",
         "Proxy",
@@ -1151,12 +937,6 @@ fn policy_bandwidth_command_waits_and_emits_one_final_json_result() {
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["status"], "completed");
     assert_eq!(result["bytes_per_second"], 500);
     let requests = api.finish();
@@ -1195,7 +975,7 @@ fn rule_matching_benchmark_sends_bounded_request() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"host":"example.test","port":443,"requested_iterations":20,"iterations":20,"elapsed_ns":2000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
     ]);
-    let output = run(&[
+    let output = run_ok(&[
         "benchmark",
         "rule-matching",
         "--host",
@@ -1205,12 +985,7 @@ fn rule_matching_benchmark_sends_bounded_request() {
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("20/20 samples"));
+    assert!(output.contains("20/20 samples"));
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/benchmarks/rule-matching HTTP/1.1"));
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1224,9 +999,8 @@ fn rule_matching_benchmark_defaults_to_random_hosts() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"port":443,"requested_iterations":1000,"iterations":1000,"elapsed_ns":100000,"average_ns":100,"minimum_ns":50,"maximum_ns":150,"truncated":false}"#.into(),
     ]);
-    let output = run(&["benchmark", "rule-matching", "--url", &api.url]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("random hosts"));
+    let output = run_ok(&["benchmark", "rule-matching", "--url", &api.url]);
+    assert!(output.contains("random hosts"));
     let request = api.finish().remove(0);
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(body.get("host").is_none());
@@ -1248,9 +1022,7 @@ fn encryption_benchmark_requests_data_size_and_reports_cipher_throughput() {
         })
         .to_string(),
     ]);
-    let output = run(&["benchmark", "encryption", "8", "--url", &api.url]);
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = run_ok(&["benchmark", "encryption", "8", "--url", &api.url]);
     assert!(text.contains("8 MiB per algorithm"));
     assert!(text.contains("aes-128-gcm: encrypt 123.4 MiB/s, decrypt 234.5 MiB/s"));
     let request = api.finish().remove(0);
@@ -1263,7 +1035,7 @@ fn encryption_benchmark_requests_data_size_and_reports_cipher_throughput() {
 #[test]
 fn set_log_level_uses_native_control_route() {
     let api = MockApi::start(vec![r#"{"ok":true,"level":"debug"}"#.into()]);
-    let output = run(&[
+    let output = run_ok(&[
         "set-log-level",
         "verbose",
         "--url",
@@ -1271,15 +1043,7 @@ fn set_log_level_uses_native_control_route() {
         "--bearer",
         "secret",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "log level: debug"
-    );
+    assert_eq!(output.trim(), "log level: debug");
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/logs/level HTTP/1.1"));
     assert!(
@@ -1295,7 +1059,7 @@ fn resource_update_can_return_a_valid_running_task_without_waiting() {
     let api = MockApi::start(vec![
         r#"{"schema_version":3,"id":7,"task_namespace":"runtime-one","status":"running","provider_id":"source-a","started_at_unix_ms":1}"#.into(),
     ]);
-    let output = run(&[
+    let task = run_json(&[
         "resource",
         "update",
         "source-a",
@@ -1304,12 +1068,6 @@ fn resource_update_can_return_a_valid_running_task_without_waiting() {
         &api.url,
         "--json",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let task: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(task["id"], 7);
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/provider-refreshes HTTP/1.1"));
@@ -1321,32 +1079,20 @@ fn surge_style_group_and_resource_commands_use_existing_control_operations() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":4,"groups":[{"name":"Proxy","kind":"select","members":["Node"],"selected":"Node","override_member":"Node"}]}"#.into(),
     ]);
-    let output = run(&["policy-group", "get", "Proxy", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let group: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let group = run_json(&["policy-group", "get", "Proxy", "--url", &api.url, "--raw"]);
     assert_eq!(group["selected"], "Node");
     assert!(api.finish()[0].starts_with("GET /spike/groups HTTP/1.1"));
 
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":4,"group":"Proxy","member":"Node","override_active":false,"active_retest":{"examined":0,"pending":0,"unaffected":0,"unchanged":0,"kill_requested":0,"indeterminate":false}}"#.into(),
     ]);
-    let output = run(&["policy-group", "set", "Proxy", "auto", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_ok(&["policy-group", "set", "Proxy", "auto", "--url", &api.url]);
     assert!(api.finish()[0].starts_with("DELETE /spike/select HTTP/1.1"));
 
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":4,"group":"Proxy","member":"Node","override_active":true,"active_retest":{"examined":0,"pending":0,"unaffected":0,"unchanged":0,"kill_requested":0,"indeterminate":false}}"#.into(),
     ]);
-    let output = run(&["policy-group", "set", "Proxy", "Node", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_ok(&["policy-group", "set", "Proxy", "Node", "--url", &api.url]);
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/select HTTP/1.1"));
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1356,7 +1102,7 @@ fn surge_style_group_and_resource_commands_use_existing_control_operations() {
     let api = MockApi::start(vec![
         r#"{"schema_version":3,"id":8,"task_namespace":"runtime-one","status":"running","started_at_unix_ms":1}"#.into(),
     ]);
-    let output = run(&[
+    run_ok(&[
         "external-resource",
         "update",
         "all",
@@ -1365,11 +1111,6 @@ fn surge_style_group_and_resource_commands_use_existing_control_operations() {
         &api.url,
         "--raw",
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/provider-refreshes HTTP/1.1"));
     let body = request.split_once("\r\n\r\n").unwrap().1;
@@ -1384,9 +1125,7 @@ fn surge_style_mode_and_global_policy_preserve_outbound_semantics() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"mode":"global","global_policy":"Proxy"}"#.into(),
     ]);
-    let output = run(&["mode", "set", "proxy", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let outbound: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let outbound = run_json(&["mode", "set", "proxy", "--url", &api.url, "--raw"]);
     assert_eq!(outbound["mode"], "global");
     let request = api.finish().remove(0);
     assert!(request.starts_with("PUT /spike/outbound HTTP/1.1"));
@@ -1396,13 +1135,7 @@ fn surge_style_mode_and_global_policy_preserve_outbound_semantics() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"mode":"rule","global_policy":"New"}"#.into(),
     ]);
-    let output = run(&["global-policy", "set", "New", "--url", &api.url, "--raw"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = run_json(&["global-policy", "set", "New", "--url", &api.url, "--raw"]);
     assert_eq!(result["mode"], "rule");
     assert_eq!(result["policy"], "New");
     let request = api.finish().remove(0);
@@ -1417,18 +1150,14 @@ fn surge_style_kill_and_flush_dns_use_native_control_routes() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"id":42,"already_requested":false}"#.into(),
     ]);
-    let output = run(&["kill", "42", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let killed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let killed = run_json(&["kill", "42", "--url", &api.url, "--raw"]);
     assert_eq!(killed["id"], 42);
     assert!(api.finish()[0].starts_with("DELETE /spike/connections/42 HTTP/1.1"));
 
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"cache_entries_removed":2,"fake_ip_entries_removed":1}"#.into(),
     ]);
-    let output = run(&["flush", "dns", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let flushed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let flushed = run_json(&["flush", "dns", "--url", &api.url, "--raw"]);
     assert_eq!(flushed["cache_entries_removed"], 2);
     assert!(api.finish()[0].starts_with("POST /spike/dns/flush HTTP/1.1"));
 }
@@ -1439,9 +1168,8 @@ fn surge_style_policy_test_uses_configured_url_and_reports_probe_failure() {
         r#"{"ok":true,"results":[{"policy":"Proxy","ok":true,"latency_ms":42,"error":null}]}"#
             .into(),
     ]);
-    let output = run(&["test-policy", "Proxy", "--url", &api.url]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Proxy: 42 ms"));
+    let output = run_ok(&["test-policy", "Proxy", "--url", &api.url]);
+    assert!(output.contains("Proxy: 42 ms"));
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/policies/test HTTP/1.1"));
     let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1474,9 +1202,7 @@ fn udp_policy_test_uses_dedicated_control_endpoint() {
         r#"{"ok":true,"revision":3,"policy":"Proxy","underlying":"Node","latency_ms":41,"error":null}"#
             .into(),
     ]);
-    let output = run(&["test-policy-udp", "Proxy", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = run_json(&["test-policy-udp", "Proxy", "--url", &api.url, "--raw"]);
     assert_eq!(result["underlying"], "Node");
     assert_eq!(result["latency_ms"], 41);
     let request = api.finish().remove(0);
@@ -1500,7 +1226,7 @@ fn nat_type_policy_test_uses_dedicated_control_endpoint() {
         r#"{"ok":true,"revision":3,"policy":"Proxy","underlying":"Node","server":"stun.example:3478","mapped_address":"203.0.113.2:53000","nat_type":"unknown","mapping_behavior":null,"filtering_behavior":null,"rfc5780_supported":false,"latency_ms":41,"error":null}"#
             .into(),
     ]);
-    let output = run(&[
+    let result = run_json(&[
         "test-policy-nat-type",
         "Proxy",
         "--server",
@@ -1509,8 +1235,6 @@ fn nat_type_policy_test_uses_dedicated_control_endpoint() {
         &api.url,
         "--raw",
     ]);
-    assert!(output.status.success());
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["mapped_address"], "203.0.113.2:53000");
     assert_eq!(result["nat_type"], "unknown");
     let request = api.finish().remove(0);
@@ -1526,9 +1250,7 @@ fn routed_nat_type_test_uses_current_rule_selection_endpoint() {
         r#"{"ok":true,"revision":3,"policy":"Proxy","matched_rule":"PROTOCOL#2","underlying":"Node","server":"stun.cloudflare.com:3478","mapped_address":"203.0.113.2:53000","nat_type":"unknown","mapping_behavior":null,"filtering_behavior":null,"rfc5780_supported":false,"latency_ms":41,"error":null}"#
             .into(),
     ]);
-    let output = run(&["test", "nat-type", "--url", &api.url]);
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = run_ok(&["test", "nat-type", "--url", &api.url]);
     assert!(text.contains("matched_rule: PROTOCOL#2"));
     assert!(text.contains("mapped_address: 203.0.113.2:53000"));
     let request = api.finish().remove(0);
@@ -1543,9 +1265,7 @@ fn dns_test_reports_each_upstream_and_uses_dedicated_endpoint() {
         r#"{"ok":true,"revision":3,"delay":{"127.0.0.1:53":12500,"dns.example:853":3200},"errors":{}}"#
             .into(),
     ]);
-    let output = run(&["test", "dns", "--url", &api.url]);
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).unwrap();
+    let text = run_ok(&["test", "dns", "--url", &api.url]);
     assert!(text.contains("127.0.0.1:53: 12.50 ms"));
     assert!(text.contains("dns.example:853: 3.20 ms"));
     let request = api.finish().remove(0);
@@ -1674,15 +1394,13 @@ fn external_ip_policy_test_uses_dedicated_control_endpoint() {
         r#"{"ok":true,"revision":3,"policy":"Proxy","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":51,"error":null}"#
             .into(),
     ]);
-    let output = run(&[
+    let result = run_json(&[
         "test-policy-external-ip",
         "Proxy",
         "--url",
         &api.url,
         "--raw",
     ]);
-    assert!(output.status.success());
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["ip"], "203.0.113.42");
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/policies/test-external-ip HTTP/1.1"));
@@ -1715,9 +1433,7 @@ fn routed_external_ip_test_uses_current_rule_selection_endpoint() {
         r#"{"ok":true,"revision":3,"policy":"Proxy","matched_rule":"DOMAIN#2","target":"https://api64.ipify.org","ip":"203.0.113.42","latency_ms":57,"error":null}"#
             .into(),
     ]);
-    let output = run(&["test", "external-ip", "--url", &api.url]);
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = run_ok(&["test", "external-ip", "--url", &api.url]);
     assert!(text.contains("policy: Proxy"));
     assert!(text.contains("matched_rule: DOMAIN#2"));
     assert!(text.contains("ip: 203.0.113.42"));
@@ -1732,9 +1448,7 @@ fn surge_style_test_group_uses_existing_group_probe() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"group":"Proxy","results":[{"member":"Node","ok":true,"latency_ms":42,"error":null}]}"#.into(),
     ]);
-    let output = run(&["test-group", "Proxy", "--url", &api.url, "--raw"]);
-    assert!(output.status.success());
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = run_json(&["test-group", "Proxy", "--url", &api.url, "--raw"]);
     assert_eq!(result["results"][0]["latency_ms"], 42);
     let request = api.finish().remove(0);
     assert!(request.starts_with("POST /spike/groups/test HTTP/1.1"));
@@ -1777,7 +1491,7 @@ fn task_queries_check_runtime_namespace_and_report_failures() {
     let module = MockApi::start(vec![
         r#"{"schema_version":1,"id":"task-1","task_namespace":"runtime-one","status":"succeeded","started_at_unix_ms":1}"#.into(),
     ]);
-    let output = run(&[
+    let output = run_ok(&[
         "module",
         "task",
         "task-1",
@@ -1786,8 +1500,7 @@ fn task_queries_check_runtime_namespace_and_report_failures() {
         "--url",
         &module.url,
     ]);
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Succeeded"));
+    assert!(output.contains("Succeeded"));
     let request = module.finish().remove(0);
     assert!(request.starts_with("GET /spike/module-updates/task-1 HTTP/1.1"));
 
@@ -1831,7 +1544,7 @@ fn log_watch_uses_the_server_cursor_and_namespace() {
         r#"{"schema_version":1,"ok":true,"event_namespace":"runtime-one","sequence":42,"next_sequence":42,"entries":[]}"#.into(),
         r#"{"schema_version":1,"ok":true,"event_namespace":"runtime-one","sequence":43,"next_sequence":43,"entries":[{"event_namespace":"runtime-one","sequence":43,"occurred_at_unix_ms":1,"level":"INFO","target":"test","message":"next","fields":{}}]}"#.into(),
     ]);
-    let output = run(&[
+    let output = run_ok(&[
         "log",
         "watch",
         "--count",
@@ -1841,12 +1554,7 @@ fn log_watch_uses_the_server_cursor_and_namespace() {
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("INFO\ttest\tnext"));
+    assert!(output.contains("INFO\ttest\tnext"));
     let requests = api.finish();
     assert!(requests[0].starts_with("GET /spike/logs?after=0&limit=500 HTTP/1.1"));
     assert!(
@@ -1871,7 +1579,7 @@ fn speed_watch_computes_rates_from_session_counter_deltas() {
         .to_string()
     };
     let api = MockApi::start(vec![response(1000, 100, 200), response(2000, 1100, 2200)]);
-    let output = run(&[
+    let sample = run_json(&[
         "watch",
         "speed",
         "--count",
@@ -1882,12 +1590,6 @@ fn speed_watch_computes_rates_from_session_counter_deltas() {
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let sample: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(sample["upload_bytes_per_second"], 1000);
     assert_eq!(sample["download_bytes_per_second"], 2000);
     let requests = api.finish();
@@ -1903,13 +1605,7 @@ fn geoip_command_queries_the_active_runtime_database() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"ip":"203.0.113.7","database_loaded":false,"country_code":null,"asn":null,"organization":null}"#.into(),
     ]);
-    let output = run(&["geoip", "203.0.113.7", "--json", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let lookup: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let lookup = run_json(&["geoip", "203.0.113.7", "--json", "--url", &api.url]);
     assert_eq!(lookup["ip"], "203.0.113.7");
     assert_eq!(lookup["database_loaded"], false);
     let request = api.finish().remove(0);
@@ -1923,13 +1619,7 @@ fn version_command_uses_running_core_and_controller_versions() {
         r#"{"schema_version":1,"ok":true,"profile":"Default.conf","loaded_at_unix":1,"groups":0,"leaves":0,"rules":1,"geoip_loaded":false,"dns_servers":[],"core_version":"0.1.0-beta.3","core_commit":"abc123","app_version":"0.1.0","platform_os":"macos","platform_os_version":"26.0 (25A1)","platform_arch":"aarch64","device_model":"MacBookPro18,3"}"#.into(),
         r#"{"schema_version":1,"ok":true,"api_version":1,"minimum_supported_api_version":1,"features":{}}"#.into(),
     ]);
-    let output = run(&["version", "--json", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let version: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let version = run_json(&["version", "--json", "--url", &api.url]);
     assert_eq!(version["app_version"], "0.1.0");
     assert_eq!(version["core_commit"], "abc123");
     assert_eq!(version["controller_api_version"], 1);
@@ -1945,13 +1635,7 @@ fn dump_performance_reports_runtime_counters_without_guessing_missing_memory() {
     let api = MockApi::start(vec![
         r#"{"schema_version":1,"ok":true,"revision":3,"uptime_seconds":10,"active_connections":2,"dns_cache_entries":4,"virtual_ip_entries":5,"temporary_rule_entries":1}"#.into(),
     ]);
-    let output = run(&["dump", "performance", "--json", "--url", &api.url]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let performance: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let performance = run_json(&["dump", "performance", "--json", "--url", &api.url]);
     assert_eq!(performance["active_connections"], 2);
     assert_eq!(performance["temporary_rule_entries"], 1);
     assert!(performance.get("resident_bytes").is_none());
@@ -1966,19 +1650,13 @@ fn dump_traffic_stat_records_requests_one_period_and_rejects_mismatched_answers(
         r#"{"schema_version":1,"ok":true,"period":"this-month","started_at_unix":1706745600,"records":[{"host":"a.example.test","policy":"DIRECT","upload_bytes":10,"download_bytes":20}]}"#.into(),
         r#"{"schema_version":1,"ok":true,"period":"today","started_at_unix":1706745600,"records":[]}"#.into(),
     ]);
-    let output = run(&[
+    let stdout = run_ok(&[
         "dump",
         "traffic-stat-records",
         "this-month",
         "--url",
         &api.url,
     ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("period: this-month"), "{stdout}");
     assert!(
         stdout.contains("10\t20\tDIRECT\ta.example.test"),

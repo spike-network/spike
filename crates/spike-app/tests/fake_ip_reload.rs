@@ -1,117 +1,53 @@
 //! Real daemon coverage for Fake-IP generation, persistence and activation failures.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
 use reqwest::blocking::Client;
+use runtime::{ReadyMode, RunningSpike as SharedRunningSpike};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-static NEXT_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+use std::time::{Duration, Instant};
 
 struct RunningSpike {
-    root: PathBuf,
-    child: Child,
-    command: Command,
+    inner: SharedRunningSpike,
     client: Client,
-    url: String,
     mixed_port: u16,
 }
 
 impl RunningSpike {
     fn start() -> Self {
-        spike_core::runtime::ensure_rustls_provider();
-        let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mixed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let api_port = api.local_addr().unwrap().port();
-        let mixed_port = mixed.local_addr().unwrap().port();
-        let root = std::env::temp_dir().join(format!(
-            "fake-ip-http-{}-{:x}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        for name in ["a", "b"] {
-            std::fs::write(
-                root.join(format!("{name}.conf")),
-                "[General]\nhttp-api = mock-secret@127.0.0.1:1\nloglevel = error\n\
-                 ipv6 = true\nhijack-dns = 127.0.0.1:0\nread-etc-hosts = false\n\
-                 dns-server = 127.0.0.1:9\n[Rule]\nFINAL,DIRECT\n",
-            )
-            .unwrap();
-        }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command
-            .args(["run", "--file"])
-            .arg(root.join("a.conf"))
-            .args([
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-            ])
-            .arg("--state-dir")
-            .arg(root.join("state"))
-            .arg("--cache-dir")
-            .arg(root.join("cache"))
-            .arg("--runtime-dir")
-            .arg(root.join("run"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        drop(api);
-        drop(mixed);
-        let child = command.spawn().unwrap();
-        let mut runtime = Self {
-            root,
-            child,
-            command,
+        let profile = "[General]\nhttp-api = mock-secret@127.0.0.1:1\nloglevel = error\n\
+             ipv6 = true\nhijack-dns = 127.0.0.1:0\nread-etc-hosts = false\n\
+             dns-server = 127.0.0.1:9\n[Rule]\nFINAL,DIRECT\n";
+        let inner = SharedRunningSpike::builder("fake-ip-http")
+            .profile_name("a.conf")
+            .profile(profile)
+            .file("b.conf", profile)
+            .no_profile_watch()
+            .ready_mode(ReadyMode::StatusHttp {
+                bearer: Some("mock-secret".to_string()),
+                check_profile: false,
+            })
+            .start();
+        let mixed_port = inner.mixed_addr().unwrap().port();
+        Self {
+            inner,
             client: Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
-            url: format!("http://127.0.0.1:{api_port}"),
             mixed_port,
-        };
-        runtime.wait_ready();
-        runtime
-    }
-
-    fn wait_ready(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if self
-                .client
-                .get(format!("{}/spike/status", self.url))
-                .bearer_auth("mock-secret")
-                .send()
-                .is_ok()
-            {
-                return;
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "daemon exited before startup"
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("daemon did not start");
     }
 
     fn post(&self, path: &str, body: Value) -> Value {
         let response = self
             .client
-            .post(format!("{}{path}", self.url))
+            .post(format!("{}{path}", self.inner.base_url()))
             .bearer_auth("mock-secret")
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(&body).unwrap())
@@ -123,7 +59,7 @@ impl RunningSpike {
     fn status(&self) -> Value {
         let response = self
             .client
-            .get(format!("{}/spike/status", self.url))
+            .get(format!("{}/spike/status", self.inner.base_url()))
             .bearer_auth("mock-secret")
             .send()
             .unwrap();
@@ -147,14 +83,11 @@ impl RunningSpike {
     }
 
     fn restart(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.child = self.command.spawn().unwrap();
-        self.wait_ready();
+        self.inner.restart();
     }
 
     fn state_files(&self) -> BTreeSet<PathBuf> {
-        std::fs::read_dir(self.root.join("state/fake-ip"))
+        std::fs::read_dir(self.inner.root_path().join("state/fake-ip"))
             .into_iter()
             .flatten()
             .map(|entry| entry.unwrap().path())
@@ -164,14 +97,6 @@ impl RunningSpike {
                     && path.is_file()
             })
             .collect()
-    }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        std::fs::remove_dir_all(&self.root).unwrap();
     }
 }
 
@@ -204,7 +129,10 @@ fn fake_ip_http_reload_switch_and_flush_restart_preserve_address_identity() {
 #[test]
 fn fake_ip_failed_persistence_handoff_keeps_the_previous_runtime_usable() {
     let runtime = RunningSpike::start();
-    let staged = runtime.root.join("state/fake-ip/.pending.json.tmp-test");
+    let staged = runtime
+        .inner
+        .root_path()
+        .join("state/fake-ip/.pending.json.tmp-test");
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, b"{}").unwrap();
     assert!(

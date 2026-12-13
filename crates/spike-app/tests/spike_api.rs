@@ -1,16 +1,16 @@
 //! End-to-end contract for the `/spike/*` HTTP API compatibility surface.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
 use reqwest::blocking::Client;
+use runtime::{TempRoot, reserve_ports, spawn_child, spike_binary, wait_for_status_http};
 use serde_json::Value;
-use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -23,6 +23,7 @@ struct RunningSpike {
     _runtime_lock: MutexGuard<'static, ()>,
     child: Child,
     command: Command,
+    _root: TempRoot,
     dir: PathBuf,
     base_url: String,
 }
@@ -35,29 +36,13 @@ impl RunningSpike {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         spike_core::runtime::ensure_rustls_provider();
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
+        let ports = reserve_ports(2);
         let mixed_port = ports[0];
         let api_port = ports[1];
-        let dir = std::env::temp_dir().join(format!(
-            "spike-api-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let script = dir.join("httpapi.js");
-        std::fs::write(
-            &script,
+        let root = TempRoot::new("spike-api");
+        let dir = root.path().to_path_buf();
+        let script = root.write_file(
+            "httpapi.js",
             "var result = {};\n\
              $httpAPI('GET', '/v1/outbound', {}, function(outbound) {\n\
                result.initial = outbound.mode;\n\
@@ -88,38 +73,26 @@ impl RunningSpike {
                  });\n\
                });\n\
              });\n",
-        )
-        .unwrap();
-        let bad_script = dir.join("bad-httpapi.js");
-        std::fs::write(
-            &bad_script,
+        );
+        let bad_script = root.write_file(
+            "bad-httpapi.js",
             "$httpAPI('GET', '/v1/not-mapped', {}, function(result) { $done(result); });\n",
-        )
-        .unwrap();
-        let cron_script = dir.join("cron.js");
-        std::fs::write(
-            &cron_script,
-            "$done({trigger: $trigger, cron: $cronexp});\n",
-        )
-        .unwrap();
-        let profile = dir.join("profile.conf");
-        std::fs::write(
-            &profile,
-            format!(
-                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 skip-proxy = 127.0.0.1, localhost\n\
-                 [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
-                 [Proxy Group]\nSelect = select, A, B, DIRECT\n\
-                 [Script]\napi = type=generic,script-path={}\nbad = type=generic,script-path={}\n\
-                 nightly = type=cron,cronexp=\"0 2 * * *\",script-path={}\n\
-                 [Rule]\nFINAL,Select\n",
-                script.display(),
-                bad_script.display(),
-                cron_script.display()
-            ),
-        )
-        .unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        );
+        let cron_script =
+            root.write_file("cron.js", "$done({trigger: $trigger, cron: $cronexp});\n");
+        let profile = root.write_profile(format!(
+            "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+             skip-proxy = 127.0.0.1, localhost\n\
+             [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
+             [Proxy Group]\nSelect = select, A, B, DIRECT\n\
+             [Script]\napi = type=generic,script-path={}\nbad = type=generic,script-path={}\n\
+             nightly = type=cron,cronexp=\"0 2 * * *\",script-path={}\n\
+             [Rule]\nFINAL,Select\n",
+            script.display(),
+            bad_script.display(),
+            cron_script.display()
+        ));
+        let mut command = Command::new(spike_binary());
         command
             .args([
                 "run",
@@ -132,21 +105,22 @@ impl RunningSpike {
                 "--api-port",
                 &api_port.to_string(),
                 "--state-dir",
-                dir.join("state").to_str().unwrap(),
+                root.state_dir().to_str().unwrap(),
                 "--cache-dir",
-                dir.join("cache").to_str().unwrap(),
+                root.cache_dir().to_str().unwrap(),
                 "--runtime-dir",
-                dir.join("runtime").to_str().unwrap(),
+                root.runtime_dir().to_str().unwrap(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let child = command.spawn().unwrap();
+        let child = spawn_child(&mut command);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             _runtime_lock: runtime_lock,
             child,
             command,
+            _root: root,
             dir,
             base_url: format!("http://{address}"),
         };
@@ -155,61 +129,21 @@ impl RunningSpike {
     }
 
     fn restart(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.child = self.command.spawn().unwrap();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = spawn_child(&mut self.command);
         self.wait_ready();
     }
 
     fn wait_ready(&mut self) {
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-        let profile = std::fs::canonicalize(self.dir.join("profile.conf")).unwrap();
-        for _ in 0..200 {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                let mut detail = String::new();
-                if let Some(mut stderr) = self.child.stderr.take() {
-                    let _ = stderr.read_to_string(&mut detail);
-                }
-                panic!("Spike exited before its API was ready: {status}\n{detail}");
-            }
-            if let Ok(response) = client
-                .get(format!("{}/spike/status", self.base_url))
-                .bearer_auth(CONTROL_PASSWORD)
-                .send()
-                .and_then(|response| response.error_for_status())
-                && let Ok(bytes) = response.bytes()
-                && let Ok(status) = serde_json::from_slice::<Value>(&bytes)
-                && status["profile"].as_str().is_some_and(|path| {
-                    std::fs::canonicalize(path).is_ok_and(|actual| actual == profile)
-                })
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let last_response = match client
-            .get(format!("{}/spike/status", self.base_url))
-            .bearer_auth(CONTROL_PASSWORD)
-            .send()
-        {
-            Ok(response) => format!(
-                "status={} body={}",
-                response.status(),
-                response.text().unwrap_or_default()
-            ),
-            Err(error) => format!("request failed: {error}"),
-        };
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let mut detail = String::new();
-        if let Some(mut stderr) = self.child.stderr.take() {
-            let _ = stderr.read_to_string(&mut detail);
-        }
-        panic!("Spike's own API did not become ready\n{last_response}\n{detail}");
+        let profile = self.dir.join("profile.conf");
+        wait_for_status_http(
+            &mut self.child,
+            &self.base_url,
+            Some(CONTROL_PASSWORD),
+            Some(&profile),
+            Duration::from_secs(10),
+        );
     }
 }
 
@@ -217,7 +151,6 @@ impl Drop for RunningSpike {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

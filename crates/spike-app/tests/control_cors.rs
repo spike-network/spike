@@ -7,19 +7,21 @@
 //! lives outside `control_guard`, so an unauthenticated preflight gets a 200
 //! instead of a 401.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
 use axum::http::header::HeaderValue;
+use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
 
 struct RunningSpike {
-    child: Child,
-    command: Command,
+    inner: SharedRunningSpike,
     root: PathBuf,
     base_url: String,
     mixed_address: SocketAddr,
@@ -35,138 +37,39 @@ impl RunningSpike {
     }
 
     fn start_with_cache(password: Option<&str>, cache: Option<&Path>) -> Self {
-        spike_core::runtime::ensure_rustls_provider();
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        // Dedicated directory: spike watches the profile's parent for
-        // changes, and a shared temp dir picks up unrelated *.conf
-        // writes from other test binaries.
-        let root = std::env::temp_dir().join(format!(
-            "control-cors-{}-{:032x}",
-            std::process::id(),
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let profile = root.join("profile.conf");
         let authentication = password
             .map(|value| format!("{value}@"))
             .unwrap_or_default();
-        std::fs::write(
-            &profile,
-            format!(
+        let mut builder = SharedRunningSpike::builder("control-cors")
+            .profile(format!(
                 "[General]\nloglevel = error\nhttp-api = {authentication}127.0.0.1:1\n\
                  [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-
-        let mixed_port = ports[0];
-        let api_port = ports[1];
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command
-            .env(
-                "XDG_CACHE_HOME",
-                cache
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| root.join("cache")),
-            )
-            .env("XDG_STATE_HOME", root.join("state"))
-            .env("XDG_RUNTIME_DIR", root.join("runtime"))
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(root.join("stderr.log")).unwrap());
-        let child = command.spawn().unwrap();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
-        let mut runtime = Self {
-            child,
-            command,
-            root,
-            base_url: format!("http://{address}"),
-            mixed_address: SocketAddr::from((Ipv4Addr::LOCALHOST, mixed_port)),
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!(
-                    "Spike exited before control API startup: {status}: {}",
-                    runtime.startup_diagnostic()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            ))
+            .no_profile_watch()
+            .dir_mode(DirMode::XdgEnv)
+            .stderr_mode(StderrMode::LogFile);
+        if let Some(cache) = cache {
+            builder = builder.cache_dir(cache);
         }
-        panic!("Spike control API on {address} did not become ready");
+        let inner = builder.start();
+        let root = inner.root_path().to_path_buf();
+        let base_url = inner.base_url().to_string();
+        let mixed_address = inner.mixed_addr().unwrap();
+        Self {
+            inner,
+            root,
+            base_url,
+            mixed_address,
+        }
     }
 
     fn client(&self) -> reqwest::blocking::Client {
-        reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .no_proxy()
-            .build()
-            .unwrap()
-    }
-
-    fn startup_diagnostic(&self) -> String {
-        let mut bytes = Vec::new();
-        if let Err(error) = std::fs::File::open(self.root.join("stderr.log"))
-            .and_then(|file| file.take(16 * 1024).read_to_end(&mut bytes))
-        {
-            return format!("cannot read startup diagnostic: {error}");
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
+        self.inner.client()
     }
 
     fn restart(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.child = self.command.spawn().unwrap();
-        for _ in 0..200 {
-            if self
-                .client()
-                .get(format!("{}/spike/status", self.base_url))
-                .bearer_auth(CONTROL_PASSWORD)
-                .send()
-                .is_ok_and(|response| response.status().is_success())
-            {
-                return;
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "restart failed: {}",
-                self.startup_diagnostic()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("restarted daemon did not become ready");
-    }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
+        self.inner.restart_with_status_check(CONTROL_PASSWORD);
     }
 }
 
@@ -287,7 +190,8 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
     );
     std::fs::write(&profile, &selected).unwrap();
     runtime
-        .command
+        .inner
+        .command_mut()
         .env("SPIKE_SSID", "Mock Network")
         .env("SPIKE_NETWORK_TYPE", "WIFI");
     runtime.restart();

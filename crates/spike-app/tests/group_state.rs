@@ -1,36 +1,27 @@
 //! End-to-end contract for persistent manual group selections.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode, TempRoot, stderr};
 use serde_json::Value;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Output;
 
 const CONTROL_PASSWORD: &str = "control-secret";
-static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
-    root: PathBuf,
+    root: TempRoot,
     profile: PathBuf,
     state_root: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-group-state-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = TempRoot::new("spike-group-state");
         let fixture = Self {
-            profile: root.join("profile.conf"),
-            state_root: root.join("state"),
+            profile: root.profile_path(),
+            state_root: root.state_dir(),
             root,
         };
         fixture.write_profile(true);
@@ -43,15 +34,11 @@ impl Fixture {
         } else {
             "DIRECT"
         };
-        std::fs::write(
-            &self.profile,
-            format!(
-                "[General]\nloglevel = warning\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 [Proxy Group]\nOps = select, {members}\n\
-                 [Rule]\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
+        self.root.write_profile(format!(
+            "[General]\nloglevel = warning\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+             [Proxy Group]\nOps = select, {members}\n\
+             [Rule]\nFINAL,DIRECT\n"
+        ));
     }
 
     fn state_file(&self) -> PathBuf {
@@ -69,15 +56,8 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 struct RunningSpike {
-    child: Option<Child>,
-    base_url: String,
+    inner: SharedRunningSpike,
 }
 
 impl RunningSpike {
@@ -86,87 +66,32 @@ impl RunningSpike {
     }
 
     fn start_with_selects(profile: &Path, state_root: &Path, selects: &[&str]) -> Self {
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command.args([
-            "run",
-            "--file",
-            profile.to_str().unwrap(),
-            "--listen",
-            "127.0.0.1",
-            "--mixed-port",
-            &ports[0].to_string(),
-            "--api-port",
-            &ports[1].to_string(),
-        ]);
-        for select in selects {
-            command.args(["--select", select]);
-        }
-        let child = command
-            .env("XDG_STATE_HOME", state_root)
-            .env(
-                "XDG_CACHE_HOME",
-                std::path::Path::new(state_root).join("cache-home"),
-            )
+        let mut builder = SharedRunningSpike::builder("spike-group-state-run")
+            .profile_path(profile)
+            .dir_mode(DirMode::XdgEnv)
+            .state_dir(state_root)
+            .cache_dir(state_root.join("cache-home"))
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child: Some(child),
-            base_url: format!("http://{api_address}"),
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(api_address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            .stdout_piped()
+            .stderr_mode(StderrMode::Piped)
+            .bearer(CONTROL_PASSWORD);
+        for select in selects {
+            builder = builder.args(["--select", select]);
         }
-        panic!("Spike control API on {api_address} did not become ready");
+        Self {
+            inner: builder.start(),
+        }
     }
 
     fn group(&self, args: &[&str]) -> Output {
         let mut command_args = vec!["group"];
         command_args.extend_from_slice(args);
-        command_args.extend_from_slice(&[
-            "--url",
-            self.base_url.as_str(),
-            "--bearer",
-            CONTROL_PASSWORD,
-        ]);
-        Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(command_args)
-            .output()
-            .unwrap()
+        self.inner.cli(&command_args)
     }
 
     fn reload(&self) -> Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args([
-                "reload",
-                "--url",
-                self.base_url.as_str(),
-                "--bearer",
-                CONTROL_PASSWORD,
-                "--json",
-            ])
-            .output()
-            .unwrap();
+        let output = self.inner.cli(&["reload", "--json"]);
         assert!(output.status.success(), "{}", stderr(&output));
         serde_json::from_slice(&output.stdout).unwrap()
     }
@@ -178,27 +103,9 @@ impl RunningSpike {
         value["groups"][0]["selected"].as_str().unwrap().to_string()
     }
 
-    fn stop(mut self) -> String {
-        let mut child = self.child.take().unwrap();
-        child.kill().unwrap();
-        let output = child.wait_with_output().unwrap();
-        let mut logs = String::from_utf8(output.stdout).unwrap();
-        logs.push_str(&String::from_utf8(output.stderr).unwrap());
-        logs
+    fn stop(self) -> String {
+        self.inner.stop_with_logs()
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]

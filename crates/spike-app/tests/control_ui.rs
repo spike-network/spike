@@ -6,26 +6,17 @@
 //! `Authorization` header; the secret is entered in the UI and stored in
 //! localStorage), while every Control API call still requires auth.
 
-use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use runtime::{DirMode, RunningSpike as SharedRunningSpike};
+use std::io::Read;
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
-/// Serialize the bind-port-0 → drop → spawn window: a released ephemeral port
-/// can be re-handed to another test's bind(0) when tests run in parallel,
-/// which makes requests cross wires between spike instances (one test's JSON
-/// root answered by another's SPA shell).
-static PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct RunningSpike {
-    child: Child,
-    root: PathBuf,
+    _inner: SharedRunningSpike,
     base_url: String,
 }
 
@@ -35,28 +26,6 @@ impl RunningSpike {
     }
 
     fn start_with_token(dashboard: bool, password: bool, api_token: Option<&str>) -> Self {
-        spike_core::runtime::ensure_rustls_provider();
-        let _port_guard = PORT_LOCK.lock().unwrap();
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        let root = std::env::temp_dir().join(format!(
-            "control-ui-{}-{:x}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.conf");
         let http_api = if password {
             format!("{CONTROL_PASSWORD}@127.0.0.1:1")
         } else {
@@ -67,56 +36,23 @@ impl RunningSpike {
         } else {
             ""
         };
-        std::fs::write(
-            &profile,
-            format!(
+        let mut builder = SharedRunningSpike::builder("control-ui")
+            .profile(format!(
                 "[General]\nloglevel = error\nhttp-api = {http_api}\n{web_dashboard}\
                  [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-
-        let mixed_port = ports[0];
-        let api_port = ports[1];
-        let mut command = spike_command();
-        command.args([
-            "run",
-            "--file",
-            profile.to_str().unwrap(),
-            "--no-profile-watch",
-            "--listen",
-            "127.0.0.1",
-            "--mixed-port",
-            &mixed_port.to_string(),
-            "--api-port",
-            &api_port.to_string(),
-        ]);
+            ))
+            .no_profile_watch()
+            .dir_mode(DirMode::XdgEnv);
         if let Some(api_token) = api_token {
-            command.env("SPIKE_API_TOKEN", api_token);
+            builder = builder.env("SPIKE_API_TOKEN", api_token);
         }
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
-        let mut runtime = Self {
-            child,
-            root,
-            base_url: format!("http://{address}"),
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        let inner = builder.start();
+        let base_url = inner.base_url().to_string();
+        Self {
+            _inner: inner,
+            base_url,
         }
-        panic!("Spike control API on {address} did not become ready");
     }
 
     fn client(&self) -> reqwest::blocking::Client {
@@ -165,14 +101,6 @@ fn environment_api_token_replaces_profile_credential() {
         .send()
         .unwrap();
     assert_eq!(after_reload.status(), 200);
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
 }
 
 fn decode_br(bytes: &[u8]) -> Vec<u8> {
@@ -368,16 +296,4 @@ fn ui_serves_without_any_password() {
     assert_eq!(index.headers().get("content-encoding"), None);
     let html = index.text().unwrap();
     assert!(html.contains("assets/ui.js"));
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

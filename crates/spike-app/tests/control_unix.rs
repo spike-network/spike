@@ -1,184 +1,75 @@
 #![cfg(unix)]
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{
+    ChildGuard, TempRoot, reserve_port, spawn_child as spawn, spawn_lock, spike_command_in,
+    spike_output as output,
+};
 use serde_json::Value;
 use std::io::Read;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// A child shares every open descriptor until it execs, so a reservation
-/// dropped while another test spawns can keep its port or socket path
-/// occupied when the runtime binds it. Reservations exist only between spawns.
-static SPAWN: Mutex<()> = Mutex::new(());
-
-fn spawn_lock() -> MutexGuard<'static, ()> {
-    SPAWN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn spawn(command: &mut Command) -> Child {
-    let _spawning = spawn_lock();
-    command.spawn().unwrap()
-}
-
-fn output(command: &mut Command) -> Output {
-    let child = {
-        let _spawning = spawn_lock();
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    child.wait_with_output().unwrap()
-}
-
-struct TestRoot(PathBuf);
+struct TestRoot(TempRoot);
 
 impl TestRoot {
     fn new(name: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!(
-            "spike-{name}-{}-{:08x}",
-            std::process::id(),
-            rand::random::<u32>()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        Self(TempRoot::new_in_tmp_0700(&format!("spike-{name}")))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command
-            .env("XDG_CACHE_HOME", self.0.join("cache"))
-            .env("XDG_STATE_HOME", self.0.join("state"))
-            .env("XDG_RUNTIME_DIR", self.0.join("runtime"));
-        command
+        spike_command_in(&self.0)
     }
 
     fn profile(&self, api: Option<(u16, &str)>) -> PathBuf {
-        let path = self.0.join("profile.conf");
         let api = api
             .map(|(port, password)| format!("http-api = {password}@127.0.0.1:{port}\n"))
             .unwrap_or_default();
-        std::fs::write(
-            &path,
-            format!(
-                "[General]\nloglevel = error\n{api}\
-                 [Proxy Group]\nPROXY = select, DIRECT, REJECT\n\
-                 [Rule]\nFINAL,PROXY\n"
-            ),
-        )
-        .unwrap();
-        path
-    }
-}
-
-impl Drop for TestRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.write_profile(format!(
+            "[General]\nloglevel = error\n{api}\
+             [Proxy Group]\nPROXY = select, DIRECT, REJECT\n\
+             [Rule]\nFINAL,PROXY\n"
+        ))
     }
 }
 
 struct RunningSpike {
-    child: Child,
+    child: ChildGuard,
 }
 
 impl RunningSpike {
     fn spawn(command: &mut Command) -> Self {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
         Self {
-            child: spawn(command),
+            child: ChildGuard::spawn_piped_stderr(command),
         }
     }
 
     fn wait_for_socket(&mut self, path: &Path) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if UnixStream::connect(path).is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!(
-                    "Spike exited before Unix control startup: {status}: {}",
-                    self.stderr()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("Unix control API did not start at {}", path.display());
+        self.child.wait_for_socket(path, Duration::from_secs(10));
     }
 
     fn wait_for_tcp(&mut self, port: u16) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!(
-                    "Spike exited before TCP control startup: {status}: {}",
-                    self.stderr()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("TCP control API did not start on {port}");
+        self.child
+            .wait_for_tcp((Ipv4Addr::LOCALHOST, port), Duration::from_secs(10));
     }
 
-    fn terminate(mut self) {
-        let result = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(result, 0, "send SIGTERM");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "{status}: {}", self.stderr());
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Spike did not stop after SIGTERM"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+    fn terminate(self) {
+        self.child.terminate();
     }
 
     fn stderr(&mut self) -> String {
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.child.stderr.take() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        stderr
+        self.child.read_stderr()
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn reserve_port() -> u16 {
-    let _reserving = spawn_lock();
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[test]
@@ -375,8 +266,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
         "fixture-startup",
         "--json",
     ]);
-    runtime.child.kill().unwrap();
-    runtime.child.wait().unwrap();
+    runtime.child.kill_and_wait();
     drop(runtime);
     assert!(
         client_file.exists(),

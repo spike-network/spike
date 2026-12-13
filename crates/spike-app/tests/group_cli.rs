@@ -1,12 +1,15 @@
 //! End-to-end contract for runtime group list, selection, and probes.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, RunningSpike as SharedRunningSpike, stderr};
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::net::{Ipv4Addr, TcpListener};
+use std::process::Output;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
@@ -81,35 +84,13 @@ impl Drop for ProbeServer {
 }
 
 struct RunningSpike {
-    child: Child,
-    profile: PathBuf,
-    state_root: PathBuf,
-    base_url: String,
+    inner: SharedRunningSpike,
 }
 
 impl RunningSpike {
     fn start(probe_url: &str) -> Self {
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        let profile = std::env::temp_dir().join(format!(
-            "spike-group-cli-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let state_root = profile.with_extension("state");
-        std::fs::write(
-            &profile,
-            format!(
+        let inner = SharedRunningSpike::builder("spike-group-cli")
+            .profile(format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  proxy-test-url = {probe_url}\n\
                  [Proxy]\nA = http, 127.0.0.1, 8001\nB = http, 127.0.0.1, 8002\n\
@@ -121,80 +102,18 @@ impl RunningSpike {
                  Balance = load-balance, A, B\n\
                  Alpha = select, DIRECT, hidden=true\n\
                  [Rule]\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-
-        let mixed_port = ports[0];
-        let api_port = ports[1];
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-            ])
-            .env("XDG_STATE_HOME", &state_root)
-            .env(
-                "XDG_CACHE_HOME",
-                std::path::Path::new(&state_root).join("cache-home"),
-            )
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
-        let mut runtime = Self {
-            child,
-            profile,
-            state_root,
-            base_url: format!("http://{address}"),
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("Spike control API on {address} did not become ready");
+            ))
+            .dir_mode(DirMode::XdgEnv)
+            .bearer(CONTROL_PASSWORD)
+            .start();
+        Self { inner }
     }
 
     fn group(&self, args: &[&str]) -> Output {
         let mut command_args = vec!["group"];
         command_args.extend_from_slice(args);
-        command_args.extend_from_slice(&[
-            "--url",
-            self.base_url.as_str(),
-            "--bearer",
-            CONTROL_PASSWORD,
-        ]);
-        Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(command_args)
-            .output()
-            .unwrap()
+        self.inner.cli(&command_args)
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-        let _ = std::fs::remove_dir_all(&self.state_root);
-    }
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]

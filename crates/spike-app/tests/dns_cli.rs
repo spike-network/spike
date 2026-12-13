@@ -1,95 +1,28 @@
 //! End-to-end contract for authenticated DNS diagnostics and state flushing.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, RunningSpike, spike_command, stderr};
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Output, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::net::IpAddr;
+use std::process::Output;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 const UPSTREAM_SECRET: &str = "upstream-secret";
 
-struct RunningSpike {
-    child: Child,
-    profile: PathBuf,
-    base_url: String,
-}
-
-impl RunningSpike {
-    fn start() -> Self {
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        let profile = std::env::temp_dir().join(format!(
-            "spike-dns-cli-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(
-            &profile,
-            format!(
-                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 hijack-dns = 127.0.0.1:0\n\
-                 dns-server = 192.0.2.53\n\
-                 encrypted-dns-server = https://dns-user:{UPSTREAM_SECRET}@192.0.2.53/dns-query\n\
-                 [Host]\ncached.test = 203.0.113.7\n\
-                 [Rule]\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-
-        let mixed_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
-        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
-        let child = spike_command()
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &mixed_address.port().to_string(),
-                "--api-port",
-                &api_address.port().to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child,
-            profile,
-            base_url: format!("http://{api_address}"),
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(api_address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("Spike control API on {api_address} did not become ready");
-    }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
+fn start_spike() -> RunningSpike {
+    RunningSpike::builder("spike-dns-cli")
+        .profile(format!(
+            "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+             hijack-dns = 127.0.0.1:0\n\
+             dns-server = 192.0.2.53\n\
+             encrypted-dns-server = https://dns-user:{UPSTREAM_SECRET}@192.0.2.53/dns-query\n\
+             [Host]\ncached.test = 203.0.113.7\n\
+             [Rule]\nFINAL,DIRECT\n"
+        ))
+        .dir_mode(DirMode::None)
+        .start()
 }
 
 fn dns_command(base_url: &str, args: &[&str], authenticated: bool) -> Output {
@@ -102,16 +35,12 @@ fn dns_command(base_url: &str, args: &[&str], authenticated: bool) -> Output {
     spike_command().args(command_args).output().unwrap()
 }
 
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 fn query_json(runtime: &RunningSpike, name: &str, client_mode: bool) -> Value {
     let mut args = vec!["query", name, "--json"];
     if client_mode {
         args.push("--client");
     }
-    let output = dns_command(&runtime.base_url, &args, true);
+    let output = dns_command(runtime.base_url(), &args, true);
     assert!(output.status.success(), "{}", stderr(&output));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(!text.contains(CONTROL_PASSWORD));
@@ -122,7 +51,7 @@ fn query_json(runtime: &RunningSpike, name: &str, client_mode: bool) -> Value {
 
 #[test]
 fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
-    let runtime = RunningSpike::start();
+    let runtime = start_spike();
 
     let first = query_json(&runtime, "CACHED.TEST.", false);
     assert_eq!(first["schema_version"], 1);
@@ -145,7 +74,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(cached["cached"], true);
 
     let lookup = dns_command(
-        &runtime.base_url,
+        runtime.base_url(),
         &["lookup", "cached.test", "--json"],
         true,
     );
@@ -154,7 +83,11 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(lookup["source"], "cache");
     assert!(lookup.get("steps").is_none());
 
-    let trace = dns_command(&runtime.base_url, &["trace", "cached.test", "--json"], true);
+    let trace = dns_command(
+        runtime.base_url(),
+        &["trace", "cached.test", "--json"],
+        true,
+    );
     assert!(trace.status.success(), "{}", stderr(&trace));
     let trace: Value = serde_json::from_slice(&trace.stdout).unwrap();
     assert!(
@@ -176,7 +109,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert!(matches!(fake_address.octets()[1], 18 | 19));
 
     let no_aaaa = dns_command(
-        &runtime.base_url,
+        runtime.base_url(),
         &[
             "query",
             "fake.example.test",
@@ -194,7 +127,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(no_aaaa["addresses"], serde_json::json!([]));
     assert_eq!(no_aaaa["steps"][0]["status"], "aaaa-suppressed");
 
-    let flushed = dns_command(&runtime.base_url, &["flush", "--json"], true);
+    let flushed = dns_command(runtime.base_url(), &["flush", "--json"], true);
     assert!(flushed.status.success(), "{}", stderr(&flushed));
     let flushed_text = String::from_utf8(flushed.stdout).unwrap();
     assert!(!flushed_text.contains(CONTROL_PASSWORD));
@@ -213,7 +146,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     let established = query_json(&runtime, "cached.test", false);
     assert_eq!(established["cached"], true);
 
-    let unauthorized = dns_command(&runtime.base_url, &["flush", "--json"], false);
+    let unauthorized = dns_command(runtime.base_url(), &["flush", "--json"], false);
     assert_eq!(
         unauthorized.status.code(),
         Some(4),
@@ -226,7 +159,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert_eq!(still_cached["source"], "cache");
     assert_eq!(still_cached["cached"], true);
 
-    let text = dns_command(&runtime.base_url, &["query", "cached.test"], true);
+    let text = dns_command(runtime.base_url(), &["query", "cached.test"], true);
     assert!(text.status.success(), "{}", stderr(&text));
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("source: cache\n"), "{text}");
@@ -238,7 +171,7 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
     assert!(!text.contains(UPSTREAM_SECRET));
     assert!(!text.contains("192.0.2.53"));
 
-    let text_flush = dns_command(&runtime.base_url, &["flush"], true);
+    let text_flush = dns_command(runtime.base_url(), &["flush"], true);
     assert!(text_flush.status.success(), "{}", stderr(&text_flush));
     let text_flush = String::from_utf8(text_flush.stdout).unwrap();
     assert!(text_flush.contains("flush: ok\n"), "{text_flush}");
@@ -254,16 +187,4 @@ fn dns_query_and_flush_cover_cache_fake_ip_auth_and_safe_diagnostics() {
         text_flush.contains("real_ip_mappings_removed:"),
         "{text_flush}"
     );
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

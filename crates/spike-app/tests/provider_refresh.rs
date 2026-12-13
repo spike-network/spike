@@ -1,14 +1,18 @@
 //! End-to-end contract for scheduled policy provider refreshes.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode, stderr};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 static PROVIDER_REFRESH_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -392,8 +396,7 @@ fn policy_body(name: &str) -> String {
 }
 
 struct RunningSpike {
-    child: Option<Child>,
-    command: Command,
+    inner: SharedRunningSpike,
     root: PathBuf,
     base_url: String,
 }
@@ -432,94 +435,37 @@ impl RunningSpike {
         profile_contents: String,
         files: &[(&str, &[u8])],
     ) -> Self {
-        spike_core::runtime::ensure_rustls_provider();
-        let root = std::env::temp_dir().join(format!(
-            "spike-provider-refresh-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        for (name, content) in files {
-            let path = root.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-        let profile = root.join("profile.conf");
-        std::fs::write(&profile, profile_contents).unwrap();
-
-        let listeners: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &ports[0].to_string(),
-                "--api-port",
-                &ports[1].to_string(),
-                // Tests reload explicitly; the watcher would also reload on
-                // sibling .list writes at an uncontrolled time.
-                "--no-profile-watch",
-            ])
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_STATE_HOME", root.join("state"))
+        let mut builder = SharedRunningSpike::builder("spike-provider-refresh")
+            .profile(profile_contents)
+            // Tests reload explicitly; the watcher would also reload on
+            // sibling .list writes at an uncontrolled time.
+            .no_profile_watch()
+            .dir_mode(DirMode::XdgEnv)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .env_remove("RUST_LOG")
             .env_remove("SPIKE_GEOIP_DB")
             .env_remove("SPIKE_ASN_DB")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let child = command.spawn().unwrap();
-        let mut runtime = Self {
-            child: Some(child),
-            command,
-            root,
-            base_url: format!("http://{api_address}"),
-        };
-        runtime.wait_ready();
-        runtime
-    }
-
-    fn wait_ready(&mut self) {
-        let api_address = self.base_url.strip_prefix("http://").unwrap();
-        for _ in 0..240 {
-            if TcpStream::connect(api_address).is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                let output = self.child.take().unwrap().wait_with_output().unwrap();
-                panic!(
-                    "Spike exited before control API startup: {status}\n\
-                     stdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            .stdout_piped()
+            .stderr_mode(StderrMode::Piped)
+            .timeout(Duration::from_secs(6))
+            .bearer(CONTROL_PASSWORD);
+        for (name, content) in files {
+            builder = builder.file(*name, *content);
         }
-        panic!("Spike control API on {api_address} did not become ready");
+        let inner = builder.start();
+        let root = inner.root_path().to_path_buf();
+        let base_url = inner.base_url().to_string();
+        Self {
+            inner,
+            root,
+            base_url,
+        }
     }
 
     fn restart(&mut self) {
-        self.take_logs();
-        self.child = Some(self.command.spawn().unwrap());
-        self.wait_ready();
+        self.inner.take_logs();
+        self.inner.restart();
     }
 
     fn cached_resource(&self, namespace: &str) -> Vec<u8> {
@@ -749,31 +695,12 @@ impl RunningSpike {
     }
 
     fn take_logs(&mut self) -> String {
-        let mut child = self.child.take().unwrap();
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        let mut logs = String::from_utf8_lossy(&output.stdout).into_owned();
-        logs.push_str(&String::from_utf8_lossy(&output.stderr));
-        logs
+        self.inner.take_logs()
     }
 
-    fn stop(mut self) -> String {
-        self.take_logs()
+    fn stop(self) -> String {
+        self.inner.stop_with_logs()
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn selected_members(groups: &Value) -> Vec<String> {

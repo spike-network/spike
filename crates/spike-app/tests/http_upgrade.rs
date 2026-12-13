@@ -1,87 +1,40 @@
 //! End-to-end coverage for HTTP Upgrade through the explicit proxy listener.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, ReadyMode, RunningSpike as SharedRunningSpike};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const BASIC_AUTH: &str = "bW9jay11c2VyOm1vY2stcGFzcw==";
 
 struct RunningSpike {
-    child: Child,
-    profile: PathBuf,
+    _inner: SharedRunningSpike,
     address: SocketAddr,
 }
 
 impl RunningSpike {
     async fn start() -> Self {
-        let port = reserve_tcp_port();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let profile = std::env::temp_dir().join(format!(
-            "spike-http-upgrade-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(
-            &profile,
-            "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        let child = spike_command()
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &port.to_string(),
-                "--proxy-auth",
-                "mock-user:mock-pass",
-                "--no-profile-watch",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
+        let inner = SharedRunningSpike::builder("spike-http-upgrade")
+            .profile("[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n")
+            .no_mixed_port()
+            .no_api_port()
+            .http_port(None)
+            .args(["--proxy-auth", "mock-user:mock-pass"])
+            .no_profile_watch()
+            .dir_mode(DirMode::XdgEnv)
+            .ready_mode(ReadyMode::HttpTcp)
+            .start_async()
+            .await;
+        let address = inner.http_addr().unwrap();
+        Self {
+            _inner: inner,
             address,
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                return process;
-            }
-            if let Some(status) = process.child.try_wait().unwrap() {
-                panic!("Spike exited before HTTP listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("Spike HTTP listener on {address} did not become ready");
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 async fn read_header(stream: &mut TcpStream) -> Vec<u8> {
@@ -223,16 +176,4 @@ async fn upgrade_requires_auth_and_relays_only_after_valid_switching_protocols()
     assert!(rejection.ends_with(b"denied"));
 
     origin_task.await.unwrap();
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

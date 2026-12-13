@@ -1,40 +1,26 @@
 //! URL Rewrite, Header Rewrite, and HTTP CONNECT MITM.
 
-use base64::Engine as _;
-use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyUsagePurpose};
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ReadyMode, RunningSpike as SharedRunningSpike, TempRoot, test_ca as shared_test_ca};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 const PASSWORD: &str = "mock-secret";
 static SPIKE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct RunningSpike {
     _guard: tokio::sync::MutexGuard<'static, ()>,
-    child: Child,
-    profile: PathBuf,
-    cache_dir: PathBuf,
+    _inner: SharedRunningSpike,
     address: SocketAddr,
     socks: Option<SocketAddr>,
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-        let _ = std::fs::remove_dir_all(&self.cache_dir);
-    }
 }
 
 /// Upper bound for any single wait on the Spike process or a mock peer, so a
@@ -56,36 +42,9 @@ async fn exchange_close(address: SocketAddr, head: &str) -> String {
     .expect("timed out waiting for Spike response")
 }
 
-fn reserve_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn test_ca() -> (String, Vec<u8>) {
-    let mut params = CertificateParams::new(vec!["Spike Inspect CA".into()]).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-    ];
-    let key = rcgen::KeyPair::generate().unwrap();
-    let ca = CertifiedIssuer::self_signed(params, key).unwrap();
-    let certificate = ca.der().to_vec();
-    let chain = PrivateKeyChain::new(
-        "inspect-ca",
-        PrivateKey::from_der(&ca.key().serialize_der()).unwrap(),
-        [Certificate::from_der(ca.der()).unwrap()],
-    );
-    let mut store = KeyStore::new();
-    store.add_entry("inspect-ca", KeyStoreEntry::PrivateKeyChain(chain));
-    (
-        base64::engine::general_purpose::STANDARD.encode(store.writer(PASSWORD).write().unwrap()),
-        certificate,
-    )
+    let ca = shared_test_ca("Spike Inspect CA", "inspect-ca", PASSWORD);
+    (ca.p12_base64, ca.der)
 }
 
 fn mitm_connector(ca_der: &[u8]) -> TlsConnector {
@@ -108,76 +67,29 @@ async fn start_spike_with_socks(profile_body: String) -> RunningSpike {
 
 async fn start_spike_inner(profile_body: String, socks: bool) -> RunningSpike {
     let guard = SPIKE_TEST_LOCK.lock().await;
-    let port = reserve_port();
-    let socks_port = socks.then(reserve_port);
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let socks_address = socks_port.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-    let profile = std::env::temp_dir().join(format!(
-        "spike-http-inspect-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&profile, profile_body).unwrap();
     // Remote Map Local bodies are cached by URL. Without a private cache a
     // previous run that used the same ephemeral port satisfies the fetch from
     // disk and the mock file server is never contacted.
-    let cache_dir = std::env::temp_dir().join(format!(
-        "spike-http-inspect-cache-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut args = vec![
-        "run".into(),
-        "--file".into(),
-        profile.to_str().unwrap().to_string(),
-        "--cache-dir".into(),
-        cache_dir.to_str().unwrap().to_string(),
-        "--listen".into(),
-        "127.0.0.1".into(),
-        "--http-port".into(),
-        port.to_string(),
-        "--no-profile-watch".into(),
-    ];
-    if let Some(socks_port) = socks_port {
-        args.push("--socks-port".into());
-        args.push(socks_port.to_string());
+    let mut builder = SharedRunningSpike::builder("spike-http-inspect")
+        .profile(profile_body)
+        .no_mixed_port()
+        .no_api_port()
+        .http_port(None)
+        .no_profile_watch()
+        .ready_mode(ReadyMode::HttpTcp)
+        .timeout(IO_TIMEOUT);
+    if socks {
+        builder = builder.socks_port(None);
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut runtime = RunningSpike {
+    let inner = builder.start_async().await;
+    let address = inner.http_addr().unwrap();
+    let socks_address = inner.socks_addr();
+    RunningSpike {
         _guard: guard,
-        child,
-        profile,
-        cache_dir,
+        _inner: inner,
         address,
         socks: socks_address,
-    };
-    let ready = socks_address.unwrap_or(address);
-    // Startup can be slow on a loaded machine; allow a generous deadline.
-    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
-    while tokio::time::Instant::now() < deadline {
-        if TcpStream::connect(ready).await.is_ok() {
-            return runtime;
-        }
-        if let Some(status) = runtime.child.try_wait().unwrap() {
-            panic!("Spike exited before listener startup: {status}");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("Spike listener on {ready} did not become ready");
 }
 
 async fn socks_connect(address: SocketAddr, host: &str, port: u16) -> TcpStream {
@@ -462,22 +374,11 @@ async fn map_local_returns_text_without_origin() {
 
 #[tokio::test]
 async fn http_request_script_receives_body_and_can_mock() {
-    let dir = std::env::temp_dir().join(format!(
-        "spike-http-script-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("req.js");
-    std::fs::write(
-        &script,
+    let dir = TempRoot::new("spike-http-script");
+    let script = dir.write_file(
+        "req.js",
         "$done({response:{status:200,headers:{'Content-Type':'text/plain'},body:'got:'+$request.body}});\n",
-    )
-    .unwrap();
+    );
     let spike = start_spike(format!(
         "[General]\nloglevel = error\n\
          [Script]\n\
@@ -500,7 +401,6 @@ hello",
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
     let response = String::from_utf8(response).unwrap();
-    let _ = std::fs::remove_dir_all(dir);
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.contains("got:hello"), "{response}");
 }

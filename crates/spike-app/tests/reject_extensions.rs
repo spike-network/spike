@@ -1,88 +1,45 @@
-use std::net::{Ipv4Addr, TcpListener};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ReadyMode, RunningSpike as SharedRunningSpike, StderrMode};
+use std::net::Ipv4Addr;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 struct RunningSpike {
-    child: Child,
-    root: PathBuf,
+    _inner: SharedRunningSpike,
     http_port: u16,
 }
 
 impl RunningSpike {
     async fn start() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-reject-extensions-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(root.join("state")).unwrap();
-        std::fs::create_dir_all(root.join("run")).unwrap();
-        let profile = root.join("profile.conf");
-        std::fs::write(
-            &profile,
-            "[General]\n\
-             loglevel = error\n\
-             [Rule]\n\
-             DOMAIN,img.example.test,REJECT-IMG\n\
-             DOMAIN,dict.example.test,REJECT-DICT\n\
-             DOMAIN,array.example.test,REJECT-ARRAY\n\
-             DOMAIN,video.example.test,REJECT-VIDEO\n\
-             DOMAIN,novideo.example.test,REJECT-NOVIDEO\n\
-             FINAL,DIRECT\n",
-        )
-        .unwrap();
-        let http_port = reserve_port();
-        let socks_port = reserve_port();
-        let api_port = reserve_port();
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(["run", "--file"])
-            .arg(&profile)
-            .args([
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--api-port",
-                &api_port.to_string(),
-                "--state-dir",
-            ])
-            .arg(root.join("state"))
-            .arg("--cache-dir")
-            .arg(root.join("cache"))
-            .arg("--runtime-dir")
-            .arg(root.join("run"))
-            .arg("--no-profile-watch")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child,
-            root,
+        let inner = SharedRunningSpike::builder("spike-reject-extensions")
+            .profile(
+                "[General]\n\
+                 loglevel = error\n\
+                 [Rule]\n\
+                 DOMAIN,img.example.test,REJECT-IMG\n\
+                 DOMAIN,dict.example.test,REJECT-DICT\n\
+                 DOMAIN,array.example.test,REJECT-ARRAY\n\
+                 DOMAIN,video.example.test,REJECT-VIDEO\n\
+                 DOMAIN,novideo.example.test,REJECT-NOVIDEO\n\
+                 FINAL,DIRECT\n",
+            )
+            .no_mixed_port()
+            .http_port(None)
+            .socks_port(None)
+            .api_port(None)
+            .no_profile_watch()
+            .stderr_mode(StderrMode::Inherit)
+            .ready_mode(ReadyMode::HttpTcp)
+            .start_async()
+            .await;
+        let http_port = inner.http_addr().unwrap().port();
+        Self {
+            _inner: inner,
             http_port,
-        };
-        for _ in 0..200 {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, http_port))
-                .await
-                .is_ok()
-            {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before reject listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("reject listener did not start");
     }
 
     async fn request(&self, request: &[u8]) -> Vec<u8> {
@@ -97,22 +54,6 @@ impl RunningSpike {
             .unwrap();
         response
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn response_body(response: &[u8]) -> &[u8] {

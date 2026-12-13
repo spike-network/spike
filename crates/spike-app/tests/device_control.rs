@@ -1,118 +1,67 @@
 //! End-to-end contract for persistent gateway device-name overrides.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, ReadyMode, RunningSpike as SharedRunningSpike, TempRoot};
 use spike_control_client::{ControlApiClient, ControlAuth};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "mock-secret";
 
 struct Fixture {
-    root: PathBuf,
+    _root: TempRoot,
     profile: PathBuf,
     state_root: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-device-control-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+        let root = TempRoot::new("spike-device-control");
+        let profile = root.write_profile(format!(
+            "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
+             [Device]\nLiving Room = 02:00:00:00:00:10\n\
+             [Rule]\nDEVICE-NAME,Living Room,DIRECT\nFINAL,DIRECT\n"
         ));
-        std::fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.conf");
-        std::fs::write(
-            &profile,
-            format!(
-                "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
-                 [Device]\nLiving Room = 02:00:00:00:00:10\n\
-                 [Rule]\nDEVICE-NAME,Living Room,DIRECT\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
+        let state_root = root.state_dir();
         Self {
-            state_root: root.join("state"),
+            _root: root,
             profile,
-            root,
+            state_root,
         }
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
 struct RunningSpike {
-    child: Child,
+    _runtime: SharedRunningSpike,
     client: ControlApiClient,
 }
 
 impl RunningSpike {
     fn start(profile: &Path, state_root: &Path) -> Self {
-        let reserved: Vec<_> = (0..2)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = reserved
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(reserved);
-        let api_address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--mixed-port",
-                &ports[0].to_string(),
-                "--api-port",
-                &ports[1].to_string(),
-            ])
-            .env("XDG_STATE_HOME", state_root)
-            .env(
-                "XDG_CACHE_HOME",
-                std::path::Path::new(state_root).join("cache-home"),
-            )
+        let runtime = SharedRunningSpike::builder("spike-device-control-run")
+            .profile_path(profile)
+            .dir_mode(DirMode::XdgEnv)
+            .state_dir(state_root)
+            .cache_dir(state_root.join("cache-home"))
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .ready_mode(ReadyMode::StatusHttp {
+                bearer: Some(CONTROL_PASSWORD.to_string()),
+                check_profile: false,
+            })
+            .start();
         let client = ControlApiClient::new(
-            &format!("http://{api_address}"),
+            runtime.base_url(),
             Some(ControlAuth::bearer(CONTROL_PASSWORD)),
             Duration::from_secs(2),
         )
         .unwrap();
-        let mut running = Self { child, client };
-        for _ in 0..200 {
-            if TcpStream::connect(api_address).is_ok() && running.client.status().is_ok() {
-                return running;
-            }
-            if let Some(status) = running.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
+        Self {
+            _runtime: runtime,
+            client,
         }
-        panic!("Spike control API on {api_address} did not become ready");
-    }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

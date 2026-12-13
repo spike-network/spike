@@ -1,22 +1,22 @@
 //! End-to-end contract for revisioned, transactional runtime reloads.
 
-use serde_json::Value;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "support/runtime.rs"]
+mod runtime;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use runtime::{RunningSpike as SharedRunningSpike, TempRoot, reserve_port, spike_binary, stderr};
+use serde_json::Value;
+use std::net::{Ipv4Addr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
 
 struct RunningSpike {
     _runtime_lock: MutexGuard<'static, ()>,
-    child: Child,
-    root: PathBuf,
+    inner: SharedRunningSpike,
     profile: PathBuf,
     base_url: String,
     candidate_wifi_port: u16,
@@ -32,113 +32,43 @@ impl RunningSpike {
         let runtime_lock = RUNTIME_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        spike_core::runtime::ensure_rustls_provider();
-        let listeners: Vec<_> = (0..3)
-            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-            .collect();
-        let ports: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().unwrap().port())
-            .collect();
-        drop(listeners);
-
-        // Dedicated directory: spike watches the profile's parent for
-        // changes, and a shared temp dir picks up unrelated *.conf
-        // writes from other test binaries.
-        // Keep the name short: spike also binds a scratch socket next to
-        // the API socket and Unix paths are capped at SUN_LEN.
-        let root = std::env::temp_dir().join(format!(
-            "srl-{}-{:x}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.conf");
-        std::fs::write(
-            &profile,
-            format!(
+        let candidate_wifi_port = reserve_port();
+        let root = TempRoot::new("srl");
+        #[cfg(unix)]
+        let socket = root.profile_path().with_extension("sock");
+        let mut builder = SharedRunningSpike::builder("srl")
+            .root(root)
+            .profile(format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
                  encrypted-dns-server = http://127.0.0.1:9/dns-query\n\
                  encrypted-dns-follow-outbound-mode = false\n\
                  [Proxy]\nUnused = http, 127.0.0.1, 9, username=user, password=outbound-secret\n\
                  [Rule]\nDOMAIN,keep.test,REJECT\nFINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-
-        let mixed_port = ports[0];
-        let api_port = ports[1];
-        let candidate_wifi_port = ports[2];
+            ))
+            .no_profile_watch()
+            .bearer(CONTROL_PASSWORD);
         #[cfg(unix)]
-        let socket = profile.with_extension("sock");
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut args = vec![
-            "run".to_string(),
-            "--file".to_string(),
-            profile.display().to_string(),
-            "--no-profile-watch".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1".to_string(),
-            "--mixed-port".to_string(),
-            mixed_port.to_string(),
-            "--api-port".to_string(),
-            api_port.to_string(),
-        ];
-        #[cfg(unix)]
-        args.extend(["--api-socket".to_string(), socket.display().to_string()]);
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(args)
-            .arg("--cache-dir")
-            .arg(root.join("cache"))
-            .arg("--state-dir")
-            .arg(root.join("state"))
-            .arg("--runtime-dir")
-            .arg(root.join("run"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
-        let mut runtime = Self {
+        {
+            builder = builder.api_socket(&socket);
+        }
+        let inner = builder.start();
+        let profile = inner.profile_path().to_path_buf();
+        let base_url = inner.base_url().to_string();
+        Self {
             _runtime_lock: runtime_lock,
-            child,
-            root,
+            inner,
             profile,
-            base_url: format!("http://{address}"),
+            base_url,
             candidate_wifi_port,
             #[cfg(unix)]
             socket,
-        };
-        for _ in 0..200 {
-            if TcpStream::connect(address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.try_wait().unwrap() {
-                panic!("Spike exited before control API startup: {status}");
-            }
-            std::thread::sleep(Duration::from_millis(25));
         }
-        panic!("Spike control API on {address} did not become ready");
     }
 
     fn cli(&self, command: &str, extra: &[&str]) -> Output {
-        let mut args = vec![
-            command,
-            "--url",
-            self.base_url.as_str(),
-            "--bearer",
-            CONTROL_PASSWORD,
-        ];
+        let mut args = vec![command];
         args.extend_from_slice(extra);
-        Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(args)
-            .output()
-            .unwrap()
+        self.inner.cli(&args)
     }
 
     #[cfg(unix)]
@@ -151,10 +81,7 @@ impl RunningSpike {
             CONTROL_PASSWORD,
         ];
         args.extend_from_slice(extra);
-        Command::new(env!("CARGO_BIN_EXE_spike"))
-            .args(args)
-            .output()
-            .unwrap()
+        Command::new(spike_binary()).args(args).output().unwrap()
     }
 
     fn status(&self) -> Value {
@@ -195,28 +122,11 @@ impl RunningSpike {
     }
 
     fn outbound(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
-        command.arg("outbound").args(args).args([
-            "--url",
-            self.base_url.as_str(),
-            "--bearer",
-            CONTROL_PASSWORD,
-            "--json",
-        ]);
-        command.output().unwrap()
+        let mut command_args = vec!["outbound"];
+        command_args.extend_from_slice(args);
+        command_args.push("--json");
+        self.inner.cli(&command_args)
     }
-}
-
-impl Drop for RunningSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]
