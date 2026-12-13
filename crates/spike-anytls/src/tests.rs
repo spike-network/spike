@@ -1,20 +1,149 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+async fn with_timeout<F: std::future::Future>(secs: u64, fut: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(secs), fut)
+        .await
+        .unwrap()
+}
+
+async fn server_send_frame(
+    server: &mut tokio::io::DuplexStream,
+    cmd: u8,
+    sid: u32,
+    payload: &[u8],
+) {
+    server
+        .write_all(&build_frame(cmd, sid, payload))
+        .await
+        .unwrap();
+}
+
+async fn server_accept_handshake(server: &mut tokio::io::DuplexStream) -> Vec<u8> {
+    let mut auth = [0_u8; 64];
+    server.read_exact(&mut auth).await.unwrap();
+    let (cmd, _, payload) = read_frame(server).await.unwrap();
+    assert_eq!(cmd, CMD_SETTINGS);
+    payload
+}
+
+async fn server_accept_v2_handshake(server: &mut tokio::io::DuplexStream) {
+    server_accept_handshake(server).await;
+    server_send_frame(server, CMD_SERVER_SETTINGS, 0, b"v=2\n").await;
+}
+
+async fn server_accept_stream(server: &mut tokio::io::DuplexStream) -> (u32, Vec<u8>) {
+    let (cmd, sid, _) = read_frame(server).await.unwrap();
+    assert_eq!(cmd, CMD_SYN);
+    let (cmd, data_sid, data) = read_frame(server).await.unwrap();
+    assert_eq!((cmd, data_sid), (CMD_PSH, sid));
+    (sid, data)
+}
+
+async fn server_accept_and_synack_stream(server: &mut tokio::io::DuplexStream) -> (u32, Vec<u8>) {
+    let (sid, data) = server_accept_stream(server).await;
+    server_send_frame(server, CMD_SYNACK, sid, &[]).await;
+    (sid, data)
+}
+
+async fn server_accept_n_streams(server: &mut tokio::io::DuplexStream, count: usize) -> Vec<u32> {
+    let mut sids = Vec::with_capacity(count);
+    let mut waiting_addr = std::collections::HashSet::new();
+    while sids.len() < count {
+        let (cmd, sid, _) = read_frame(server).await.unwrap();
+        match cmd {
+            CMD_SYN => {
+                waiting_addr.insert(sid);
+            }
+            CMD_PSH if waiting_addr.remove(&sid) => {
+                sids.push(sid);
+                server_send_frame(server, CMD_SYNACK, sid, &[]).await;
+            }
+            _ => {}
+        }
+    }
+    sids
+}
+
+async fn open_test_session<S>(transport: S, secret: &str) -> Arc<Session>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    Session::from_raw(AnyStream::new(transport), secret)
+        .await
+        .unwrap()
+}
+
+async fn try_open_test_stream(
+    session: &Arc<Session>,
+    host: &str,
+    timeout: Duration,
+) -> std::result::Result<MuxStream, AnyTlsOpenError> {
+    let reservation = session.try_reserve_stream().unwrap();
+    session.open_stream(host, 443, timeout, reservation).await
+}
+
+async fn open_test_stream(session: &Arc<Session>, host: &str, timeout: Duration) -> MuxStream {
+    try_open_test_stream(session, host, timeout).await.unwrap()
+}
+
+fn test_write_pipe(
+    permits: usize,
+) -> (
+    WritePipe,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    mpsc::UnboundedReceiver<QueuedDataFrame>,
+) {
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (data_tx, data_rx) = mpsc::unbounded_channel();
+    let pipe = WritePipe {
+        control_tx,
+        data_tx,
+        permits: Arc::new(Semaphore::new(permits)),
+        write_notify: Arc::new(Notify::new()),
+        write_dead: Arc::new(AtomicBool::new(false)),
+    };
+    (pipe, control_rx, data_rx)
+}
+
+fn insert_test_stream(
+    streams: &Mutex<HashMap<u32, StreamEntry>>,
+    sid: u32,
+    budget: usize,
+    active: &Arc<AtomicUsize>,
+    last_used: &Arc<Mutex<Instant>>,
+) -> (
+    mpsc::UnboundedReceiver<StreamMsg>,
+    Arc<Mutex<Option<String>>>,
+) {
+    let close_reason = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::unbounded_channel();
+    streams.lock().unwrap().insert(
+        sid,
+        StreamEntry {
+            tx: Some(tx),
+            read_budget: ReadBudget::new(budget),
+            close_reason: Arc::clone(&close_reason),
+            _reservation: StreamReservation {
+                active: Arc::clone(active),
+                last_used: Arc::clone(last_used),
+            },
+        },
+    );
+    (rx, close_reason)
+}
+
 #[tokio::test]
 async fn open_stream_sends_socks_addr_before_synack_wait() {
     // If the client waited for SYNACK before sending the address, this
     // would hang until the configured timeout. Completing quickly proves order.
     let (client, server) = tokio::io::duplex(4096);
     tokio::spawn(test_support::run_fake_anytls_server(server));
-    let session = Session::from_raw(AnyStream::new(tokio::io::BufStream::new(client)), "secret")
-        .await
-        .unwrap();
-    let reservation = session.try_reserve_stream().unwrap();
+    let session = open_test_session(tokio::io::BufStream::new(client), "secret").await;
     let started = std::time::Instant::now();
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        session.open_stream("example.com", 443, Duration::from_secs(2), reservation),
+        try_open_test_stream(&session, "example.com", Duration::from_secs(2)),
     )
     .await
     .expect("open_stream must not deadlock waiting for SYNACK before SocksAddr")
@@ -27,27 +156,17 @@ async fn open_stream_sends_socks_addr_before_synack_wait() {
 async fn open_stream_uses_caller_synack_timeout_for_v1_servers() {
     let (client, mut server) = tokio::io::duplex(4096);
     tokio::spawn(async move {
-        let mut authentication = [0_u8; 64];
-        server.read_exact(&mut authentication).await.unwrap();
-        let (command, _, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SETTINGS);
-        let (command, sid, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SYN);
-        let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_PSH);
-        assert_eq!(data_sid, sid);
+        server_accept_handshake(&mut server).await;
+        let (_sid, data) = server_accept_stream(&mut server).await;
         assert!(!data.is_empty());
         tokio::time::sleep(Duration::from_secs(1)).await;
     });
 
-    let session = Session::from_raw(AnyStream::new(client), "secret")
-        .await
-        .unwrap();
-    let reservation = session.try_reserve_stream().unwrap();
+    let session = open_test_session(client, "secret").await;
     let started = Instant::now();
     let stream = tokio::time::timeout(
         Duration::from_millis(250),
-        session.open_stream("example.com", 443, Duration::from_millis(20), reservation),
+        try_open_test_stream(&session, "example.com", Duration::from_millis(20)),
     )
     .await
     .expect("v1 compatibility wait must use the caller timeout")
@@ -59,9 +178,7 @@ async fn open_stream_uses_caller_synack_timeout_for_v1_servers() {
 #[tokio::test]
 async fn dropping_session_closes_transport_halves() {
     let (client, mut server) = tokio::io::duplex(4096);
-    let session = Session::from_raw(AnyStream::new(client), "secret")
-        .await
-        .unwrap();
+    let session = open_test_session(client, "secret").await;
 
     drop(session);
 
@@ -77,30 +194,18 @@ async fn dropping_session_closes_transport_halves() {
 async fn uot_request_is_early_data_before_synack_wait() {
     let (client, mut server) = tokio::io::duplex(4096);
     tokio::spawn(async move {
-        let mut authentication = [0_u8; 64];
-        server.read_exact(&mut authentication).await.unwrap();
-        let (command, _, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SETTINGS);
-        let (command, sid, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SYN);
-        let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_PSH);
-        assert_eq!(data_sid, sid);
+        server_accept_handshake(&mut server).await;
+        let (sid, data) = server_accept_stream(&mut server).await;
 
         let mut expected = Vec::new();
         append_socks_addr(&mut expected, UOT_V2_MAGIC_HOST, 0).unwrap();
         expected.extend_from_slice(&encode_uot_request());
         assert_eq!(data, expected);
 
-        server
-            .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-            .await
-            .unwrap();
+        server_send_frame(&mut server, CMD_SYNACK, sid, &[]).await;
     });
 
-    let session = Session::from_raw(AnyStream::new(client), "secret")
-        .await
-        .unwrap();
+    let session = open_test_session(client, "secret").await;
     let reservation = session.try_reserve_stream().unwrap();
     tokio::time::timeout(
         std::time::Duration::from_millis(500),
@@ -193,47 +298,23 @@ async fn inbound_backpressure_preserves_large_response_and_fin() {
 
     let (client, mut server) = tokio::io::duplex(4096);
     let server_task = tokio::spawn(async move {
-        let mut authentication = [0_u8; 64];
-        server.read_exact(&mut authentication).await.unwrap();
-        let (command, _, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SETTINGS);
-        let (command, sid, _) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_SYN);
-        let (command, data_sid, data) = read_frame(&mut server).await.unwrap();
-        assert_eq!(command, CMD_PSH);
-        assert_eq!(data_sid, sid);
+        server_accept_handshake(&mut server).await;
+        let (sid, data) = server_accept_and_synack_stream(&mut server).await;
         assert!(!data.is_empty());
-
-        server
-            .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-            .await
-            .unwrap();
         for index in 0..FRAME_COUNT {
             let payload = vec![index as u8; FRAME_BYTES];
-            server
-                .write_all(&build_frame(CMD_PSH, sid, &payload))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sid, &payload).await;
         }
-        server
-            .write_all(&build_frame(CMD_FIN, sid, &[]))
-            .await
-            .unwrap();
+        server_send_frame(&mut server, CMD_FIN, sid, &[]).await;
     });
 
-    let session = Session::from_raw(AnyStream::new(client), "secret")
-        .await
-        .unwrap();
-    let reservation = session.try_reserve_stream().unwrap();
-    let mut stream = session
-        .open_stream(
-            "large-response.example.test",
-            443,
-            Duration::from_secs(1),
-            reservation,
-        )
-        .await
-        .unwrap();
+    let session = open_test_session(client, "secret").await;
+    let mut stream = open_test_stream(
+        &session,
+        "large-response.example.test",
+        Duration::from_secs(1),
+    )
+    .await;
 
     // Let the server outrun the consumer and fill the per-stream byte budget.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -252,35 +333,14 @@ async fn inbound_backpressure_preserves_large_response_and_fin() {
 
 #[tokio::test]
 async fn inbound_stream_limit_backpressures_without_dropping_frames() {
-    let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    let (data_tx, _data_rx) = mpsc::unbounded_channel();
-    let write = WritePipe {
-        control_tx,
-        data_tx,
-        permits: Arc::new(Semaphore::new(4)),
-        write_notify: Arc::new(Notify::new()),
-        write_dead: Arc::new(AtomicBool::new(false)),
-    };
+    let (write, _control_rx, _data_rx) = test_write_pipe(4);
     let streams = Mutex::new(HashMap::new());
     let pending = Mutex::new(HashMap::new());
     let heartbeats = Mutex::new(Vec::new());
     let active = Arc::new(AtomicUsize::new(1));
     let last_used = Arc::new(Mutex::new(Instant::now()));
     let read_budget = ReadBudget::new(4);
-    let close_reason = Arc::new(Mutex::new(None));
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    streams.lock().unwrap().insert(
-        1,
-        StreamEntry {
-            tx: Some(tx),
-            read_budget: ReadBudget::new(1),
-            close_reason: close_reason.clone(),
-            _reservation: StreamReservation {
-                active: Arc::clone(&active),
-                last_used: Arc::clone(&last_used),
-            },
-        },
-    );
+    let (mut rx, close_reason) = insert_test_stream(&streams, 1, 1, &active, &last_used);
     let dead = AtomicBool::new(false);
     let peer_v2 = AtomicBool::new(false);
     let state = DispatchState {
@@ -328,49 +388,15 @@ async fn inbound_stream_limit_backpressures_without_dropping_frames() {
 
 #[tokio::test]
 async fn inbound_session_limit_backpressures_without_dropping_other_streams() {
-    let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    let (data_tx, _data_rx) = mpsc::unbounded_channel();
-    let write = WritePipe {
-        control_tx,
-        data_tx,
-        permits: Arc::new(Semaphore::new(4)),
-        write_notify: Arc::new(Notify::new()),
-        write_dead: Arc::new(AtomicBool::new(false)),
-    };
+    let (write, _control_rx, _data_rx) = test_write_pipe(4);
     let streams = Mutex::new(HashMap::new());
     let pending = Mutex::new(HashMap::new());
     let heartbeats = Mutex::new(Vec::new());
     let active = Arc::new(AtomicUsize::new(2));
     let last_used = Arc::new(Mutex::new(Instant::now()));
     let read_budget = ReadBudget::new(1);
-    let first_reason = Arc::new(Mutex::new(None));
-    let second_reason = Arc::new(Mutex::new(None));
-    let (first_tx, mut first_rx) = mpsc::unbounded_channel();
-    let (second_tx, mut second_rx) = mpsc::unbounded_channel();
-    streams.lock().unwrap().insert(
-        1,
-        StreamEntry {
-            tx: Some(first_tx),
-            read_budget: ReadBudget::new(4),
-            close_reason: first_reason,
-            _reservation: StreamReservation {
-                active: Arc::clone(&active),
-                last_used: Arc::clone(&last_used),
-            },
-        },
-    );
-    streams.lock().unwrap().insert(
-        2,
-        StreamEntry {
-            tx: Some(second_tx),
-            read_budget: ReadBudget::new(4),
-            close_reason: second_reason.clone(),
-            _reservation: StreamReservation {
-                active: Arc::clone(&active),
-                last_used: Arc::clone(&last_used),
-            },
-        },
-    );
+    let (mut first_rx, _first_reason) = insert_test_stream(&streams, 1, 4, &active, &last_used);
+    let (mut second_rx, second_reason) = insert_test_stream(&streams, 2, 4, &active, &last_used);
     let dead = AtomicBool::new(false);
     let peer_v2 = AtomicBool::new(false);
     let state = DispatchState {
@@ -414,15 +440,7 @@ async fn inbound_session_limit_backpressures_without_dropping_other_streams() {
 
 #[tokio::test]
 async fn write_queue_permits_are_held_until_the_writer_drains() {
-    let (control_tx, _control_rx) = mpsc::unbounded_channel();
-    let (data_tx, mut data_rx) = mpsc::unbounded_channel();
-    let pipe = WritePipe {
-        control_tx,
-        data_tx,
-        permits: Arc::new(Semaphore::new(4)),
-        write_notify: Arc::new(Notify::new()),
-        write_dead: Arc::new(AtomicBool::new(false)),
-    };
+    let (pipe, _control_rx, mut data_rx) = test_write_pipe(4);
     let queued = Arc::new(AtomicUsize::new(0));
 
     for _ in 0..4 {
@@ -452,31 +470,13 @@ async fn write_queue_permits_are_held_until_the_writer_drains() {
 
 #[tokio::test]
 async fn half_close_preserves_queued_and_future_inbound_data() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            server
-                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
-                .await
-                .unwrap();
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_PSH);
-            assert_eq!(data_sid, sid);
-            server
-                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                .await
-                .unwrap();
+            server_accept_v2_handshake(&mut server).await;
+            let (sid, _) = server_accept_and_synack_stream(&mut server).await;
             // Queue inbound data BEFORE client half-closes.
-            server
-                .write_all(&build_frame(CMD_PSH, sid, b"before-fin|"))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sid, b"before-fin|").await;
             let (cmd, req_sid, req) = read_frame(&mut server).await.unwrap();
             assert_eq!(
                 (cmd, req_sid, req),
@@ -485,24 +485,12 @@ async fn half_close_preserves_queued_and_future_inbound_data() {
             let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
             assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
             // Send additional inbound data AFTER client's CMD_FIN.
-            server
-                .write_all(&build_frame(CMD_PSH, sid, b"after-fin"))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, sid, &[]))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sid, b"after-fin").await;
+            server_send_frame(&mut server, CMD_FIN, sid, &[]).await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut stream = session
-            .open_stream("example.test", 443, Duration::from_secs(2), reservation)
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut stream = open_test_stream(&session, "example.test", Duration::from_secs(2)).await;
 
         stream.write_all(b"mock-request").await.unwrap();
         stream.shutdown().await.unwrap();
@@ -515,34 +503,25 @@ async fn half_close_preserves_queued_and_future_inbound_data() {
         assert_eq!(received, b"before-fin|after-fin");
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn open_stream_cancellation_sends_fin_and_frees_slot() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let (syn_seen_tx, syn_seen_rx) = oneshot::channel();
         let (fin_seen_tx, fin_seen_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, data_sid), (CMD_PSH, sid));
+            server_accept_handshake(&mut server).await;
+            let (sid, _) = server_accept_stream(&mut server).await;
             let _ = syn_seen_tx.send(sid);
             let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
             assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
             let _ = fin_seen_tx.send(());
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
         let reservation = session.try_reserve_stream().unwrap();
         assert_eq!(session.stream_count(), 1);
 
@@ -562,22 +541,13 @@ async fn open_stream_cancellation_sends_fin_and_frees_slot() {
         fin_seen_rx.await.unwrap();
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn control_frames_are_delivered_under_saturated_write_permits() {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-        let (data_tx, mut data_rx) = mpsc::unbounded_channel();
-        let pipe = WritePipe {
-            control_tx,
-            data_tx,
-            permits: Arc::new(Semaphore::new(2)),
-            write_notify: Arc::new(Notify::new()),
-            write_dead: Arc::new(AtomicBool::new(false)),
-        };
+    with_timeout(5, async {
+        let (pipe, mut control_rx, mut data_rx) = test_write_pipe(2);
         let stream1_queued = Arc::new(AtomicUsize::new(0));
         let stream2_queued = Arc::new(AtomicUsize::new(0));
 
@@ -611,35 +581,21 @@ async fn control_frames_are_delivered_under_saturated_write_permits() {
         }
         assert_eq!(ctrl_cmds, vec![CMD_FIN, CMD_HEART_RESP]);
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn partial_write_returns_ready_and_reader_exit_wakes_parked_writer() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let _ = read_frame(&mut server).await.unwrap();
-            let (_, sid, _) = read_frame(&mut server).await.unwrap();
-            let _ = read_frame(&mut server).await.unwrap();
-            server
-                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                .await
-                .unwrap();
+            server_accept_handshake(&mut server).await;
+            let _ = server_accept_and_synack_stream(&mut server).await;
             server
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut stream = session
-            .open_stream("example.test", 443, Duration::from_secs(2), reservation)
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut stream = open_test_stream(&session, "example.test", Duration::from_secs(2)).await;
         let server = server_task.await.unwrap();
 
         // Hold all but 1 data permit so a 2-chunk buffer partially enqueues 1 chunk.
@@ -674,34 +630,22 @@ async fn partial_write_returns_ready_and_reader_exit_wakes_parked_writer() {
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         drop((held, last_permit));
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn cmd_fin_and_cmd_alert_resolve_pending_open_immediately() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         // Case 1: CMD_FIN before SYNACK resolves pending open immediately as Rejected.
         let (client, mut server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let _ = read_frame(&mut server).await.unwrap();
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let _ = read_frame(&mut server).await.unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, sid, &[]))
-                .await
-                .unwrap();
+            server_accept_handshake(&mut server).await;
+            let (sid, _) = server_accept_stream(&mut server).await;
+            server_send_frame(&mut server, CMD_FIN, sid, &[]).await;
             std::future::pending::<()>().await;
         });
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let err = session
-            .open_stream("example.test", 443, Duration::from_secs(10), reservation)
+        let session = open_test_session(client, "mock-secret").await;
+        let err = try_open_test_stream(&session, "example.test", Duration::from_secs(10))
             .await
             .err()
             .expect("CMD_FIN before SYNACK must fail open_stream");
@@ -714,24 +658,13 @@ async fn cmd_fin_and_cmd_alert_resolve_pending_open_immediately() {
         // Case 2: CMD_ALERT resolves pending open as Transport with alert text and marks dead.
         let (client, mut server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let _ = read_frame(&mut server).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let _ = read_frame(&mut server).await.unwrap();
-            server
-                .write_all(&build_frame(CMD_ALERT, 0, b"mock-server-alert"))
-                .await
-                .unwrap();
+            server_accept_handshake(&mut server).await;
+            let _ = server_accept_stream(&mut server).await;
+            server_send_frame(&mut server, CMD_ALERT, 0, b"mock-server-alert").await;
             std::future::pending::<()>().await;
         });
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let err = session
-            .open_stream("example.test", 443, Duration::from_secs(10), reservation)
+        let session = open_test_session(client, "mock-secret").await;
+        let err = try_open_test_stream(&session, "example.test", Duration::from_secs(10))
             .await
             .err()
             .expect("CMD_ALERT must fail pending open_stream");
@@ -741,24 +674,16 @@ async fn cmd_fin_and_cmd_alert_resolve_pending_open_immediately() {
         assert_eq!(session.stream_count(), 0);
         server_task.abort();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn v2_synack_timeout_preserves_sibling_stream_and_live_session() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let (fin_seen_tx, fin_seen_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            server
-                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
-                .await
-                .unwrap();
+            server_accept_v2_handshake(&mut server).await;
 
             let mut waiting_addr = std::collections::HashSet::new();
             let mut first_sid = None;
@@ -772,20 +697,14 @@ async fn v2_synack_timeout_preserves_sibling_stream_and_live_session() {
                     CMD_PSH if waiting_addr.remove(&sid) => {
                         if first_sid.is_none() {
                             first_sid = Some(sid);
-                            server
-                                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                                .await
-                                .unwrap();
+                            server_send_frame(&mut server, CMD_SYNACK, sid, &[]).await;
                         } else {
                             // Slow destination: deliberately withhold CMD_SYNACK.
                             slow_sid = Some(sid);
                         }
                     }
                     CMD_PSH if Some(sid) == first_sid => {
-                        server
-                            .write_all(&build_frame(CMD_PSH, sid, &data))
-                            .await
-                            .unwrap();
+                        server_send_frame(&mut server, CMD_PSH, sid, &data).await;
                     }
                     CMD_FIN if Some(sid) == slow_sid => {
                         if let Some(tx) = fin_seen_tx.take() {
@@ -793,29 +712,19 @@ async fn v2_synack_timeout_preserves_sibling_stream_and_live_session() {
                         }
                     }
                     CMD_HEART_REQ => {
-                        server
-                            .write_all(&build_frame(CMD_HEART_RESP, sid, &[]))
-                            .await
-                            .unwrap();
+                        server_send_frame(&mut server, CMD_HEART_RESP, sid, &[]).await;
                     }
                     _ => {}
                 }
             }
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let r1 = session.try_reserve_stream().unwrap();
-        let mut sibling = session
-            .open_stream("sibling.example.test", 443, Duration::from_secs(2), r1)
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut sibling =
+            open_test_stream(&session, "sibling.example.test", Duration::from_secs(2)).await;
         assert!(session.peer_v2.load(Ordering::Acquire));
 
-        let r2 = session.try_reserve_stream().unwrap();
-        let err = session
-            .open_stream("slow.example.test", 443, Duration::from_millis(40), r2)
+        let err = try_open_test_stream(&session, "slow.example.test", Duration::from_millis(40))
             .await
             .err()
             .expect("v2 SYNACK timeout must return error");
@@ -844,29 +753,18 @@ async fn v2_synack_timeout_preserves_sibling_stream_and_live_session() {
         drop(session);
         server_task.abort();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(4096);
         let (fin_seen_tx, fin_seen_rx) = oneshot::channel();
         let (heart_seen_tx, heart_seen_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            server
-                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
-                .await
-                .unwrap();
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, data_sid), (CMD_PSH, sid));
+            server_accept_v2_handshake(&mut server).await;
+            let (sid, _) = server_accept_stream(&mut server).await;
             // Withhold CMD_SYNACK; observe CMD_FIN for the timed-out stream.
             let (cmd, fin_sid, _) = read_frame(&mut server).await.unwrap();
             assert_eq!((cmd, fin_sid), (CMD_FIN, sid));
@@ -878,17 +776,13 @@ async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
             std::future::pending::<()>().await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
         let deadline = Instant::now() + Duration::from_secs(1);
         while !session.peer_v2.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "peer_v2 was never observed");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let reservation = session.try_reserve_stream().unwrap();
-        let err = session
-            .open_stream("example.test", 443, Duration::from_millis(40), reservation)
+        let err = try_open_test_stream(&session, "example.test", Duration::from_millis(40))
             .await
             .err()
             .expect("v2 SYNACK timeout must return error");
@@ -905,33 +799,17 @@ async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
         assert!(!session.alive());
         server_task.abort();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn probe_liveness_stays_alive_when_inbound_data_arrives_without_heart_resp() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let (heart_seen_tx, heart_seen_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            server
-                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
-                .await
-                .unwrap();
-
-            let (cmd, sibling_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, addr_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, addr_sid), (CMD_PSH, sibling_sid));
-            server
-                .write_all(&build_frame(CMD_SYNACK, sibling_sid, &[]))
-                .await
-                .unwrap();
+            server_accept_v2_handshake(&mut server).await;
+            let (sibling_sid, _) = server_accept_and_synack_stream(&mut server).await;
 
             // Observe CMD_HEART_REQ but withhold CMD_HEART_RESP (simulating
             // queued control response behind heavy downlink traffic). Sending
@@ -940,37 +818,18 @@ async fn probe_liveness_stays_alive_when_inbound_data_arrives_without_heart_resp
             let (cmd, _, _) = read_frame(&mut server).await.unwrap();
             assert_eq!(cmd, CMD_HEART_REQ);
             let _ = heart_seen_tx.send(());
-            server
-                .write_all(&build_frame(CMD_PSH, sibling_sid, b"downlink-chunk-1"))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sibling_sid, b"downlink-chunk-1").await;
 
             // Continue echoing sibling traffic after probe_liveness finishes.
             let (cmd, echo_sid, payload) = read_frame(&mut server).await.unwrap();
             assert_eq!((cmd, echo_sid), (CMD_PSH, sibling_sid));
-            server
-                .write_all(&build_frame(CMD_PSH, sibling_sid, &payload))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, sibling_sid, &[]))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sibling_sid, &payload).await;
+            server_send_frame(&mut server, CMD_FIN, sibling_sid, &[]).await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut sibling = session
-            .open_stream(
-                "downlink.example.test",
-                443,
-                Duration::from_secs(2),
-                reservation,
-            )
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut sibling =
+            open_test_stream(&session, "downlink.example.test", Duration::from_secs(2)).await;
 
         assert!(
             session.probe_liveness(Duration::from_millis(80)).await,
@@ -995,38 +854,19 @@ async fn probe_liveness_stays_alive_when_inbound_data_arrives_without_heart_resp
         drop(session);
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn probe_liveness_retires_silent_session_after_earlier_inbound_traffic() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let (heart_seen_tx, heart_seen_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            server
-                .write_all(&build_frame(CMD_SERVER_SETTINGS, 0, b"v=2\n"))
-                .await
-                .unwrap();
-
-            let (cmd, sibling_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, addr_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, addr_sid), (CMD_PSH, sibling_sid));
-            server
-                .write_all(&build_frame(CMD_SYNACK, sibling_sid, &[]))
-                .await
-                .unwrap();
+            server_accept_v2_handshake(&mut server).await;
+            let (sibling_sid, _) = server_accept_and_synack_stream(&mut server).await;
             // Deliver inbound traffic BEFORE the liveness probe starts.
-            server
-                .write_all(&build_frame(CMD_PSH, sibling_sid, b"prior-frame"))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sibling_sid, b"prior-frame").await;
 
             // Once CMD_HEART_REQ arrives, stall completely (zero inbound frames).
             let (cmd, _, _) = read_frame(&mut server).await.unwrap();
@@ -1035,19 +875,9 @@ async fn probe_liveness_retires_silent_session_after_earlier_inbound_traffic() {
             std::future::pending::<()>().await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut sibling = session
-            .open_stream(
-                "stalled.example.test",
-                443,
-                Duration::from_secs(2),
-                reservation,
-            )
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut sibling =
+            open_test_stream(&session, "stalled.example.test", Duration::from_secs(2)).await;
 
         let mut prior = [0u8; 11];
         sibling.read_exact(&mut prior).await.unwrap();
@@ -1067,31 +897,22 @@ async fn probe_liveness_retires_silent_session_after_earlier_inbound_traffic() {
         drop(session);
         server_task.abort();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn probe_liveness_does_not_treat_cmd_alert_as_liveness() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
+            server_accept_handshake(&mut server).await;
             let (cmd, _, _) = read_frame(&mut server).await.unwrap();
             assert_eq!(cmd, CMD_HEART_REQ);
-            server
-                .write_all(&build_frame(CMD_ALERT, 0, b"mock-probe-alert"))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_ALERT, 0, b"mock-probe-alert").await;
             std::future::pending::<()>().await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
         assert!(
             !session.probe_liveness(Duration::from_secs(1)).await,
             "CMD_ALERT during liveness probe must mark session dead"
@@ -1099,8 +920,7 @@ async fn probe_liveness_does_not_treat_cmd_alert_as_liveness() {
         assert!(!session.alive());
         server_task.abort();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 struct WriteGate {
@@ -1136,6 +956,14 @@ impl WriteGate {
                 return;
             }
             notified.await;
+        }
+    }
+
+    async fn wait_for_flush(&self, msg: &str) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.flush_calls.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "{msg}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
 
@@ -1224,15 +1052,14 @@ impl AsyncWrite for CountingStream {
 
 #[tokio::test]
 async fn auth_and_settings_coalesces_into_single_write_and_flush() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(8192);
         let gate = WriteGate::new();
-        let session = Session::from_raw(
-            AnyStream::new(CountingStream::new(client, Arc::clone(&gate))),
+        let session = open_test_session(
+            CountingStream::new(client, Arc::clone(&gate)),
             "mock-secret",
         )
-        .await
-        .unwrap();
+        .await;
 
         assert_eq!(
             gate.write_calls.load(Ordering::Acquire),
@@ -1253,30 +1080,19 @@ async fn auth_and_settings_coalesces_into_single_write_and_flush() {
         assert!(text.contains("v=2\n"), "{text}");
         drop(session);
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn writer_coalesces_queued_frames_prioritizes_control_and_flushes_on_drain() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(512 * 1024);
         let gate = WriteGate::new();
         let (part_a_done_tx, part_a_done_rx) = oneshot::channel();
         let (part_b_done_tx, part_b_done_rx) = oneshot::channel();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, data_sid), (CMD_PSH, sid));
-            server
-                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                .await
-                .unwrap();
+            server_accept_handshake(&mut server).await;
+            let (sid, _) = server_accept_and_synack_stream(&mut server).await;
 
             // Part A: priming frame, then priority CMD_HEART_REQ ahead of 20 queued CMD_PSH frames.
             let (cmd, p_sid, payload) = read_frame(&mut server).await.unwrap();
@@ -1306,22 +1122,13 @@ async fn writer_coalesces_queued_frames_prioritizes_control_and_flushes_on_drain
             let _ = part_b_done_tx.send(());
         });
 
-        let session = Session::from_raw(
-            AnyStream::new(CountingStream::new(client, Arc::clone(&gate))),
+        let session = open_test_session(
+            CountingStream::new(client, Arc::clone(&gate)),
             "mock-secret",
         )
-        .await
-        .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut stream = session
-            .open_stream(
-                "coalesce.example.test",
-                443,
-                Duration::from_secs(2),
-                reservation,
-            )
-            .await
-            .unwrap();
+        .await;
+        let mut stream =
+            open_test_stream(&session, "coalesce.example.test", Duration::from_secs(2)).await;
 
         // Part A: pause the underlying writer on a priming frame so all 20 data
         // frames and the subsequent CMD_HEART_REQ sit ready in the queues.
@@ -1339,14 +1146,7 @@ async fn writer_coalesces_queued_frames_prioritizes_control_and_flushes_on_drain
         gate.resume();
         part_a_done_rx.await.unwrap();
         // Wait for the trailing flush after the final write completes.
-        let flush_deadline = Instant::now() + Duration::from_secs(1);
-        while gate.flush_calls.load(Ordering::Acquire) == 0 {
-            assert!(
-                Instant::now() < flush_deadline,
-                "writer never flushed on drain"
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        gate.wait_for_flush("writer never flushed on drain").await;
         assert_eq!(
             gate.write_calls.load(Ordering::Acquire),
             2,
@@ -1369,14 +1169,8 @@ async fn writer_coalesces_queued_frames_prioritizes_control_and_flushes_on_drain
         }
         gate.resume();
         part_b_done_rx.await.unwrap();
-        let flush_deadline = Instant::now() + Duration::from_secs(1);
-        while gate.flush_calls.load(Ordering::Acquire) == 0 {
-            assert!(
-                Instant::now() < flush_deadline,
-                "writer never flushed on multi-batch drain"
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        gate.wait_for_flush("writer never flushed on multi-batch drain")
+            .await;
         let writes = gate.write_calls.load(Ordering::Acquire);
         assert!(
             writes <= 6,
@@ -1392,68 +1186,32 @@ async fn writer_coalesces_queued_frames_prioritizes_control_and_flushes_on_drain
         drop(session);
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn cmd_waste_frames_including_over_4kib_drain_cleanly() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(128 * 1024);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-            let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SYN);
-            let (cmd, data_sid, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!((cmd, data_sid), (CMD_PSH, sid));
-            server
-                .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                .await
-                .unwrap();
+            server_accept_handshake(&mut server).await;
+            let (sid, _) = server_accept_and_synack_stream(&mut server).await;
 
             for waste_len in [0usize, 128, 4096, 10_000, u16::MAX as usize] {
                 let waste = vec![0x5Au8; waste_len];
-                server
-                    .write_all(&build_frame(CMD_WASTE, 0, &waste))
-                    .await
-                    .unwrap();
+                server_send_frame(&mut server, CMD_WASTE, 0, &waste).await;
             }
-            server
-                .write_all(&build_frame(CMD_PSH, sid, b"after-large-waste|"))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_WASTE, 0, &vec![0xA5u8; 9_000]))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_PSH, sid, b"tail-ok"))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, sid, &[]))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, sid, b"after-large-waste|").await;
+            server_send_frame(&mut server, CMD_WASTE, 0, &vec![0xA5u8; 9_000]).await;
+            server_send_frame(&mut server, CMD_PSH, sid, b"tail-ok").await;
+            server_send_frame(&mut server, CMD_FIN, sid, &[]).await;
             let _ = done_rx.await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let reservation = session.try_reserve_stream().unwrap();
-        let mut stream = session
-            .open_stream(
-                "waste.example.test",
-                443,
-                Duration::from_secs(2),
-                reservation,
-            )
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut stream =
+            open_test_stream(&session, "waste.example.test", Duration::from_secs(2)).await;
 
         let mut received = Vec::new();
         stream.read_to_end(&mut received).await.unwrap();
@@ -1469,13 +1227,12 @@ async fn cmd_waste_frames_including_over_4kib_drain_cleanly() {
         drop(session);
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn byte_read_queue_allows_many_small_frames_and_backpressures_above_256kib() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         const SMALL_FRAME_COUNT: usize = 64;
         const SMALL_FRAME_BYTES: usize = 100;
         const LARGE_FRAME_BYTES: usize = 32 * 1024;
@@ -1483,43 +1240,16 @@ async fn byte_read_queue_allows_many_small_frames_and_backpressures_above_256kib
 
         let (client, mut server) = tokio::io::duplex(1024 * 1024);
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-
-            let mut sids = Vec::new();
-            let mut waiting_addr = std::collections::HashSet::new();
-            while sids.len() < 2 {
-                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-                match cmd {
-                    CMD_SYN => {
-                        waiting_addr.insert(sid);
-                    }
-                    CMD_PSH if waiting_addr.remove(&sid) => {
-                        sids.push(sid);
-                        server
-                            .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                            .await
-                            .unwrap();
-                    }
-                    _ => {}
-                }
-            }
+            server_accept_handshake(&mut server).await;
+            let sids = server_accept_n_streams(&mut server, 2).await;
             let (s1, s2) = (sids[0], sids[1]);
 
             // Part A: 64 x 100B frames on s1 (6.4 KiB << 256 KiB) followed by a
             // frame on sibling stream s2 must not stall the reader.
             for idx in 0..SMALL_FRAME_COUNT {
-                server
-                    .write_all(&build_frame(CMD_PSH, s1, &[idx as u8; SMALL_FRAME_BYTES]))
-                    .await
-                    .unwrap();
+                server_send_frame(&mut server, CMD_PSH, s1, &[idx as u8; SMALL_FRAME_BYTES]).await;
             }
-            server
-                .write_all(&build_frame(CMD_PSH, s2, b"sibling-unblocked"))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, s2, b"sibling-unblocked").await;
 
             // Wait for client signal on s2 before sending > 256 KiB to s1.
             let (cmd, sig_sid, sig) = read_frame(&mut server).await.unwrap();
@@ -1527,42 +1257,19 @@ async fn byte_read_queue_allows_many_small_frames_and_backpressures_above_256kib
 
             // Part B: fill s1's exact 256 KiB budget + 1 overflow frame, then a sibling marker.
             for idx in 0..=FULL_BUDGET_FRAMES {
-                server
-                    .write_all(&build_frame(
-                        CMD_PSH,
-                        s1,
-                        &vec![(idx as u8).wrapping_add(0x40); LARGE_FRAME_BYTES],
-                    ))
-                    .await
-                    .unwrap();
+                let payload = vec![(idx as u8).wrapping_add(0x40); LARGE_FRAME_BYTES];
+                server_send_frame(&mut server, CMD_PSH, s1, &payload).await;
             }
-            server
-                .write_all(&build_frame(CMD_PSH, s2, b"after-backpressure"))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, s1, &[]))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, s2, &[]))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, s2, b"after-backpressure").await;
+            server_send_frame(&mut server, CMD_FIN, s1, &[]).await;
+            server_send_frame(&mut server, CMD_FIN, s2, &[]).await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let r1 = session.try_reserve_stream().unwrap();
-        let mut s1 = session
-            .open_stream("stream1.example.test", 443, Duration::from_secs(2), r1)
-            .await
-            .unwrap();
-        let r2 = session.try_reserve_stream().unwrap();
-        let mut s2 = session
-            .open_stream("stream2.example.test", 443, Duration::from_secs(2), r2)
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let mut s1 =
+            open_test_stream(&session, "stream1.example.test", Duration::from_secs(2)).await;
+        let mut s2 =
+            open_test_stream(&session, "stream2.example.test", Duration::from_secs(2)).await;
 
         // Part A: sibling s2 receives immediately even while all 64 small frames sit unread in s1.
         let mut marker = [0u8; 17];
@@ -1608,73 +1315,34 @@ async fn byte_read_queue_allows_many_small_frames_and_backpressures_above_256kib
         drop((s1, s2, session));
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn dropping_backpressured_stream_unblocks_reader_for_sibling_streams() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         const LARGE_FRAME_BYTES: usize = 32 * 1024;
         const OVERFLOW_FRAMES: usize = (READ_QUEUE_BYTES_PER_STREAM / LARGE_FRAME_BYTES) + 2;
 
         let (client, mut server) = tokio::io::duplex(1024 * 1024);
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
-
-            let mut sids = Vec::new();
-            let mut waiting_addr = std::collections::HashSet::new();
-            while sids.len() < 2 {
-                let (cmd, sid, _) = read_frame(&mut server).await.unwrap();
-                match cmd {
-                    CMD_SYN => {
-                        waiting_addr.insert(sid);
-                    }
-                    CMD_PSH if waiting_addr.remove(&sid) => {
-                        sids.push(sid);
-                        server
-                            .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                            .await
-                            .unwrap();
-                    }
-                    _ => {}
-                }
-            }
+            server_accept_handshake(&mut server).await;
+            let sids = server_accept_n_streams(&mut server, 2).await;
             let (s1, s2) = (sids[0], sids[1]);
+            let overflow_payload = vec![0xCCu8; LARGE_FRAME_BYTES];
             for _ in 0..OVERFLOW_FRAMES {
-                server
-                    .write_all(&build_frame(CMD_PSH, s1, &vec![0xCCu8; LARGE_FRAME_BYTES]))
-                    .await
-                    .unwrap();
+                server_send_frame(&mut server, CMD_PSH, s1, &overflow_payload).await;
             }
-            server
-                .write_all(&build_frame(CMD_PSH, s2, b"sibling-survived"))
-                .await
-                .unwrap();
-            server
-                .write_all(&build_frame(CMD_FIN, s2, &[]))
-                .await
-                .unwrap();
+            server_send_frame(&mut server, CMD_PSH, s2, b"sibling-survived").await;
+            server_send_frame(&mut server, CMD_FIN, s2, &[]).await;
             let _ = done_rx.await;
         });
 
-        let session = Session::from_raw(AnyStream::new(client), "mock-secret")
-            .await
-            .unwrap();
-        let r1 = session.try_reserve_stream().unwrap();
-        let s1 = session
-            .open_stream("dropped.example.test", 443, Duration::from_secs(2), r1)
-            .await
-            .unwrap();
-        let r2 = session.try_reserve_stream().unwrap();
-        let mut s2 = session
-            .open_stream("sibling.example.test", 443, Duration::from_secs(2), r2)
-            .await
-            .unwrap();
+        let session = open_test_session(client, "mock-secret").await;
+        let s1 = open_test_stream(&session, "dropped.example.test", Duration::from_secs(2)).await;
+        let mut s2 =
+            open_test_stream(&session, "sibling.example.test", Duration::from_secs(2)).await;
 
         let mut received = Vec::new();
         let mut s2_read = Box::pin(s2.read_to_end(&mut received));
@@ -1696,20 +1364,16 @@ async fn dropping_backpressured_stream_unblocks_reader_for_sibling_streams() {
         drop((s2, session));
         server_task.await.unwrap();
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(256 * 1024);
         let gate = WriteGate::new();
         let server_task = tokio::spawn(async move {
-            let mut auth = [0u8; 64];
-            server.read_exact(&mut auth).await.unwrap();
-            let (cmd, _, _) = read_frame(&mut server).await.unwrap();
-            assert_eq!(cmd, CMD_SETTINGS);
+            server_accept_handshake(&mut server).await;
 
             let mut waiting_addr = std::collections::HashSet::new();
             let mut received_data = 0usize;
@@ -1719,10 +1383,7 @@ async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
                         waiting_addr.insert(sid);
                     }
                     CMD_PSH if waiting_addr.remove(&sid) => {
-                        server
-                            .write_all(&build_frame(CMD_SYNACK, sid, &[]))
-                            .await
-                            .unwrap();
+                        server_send_frame(&mut server, CMD_SYNACK, sid, &[]).await;
                     }
                     CMD_PSH if data == b"woken-payload" => {
                         received_data += 1;
@@ -1736,24 +1397,19 @@ async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
             assert_eq!(received_data, 4);
         });
 
-        let session = Session::from_raw(
-            AnyStream::new(CountingStream::new(client, Arc::clone(&gate))),
+        let session = open_test_session(
+            CountingStream::new(client, Arc::clone(&gate)),
             "mock-secret",
         )
-        .await
-        .unwrap();
+        .await;
         let mut streams = Vec::new();
         for idx in 0..4 {
-            let res = session.try_reserve_stream().unwrap();
-            let stream = session
-                .open_stream(
-                    &format!("writer-{idx}.example.test"),
-                    443,
-                    Duration::from_secs(2),
-                    res,
-                )
-                .await
-                .unwrap();
+            let stream = open_test_stream(
+                &session,
+                &format!("writer-{idx}.example.test"),
+                Duration::from_secs(2),
+            )
+            .await;
             streams.push(stream);
         }
 
@@ -1800,6 +1456,5 @@ async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
         server_task.await.unwrap();
         drop(session);
     })
-    .await
-    .unwrap();
+    .await;
 }
