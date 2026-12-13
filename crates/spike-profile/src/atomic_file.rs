@@ -50,23 +50,16 @@ mod tests {
 
     #[test]
     fn cleanup_is_bounded_to_the_target_pattern() {
-        let root = std::env::temp_dir().join(format!(
-            "spike-stale-atomic-temp-{}-{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let stale = root.join(".state.json.tmp-old");
-        let unrelated = root.join(".other.json.tmp-old");
-        std::fs::write(&stale, b"stale").unwrap();
-        std::fs::write(&unrelated, b"keep").unwrap();
+        let root = crate::profile::TestDir::new("stale-atomic-temp");
+        let stale = root.write(".state.json.tmp-old", b"stale");
+        let unrelated = root.write(".other.json.tmp-old", b"keep");
 
         assert_eq!(
-            cleanup_stale_temps_older_than(&root, ".state.json.tmp-", "", Duration::ZERO,).unwrap(),
+            cleanup_stale_temps_older_than(root.path(), ".state.json.tmp-", "", Duration::ZERO)
+                .unwrap(),
             1
         );
         assert!(!stale.exists());
         assert!(unrelated.exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

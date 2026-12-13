@@ -197,27 +197,15 @@ mod tests {
 
     #[test]
     fn expanded_lease_validation_retains_sources_and_rejects_missing_includes() {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-dhcp-editor-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Example.conf");
-        let child = directory.join("DHCP.dconf");
-        std::fs::write(
-            &root,
+        let directory = crate::profile::TestDir::new("dhcp-editor");
+        let root = directory.write(
+            "Example.conf",
             "[DHCP]\nmin-lease-time = 600\n#!include DHCP.dconf\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &child,
+        );
+        let child = directory.write(
+            "DHCP.dconf",
             "[DHCP]\nmax-lease-time = 86400\nfuture-field = retained\n",
-        )
-        .unwrap();
+        );
         validate_dhcp_editor_file(&root).unwrap();
         assert_eq!(
             profile_section_source_catalog(&root, "DHCP", None)
@@ -230,6 +218,5 @@ mod tests {
         assert!(validate_dhcp_editor_file(&root).is_err());
         std::fs::remove_file(&child).unwrap();
         assert!(validate_dhcp_editor_file(&root).is_err());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

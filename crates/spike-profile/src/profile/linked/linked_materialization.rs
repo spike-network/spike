@@ -284,9 +284,7 @@ mod tests {
 
     #[test]
     fn bound_nested_sources_keep_annotations_comments_and_local_overrides() {
-        let root =
-            std::env::temp_dir().join(format!("spike-materialization-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::profile::TestDir::new("materialization");
         let path = root.join("Linked.conf");
         let original = root.join("Original.conf");
         let nested = root.join("Nested.conf");
@@ -346,7 +344,6 @@ mod tests {
                     .all(|(a, b)| same_entry(a, b))
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -452,11 +449,7 @@ mod tests {
 
     #[test]
     fn include_comments_keep_nested_repeated_empty_and_multi_path_boundaries() {
-        let root = std::env::temp_dir().join(format!(
-            "spike-include-comments-{:x}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::profile::TestDir::new("include-comments");
         let path = root.join("Root.conf");
         let texts = [
             (
@@ -503,19 +496,15 @@ mod tests {
                 .iter()
                 .all(|entry| !matches!(entry, Entry::Comment { .. }))
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn remote_include_annotation_is_bound_to_cached_original_text() {
-        let root =
-            std::env::temp_dir().join(format!("spike-remote-comments-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("Root.conf");
-        let cached = root.join("Cached.conf");
+        let root = crate::profile::TestDir::new("remote-comments");
         let original = "[Rule]\n#!include https://config.example.test/base.conf # remote source\nFINAL,DIRECT\n";
         let remote = "[Rule]\nDOMAIN,remote.example.test,REJECT\n";
-        std::fs::write(&path, original).unwrap();
+        let path = root.write("Root.conf", original);
+        let cached = root.join("Cached.conf");
         let profile = parse_file_with_bound_sources(
             &path,
             &ParseOptions {
@@ -550,7 +539,6 @@ mod tests {
         );
         documents[0].original = original.replace("# remote source", "# changed source");
         assert!(materialize_linked_profile_section(&profile, &documents, &target("Rule")).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -579,15 +567,10 @@ mod tests {
 
     #[test]
     fn expanded_conditional_includes_still_require_source_condition_preservation() {
-        let root = std::env::temp_dir().join(format!(
-            "spike-conditional-materialization-{:x}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = crate::profile::TestDir::new("conditional-materialization");
         let path = root.join("Root.conf");
-        let child = root.join("Child.conf");
         let included = "[Proxy]\nOne = direct\n";
-        std::fs::write(&child, included).unwrap();
+        let child = root.write("Child.conf", included);
         for directive in [
             "#!include Child.conf #!MACOS-ONLY",
             "#!include Child.conf //!REQUIREMENT CORE_VERSION<0",
@@ -618,23 +601,16 @@ mod tests {
             assert!(error.contains("conditional include"), "{error}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn unrelated_section_sources_do_not_block_materialization() {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-selected-materialization-{:x}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Root.conf");
-        let child = directory.join("Child.conf");
+        let directory = crate::profile::TestDir::new("selected-materialization");
         let root_source = "[General]\n#!include Child.conf\n[Proxy]\nOne = direct\n";
         let child_source =
             "[General]\nloglevel=warning\n[Proxy]\n#!include missing.conf #!MACOS-ONLY\n";
-        std::fs::write(&root, root_source).unwrap();
-        std::fs::write(&child, child_source).unwrap();
+        let root = directory.write("Root.conf", root_source);
+        let child = directory.write("Child.conf", child_source);
         let profile = parse_file(
             &root,
             &ParseOptions {
@@ -654,24 +630,16 @@ mod tests {
             materialize_linked_profile_section(&profile, &documents, &target("Proxy")).unwrap(),
             "[Proxy]\nOne = direct\n"
         );
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn empty_conditional_ancestor_remains_a_materialization_constraint() {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-empty-condition-materialization-{:x}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Root.conf");
-        let child = directory.join("Child.conf");
-        let leaf = directory.join("Leaf.conf");
+        let directory = crate::profile::TestDir::new("empty-condition-materialization");
         let root_source = "[Proxy]\n#!include Child.conf\nOne = direct\n";
         let child_source = "[Proxy]\n#!include Leaf.conf #!MACOS-ONLY\n";
-        std::fs::write(&root, root_source).unwrap();
-        std::fs::write(&child, child_source).unwrap();
-        std::fs::write(&leaf, "[Proxy]\n").unwrap();
+        let root = directory.write("Root.conf", root_source);
+        let child = directory.write("Child.conf", child_source);
+        let leaf = directory.write("Leaf.conf", "[Proxy]\n");
         let profile = parse_file(
             &root,
             &ParseOptions {
@@ -695,7 +663,6 @@ mod tests {
         let error =
             materialize_linked_profile_section(&profile, &documents, &target("Proxy")).unwrap_err();
         assert!(error.contains("conditional include"), "{error}");
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

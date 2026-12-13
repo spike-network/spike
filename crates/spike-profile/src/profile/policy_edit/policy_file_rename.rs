@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn resolved_delete_preserves_references_to_readonly_same_name_declarations() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\r\nOld = direct #!MACOS-ONLY\r\n#!include https://profiles.example.test/readonly.conf\r\n[Ponte]\r\nclient-proxy-name = Old\r\n";
         let root = fixture.write("Example.conf", source);
         let profile = with_readonly_source(&root, "[Proxy]\nOld = reject #!IOS-ONLY\n");
@@ -719,7 +719,7 @@ mod tests {
 
     #[test]
     fn resolved_delete_cleans_only_writable_relay_references() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct\n#!include https://profiles.example.test/readonly.conf\n[Proxy Group]\n#!include https://profiles.example.test/readonly.conf\n[Ponte]\nclient-proxy-name = Old\nserver-proxy-name = DIRECT,Old\n#!include https://profiles.example.test/readonly.conf\n";
         let root = fixture.write("Example.conf", source);
         let profile = with_readonly_source(&root, "[Proxy]\nRemote = reject\n");
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn resolved_delete_rejects_unbound_or_managed_sources() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source =
             "#!MANAGED-CONFIG https://profiles.example.test/managed.conf\n[Proxy]\nOld = direct\n";
         let root = fixture.write("Example.conf", source);
@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_preserves_readonly_namespace_and_local_formatting() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\r\nOld = direct # keep\r\n#!include https://profiles.example.test/readonly.conf\r\n[Proxy Group]\r\nGroup = select,Old,Remote\r\n[Rule]\r\nFINAL,Old\r\n";
         let root = fixture.write("Example.conf", source);
         let profile = with_readonly_source(&root, "[Proxy]\nRemote = reject\n");
@@ -827,7 +827,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_keeps_ponte_references_when_a_readonly_policy_remains() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct #!MACOS-ONLY\n#!include https://profiles.example.test/readonly.conf\n[Ponte]\n#!include https://profiles.example.test/readonly.conf\n";
         let root = fixture.write("Example.conf", source);
         let profile = with_readonly_source(
@@ -855,7 +855,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_rejects_readonly_collisions_and_dangling_references() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct\n#!include https://profiles.example.test/readonly.conf\n[Proxy Group]\n#!include https://profiles.example.test/readonly.conf\n[Rule]\n#!include https://profiles.example.test/readonly.conf\n";
         let root = fixture.write("Example.conf", source);
         for remote in [
@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_guards_readonly_ponte_fields_without_rejecting_old_errors() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct\n[Ponte]\n#!include https://profiles.example.test/readonly.conf\n";
         let root = fixture.write("Example.conf", source);
         for remote in [
@@ -924,7 +924,7 @@ mod tests {
 
     #[test]
     fn resolved_keystore_rename_checks_readonly_cert_references() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass\n#!include https://profiles.example.test/readonly.conf\n[Proxy]\n#!include https://profiles.example.test/readonly.conf\n";
         let root = fixture.write("Example.conf", source);
         for remote in [
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_rejects_unbound_selection_and_zero_line() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct\n";
         let root = fixture.write("Example.conf", source);
         let other = fixture.write("Other.conf", source);
@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn resolved_rename_keeps_local_module_sources_immutable() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Proxy]\nOld = direct\n";
         let root = fixture.write("Example.conf", source);
         let module_source = "[Proxy Group]\nModule Group = select,Old\n";
@@ -1004,32 +1004,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&module).unwrap(), module_source);
     }
 
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let directory = std::env::temp_dir().join(format!(
-                "spike-file-rename-{}-{}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&directory).unwrap();
-            Self(directory)
-        }
-        fn write(&self, name: &str, source: &str) -> PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, source).unwrap();
-            path
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn fixture() -> crate::profile::TestDir {
+        crate::profile::TestDir::new("file-rename")
     }
 
     #[test]
     fn keystore_rename_updates_only_used_static_references_without_writes() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root_source = "[Keystore]\r\n#!include Keys.dconf\r\n[Proxy]\r\nTls = https, tls.example.test, 443, client-cert=Key, password=Key # Key note\r\nShell = ssh, ssh.example.test, 22, private-key=Key\r\nTunnel = wireguard, section-name=Key, private-key=Key\r\n[MITM]\r\nca-keystore-name = Key # keep Key\r\nserver-certificates = a.example.test: key , b.example.test:Other\r\n";
         let root = fixture.write("Example.conf", root_source);
         let key_source = "[Keystore]\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass # keep\r\nKey = type=p12, base64=bW9jaw==, password=mock-pass\r\n[Proxy]\r\nUnused = https, unused.example.test, 443, client-cert=Key\r\n";
@@ -1088,7 +1069,7 @@ mod tests {
 
     #[test]
     fn keystore_rename_updates_wireguard_private_key_keystore_names() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let key = "01".repeat(32);
         let source = format!(
             "[Keystore]\r\nKey = type=wireguard-private-key, base64={key}\r\n[WireGuard mock-tunnel]\r\nprivate-key-keystore-name = key # keep Key\r\nprivate-key-keystore-name = KEY //!REQUIREMENT mock-condition\r\nself-ip = 192.0.2.2\r\n[WireGuard other]\r\nprivate-key-keystore-name = Other\r\nprivate-key = Key\r\n"
@@ -1109,7 +1090,7 @@ mod tests {
 
     #[test]
     fn keystore_rename_guards_collisions_preconditions_conditions_and_noops() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let source = "[Keystore]\nKey = type=p12, base64=bW9jaw==, password=mock-pass //!REQUIREMENT mock-condition\nOther = type=p12, base64=bW9jaw==, password=mock-pass\n[Proxy]\nTls = https, tls.example.test, 443, client-cert=KEY, CLIENT-CERT=Key\n[Module]\nhttps://module.example.test/mock\n";
         let root = fixture.write("Example.conf", source);
         let raw = source.split_inclusive('\n').nth(1).unwrap();
@@ -1143,7 +1124,7 @@ mod tests {
 
     #[test]
     fn deletion_cleans_only_used_ponte_references_across_sources_without_writes() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write("Example.conf", "[Proxy]\n#!include Nodes.dconf\n[Ponte]\n#!include Ponte.dconf\n[Rule]\nFINAL,DIRECT\n");
         let node_source =
             "[Proxy]\r\nOld = direct # keep\r\n[Ponte]\r\nclient-proxy-name = Old\r\n";
@@ -1181,7 +1162,7 @@ mod tests {
 
     #[test]
     fn deletion_preserves_references_while_another_conditional_declaration_remains() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write("Example.conf", "[Proxy]\nOld = direct #!MACOS-ONLY\n#!include Nodes.dconf\n[Ponte]\nclient-proxy-name = Old\n[Rule]\nFINAL,DIRECT\n");
         fixture.write("Nodes.dconf", "[Proxy]\nOld = reject #!IOS-ONLY\n");
         let plan = plan_file_policy_delete(&root, &root, 2, "Old = direct #!MACOS-ONLY\n").unwrap();
@@ -1198,7 +1179,7 @@ mod tests {
 
     #[test]
     fn deletion_rejects_remaining_routing_references_stale_lines_and_managed_sources() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write("Example.conf", "[Proxy Group]\nOld = select,DIRECT\n[Ponte]\nserver-proxy-name = Old\n[Rule]\nFINAL,Old\n");
         assert!(plan_file_policy_delete(&root, &root, 2, "Old = select,DIRECT\n").is_err());
         assert!(plan_file_policy_delete(&root, &root, 2, "stale\n").is_err());
@@ -1212,7 +1193,7 @@ mod tests {
 
     #[test]
     fn plans_ponte_references_across_local_sources_without_writing() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write(
             "Example.conf",
             "[Proxy]\n#!include Nodes.dconf\n[Ponte]\n#!include Ponte.dconf\n",
@@ -1237,7 +1218,7 @@ mod tests {
 
     #[test]
     fn plans_used_local_sections_and_preserves_unused_sections_and_source_bytes() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root_source = "# keep\r\n[General]\r\nipv6 = false\r\n[Proxy]\r\n#!include Nodes.dconf\r\n[Proxy Group]\r\n#!include Groups.dconf\r\n[Rule]\r\n#!include Rules.dconf";
         let root = fixture.write("Example.conf", root_source);
         let node_source = "[Proxy]\r\n  Leaf = direct # Leaf note\r\n[Rule]\r\nFINAL,Leaf\r\n";
@@ -1294,7 +1275,7 @@ mod tests {
 
     #[test]
     fn rejects_cross_file_collisions_changed_declarations_and_managed_references() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write("Example.conf", "[Proxy]\nOther = direct\n#!include Nodes.dconf\n[Proxy Group]\n#!include Groups.dconf\n[Rule]\nFINAL,Group\n");
         let node = fixture.write("Nodes.dconf", "[Proxy]\nLeaf = direct\n");
         fixture.write("Groups.dconf", "[Proxy Group]\nGroup = select,Leaf\n");
@@ -1310,7 +1291,7 @@ mod tests {
         let source = std::fs::read_to_string(&root).unwrap();
         fixture.write(
             "Example.conf",
-            &format!("#!MANAGED-CONFIG https://config.example.test/profile\n{source}"),
+            format!("#!MANAGED-CONFIG https://config.example.test/profile\n{source}"),
         );
         assert!(
             plan_file_policy_rename(&root, &node, 2, "Leaf = direct\n", "New")
@@ -1321,7 +1302,7 @@ mod tests {
 
     #[test]
     fn preserves_conditional_declarations_and_reports_uninspected_remote_sources() {
-        let fixture = Fixture::new();
+        let fixture = fixture();
         let root = fixture.write("Example.conf", "[Proxy]\n#!include Nodes.dconf\n[Rule]\n#!include https://config.example.test/rules\nFINAL,Leaf\n");
         let node = fixture.write(
             "Nodes.dconf",

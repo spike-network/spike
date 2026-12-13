@@ -290,23 +290,12 @@ mod tests {
 
     #[test]
     fn expanded_sources_reject_duplicates_and_unresolved_includes() {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-testing-editor-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Example.conf");
-        let child = directory.join("Testing.dconf");
-        std::fs::write(
-            &root,
+        let directory = crate::profile::TestDir::new("testing-editor");
+        let root = directory.write(
+            "Example.conf",
             "[Testing]\ndownload-concurrency = 4\n#!include Testing.dconf\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        std::fs::write(&child, "[Testing]\nupload-size-limit = 8MiB\n").unwrap();
+        );
+        let child = directory.write("Testing.dconf", "[Testing]\nupload-size-limit = 8MiB\n");
         validate_testing_editor_file(&root).unwrap();
         assert_eq!(
             profile_section_source_catalog(&root, "Testing", None)
@@ -319,6 +308,5 @@ mod tests {
         assert!(validate_testing_editor_file(&root).is_err());
         std::fs::remove_file(&child).unwrap();
         assert!(validate_testing_editor_file(&root).is_err());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

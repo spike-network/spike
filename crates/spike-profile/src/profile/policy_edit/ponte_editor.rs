@@ -241,27 +241,20 @@ mod tests {
 
     #[test]
     fn complete_file_checks_policy_references_across_sources() {
-        let directory =
-            std::env::temp_dir().join(format!("spike-ponte-editor-{}", rand::random::<u64>()));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Example.conf");
-        let child = directory.join("Ponte.dconf");
-        std::fs::write(
-            &root,
+        let directory = crate::profile::TestDir::new("ponte-editor");
+        let root = directory.write(
+            "Example.conf",
             "[Proxy]\nRelay = direct\n[Ponte]\n#!include Ponte.dconf\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &child,
+        );
+        let child = directory.write(
+            "Ponte.dconf",
             "[Ponte]\nclient-proxy-name = Relay #!MACOS-ONLY\nserver-proxy-name = DIRECT, Relay\n",
-        )
-        .unwrap();
+        );
         validate_ponte_editor_file(&root).unwrap();
         std::fs::write(&child, "[Ponte]\nclient-proxy-name = mock-secret-policy\n").unwrap();
         let error = validate_ponte_editor_file(&root).unwrap_err();
         assert!(!error.contains("mock-secret-policy"));
         std::fs::remove_file(&child).unwrap();
         assert!(validate_ponte_editor_file(&root).is_err());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }

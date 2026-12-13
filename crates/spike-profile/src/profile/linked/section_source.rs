@@ -305,26 +305,7 @@ fn read(path: &Path) -> Result<String, String> {
 mod tests {
     use super::*;
 
-    struct Temp(PathBuf);
-    impl Temp {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("mock-section-source-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-        fn write(&self, name: &str, text: &str) -> PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, text).unwrap();
-            path
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+    use crate::profile::TestDir as Temp;
 
     const MAIN: &str = "[General]\nloglevel = info\n\n[Proxy]\n#!include proxies.conf\n\n[Rule]\nDOMAIN,example.test,DIRECT\nFINAL,DIRECT\n";
 

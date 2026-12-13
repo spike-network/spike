@@ -1,42 +1,12 @@
 use super::*;
-use crate::profile::profile_section_source_catalog;
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-mixed-section-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        Self(directory.canonicalize().unwrap())
-    }
-
-    fn write(&self, name: &str, source: &str) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, source).unwrap();
-        path
-    }
-
-    fn read(&self, name: &str) -> String {
-        std::fs::read_to_string(self.0.join(name)).unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::profile::{TestDir, profile_section_source_catalog};
 
 const ROOT: &str = "[Proxy]\n# main comment\nMain = socks5, 192.0.2.1, 1080\n#!include Shared.dconf\n[Proxy Group]\nGroup = select, Main, Shared\n#!include Groups.dconf\n[Rule]\nFINAL, Group\n";
 const SHARED: &str = "[Proxy]\n// shared comment\nShared = socks5, 192.0.2.2, 1080 #!MACOS-ONLY\n";
 const GROUPS: &str = "[Proxy Group]\nAuto = fallback, Main, Shared\n";
 
-fn mixed() -> (Fixture, PathBuf) {
-    let fixture = Fixture::new();
+fn mixed() -> (TestDir, PathBuf) {
+    let fixture = TestDir::canonical("mixed-section");
     let root = fixture.write("Main.conf", ROOT);
     fixture.write("Shared.dconf", SHARED);
     fixture.write("Groups.dconf", GROUPS);
@@ -237,7 +207,7 @@ fn remote_managed_or_locked_sources_keep_the_section_read_only() {
 
     fixture.write(
         "Shared.dconf",
-        &format!("#!MANAGED-CONFIG https://config.example.test/mock\n{SHARED}"),
+        format!("#!MANAGED-CONFIG https://config.example.test/mock\n{SHARED}"),
     );
     check("managed");
 
@@ -293,7 +263,7 @@ fn new_entries_land_in_the_main_profile_proxy_section() {
 
 #[test]
 fn a_section_of_only_local_includes_is_editable() {
-    let fixture = Fixture::new();
+    let fixture = TestDir::canonical("mixed-section");
     let root = fixture.write(
         "Main.conf",
         "[Proxy]\nMain = socks5, 192.0.2.1, 1080\n[Proxy Group]\n#!include One.dconf\n#!include Two.dconf\n[Rule]\nFINAL, First\n",

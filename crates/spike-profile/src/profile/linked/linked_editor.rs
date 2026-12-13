@@ -466,13 +466,10 @@ mod tests {
         assert!(copy.contains("#!include General.dconf #!IOS-ONLY\r\n"));
         assert!(copy.contains(&format!("[Proxy]\r\n#!include {url}\r\n")));
         assert!(!copy.contains("MANAGED-CONFIG"));
-        let root =
-            std::env::temp_dir().join(format!("spike-managed-graph-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("Linked.conf");
-        std::fs::write(&path, &copy).unwrap();
+        let root = crate::profile::TestDir::new("managed-graph");
+        let path = root.write("Linked.conf", &copy);
         let child = "[General]\r\nloglevel = info #!TVOS-ONLY\r\n";
-        std::fs::write(root.join("General.dconf"), child).unwrap();
+        root.write("General.dconf", child);
         for kind in ["direct", "reject"] {
             let profile = parse_file_with_remote_includes(
                 &path,
@@ -507,7 +504,6 @@ mod tests {
                 .is_err()
         );
         assert!(linked_managed_profile_graph_copy(&source, &selected, &[]).is_err());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -526,11 +522,8 @@ mod tests {
         assert!(copy.contains("loglevel = debug # local\r\n"));
         assert!(copy.contains("One = direct #!MACOS-ONLY\r\n"));
         assert!(!copy.contains("MANAGED-CONFIG"));
-        let root =
-            std::env::temp_dir().join(format!("spike-upstream-layer-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("Linked.conf");
-        std::fs::write(&path, &copy).unwrap();
+        let root = crate::profile::TestDir::new("upstream-layer");
+        let path = root.write("Linked.conf", &copy);
         for policy in ["DIRECT", "REJECT"] {
             let profile = parse_file_with_remote_includes(
                 &path, &ParseOptions::default(),
@@ -547,7 +540,6 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).unwrap(), copy);
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -721,26 +713,15 @@ mod tests {
 
     #[test]
     fn original_updates_reach_only_linked_sections_in_real_local_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-linked-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let original = dir.join("Original.conf");
-        let copy = dir.join("Linked.conf");
+        let dir = crate::profile::TestDir::new("linked");
         let source = "[General]\nloglevel = info\n[Proxy]\nOne = direct\n[Rule]\nFINAL,One\n";
-        std::fs::write(&original, source).unwrap();
-        std::fs::write(
-            &copy,
+        let original = dir.write("Original.conf", source);
+        let copy = dir.write(
+            "Linked.conf",
             linked_profile_copy(source, "Original.conf", &[section("Proxy", None)])
                 .unwrap()
                 .replace("loglevel = info", "loglevel = debug"),
-        )
-        .unwrap();
+        );
         let parsed = parse_file(&copy, &ParseOptions::default()).unwrap();
         assert_eq!(
             parsed
@@ -765,6 +746,5 @@ mod tests {
             .find(|section| section.name == "General")
             .unwrap();
         assert!(matches!(&general.entries[0], Entry::KeyValue { value, .. } if value == "debug"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

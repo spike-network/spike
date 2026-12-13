@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn empty_named_sections_are_distinct_from_sources_without_the_target() {
-        let fixture = Fixture::new();
+        let fixture = test_dir();
         let root = fixture.write("Root.conf", "[Ruleset *]\n#!include Shared.dconf\n");
         fixture.write("Shared.dconf", "[Ruleset Empty]\n");
         let catalog = profile_section_source_catalog(&root, "Ruleset", Some("Empty")).unwrap();
@@ -403,32 +403,13 @@ mod tests {
         );
     }
 
-    struct Fixture(PathBuf);
-    impl Fixture {
-        fn new() -> Self {
-            let directory = std::env::temp_dir().join(format!(
-                "spike-section-sources-{}-{}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&directory).unwrap();
-            Self(directory)
-        }
-        fn write(&self, name: &str, source: &str) -> PathBuf {
-            let path = self.0.join(name);
-            std::fs::write(&path, source).unwrap();
-            path
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn test_dir() -> crate::profile::TestDir {
+        crate::profile::TestDir::new("section-sources")
     }
 
     #[test]
     fn unlink_availability_follows_root_ownership_and_exact_section_identity() {
-        let fixture = Fixture::new();
+        let fixture = test_dir();
         fixture.write(
             "Original.conf",
             "[Proxy]\nOne = direct\n[WireGuard first]\nmtu = 1280\n",
@@ -476,7 +457,7 @@ mod tests {
 
     #[test]
     fn catalogs_physical_sources_in_order_with_snapshots_and_no_remote_reads() {
-        let fixture = Fixture::new();
+        let fixture = test_dir();
         let root = fixture.write("Example.conf", "[Script]\nLocal = true\n#!include First.dconf, Second.dconf, First.dconf\n#!include https://config.example.test/source?token=mock-secret\n[Host]\n#!include Missing.dconf\n");
         let first = fixture.write(
             "First.dconf",
@@ -521,7 +502,7 @@ mod tests {
 
     #[test]
     fn managed_ancestors_protect_their_descendants_and_named_sections_are_exact() {
-        let fixture = Fixture::new();
+        let fixture = test_dir();
         let root = fixture.write(
             "Example.conf",
             "[Script]\n#!include Protected.dconf, Editable.dconf\n",
@@ -559,7 +540,7 @@ mod tests {
 
     #[test]
     fn cycles_missing_sections_and_excessive_file_graphs_fail_visibly() {
-        let fixture = Fixture::new();
+        let fixture = test_dir();
         let root = fixture.write("Example.conf", "[Script]\n#!include Child.dconf\n");
         fixture.write("Child.dconf", "[Script]\n#!include Example.conf\n");
         assert!(profile_section_source_catalog(&root, "Script", None).is_err());
@@ -582,8 +563,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlink_includes_use_logical_parent_and_reject_external_files() {
-        let fixture = Fixture::new();
-        let external = Fixture::new();
+        let fixture = test_dir();
+        let external = test_dir();
         std::fs::create_dir(fixture.0.join("physical")).unwrap();
         let root = fixture.write("Example.conf", "[Script]\n#!include Alias.dconf\n");
         let parent = fixture.write("physical/Parent.dconf", "[Script]\n#!include Leaf.dconf\n");

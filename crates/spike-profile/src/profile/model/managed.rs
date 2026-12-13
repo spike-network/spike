@@ -202,22 +202,13 @@ mod tests {
 
     #[test]
     fn writes_managed_text_and_rejects_unmanaged_payload() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-managed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::profile::TestDir::new("managed");
         let dest = dir.join("profile.conf");
         let text = "#!MANAGED-CONFIG https://config.example.test/a.conf interval=120\n\
                     [Rule]\nFINAL,DIRECT\n";
         assert!(ManagedConfig::apply_downloaded_text(&dest, text).unwrap());
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), text);
         assert!(!ManagedConfig::apply_downloaded_text(&dest, "[Rule]\nFINAL,DIRECT\n").unwrap());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,5 +1,31 @@
 use super::*;
-use crate::profile::parse::{ParseOptions, parse_physical_str, parse_str};
+use crate::profile::parse::parse_physical_str;
+
+fn validate_proxy_section(
+    lines: &str,
+    unknown_type_as_error: bool,
+    schema_errors_as_error: bool,
+) -> Vec<Diagnostic> {
+    let profile = parse_physical_str(&format!("[Proxy]\n{lines}\n")).unwrap();
+    validate_proxies(&profile, unknown_type_as_error, schema_errors_as_error)
+}
+
+fn validate_proxy_line(line: &str) -> Vec<Diagnostic> {
+    validate_proxy_section(line, false, true)
+}
+
+fn draft_proxy(protocol: &str, parameters: Vec<(&str, &str)>) -> ProxyDefinition {
+    ProxyDefinition {
+        protocol: protocol.into(),
+        server: None,
+        port: None,
+        positional: Vec::new(),
+        parameters: parameters
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect(),
+    }
+}
 
 #[test]
 fn reality_schema_validates_authentication_and_editor_choices() {
@@ -8,12 +34,7 @@ fn reality_schema_validates_authentication_and_editor_choices() {
         "",
         ", tls=YES, ws=off, reality-short-id=0102, client-fingerprint=chrome133, alpn=h2|http/1.1",
     ] {
-        let profile = parse_str(
-            &format!("[Proxy]\n{base}{suffix}\n"),
-            &ParseOptions::default(),
-        )
-        .unwrap();
-        let diagnostics = validate_proxies(&profile, false, true);
+        let diagnostics = validate_proxy_line(&format!("{base}{suffix}"));
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
     for suffix in [
@@ -27,12 +48,7 @@ fn reality_schema_validates_authentication_and_editor_choices() {
         ", client-cert=mock-secret",
         ", client-fingerprint=firefox",
     ] {
-        let profile = parse_str(
-            &format!("[Proxy]\n{base}{suffix}\n"),
-            &ParseOptions::default(),
-        )
-        .unwrap();
-        let diagnostics = validate_proxies(&profile, false, true);
+        let diagnostics = validate_proxy_line(&format!("{base}{suffix}"));
         assert!(!diagnostics.is_empty(), "{suffix}");
         assert!(
             diagnostics
@@ -57,16 +73,12 @@ fn client_fingerprint_is_a_common_tls_parameter() {
         "Mock = ss, 192.0.2.1, 443, encrypt-method=aes-128-gcm, password=mock-password, client-fingerprint=auto",
     ];
     for line in accepted {
-        let profile = parse_str(&format!("[Proxy]\n{line}\n"), &ParseOptions::default()).unwrap();
-        let diagnostics = validate_proxies(&profile, false, true);
+        let diagnostics = validate_proxy_line(line);
         assert!(diagnostics.is_empty(), "{line}: {diagnostics:?}");
     }
-    let profile = parse_str(
-        "[Proxy]\nMock = https, 192.0.2.1, 443, client-fingerprint=firefox\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    assert!(!validate_proxies(&profile, false, true).is_empty());
+    assert!(
+        !validate_proxy_line("Mock = https, 192.0.2.1, 443, client-fingerprint=firefox").is_empty()
+    );
 
     let fields = |name| proxy_editor_parameters(name).unwrap().0;
     for name in [
@@ -95,13 +107,7 @@ fn client_fingerprint_is_a_common_tls_parameter() {
     ] {
         assert!(!fields(name).contains(&"client-fingerprint"), "{name}");
     }
-    let definition = ProxyDefinition {
-        protocol: "trojan".into(),
-        server: None,
-        port: None,
-        positional: Vec::new(),
-        parameters: Vec::new(),
-    };
+    let definition = draft_proxy("trojan", Vec::new());
     let presentation = proxy_editor_presentation(&definition).unwrap();
     assert_eq!(
         presentation.default_values.get("client-fingerprint"),
@@ -241,37 +247,24 @@ fn reject_unterminated_quoted_proxy_value() {
 
 #[test]
 fn validate_missing_ss_password() {
-    let profile = parse_physical_str(
-        "[Proxy]\nBad = ss, 1.2.3.4, 8000, encrypt-method=aes-128-gcm\n[Rule]\nFINAL,Bad\n",
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line("Bad = ss, 1.2.3.4, 8000, encrypt-method=aes-128-gcm");
     assert!(diags.iter().any(|d| d.message.contains("password")));
 }
 
 #[test]
 fn shadowsocks_none_does_not_require_password() {
-    let profile = parse_str(
-        "[Proxy]\nPlain = ss, 192.0.2.1, 8388, encrypt-method=none\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line("Plain = ss, 192.0.2.1, 8388, encrypt-method=none");
     assert!(diags.is_empty(), "{diags:#?}");
 }
 
 #[test]
 fn validates_sip003_parameter_combinations() {
-    let profile = parse_str(
-        "[Proxy]\n\
-         Plugin = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws\n\
+    let diags = validate_proxy_line(
+        "Plugin = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, plugin-opts=mode=ws\n\
          Missing = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin-opts=mode=ws\n\
          Stacked = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, obfs=http\n\
-         Udp = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, udp-relay=true\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+         Udp = ss, 192.0.2.1, 8388, encrypt-method=aes-128-gcm, password=mock-secret, plugin=mock-plugin, udp-relay=true",
+    );
     assert!(!diags.iter().any(|diag| diag.message.contains("Plugin")));
     assert!(diags.iter().any(|diag| diag.message.contains("Missing")));
     assert!(diags.iter().any(|diag| diag.message.contains("Stacked")));
@@ -280,28 +273,20 @@ fn validates_sip003_parameter_combinations() {
 
 #[test]
 fn validate_unknown_param() {
-    let profile =
-        parse_physical_str("[Proxy]\nA = http, 1.2.3.4, 80, not-a-real-param=1\n[Rule]\nFINAL,A\n")
-            .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line("A = http, 1.2.3.4, 80, not-a-real-param=1");
     assert!(diags.iter().any(|d| d.message.contains("not-a-real-param")));
 }
 
 #[test]
 fn validate_trust_tunnel_requires_nonempty_credentials() {
-    let profile = parse_str(
-        "[Proxy]\n\
-Valid = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass\n\
-MissingUser = trust-tunnel, 192.0.2.1, 443, password=mock-pass\n\
-MissingPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user\n\
-EmptyUser = trust-tunnel, 192.0.2.1, 443, username=, password=mock-pass\n\
-EmptyPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=\n\
-AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
-[Rule]\nFINAL,Valid\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line(
+        "Valid = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=mock-pass\n\
+         MissingUser = trust-tunnel, 192.0.2.1, 443, password=mock-pass\n\
+         MissingPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user\n\
+         EmptyUser = trust-tunnel, 192.0.2.1, 443, username=, password=mock-pass\n\
+         EmptyPassword = trust-tunnel, 192.0.2.1, 443, username=mock-user, password=\n\
+         AnonymousH2 = h2-connect, 192.0.2.1, 443",
+    );
     for valid in ["Valid", "AnonymousH2"] {
         assert!(
             !diags.iter().any(|diag| diag.message.contains(valid)),
@@ -323,15 +308,13 @@ AnonymousH2 = h2-connect, 192.0.2.1, 443\n\
 
 #[test]
 fn trust_tunnel_accepts_boolean_h3_only() {
-    let profile = crate::profile::parse_str(
-        "[Proxy]\n\
-         Quic = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=true\n\
+    let diagnostics = validate_proxy_section(
+        "Quic = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=true\n\
          Invalid = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, h3=maybe\n\
-         WrongType = h2-connect, proxy.example.test, 443, h3=true\n",
-        &crate::profile::ParseOptions::default(),
-    )
-    .unwrap();
-    let diagnostics = validate_proxies(&profile, true, true);
+         WrongType = h2-connect, proxy.example.test, 443, h3=true",
+        true,
+        true,
+    );
     assert!(diagnostics.iter().all(|diagnostic| {
         diagnostic.message.contains("Invalid") || diagnostic.message.contains("WrongType")
     }));
@@ -346,16 +329,14 @@ fn trust_tunnel_accepts_boolean_h3_only() {
 
 #[test]
 fn trust_tunnel_client_random_rules_are_exclusive_and_scoped() {
-    let profile = crate::profile::parse_str(
-        "[Proxy]\n\
-         Key = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-auth-key=00ff\n\
+    let diagnostics = validate_proxy_section(
+        "Key = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-auth-key=00ff\n\
          Prefix = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-prefix=aa/f0\n\
          Both = trust-tunnel, proxy.example.test, 443, username=mock-user, password=mock-pass, client-random-auth-key=00ff, client-random-prefix=aa\n\
-         WrongType = h2-connect, proxy.example.test, 443, client-random-prefix=aa\n",
-        &crate::profile::ParseOptions::default(),
-    )
-    .unwrap();
-    let diagnostics = validate_proxies(&profile, true, true);
+         WrongType = h2-connect, proxy.example.test, 443, client-random-prefix=aa",
+        true,
+        true,
+    );
     assert!(diagnostics.iter().all(|diagnostic| {
         diagnostic.message.contains("Both") || diagnostic.message.contains("WrongType")
     }));
@@ -373,23 +354,25 @@ fn trust_tunnel_client_random_rules_are_exclusive_and_scoped() {
 
 #[test]
 fn masque_accepts_optional_auth_and_hopping_parameters() {
-    let profile = crate::profile::parse_str(
-        "[Proxy]\n\
-         Anonymous = masque, proxy.example.test, 443\n\
-         Authenticated = masque, proxy.example.test, 443, username=mock-user, password=mock-pass, port-hopping=5443;6443, port-hopping-interval=15\n",
-        &crate::profile::ParseOptions::default(),
-    )
-    .unwrap();
-    assert!(validate_proxies(&profile, true, true).is_empty());
+    assert!(
+        validate_proxy_section(
+            "Anonymous = masque, proxy.example.test, 443\n\
+             Authenticated = masque, proxy.example.test, 443, username=mock-user, password=mock-pass, port-hopping=5443;6443, port-hopping-interval=15",
+            true,
+            true,
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn websocket_headers_validate_without_exposing_values() {
-    let profile = parse_str(
-        "[Proxy]\nValid = trojan, proxy.example.test, 443, password=mock-pass, ws=true, ws-headers=Host:cover.example.test|Cookie:a=1;b=2\nInvalid = vmess, proxy.example.test, 443, username=00000000-0000-0000-0000-000000000001, ws=true, ws-headers=Sec-WebSocket-Key:mock-secret\n",
-        &ParseOptions::default(),
-    ).unwrap();
-    let diagnostics = validate_proxies(&profile, true, true);
+    let diagnostics = validate_proxy_section(
+        "Valid = trojan, proxy.example.test, 443, password=mock-pass, ws=true, ws-headers=Host:cover.example.test|Cookie:a=1;b=2\n\
+         Invalid = vmess, proxy.example.test, 443, username=00000000-0000-0000-0000-000000000001, ws=true, ws-headers=Sec-WebSocket-Key:mock-secret",
+        true,
+        true,
+    );
     assert!(
         !diagnostics
             .iter()
@@ -448,15 +431,12 @@ fn editor_fields_distinguish_http_tls_and_vmess_credentials() {
 fn editor_ip_version_default_is_scoped_and_preserves_declarations() {
     for schema in PROXY_TYPES {
         for value in [None, Some(""), Some("dual"), Some("prefer-v6")] {
-            let definition = ProxyDefinition {
-                protocol: schema.name.to_ascii_uppercase(),
-                server: None,
-                port: None,
-                positional: Vec::new(),
-                parameters: value
-                    .map(|value| vec![("IP-VERSION".into(), value.into())])
+            let definition = draft_proxy(
+                &schema.name.to_ascii_uppercase(),
+                value
+                    .map(|value| vec![("IP-VERSION", value)])
                     .unwrap_or_default(),
-            };
+            );
             let original = definition.clone();
             let presentation = proxy_editor_presentation(&definition).unwrap();
             let has_field = presentation
@@ -588,15 +568,12 @@ fn editor_snell_presentation_follows_versions_without_materializing_defaults() {
         Some("5"),
         Some("6"),
     ] {
-        let definition = ProxyDefinition {
-            protocol: "snell".into(),
-            server: None,
-            port: None,
-            positional: Vec::new(),
-            parameters: declared
-                .map(|value| vec![("version".into(), value.into())])
+        let definition = draft_proxy(
+            "snell",
+            declared
+                .map(|value| vec![("version", value)])
                 .unwrap_or_default(),
-        };
+        );
         let version = declared.unwrap_or("1").parse::<u8>().unwrap();
         let before = definition.clone();
         let presentation = proxy_editor_presentation(&definition).unwrap();
@@ -663,16 +640,7 @@ fn editor_ssh_fields_distinguish_keystore_authentication_from_tls() {
 #[test]
 fn editor_tuic_fields_follow_versioned_auth_and_quic_defaults() {
     for name in ["tuic", "tuic-v5"] {
-        let definition = ProxyDefinition {
-            protocol: name.into(),
-            server: None,
-            port: None,
-            positional: Vec::new(),
-            parameters: vec![
-                ("alpn".into(), "custom".into()),
-                ("token".into(), "mock-secret".into()),
-            ],
-        };
+        let definition = draft_proxy(name, vec![("alpn", "custom"), ("token", "mock-secret")]);
         let before = definition.clone();
         let presentation = proxy_editor_presentation(&definition).unwrap();
         let fields = presentation.editor_parameters.unwrap();
@@ -705,16 +673,10 @@ fn editor_tuic_fields_follow_versioned_auth_and_quic_defaults() {
 #[test]
 fn editor_named_tunnel_fields_exclude_physical_binding_credentials_and_tls() {
     for protocol in ["wireguard", "tailscale"] {
-        let definition = ProxyDefinition {
-            protocol: protocol.into(),
-            server: None,
-            port: None,
-            positional: Vec::new(),
-            parameters: vec![
-                ("section-name".into(), "mock-tunnel".into()),
-                ("interface".into(), "mock0".into()),
-            ],
-        };
+        let definition = draft_proxy(
+            protocol,
+            vec![("section-name", "mock-tunnel"), ("interface", "mock0")],
+        );
         let before = definition.clone();
         let presentation = proxy_editor_presentation(&definition).unwrap();
         let fields = presentation.editor_parameters.unwrap();
@@ -791,16 +753,7 @@ fn editor_named_tunnel_reference_matches_runtime_parameter_precedence() {
     ];
     for protocol in ["WIREGUARD", "TailScale", "http"] {
         for (parameters, expected) in &cases {
-            let definition = ProxyDefinition {
-                protocol: protocol.into(),
-                server: None,
-                port: None,
-                positional: Vec::new(),
-                parameters: parameters
-                    .iter()
-                    .map(|(key, value)| ((*key).into(), (*value).into()))
-                    .collect(),
-            };
+            let definition = draft_proxy(protocol, parameters.clone());
             let before = definition.clone();
             let presentation = proxy_editor_presentation(&definition).unwrap();
             assert_eq!(
@@ -860,18 +813,15 @@ fn editor_masque_fields_scope_optional_auth_tls_and_advanced_port_hopping() {
 
 #[test]
 fn editor_external_fields_expose_ordered_repeatable_arguments_and_addresses() {
-    let definition = ProxyDefinition {
-        protocol: "external".into(),
-        server: None,
-        port: None,
-        positional: Vec::new(),
-        parameters: vec![
-            ("args".into(), "mock-first".into()),
-            ("custom".into(), "mock-value".into()),
-            ("args".into(), "".into()),
-            ("addresses".into(), "203.0.113.10".into()),
+    let definition = draft_proxy(
+        "external",
+        vec![
+            ("args", "mock-first"),
+            ("custom", "mock-value"),
+            ("args", ""),
+            ("addresses", "203.0.113.10"),
         ],
-    };
+    );
     let before = definition.clone();
     let presentation = proxy_editor_presentation(&definition).unwrap();
     let fields = presentation.editor_parameters.unwrap();
@@ -913,13 +863,7 @@ fn editor_builtin_aliases_scope_egress_and_testing_without_proxy_credentials() {
         "reject-no-drop",
         "reject-tinygif",
     ] {
-        let definition = ProxyDefinition {
-            protocol: protocol.into(),
-            server: None,
-            port: None,
-            positional: Vec::new(),
-            parameters: vec![("custom".into(), "mock-value".into())],
-        };
+        let definition = draft_proxy(protocol, vec![("custom", "mock-value")]);
         let before = definition.clone();
         let presentation = proxy_editor_presentation(&definition).unwrap();
         let fields = presentation.editor_parameters.unwrap();
@@ -949,13 +893,7 @@ fn editor_builtin_aliases_scope_egress_and_testing_without_proxy_credentials() {
 
 #[test]
 fn editor_trust_tunnel_fields_scope_required_auth_and_h3_extension() {
-    let definition = ProxyDefinition {
-        protocol: "Trust-Tunnel".into(),
-        server: None,
-        port: None,
-        positional: Vec::new(),
-        parameters: vec![("h3".into(), "true".into())],
-    };
+    let definition = draft_proxy("Trust-Tunnel", vec![("h3", "true")]);
     let before = definition.clone();
     let presentation = proxy_editor_presentation(&definition).unwrap();
     let fields = presentation.editor_parameters.unwrap();
@@ -1001,13 +939,7 @@ fn editor_trust_tunnel_fields_scope_required_auth_and_h3_extension() {
 
 #[test]
 fn editor_h2_connect_fields_distinguish_optional_auth_and_udp_extension() {
-    let definition = ProxyDefinition {
-        protocol: "H2-CONNECT".into(),
-        server: None,
-        port: None,
-        positional: Vec::new(),
-        parameters: vec![("udp-relay".into(), "true".into())],
-    };
+    let definition = draft_proxy("H2-CONNECT", vec![("udp-relay", "true")]);
     let before = definition.clone();
     let presentation = proxy_editor_presentation(&definition).unwrap();
     let fields = presentation.editor_parameters.unwrap();
@@ -1047,18 +979,15 @@ fn editor_h2_connect_fields_distinguish_optional_auth_and_udp_extension() {
 
 #[test]
 fn editor_hysteria2_fields_scope_auth_obfuscation_and_bandwidth() {
-    let definition = ProxyDefinition {
-        protocol: "hysteria2".into(),
-        server: None,
-        port: None,
-        positional: Vec::new(),
-        parameters: vec![
-            ("password".into(), "mock-pass".into()),
-            ("salamander-password".into(), "mock-secret".into()),
-            ("gecko-password".into(), "mock-secret".into()),
-            ("upload-bandwidth".into(), "20".into()),
+    let definition = draft_proxy(
+        "hysteria2",
+        vec![
+            ("password", "mock-pass"),
+            ("salamander-password", "mock-secret"),
+            ("gecko-password", "mock-secret"),
+            ("upload-bandwidth", "20"),
         ],
-    };
+    );
     let before = definition.clone();
     let presentation = proxy_editor_presentation(&definition).unwrap();
     let fields = presentation.editor_parameters.unwrap();
@@ -1114,16 +1043,7 @@ fn editor_snell_presentation_matches_runtime_parameter_precedence() {
         (vec![("version", "invalid")], false, false),
         (vec![("version", "7")], false, false),
     ] {
-        let definition = ProxyDefinition {
-            protocol: "snell".into(),
-            server: None,
-            port: None,
-            positional: Vec::new(),
-            parameters: parameters
-                .into_iter()
-                .map(|(key, value)| (key.into(), value.into()))
-                .collect(),
-        };
+        let definition = draft_proxy("snell", parameters);
         let fields = proxy_editor_presentation(&definition)
             .unwrap()
             .editor_parameters
@@ -1135,17 +1055,12 @@ fn editor_snell_presentation_matches_runtime_parameter_precedence() {
 
 #[test]
 fn validate_hysteria2_obfuscation_is_mutually_exclusive() {
-    let profile = parse_str(
-        "[Proxy]\n\
-Plain = hysteria2, 192.0.2.1, 443, password=mock-pass\n\
-Salamander = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret\n\
-Gecko = hysteria2, 192.0.2.1, 443, password=mock-pass, gecko-password=mock-secret\n\
-Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret, gecko-password=mock-secret\n\
-[Rule]\nFINAL,Plain\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line(
+        "Plain = hysteria2, 192.0.2.1, 443, password=mock-pass\n\
+         Salamander = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret\n\
+         Gecko = hysteria2, 192.0.2.1, 443, password=mock-pass, gecko-password=mock-secret\n\
+         Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-secret, gecko-password=mock-secret",
+    );
     for valid in ["Plain", "Salamander", "Gecko"] {
         assert!(
             !diags.iter().any(|diag| diag.message.contains(valid)),
@@ -1162,14 +1077,10 @@ Both = hysteria2, 192.0.2.1, 443, password=mock-pass, salamander-password=mock-s
 
 #[test]
 fn validate_h2_connect_udp_relay_rejects_shadow_tls() {
-    let profile = parse_str(
-        "[Proxy]\n\
-Plain = h2-connect, proxy.example.test, 443, udp-relay=true\n\
-Wrapped = h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diagnostics = validate_proxies(&profile, false, true);
+    let diagnostics = validate_proxy_line(
+        "Plain = h2-connect, proxy.example.test, 443, udp-relay=true\n\
+         Wrapped = h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-password=mock-secret, shadow-tls-sni=cover.example.test",
+    );
     assert!(
         !diagnostics
             .iter()
@@ -1186,18 +1097,13 @@ Wrapped = h2-connect, proxy.example.test, 443, udp-relay=true, shadow-tls-passwo
 
 #[test]
 fn validate_tuic_accepts_token_or_uuid_password_auth() {
-    let profile = parse_str(
-        "[Proxy]\n\
-V4 = tuic, 192.0.2.1, 443, token=mock-token\n\
-V5 = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass\n\
-Both = tuic, 192.0.2.1, 443, token=mock-token, uuid=00000000-0000-0000-0000-000000000000\n\
-NoPass = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000\n\
-NoAuth = tuic, 192.0.2.1, 443, alpn=h3\n\
-[Rule]\nFINAL,V4\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line(
+        "V4 = tuic, 192.0.2.1, 443, token=mock-token\n\
+         V5 = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass\n\
+         Both = tuic, 192.0.2.1, 443, token=mock-token, uuid=00000000-0000-0000-0000-000000000000\n\
+         NoPass = tuic, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000\n\
+         NoAuth = tuic, 192.0.2.1, 443, alpn=h3",
+    );
     for valid in ["`V4`", "`V5`", "`Both`"] {
         assert!(
             !diags.iter().any(|diag| diag.message.contains(valid)),
@@ -1214,22 +1120,17 @@ NoAuth = tuic, 192.0.2.1, 443, alpn=h3\n\
 
 #[test]
 fn validate_quic_port_hopping_rejects_underlying_proxy() {
-    let profile = parse_str(
-        "[Proxy]\n\
-Relay = ss, 192.0.2.2, 8388, encrypt-method=aes-128-gcm, password=mock-secret, udp-relay=true\n\
-HyHop = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443\n\
-HyChain = hysteria2, 192.0.2.1, 443, password=mock-pass, underlying-proxy=Relay\n\
-HyBoth = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
-TuicBoth = tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay\n\
-TuicV5Both = tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
-MasqueHop = masque, proxy.example.test, 443, port-hopping=8443;9443\n\
-MasqueChain = masque, proxy.example.test, 443, underlying-proxy=Relay\n\
-MasqueBoth = masque, proxy.example.test, 443, port-hopping=8443;9443, underlying-proxy=Relay\n\
-[Rule]\nFINAL,HyHop\n",
-        &ParseOptions::default(),
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line(
+        "Relay = ss, 192.0.2.2, 8388, encrypt-method=aes-128-gcm, password=mock-secret, udp-relay=true\n\
+         HyHop = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443\n\
+         HyChain = hysteria2, 192.0.2.1, 443, password=mock-pass, underlying-proxy=Relay\n\
+         HyBoth = hysteria2, 192.0.2.1, 443, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
+         TuicBoth = tuic, 192.0.2.1, 443, token=mock-token, port-hopping=8443;9443, underlying-proxy=Relay\n\
+         TuicV5Both = tuic-v5, 192.0.2.1, 443, uuid=00000000-0000-0000-0000-000000000000, password=mock-pass, port-hopping=8443;9443, underlying-proxy=Relay\n\
+         MasqueHop = masque, proxy.example.test, 443, port-hopping=8443;9443\n\
+         MasqueChain = masque, proxy.example.test, 443, underlying-proxy=Relay\n\
+         MasqueBoth = masque, proxy.example.test, 443, port-hopping=8443;9443, underlying-proxy=Relay",
+    );
     for valid in ["HyHop", "HyChain", "MasqueHop", "MasqueChain"] {
         assert!(
             !diags.iter().any(|diag| diag.message.contains(valid)),
@@ -1251,27 +1152,23 @@ fn validate_snell_version_specific_parameters() {
     // Align with Surge: v1-v3 accept HTTP/TLS obfs; v5+reuse and
     // v4+obfs=http are valid; v4/v5+obfs=tls is rejected; v6 accepts only
     // default/unshaped/unsafe-raw modes.
-    let profile = parse_physical_str(
-        "[Proxy]\n\
-V1Tls = snell, 1.2.3.4, 8000, psk=secret, version=1, obfs=tls\n\
-DefaultV1 = snell, 1.2.3.4, 8000, psk=secret\n\
-V2Http = snell, 1.2.3.4, 8000, psk=secret, version=2, obfs=http\n\
-V3 = snell, 1.2.3.4, 8000, psk=secret, version=3\n\
-V6 = snell, 1.2.3.4, 8000, psk=secret, version=6\n\
-V6Bad = snell, 1.2.3.4, 8000, psk=secret, version=6, mode=weird\n\
-V5Reuse = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\n\
-V5HttpObfs = snell, 1.2.3.4, 8000, psk=secret, version=5, obfs=http, obfs-host=cdn.example.com\n\
-V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
-V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
-DefaultV1Mode = snell, 1.2.3.4, 8000, psk=secret, mode=unshaped\n\
-V5Mode = snell, 1.2.3.4, 8000, psk=secret, version=5, mode=unshaped\n\
-V1BadObfs = snell, 1.2.3.4, 8000, psk=secret, obfs=ws\n\
-V6Obfs = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs=http\n\
-V6ObfsHost = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs-host=cdn.example.com\n\
-[Rule]\nFINAL,V6\n",
-    )
-    .unwrap();
-    let diags = validate_proxies(&profile, false, true);
+    let diags = validate_proxy_line(
+        "V1Tls = snell, 1.2.3.4, 8000, psk=secret, version=1, obfs=tls\n\
+         DefaultV1 = snell, 1.2.3.4, 8000, psk=secret\n\
+         V2Http = snell, 1.2.3.4, 8000, psk=secret, version=2, obfs=http\n\
+         V3 = snell, 1.2.3.4, 8000, psk=secret, version=3\n\
+         V6 = snell, 1.2.3.4, 8000, psk=secret, version=6\n\
+         V6Bad = snell, 1.2.3.4, 8000, psk=secret, version=6, mode=weird\n\
+         V5Reuse = snell, 1.2.3.4, 8000, psk=secret, version=5, reuse=true\n\
+         V5HttpObfs = snell, 1.2.3.4, 8000, psk=secret, version=5, obfs=http, obfs-host=cdn.example.com\n\
+         V4Tls = snell, 1.2.3.4, 8000, psk=secret, version=4, obfs=tls\n\
+         V4Http = snell, 1.2.3.4, 8000, psk=secret, version=4, reuse=true, obfs=http\n\
+         DefaultV1Mode = snell, 1.2.3.4, 8000, psk=secret, mode=unshaped\n\
+         V5Mode = snell, 1.2.3.4, 8000, psk=secret, version=5, mode=unshaped\n\
+         V1BadObfs = snell, 1.2.3.4, 8000, psk=secret, obfs=ws\n\
+         V6Obfs = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs=http\n\
+         V6ObfsHost = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs-host=cdn.example.com",
+    );
     for name in ["V1Tls", "DefaultV1", "V2Http", "V3"] {
         assert!(
             !diags

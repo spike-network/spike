@@ -155,20 +155,12 @@ mod tests {
 
     #[test]
     fn included_rules_keep_order_and_physical_sources_in_validation_and_editor_views() {
-        struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(
-            std::env::temp_dir().join(format!("spike-ip-rewrite-{:032x}", rand::random::<u128>())),
+        let fixture = crate::profile::TestDir::new("ip-rewrite");
+        let root = fixture.write(
+            "Example.conf",
+            "[IP Rewrite]\n192.0.2.1 = reflect\n#!include Extra.dconf #!IOS-ONLY\n192.0.2.0/24 = drop\n[Rule]\nFINAL,DIRECT\n",
         );
-        std::fs::create_dir(&fixture.0).unwrap();
-        let root = fixture.0.join("Example.conf");
-        let child = fixture.0.join("Extra.dconf");
-        std::fs::write(&root, "[IP Rewrite]\n192.0.2.1 = reflect\n#!include Extra.dconf #!IOS-ONLY\n192.0.2.0/24 = drop\n[Rule]\nFINAL,DIRECT\n").unwrap();
-        std::fs::write(&child, "[IP Rewrite]\n192.0.2.2 = reject\n").unwrap();
+        let child = fixture.write("Extra.dconf", "[IP Rewrite]\n192.0.2.2 = reject\n");
         let profile = crate::profile::parse_file(&root, &ParseOptions::default()).unwrap();
         let rules = IpRewriteRules::from_profile(&profile).unwrap();
         assert_eq!(

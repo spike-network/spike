@@ -531,25 +531,15 @@ mod tests {
 
     #[test]
     fn includes_keep_first_match_order_and_errors_keep_the_physical_source() {
-        struct Fixture(std::path::PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let fixture = Fixture(std::env::temp_dir().join(format!(
-            "spike-ssid-settings-{:032x}",
-            rand::random::<u128>()
-        )));
-        std::fs::create_dir(&fixture.0).unwrap();
-        let root = fixture.0.join("Profile.conf");
-        let child = fixture.0.join("Extra.dconf");
-        std::fs::write(&root, "[SSID Setting]\nTYPE:WIRED suspend=false\n#!include Extra.dconf #!IOS-ONLY\nTYPE:WIFI suspend=true\n[Rule]\nFINAL,DIRECT\n").unwrap();
-        std::fs::write(
-            &child,
+        let fixture = crate::profile::TestDir::new("ssid-settings");
+        let root = fixture.write(
+            "Profile.conf",
+            "[SSID Setting]\nTYPE:WIRED suspend=false\n#!include Extra.dconf #!IOS-ONLY\nTYPE:WIFI suspend=true\n[Rule]\nFINAL,DIRECT\n",
+        );
+        let child = fixture.write(
+            "Extra.dconf",
             "[SSID Setting]\nTYPE:WIFI encrypted-dns-server=off\n",
-        )
-        .unwrap();
+        );
         let profile = crate::profile::parse_file(&root, &ParseOptions::default()).unwrap();
         let settings = SsidSettings::from_profile(&profile).unwrap();
         let (index, setting) = settings.first_match(&wifi()).unwrap();

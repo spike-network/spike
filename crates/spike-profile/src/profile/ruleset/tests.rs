@@ -6,15 +6,7 @@ use std::io::Write;
 
 #[test]
 fn failed_sources_keep_local_and_remote_resource_identities() {
-    let root = std::env::temp_dir().join(format!(
-        "spike-mock-ruleset-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
+    let root = crate::profile::TestDir::new("mock-ruleset");
     let url = "https://example.test/mock-rules";
     let profile = crate::profile::parse_str(
         &format!("[Rule]\nRULE-SET,mock-missing.list,DIRECT\nRULE-SET,{url},DIRECT\n"),
@@ -24,12 +16,13 @@ fn failed_sources_keep_local_and_remote_resource_identities() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: root.clone(),
+            base_dir: root.0.clone(),
             remote_texts: HashMap::from([(url.into(), format!("RULE-SET,{url}"))]),
             ..Default::default()
         },
     );
     let missing = root
+        .path()
         .canonicalize()
         .unwrap()
         .join("mock-missing.list")
@@ -39,7 +32,6 @@ fn failed_sources_keep_local_and_remote_resource_identities() {
     assert!(report.failed_sources.contains(&missing));
     assert!(report.failed_sources.contains(url));
     assert!(report.loaded_files.is_empty());
-    fs::remove_dir(root).unwrap();
 }
 
 #[test]
@@ -157,7 +149,7 @@ fn inline_resource_ownership_comes_from_its_definition_not_its_caller() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir.clone(),
+            base_dir: dir.to_path_buf(),
             remote_texts: HashMap::from([(remote.into(), String::new())]),
             ..Default::default()
         },
@@ -190,7 +182,6 @@ fn inline_resource_ownership_comes_from_its_definition_not_its_caller() {
         }])
     );
     assert_eq!(report.loaded_files.len(), 2);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -210,7 +201,7 @@ fn source_types_follow_actual_nested_expansion() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir.clone(),
+            base_dir: dir.to_path_buf(),
             remote_texts: HashMap::from([(remote.into(), String::new())]),
             ..Default::default()
         },
@@ -241,7 +232,6 @@ fn source_types_follow_actual_nested_expansion() {
     );
     assert_eq!(report.remote_rulesets.len(), 1);
     assert_eq!(report.loaded_files.len(), 2);
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -477,7 +467,7 @@ fn inline_members_keep_their_physical_source_for_local_references() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir.clone(),
+            base_dir: dir.to_path_buf(),
             ..Default::default()
         },
     );
@@ -497,7 +487,6 @@ fn inline_members_keep_their_physical_source_for_local_references() {
             .any(|entry| entry.rule.value.as_deref() == Some("wrong.example.test"))
     );
     validate_ruleset_file(&root, "Outer", None).unwrap();
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -514,7 +503,7 @@ fn ruleset_file_members_drop_inline_comments() {
         let report = expand_profile_rules(
             &profile,
             &ExpandOptions {
-                base_dir: dir.clone(),
+                base_dir: dir.to_path_buf(),
                 remote_texts: HashMap::from([(url.into(), text.into())]),
                 ..Default::default()
             },
@@ -582,7 +571,7 @@ fn expand_local_ruleset() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir.clone(),
+            base_dir: dir.to_path_buf(),
             ..Default::default()
         },
     );
@@ -619,7 +608,7 @@ fn pre_matching_ruleset_rejects_unsupported_child_types() {
     let diagnostics = validate_rulesets(
         &profile,
         &ExpandOptions {
-            base_dir: dir,
+            base_dir: dir.to_path_buf(),
             ..Default::default()
         },
     );
@@ -642,7 +631,7 @@ fn expand_domain_set_dot_suffix() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir,
+            base_dir: dir.to_path_buf(),
             ..Default::default()
         },
     );
@@ -755,7 +744,7 @@ fn repeated_local_set_reuses_the_canonical_source() {
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
-            base_dir: dir,
+            base_dir: dir.to_path_buf(),
             ..Default::default()
         },
     );
@@ -855,19 +844,6 @@ fn missing_file_errors() {
     assert!(diags.iter().any(|d| d.message.contains("not found")));
 }
 
-fn tempfile_dir() -> PathBuf {
-    // Parallel tests can read the same clock value.
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let mut d = std::env::temp_dir();
-    d.push(format!(
-        "spike-ruleset-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&d).unwrap();
-    d
+fn tempfile_dir() -> crate::profile::TestDir {
+    crate::profile::TestDir::new("ruleset")
 }

@@ -1567,10 +1567,7 @@ self-ip = 10.20.0.2
 
     #[test]
     fn planned_graph_expands_new_files_and_preserves_conditions_without_writes() {
-        let directory =
-            std::env::temp_dir().join(format!("spike-planned-profile-{:x}", rand::random::<u64>()));
-        fs::create_dir(&directory).unwrap();
-        let directory = directory.canonicalize().unwrap();
+        let directory = crate::profile::TestDir::canonical("planned-profile");
         let root = directory.join("Root.conf");
         let child = directory.join("Child.conf");
         let leaf = directory.join("Leaf.conf");
@@ -1616,7 +1613,7 @@ self-ip = 10.20.0.2
             profile.sections[0].entries[0].requirement(),
             Some("#!IOS-ONLY")
         );
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
         assert!(
             parse_file_with_bound_sources(
                 &root,
@@ -1654,19 +1651,12 @@ self-ip = 10.20.0.2
         .unwrap();
         assert_eq!(existing_root.sections[0].entries.len(), 3);
         assert_eq!(fs::read_to_string(&root).unwrap(), sources[&root]);
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
-        fs::remove_file(root).unwrap();
-        fs::remove_dir(directory).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]
     fn planned_graph_retains_missing_source_cycle_and_confinement_checks() {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-planned-boundaries-{:x}",
-            rand::random::<u64>()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let directory = directory.canonicalize().unwrap();
+        let directory = crate::profile::TestDir::canonical("planned-boundaries");
         let root = directory.join("Root.conf");
         let child = directory.join("Child.conf");
         for (root_text, child_text, message) in [
@@ -1690,7 +1680,7 @@ self-ip = 10.20.0.2
                 (root.clone(), root_text.into()),
                 (child.clone(), child_text.into()),
                 (
-                    directory.parent().unwrap().join("Outside.conf"),
+                    directory.path().parent().unwrap().join("Outside.conf"),
                     "[Rule]\nFINAL,DIRECT\n".into(),
                 ),
             ]);
@@ -1700,16 +1690,12 @@ self-ip = 10.20.0.2
                     .to_string();
             assert!(error.contains(message), "{error}");
         }
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
-        fs::remove_dir(directory).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn planned_graph_requires_existing_parents_and_bound_remote_documents() {
-        let directory =
-            std::env::temp_dir().join(format!("spike-planned-inputs-{:x}", rand::random::<u64>()));
-        fs::create_dir(&directory).unwrap();
-        let directory = directory.canonicalize().unwrap();
+        let directory = crate::profile::TestDir::canonical("planned-inputs");
         let root = directory.join("Root.conf");
         let remote = "https://config.example.test/remote.conf";
         let sources = HashMap::from([(root.clone(), format!("[Rule]\n#!include {remote}\n"))]);
@@ -1743,17 +1729,13 @@ self-ip = 10.20.0.2
             parse_planned_profile(&root, &ParseOptions::default(), sources, HashMap::new())
                 .is_err()
         );
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
-        fs::remove_dir(directory).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn planned_graph_detects_cycles_through_existing_directory_aliases() {
-        let directory =
-            std::env::temp_dir().join(format!("spike-planned-alias-{:x}", rand::random::<u64>()));
-        fs::create_dir(&directory).unwrap();
-        let directory = directory.canonicalize().unwrap();
+        let directory = crate::profile::TestDir::canonical("planned-alias");
         std::os::unix::fs::symlink(".", directory.join("Alias")).unwrap();
         let root = directory.join("Root.conf");
         let error = parse_planned_profile(
@@ -1766,7 +1748,6 @@ self-ip = 10.20.0.2
         .to_string();
         assert!(error.contains("The include creates a cycle"), "{error}");
         assert!(!root.exists());
-        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

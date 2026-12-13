@@ -1,45 +1,24 @@
 use super::*;
+use crate::profile::TestDir;
 
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-wildcard-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn write(&self, name: &str, source: &str) -> PathBuf {
-        let path = self.0.join(name);
-        fs::write(&path, source).unwrap();
-        path
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
+fn fixture() -> TestDir {
+    TestDir::new("wildcard")
 }
 
 #[test]
 fn imports_named_sections_in_order_with_physical_origins() {
-    let f = Fixture::new();
+    let f = fixture();
     for section in ["Ruleset", "WireGuard", "Tailscale"] {
         let child = f.write(
             "child.dconf",
-            &format!(
+            format!(
                 "[{section} Alpha]\nkey=first\n[General]\n#!include missing.conf\n\
                  [{section} Beta]\nkey=second\n"
             ),
         );
         let root = f.write(
             "root.conf",
-            &format!(
+            format!(
                 "[{section} Before]\n[{section} *]\n#!include child.dconf\n[{section} After]\n"
             ),
         );
@@ -60,7 +39,7 @@ fn imports_named_sections_in_order_with_physical_origins() {
 
 #[test]
 fn wildcard_comments_remain_available_when_requested() {
-    let f = Fixture::new();
+    let f = fixture();
     f.write(
         "child.dconf",
         "[Ruleset Alpha]\n# child comment\nDOMAIN,alpha.example.test\n",
@@ -98,7 +77,7 @@ fn wildcard_comments_remain_available_when_requested() {
 
 #[test]
 fn nested_wildcards_and_exact_includes_preserve_conditions_without_evaluation() {
-    let f = Fixture::new();
+    let f = fixture();
     let leaf = f.write("leaf.dconf", "[Ruleset Alpha]\nDOMAIN,alpha.example.test\n");
     f.write(
         "child.dconf",
@@ -126,7 +105,7 @@ fn nested_wildcards_and_exact_includes_preserve_conditions_without_evaluation() 
 
 #[test]
 fn wildcard_conflicts_fail_without_changing_ordinary_repeated_blocks() {
-    let f = Fixture::new();
+    let f = fixture();
     f.write(
         "child.dconf",
         "[Ruleset Alpha]\nDOMAIN,alpha.example.test\n",
@@ -182,7 +161,7 @@ fn wildcard_bodies_are_include_only_and_unexpanded_links_remain_visible() {
 
 #[test]
 fn remote_wildcard_uses_bound_documents_and_nested_exact_selectors() {
-    let f = Fixture::new();
+    let f = fixture();
     let root = f.write(
         "root.conf",
         "[Ruleset *]\n#!include https://source.example.test/shared.conf\n",
@@ -213,7 +192,7 @@ fn remote_wildcard_uses_bound_documents_and_nested_exact_selectors() {
 
 #[test]
 fn wildcard_includes_keep_cycle_depth_and_missing_section_checks() {
-    let f = Fixture::new();
+    let f = fixture();
     let root = f.write("root.conf", "[Ruleset *]\n#!include child.dconf\n");
     f.write("child.dconf", "[Ruleset *]\n#!include root.conf\n");
     assert!(
@@ -246,7 +225,7 @@ fn wildcard_includes_keep_cycle_depth_and_missing_section_checks() {
 
 #[test]
 fn concrete_source_catalog_follows_wildcards_and_keeps_managed_sources_read_only() {
-    let f = Fixture::new();
+    let f = fixture();
     let root = f.write(
         "root.conf",
         "[Ruleset *]\n#!include unrelated.dconf, child.dconf\n",
@@ -272,7 +251,7 @@ fn concrete_source_catalog_follows_wildcards_and_keeps_managed_sources_read_only
 
 #[test]
 fn exact_source_catalog_does_not_follow_unselected_wildcards() {
-    let f = Fixture::new();
+    let f = fixture();
     let root = f.write("root.conf", "[Ruleset Alpha]\n#!include child.dconf\n");
     f.write(
         "child.dconf",

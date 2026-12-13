@@ -334,3 +334,73 @@ pub use wireguard_editor::{
     WireGuardEditorBlock, copy_wireguard_profile_fragment, materialize_wireguard_profile_fragment,
     wireguard_editor_blocks,
 };
+
+#[cfg(test)]
+pub(crate) struct TestDir(pub std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("spike-{prefix}-{}-{id}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn canonical(prefix: &str) -> Self {
+        let dir = Self::new(prefix);
+        let canonical = dir.0.canonicalize().unwrap();
+        std::mem::forget(dir);
+        Self(canonical)
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    pub(crate) fn join(&self, relative: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+        self.0.join(relative)
+    }
+
+    pub(crate) fn write(
+        &self,
+        relative: impl AsRef<std::path::Path>,
+        content: impl AsRef<[u8]>,
+    ) -> std::path::PathBuf {
+        let path = self.0.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    pub(crate) fn read(&self, relative: impl AsRef<std::path::Path>) -> String {
+        std::fs::read_to_string(self.0.join(relative)).unwrap()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl AsRef<std::path::Path> for TestDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

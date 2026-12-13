@@ -3,13 +3,7 @@ use crate::profile::{PolicyFileEdit, materialize_wireguard_profile_fragment};
 
 #[test]
 fn planned_module_expands_nested_sources_without_files() {
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir = Cleanup(temp_dir("planned-includes").canonicalize().unwrap());
+    let dir = crate::profile::TestDir::canonical("module-planned-includes");
     let module = dir.0.join("Copy.sgmodule");
     let child = dir.0.join("child.conf");
     let leaf = dir.0.join("leaf.conf");
@@ -168,7 +162,6 @@ fn module_merge_rebases_nested_include_condition_parents() {
     for scope in &profile.include_requirements {
         assert_eq!(scope.entries, [(leaf.clone(), 2)]);
     }
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -356,16 +349,8 @@ fn physical_declaration_access_does_not_resolve_sibling_includes() {
     );
     assert!(read_module_declaration_arguments(source, 2).is_err());
 }
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn temp_dir(name: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("spike-module-{name}-{unique}"));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(name: &str) -> crate::profile::TestDir {
+    crate::profile::TestDir::new(&format!("module-{name}"))
 }
 
 fn key_value<'a>(profile: &'a Profile, section: &str, key: &str) -> &'a str {
@@ -551,12 +536,11 @@ fn loaded_entries_keep_module_instance_ownership_across_shared_includes_and_over
         clone.first_section("Rule").unwrap().entries[0].module(),
         Some("Alpha")
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn planned_module_sources_keep_instance_ownership_without_rewriting_files() {
-    let dir = temp_dir("planned-entry-provenance").canonicalize().unwrap();
+    let dir = crate::profile::TestDir::canonical("module-planned-entry-provenance");
     let profile_path = dir.join("profile.conf");
     let module_path = dir.join("feature.sgmodule");
     let original = "[General]\nloglevel=warn\n[Rule]\nDOMAIN,old.example.test,DIRECT\n";
@@ -603,7 +587,6 @@ fn planned_module_sources_keep_instance_ownership_without_rewriting_files() {
     assert_eq!(key_value(&applied, "General", "loglevel"), "debug");
     assert_eq!(fs::read_to_string(&module_path).unwrap(), original);
     assert!(!include.exists());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -711,7 +694,6 @@ fn runtime_loads_skip_modules_for_other_systems() {
         apply_profile_modules_with_installs(parsed, &profile_path, &ParseOptions::default(), None)
             .is_err()
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1067,7 +1049,6 @@ fn missing_module_in_a_linked_profile_directory_is_not_an_escape() {
         apply_profile_modules_with_installs(parsed, &profile_path, &ParseOptions::default(), None)
             .unwrap_err()
             .to_string();
-    fs::remove_dir_all(&dir).unwrap();
     assert!(
         error.contains("failed to read module"),
         "unexpected error: {error}"
@@ -1113,5 +1094,4 @@ fn installed_remote_module_overlays_from_state_dir() {
             .collect::<Vec<_>>(),
         [Some("Remote"), None]
     );
-    fs::remove_dir_all(dir).unwrap();
 }

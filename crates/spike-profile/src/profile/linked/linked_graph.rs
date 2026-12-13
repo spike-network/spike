@@ -585,10 +585,7 @@ mod tests {
 
     #[test]
     fn named_tunnel_copy_graph_keeps_originals_and_nested_conditions() {
-        let folder =
-            std::env::temp_dir().join(format!("spike-named-copy-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&folder).unwrap();
-        let folder = folder.canonicalize().unwrap();
+        let folder = crate::profile::TestDir::canonical("named-copy");
         let root = folder.join("Root.conf");
         let child = folder.join("Child.conf");
         let leaf = folder.join("Leaf.conf");
@@ -757,8 +754,7 @@ mod tests {
                 .is_err()
             );
         }
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
-        std::fs::remove_dir(folder).unwrap();
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -829,10 +825,7 @@ mod tests {
 
     #[test]
     fn graph_keeps_nested_conditions_duplicates_and_unselected_root_bytes_without_writes() {
-        let folder =
-            std::env::temp_dir().join(format!("spike-linked-graph-{:x}", rand::random::<u64>()));
-        std::fs::create_dir(&folder).unwrap();
-        let folder = folder.canonicalize().unwrap();
+        let folder = crate::profile::TestDir::canonical("linked-graph");
         let root = folder.join("Root.conf");
         let child = folder.join("Child.conf");
         let leaf = folder.join("Leaf.conf");
@@ -939,8 +932,7 @@ mod tests {
         for (path, text) in texts {
             assert_eq!(std::fs::read_to_string(path).unwrap(), text);
         }
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
-        std::fs::remove_dir_all(folder).unwrap();
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 3);
     }
 
     #[test]

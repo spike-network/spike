@@ -227,23 +227,17 @@ mod tests {
 
     #[test]
     fn expanded_validation_binds_modes_across_local_sources() {
-        let directory =
-            std::env::temp_dir().join(format!("spike-server-editor-{}", rand::random::<u64>()));
-        std::fs::create_dir(&directory).unwrap();
-        let root = directory.join("Example.conf");
-        let child = directory.join("Server.dconf");
+        let directory = crate::profile::TestDir::new("server-editor");
         let source = "[Snell Server]\nversion = 6\n#!include Server.dconf\n[Rule]\nFINAL,DIRECT\n";
-        std::fs::write(&root, source).unwrap();
-        std::fs::write(
-            &child,
+        let root = directory.write("Example.conf", source);
+        let child = directory.write(
+            "Server.dconf",
             "[Snell Server]\nmode = unshaped\npsk = mock-secret\n",
-        )
-        .unwrap();
+        );
         validate_snell_server_editor_file(&root).unwrap();
         std::fs::write(&root, source.replace("version = 6", "version = 1")).unwrap();
         assert!(validate_snell_server_editor_file(&root).is_err());
         std::fs::remove_file(&child).unwrap();
         assert!(validate_snell_server_editor_file(&root).is_err());
-        std::fs::remove_dir_all(directory).unwrap();
     }
 }
