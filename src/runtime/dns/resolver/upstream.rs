@@ -502,7 +502,7 @@ impl QuicDnsPools {
         self: &Arc<Self>,
         pool: &QuicDnsPool<QuicDnsSessionKey, V>,
         label: &str,
-        key: QuicDnsSessionKey,
+        key: &QuicDnsSessionKey,
         reuse_timeout: Duration,
         connect: F,
         exchange: Ex,
@@ -516,10 +516,10 @@ impl QuicDnsPools {
     {
         let idle_ttl = self.idle_ttl();
         for attempt in 0..2 {
-            let (cell, session, reused) = match pool.get(&key) {
+            let (cell, session, reused) = match pool.get(key) {
                 Some((cell, session)) if session.is_reusable(idle_ttl) => (cell, session, true),
                 Some((cell, session)) => {
-                    pool.evict_stale(&key, &cell, &session);
+                    pool.evict_stale(key, &cell, &session);
                     let (cell, session) = pool.get_or_try_init(key.clone(), &connect).await?;
                     self.ensure_reaper();
                     (cell, session, false)
@@ -544,7 +544,7 @@ impl QuicDnsPools {
                 Ok(response) => return Ok(response),
                 Err(Doh3ExchangeError::Application(error)) => return Err(error),
                 Err(Doh3ExchangeError::Transport(error)) => {
-                    pool.remove_if(&key, &cell);
+                    pool.remove_if(key, &cell);
                     if attempt == 0 {
                         debug!(%error, "{label} exchange failed; replacing session once");
                     } else {
@@ -1156,69 +1156,67 @@ impl DnsResolver {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn exchange_quic_pooled_over_outbound<V, Connect, ConnectFut, Ex, ExFut>(
+    async fn exchange_quic_pooled_over_outbound<C: QuicDnsOutboundConnector>(
         &self,
-        pool: &QuicDnsPool<QuicDnsSessionKey, V>,
-        label: &str,
-        protocol: &str,
+        connector: &C,
         host: &str,
+        normalized_host: String,
         port: u16,
-        raw_url: Option<&str>,
-        connect: Connect,
-        exchange: Ex,
-    ) -> Result<Vec<u8>>
-    where
-        V: QuicDnsSession,
-        Connect: Fn(Arc<EncryptedEndpointRoute>) -> ConnectFut,
-        ConnectFut: std::future::Future<Output = Result<V>>,
-        Ex: Fn(Arc<PooledQuicSession<V>>) -> ExFut,
-        ExFut: std::future::Future<Output = std::result::Result<Vec<u8>, Doh3ExchangeError>>,
-    {
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
+        let pool = C::pool(&self.quic_pools);
         // As with the stream pools, avoid plaintext bootstrap work while a
         // live session can be validated from the previously recorded route.
-        let normalized_host = normalize_name(host);
-        let lookup = self.route_encrypted_endpoint_unresolved(host, port, protocol, raw_url)?;
-        let lookup_key = QuicDnsSessionKey::policy(
-            normalized_host.clone(),
+        let lookup =
+            self.route_encrypted_endpoint_unresolved(host, port, C::PROTOCOL, connector.raw_url())?;
+        let policy_generation = self.policy_generation_of(&lookup.policy);
+        let mut key = QuicDnsSessionKey::policy(
+            normalized_host,
             port,
             self.cfg.skip_cert_verify,
-            lookup.policy.clone(),
-            self.policy_generation_of(&lookup.policy),
+            lookup.policy,
+            policy_generation,
         );
         if let Some(result) = self
             .quic_pools
             .try_reuse(
                 pool,
-                label,
-                &lookup_key,
+                C::LABEL,
+                &key,
                 POOLED_QUIC_DNS_REUSE_TIMEOUT,
-                &exchange,
+                |session| connector.exchange(session, query),
             )
             .await
         {
             return result;
         }
 
-        let route = Arc::new(
-            self.route_encrypted_endpoint(host, port, protocol, raw_url)
-                .await?,
-        );
-        let key = QuicDnsSessionKey::policy(
-            normalized_host,
-            port,
-            self.cfg.skip_cert_verify,
-            route.policy.clone(),
-            self.policy_generation_of(&route.policy),
-        );
+        let route = self
+            .route_encrypted_endpoint(host, port, C::PROTOCOL, connector.raw_url())
+            .await?;
+        let generation = self.policy_generation_of(&route.policy);
+        match &mut key.route {
+            EncryptedQuicRouteKey::Policy {
+                name,
+                generation: key_generation,
+            } if *name == route.policy => {
+                *key_generation = generation;
+            }
+            slot => {
+                *slot = EncryptedQuicRouteKey::Policy {
+                    name: route.policy.clone(),
+                    generation,
+                };
+            }
+        }
         self.quic_pools
             .exchange_cached(
                 pool,
-                label,
-                key,
+                C::LABEL,
+                &key,
                 POOLED_QUIC_DNS_REUSE_TIMEOUT,
-                || connect(Arc::clone(&route)),
-                &exchange,
+                || connector.connect(self, host, &key.host, port, &route),
+                |session| connector.exchange(session, query),
             )
             .await
     }
@@ -1227,17 +1225,18 @@ impl DnsResolver {
         let url = parse_doh3_url(raw_url)?;
         let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
         let port = url.port().unwrap_or(443);
-        let key = QuicDnsSessionKey::direct(host.clone(), port, self.cfg.skip_cert_verify);
+        let key = QuicDnsSessionKey::direct(host, port, self.cfg.skip_cert_verify);
         self.quic_pools
             .exchange_cached(
                 &self.quic_pools.doh3,
                 "DoH3",
-                key,
+                &key,
                 POOLED_QUIC_DNS_REUSE_TIMEOUT,
                 || async {
-                    let resolved_addresses = self.bootstrap_endpoint_addresses(&host, port).await;
+                    let resolved_addresses =
+                        self.bootstrap_endpoint_addresses(&key.host, port).await;
                     connect_doh3_direct(
-                        &host,
+                        &key.host,
                         port,
                         self.cfg.skip_cert_verify,
                         resolved_addresses,
@@ -1259,25 +1258,12 @@ impl DnsResolver {
         query: &[u8],
     ) -> Result<Vec<u8>> {
         let url = parse_doh3_url(raw_url)?;
-        let host = normalize_name(url.host_str().context("DoH3 URL has no host")?);
+        let raw_host = url.host_str().context("DoH3 URL has no host")?;
+        let normalized_host = normalize_name(raw_host);
         let port = url.port().unwrap_or(443);
-        self.exchange_quic_pooled_over_outbound(
-            &self.quic_pools.doh3,
-            "DoH3",
-            "DOH3",
-            &host,
-            port,
-            Some(raw_url),
-            |route| {
-                let host = &host;
-                async move { self.connect_doh3_via_outbound(host, port, &route).await }
-            },
-            |session| {
-                let url = &url;
-                async move { session.exchange(url, query).await }
-            },
-        )
-        .await
+        let connector = Doh3OutboundConnector { raw_url, url: &url };
+        self.exchange_quic_pooled_over_outbound(&connector, raw_host, normalized_host, port, query)
+            .await
     }
 
     async fn doq_exchange_direct(&self, host: &str, port: u16, query: &[u8]) -> Result<Vec<u8>> {
@@ -1287,7 +1273,7 @@ impl DnsResolver {
             .exchange_cached(
                 &self.quic_pools.doq,
                 "DoQ",
-                key,
+                &key,
                 POOLED_QUIC_DNS_REUSE_TIMEOUT,
                 || async {
                     let resolved_addresses = self.bootstrap_endpoint_addresses(host, port).await;
@@ -1312,15 +1298,13 @@ impl DnsResolver {
         query: &[u8],
     ) -> Result<Vec<u8>> {
         validate_doq_query_length(query)?;
+        let normalized_host = normalize_name(host);
         self.exchange_quic_pooled_over_outbound(
-            &self.quic_pools.doq,
-            "DoQ",
-            "DOQ",
+            &DoqOutboundConnector,
             host,
+            normalized_host,
             port,
-            None,
-            |route| async move { self.connect_doq_via_outbound(host, port, &route).await },
-            |session| async move { session.exchange(query).await },
+            query,
         )
         .await
     }
@@ -1381,5 +1365,101 @@ impl DnsResolver {
                 usable_endpoint_addresses(addresses.map(|address| address.ip()), self.cfg.ipv6)
             });
         addresses.unwrap_or_else(|| ResolvedAddresses::resolved(std::iter::empty()))
+    }
+}
+
+trait QuicDnsOutboundConnector: Sync {
+    type Session: QuicDnsSession;
+    const LABEL: &'static str;
+    const PROTOCOL: &'static str;
+
+    fn pool(pools: &QuicDnsPools) -> &QuicDnsPool<QuicDnsSessionKey, Self::Session>;
+
+    fn raw_url(&self) -> Option<&str> {
+        None
+    }
+
+    fn connect<'a>(
+        &'a self,
+        resolver: &'a DnsResolver,
+        host: &'a str,
+        normalized_host: &'a str,
+        port: u16,
+        route: &'a EncryptedEndpointRoute,
+    ) -> impl std::future::Future<Output = Result<Self::Session>> + Send + 'a;
+
+    fn exchange<'a>(
+        &'a self,
+        session: Arc<PooledQuicSession<Self::Session>>,
+        query: &'a [u8],
+    ) -> impl std::future::Future<Output = std::result::Result<Vec<u8>, Doh3ExchangeError>> + Send + 'a;
+}
+
+struct Doh3OutboundConnector<'a> {
+    raw_url: &'a str,
+    url: &'a reqwest::Url,
+}
+
+impl QuicDnsOutboundConnector for Doh3OutboundConnector<'_> {
+    type Session = Arc<Doh3Session>;
+    const LABEL: &'static str = "DoH3";
+    const PROTOCOL: &'static str = "DOH3";
+
+    fn pool(pools: &QuicDnsPools) -> &QuicDnsPool<QuicDnsSessionKey, Self::Session> {
+        &pools.doh3
+    }
+
+    fn raw_url(&self) -> Option<&str> {
+        Some(self.raw_url)
+    }
+
+    fn connect<'a>(
+        &'a self,
+        resolver: &'a DnsResolver,
+        _host: &'a str,
+        normalized_host: &'a str,
+        port: u16,
+        route: &'a EncryptedEndpointRoute,
+    ) -> impl std::future::Future<Output = Result<Self::Session>> + Send + 'a {
+        resolver.connect_doh3_via_outbound(normalized_host, port, route)
+    }
+
+    async fn exchange(
+        &self,
+        session: Arc<PooledQuicSession<Self::Session>>,
+        query: &[u8],
+    ) -> std::result::Result<Vec<u8>, Doh3ExchangeError> {
+        session.exchange(self.url, query).await
+    }
+}
+
+struct DoqOutboundConnector;
+
+impl QuicDnsOutboundConnector for DoqOutboundConnector {
+    type Session = Arc<DoqSession>;
+    const LABEL: &'static str = "DoQ";
+    const PROTOCOL: &'static str = "DOQ";
+
+    fn pool(pools: &QuicDnsPools) -> &QuicDnsPool<QuicDnsSessionKey, Self::Session> {
+        &pools.doq
+    }
+
+    fn connect<'a>(
+        &'a self,
+        resolver: &'a DnsResolver,
+        host: &'a str,
+        _normalized_host: &'a str,
+        port: u16,
+        route: &'a EncryptedEndpointRoute,
+    ) -> impl std::future::Future<Output = Result<Self::Session>> + Send + 'a {
+        resolver.connect_doq_via_outbound(host, port, route)
+    }
+
+    async fn exchange(
+        &self,
+        session: Arc<PooledQuicSession<Self::Session>>,
+        query: &[u8],
+    ) -> std::result::Result<Vec<u8>, Doh3ExchangeError> {
+        session.exchange(query).await
     }
 }

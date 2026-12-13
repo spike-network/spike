@@ -16,7 +16,7 @@ impl PolicyEngine {
         dial_opts: crate::runtime::outbound::DialOptions,
         probe_resolver: &Option<Arc<crate::runtime::dns::DnsResolver>>,
         direct_label: &str,
-        shadow_label: &str,
+        shadow_label: impl FnOnce() -> String,
     ) -> Result<AnyStream> {
         let transport = if let Some(underlying) = underlying {
             self.dial_inner(
@@ -46,7 +46,7 @@ impl PolicyEngine {
             dial_opts.timeout,
         )
         .await
-        .with_context(|| shadow_label.to_owned())?;
+        .with_context(shadow_label)?;
         if let Some((route_chain, node)) = route {
             wrapped.set_outbound_route(route_chain, node);
         }
@@ -233,7 +233,7 @@ impl PolicyEngine {
                             leaf_dial_opts,
                             &dial_context.probe_resolver,
                             "SSH connect",
-                            "SSH over ShadowTLS",
+                            || "SSH over ShadowTLS".to_owned(),
                         )
                         .await
                     },
@@ -374,7 +374,7 @@ impl PolicyEngine {
                                 leaf_dial_opts,
                                 &dial_context.probe_resolver,
                                 "ShadowTLS connect",
-                                "AnyTLS over ShadowTLS",
+                                || "AnyTLS over ShadowTLS".to_owned(),
                             )
                             .await?;
                         crate::runtime::outbound::anytls::wrap_carrier(
@@ -444,7 +444,7 @@ impl PolicyEngine {
                         leaf_dial_opts,
                         &dial_context.probe_resolver,
                         "snell ECH connect",
-                        "snell ECH over ShadowTLS",
+                        || "snell ECH over ShadowTLS".to_owned(),
                     )
                     .await
                 },
@@ -498,7 +498,6 @@ impl PolicyEngine {
                     .join("::");
                 Some(format!("{base_scope}:via={via}:shadow={shadow_version}"))
             };
-            let shadow_label = format!("ShadowTLS v{shadow_version} for `{policy}`");
             let result =
                 crate::runtime::outbound::snell::v6::reuse::dial_reused_with_physical_identity(
                     client,
@@ -524,7 +523,7 @@ impl PolicyEngine {
                             leaf_dial_opts,
                             &dial_context.probe_resolver,
                             "snell v6 connect",
-                            &shadow_label,
+                            || format!("ShadowTLS v{shadow_version} for `{policy}`"),
                         )
                         .await
                     },
