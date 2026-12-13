@@ -49,6 +49,10 @@ struct Budget<'a> {
 }
 
 impl Budget<'_> {
+    fn is_aborted(&self) -> bool {
+        self.cancel.is_cancelled() || self.remaining == 0
+    }
+
     fn consume(&mut self, bytes: u64) -> Result<()> {
         ensure!(
             !self.cancel.is_cancelled(),
@@ -251,138 +255,133 @@ fn decode_discard(
     })
 }
 
+fn take_json_record<T: serde::de::DeserializeOwned>(
+    buf: &mut &[u8],
+    missing: &str,
+) -> Result<Option<T>> {
+    if buf.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let mut stream = serde_json::Deserializer::from_slice(buf).into_iter::<T>();
+    let record = stream.next().ok_or_else(|| anyhow!("{missing}"))??;
+    *buf = &buf[stream.byte_offset()..];
+    Ok(Some(record))
+}
+
 fn decode(bytes: &[u8], id: &str) -> Result<DecodedJournal> {
-    let mut registration_checkpoint = None;
-    let mut runtime_commit = None;
-    let mut selection_exchange = None;
-    let mut save_only = None;
-    let mut runtime_activation = None;
-    let mut runtime_activated = None;
-    let mut publishing_started = false;
-    let mut records = serde_json::Deserializer::from_slice(bytes).into_iter::<PreparedRecord>();
-    let record = records
-        .next()
-        .ok_or_else(|| anyhow!("Empty publication journal"))??;
+    let mut remaining = bytes;
+    let record = take_json_record::<PreparedRecord>(&mut remaining, "Empty publication journal")?
+        .ok_or_else(|| anyhow!("Empty publication journal"))?;
     validate(&record, id)?;
-    let remaining = &bytes[records.byte_offset()..];
     if is_discard(remaining)? {
         return decode_discard(record, None, remaining);
     }
-    let checkpoint = if remaining.iter().all(u8::is_ascii_whitespace) {
-        None
-    } else {
-        let mut checkpoints =
-            serde_json::Deserializer::from_slice(remaining).into_iter::<FileCheckpoint>();
-        let checkpoint = checkpoints
-            .next()
-            .ok_or_else(|| anyhow!("Missing file checkpoint"))??;
-        validate_checkpoint(&record, &checkpoint)?;
-        let transition = &remaining[checkpoints.byte_offset()..];
-        if is_discard(transition)? {
-            return decode_discard(record, Some(checkpoint), transition);
-        }
-        if !transition.iter().all(u8::is_ascii_whitespace) {
-            let mut transitions =
-                serde_json::Deserializer::from_slice(transition).into_iter::<PublishingRecord>();
-            let publishing = transitions
-                .next()
-                .ok_or_else(|| anyhow!("Publication transition missing"))??;
-            ensure!(
-                publishing.phase == "publishing"
-                    && publishing.id == record.id
-                    && publishing.preview == record.preview
-                    && publishing.plan_sha256 == record.plan_sha256
-                    && hex(&publishing.token, 32),
-                "Invalid publication transition"
-            );
-            publishing_started = true;
-            let remaining = &transition[transitions.byte_offset()..];
-            if !remaining.iter().all(u8::is_ascii_whitespace) {
-                let mut registrations = serde_json::Deserializer::from_slice(remaining)
-                    .into_iter::<RegistrationCheckpoint>();
-                let registration = registrations
-                    .next()
-                    .ok_or_else(|| anyhow!("Registration checkpoint missing"))??;
-                ensure!(
-                    registration.id == record.id
-                        && registration.preview == record.preview
-                        && registration.token == publishing.token,
-                    "Invalid registration checkpoint binding"
-                );
-                validate_registration(&record.scope, &registration)?;
-                ensure!(
-                    registration.registration.state.length == record.staged.length
-                        && registration.registration.state.sha256 == record.staged.sha256,
-                    "Registration state does not match authorized identity"
-                );
-                let remaining = &remaining[registrations.byte_offset()..];
-                if !remaining.iter().all(u8::is_ascii_whitespace) {
-                    let mut commits = serde_json::Deserializer::from_slice(remaining)
-                        .into_iter::<RuntimeCommitRecord>();
-                    let commit = commits
-                        .next()
-                        .ok_or_else(|| anyhow!("Runtime commit missing"))??;
-                    validate_runtime_commit(&record, &registration, &commit)?;
-                    let remaining = &remaining[commits.byte_offset()..];
-                    if !remaining.iter().all(u8::is_ascii_whitespace) {
-                        let mut exchanges = serde_json::Deserializer::from_slice(remaining)
-                            .into_iter::<SelectionExchangeRecord>();
-                        let exchange = exchanges
-                            .next()
-                            .ok_or_else(|| anyhow!("Selection exchange missing"))??;
-                        validate_selection_exchange(&commit, &exchange)?;
-                        let remaining = &remaining[exchanges.byte_offset()..];
-                        if !remaining.iter().all(u8::is_ascii_whitespace) {
-                            let mut decisions = serde_json::Deserializer::from_slice(remaining)
-                                .into_iter::<serde_json::Value>();
-                            let decision = decisions
-                                .next()
-                                .ok_or_else(|| anyhow!("Activation decision missing"))??;
-                            if decision.get("phase").and_then(serde_json::Value::as_str)
-                                == Some("runtime_activation_decided")
-                            {
-                                let activation =
-                                    serde_json::from_slice(&remaining[..decisions.byte_offset()])?;
-                                validate_runtime_activation_decision(
-                                    &record,
-                                    &commit,
-                                    &exchange,
-                                    &activation,
-                                )?;
-                                let completed = &remaining[decisions.byte_offset()..];
-                                if !completed.iter().all(u8::is_ascii_whitespace) {
-                                    let activated = serde_json::from_slice(completed)?;
-                                    validate_runtime_activated(&activation, &activated)?;
-                                    runtime_activated = Some(activated);
-                                }
-                                runtime_activation = Some(activation);
-                            } else {
-                                let saved = serde_json::from_slice(remaining)?;
-                                validate_save_only(&record, &commit, &exchange, &saved)?;
-                                save_only = Some(saved);
-                            }
-                        }
-                        selection_exchange = Some(exchange);
-                    }
-                    runtime_commit = Some(commit);
-                }
-                registration_checkpoint = Some(registration);
-            }
-        }
-        Some(checkpoint)
-    };
-    Ok(DecodedJournal {
+    let mut decoded = DecodedJournal {
         record,
-        checkpoint,
-        registration: registration_checkpoint,
-        runtime_commit,
-        selection_exchange,
-        save_only,
-        runtime_activation,
-        runtime_activated,
+        checkpoint: None,
+        registration: None,
+        runtime_commit: None,
+        selection_exchange: None,
+        save_only: None,
+        runtime_activation: None,
+        runtime_activated: None,
         discarding: false,
-        publishing: publishing_started,
-    })
+        publishing: false,
+    };
+    let Some(checkpoint) =
+        take_json_record::<FileCheckpoint>(&mut remaining, "Missing file checkpoint")?
+    else {
+        return Ok(decoded);
+    };
+    validate_checkpoint(&decoded.record, &checkpoint)?;
+    if is_discard(remaining)? {
+        return decode_discard(decoded.record, Some(checkpoint), remaining);
+    }
+    decoded.checkpoint = Some(checkpoint);
+    let Some(publishing) =
+        take_json_record::<PublishingRecord>(&mut remaining, "Publication transition missing")?
+    else {
+        return Ok(decoded);
+    };
+    ensure!(
+        publishing.phase == "publishing"
+            && publishing.id == decoded.record.id
+            && publishing.preview == decoded.record.preview
+            && publishing.plan_sha256 == decoded.record.plan_sha256
+            && hex(&publishing.token, 32),
+        "Invalid publication transition"
+    );
+    decoded.publishing = true;
+    let Some(registration) = take_json_record::<RegistrationCheckpoint>(
+        &mut remaining,
+        "Registration checkpoint missing",
+    )?
+    else {
+        return Ok(decoded);
+    };
+    ensure!(
+        registration.id == decoded.record.id
+            && registration.preview == decoded.record.preview
+            && registration.token == publishing.token,
+        "Invalid registration checkpoint binding"
+    );
+    validate_registration(&decoded.record.scope, &registration)?;
+    ensure!(
+        registration.registration.state.length == decoded.record.staged.length
+            && registration.registration.state.sha256 == decoded.record.staged.sha256,
+        "Registration state does not match authorized identity"
+    );
+    decoded.registration = Some(registration);
+    let Some(commit) =
+        take_json_record::<RuntimeCommitRecord>(&mut remaining, "Runtime commit missing")?
+    else {
+        return Ok(decoded);
+    };
+    validate_runtime_commit(
+        &decoded.record,
+        decoded.registration.as_ref().expect("decoded registration"),
+        &commit,
+    )?;
+    decoded.runtime_commit = Some(commit);
+    let Some(exchange) =
+        take_json_record::<SelectionExchangeRecord>(&mut remaining, "Selection exchange missing")?
+    else {
+        return Ok(decoded);
+    };
+    validate_selection_exchange(
+        decoded.runtime_commit.as_ref().expect("decoded commit"),
+        &exchange,
+    )?;
+    decoded.selection_exchange = Some(exchange);
+    let decision_slice = remaining;
+    let Some(decision) =
+        take_json_record::<serde_json::Value>(&mut remaining, "Activation decision missing")?
+    else {
+        return Ok(decoded);
+    };
+    let commit = decoded.runtime_commit.as_ref().expect("decoded commit");
+    let exchange = decoded
+        .selection_exchange
+        .as_ref()
+        .expect("decoded exchange");
+    if decision.get("phase").and_then(serde_json::Value::as_str)
+        == Some("runtime_activation_decided")
+    {
+        let activation =
+            serde_json::from_slice(&decision_slice[..decision_slice.len() - remaining.len()])?;
+        validate_runtime_activation_decision(&decoded.record, commit, exchange, &activation)?;
+        if !remaining.iter().all(u8::is_ascii_whitespace) {
+            let activated = serde_json::from_slice(remaining)?;
+            validate_runtime_activated(&activation, &activated)?;
+            decoded.runtime_activated = Some(activated);
+        }
+        decoded.runtime_activation = Some(activation);
+    } else {
+        let saved = serde_json::from_slice(decision_slice)?;
+        validate_save_only(&decoded.record, commit, exchange, &saved)?;
+        decoded.save_only = Some(saved);
+    }
+    Ok(decoded)
 }
 
 #[cfg(all(test, unix))]
@@ -1087,7 +1086,7 @@ fn inspect(
     file.rewind()?;
     match discard_unpublished_in(anchors, id, budget, false, Some(file)) {
         Ok(value) => Ok((state, value)),
-        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => Err(error),
+        Err(error) if budget.is_aborted() => Err(error),
         Err(_) => Ok((state, false)),
     }
 }
@@ -1099,6 +1098,15 @@ fn classify(
     budget: &mut Budget<'_>,
 ) -> Result<EditorTailscaleJournalState> {
     use EditorTailscaleJournalState::*;
+    macro_rules! classify_or {
+        ($expr:expr, $state:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(error) if budget.is_aborted() => return Err(error),
+                Err(_) => return Ok($state),
+            }
+        };
+    }
     let journal = &anchors[2];
     let name = format!("{id}.json");
     // The creator populates its journal under this lock, so an empty one it no
@@ -1106,11 +1114,10 @@ fn classify(
     if file.stat().is_ok_and(|metadata| metadata.len() == 0) {
         return Ok(OriginalSources);
     }
-    let (fingerprint, bytes) = match read(file, MAX_JOURNAL_BYTES as u64, budget, true) {
-        Ok(value) => value,
-        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
-        Err(_) => return Ok(InvalidJournal),
-    };
+    let (fingerprint, bytes) = classify_or!(
+        read(file, MAX_JOURNAL_BYTES as u64, budget, true),
+        InvalidJournal
+    );
     let DecodedJournal {
         record,
         checkpoint,
@@ -1156,38 +1163,27 @@ fn classify(
         pending.verify()?;
         Ok(())
     };
-    if let Err(error) = verify_identity(budget) {
-        if budget.cancel.is_cancelled() || budget.remaining == 0 {
-            return Err(error);
+    let verify_registration = |budget: &mut Budget<'_>| -> Result<()> {
+        if let Some(checkpoint) = &registration {
+            registration_artifacts(
+                anchors,
+                checkpoint,
+                budget,
+                selection_exchange.is_some(),
+                save_only.is_some() || runtime_activation.is_some(),
+            )?;
         }
-        return Ok(IdentityChanged);
-    }
-    if let Some(checkpoint) = &registration
-        && let Err(error) = registration_artifacts(
-            anchors,
-            checkpoint,
-            budget,
-            selection_exchange.is_some(),
-            save_only.is_some() || runtime_activation.is_some(),
-        )
-    {
-        if budget.cancel.is_cancelled() || budget.remaining == 0 {
-            return Err(error);
-        }
-        return Ok(RegistrationChanged);
-    }
-    let observed = match sources(&record, budget) {
-        Ok(value) => value,
-        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
-        Err(_) => return Ok(SourceChanged),
+        Ok(())
     };
+    classify_or!(verify_identity(budget), IdentityChanged);
+    classify_or!(verify_registration(budget), RegistrationChanged);
+    let observed = classify_or!(sources(&record, budget), SourceChanged);
     let mut original = false;
     let mut candidate = false;
-    let creations = match creation_sources(&record, budget, discarding, false) {
-        Ok(value) => value,
-        Err(error) if budget.cancel.is_cancelled() || budget.remaining == 0 => return Err(error),
-        Err(_) => return Ok(SourceChanged),
-    };
+    let creations = classify_or!(
+        creation_sources(&record, budget, discarding, false),
+        SourceChanged
+    );
     for creation in &creations {
         if creation.is_some() {
             candidate = true;
@@ -1228,26 +1224,8 @@ fn classify(
     if creation_sources(&record, budget, discarding, false)? != creations {
         return Ok(SourceChanged);
     }
-    if let Err(error) = verify_identity(budget) {
-        if budget.cancel.is_cancelled() || budget.remaining == 0 {
-            return Err(error);
-        }
-        return Ok(IdentityChanged);
-    }
-    if let Some(checkpoint) = &registration
-        && let Err(error) = registration_artifacts(
-            anchors,
-            checkpoint,
-            budget,
-            selection_exchange.is_some(),
-            save_only.is_some() || runtime_activation.is_some(),
-        )
-    {
-        if budget.cancel.is_cancelled() || budget.remaining == 0 {
-            return Err(error);
-        }
-        return Ok(RegistrationChanged);
-    }
+    classify_or!(verify_identity(budget), IdentityChanged);
+    classify_or!(verify_registration(budget), RegistrationChanged);
     let mut reopened = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
     if read(&mut reopened, MAX_JOURNAL_BYTES as u64, budget, false)?.0 != fingerprint {
         return Ok(InvalidJournal);

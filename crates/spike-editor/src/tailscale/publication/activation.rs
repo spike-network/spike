@@ -18,23 +18,13 @@ impl PreparedPublication {
         candidates.published_sources(plan)?;
         let checkpoint: RegistrationCheckpoint =
             serde_json::from_slice(self.registration.as_ref().expect("decided registration"))?;
-        let permit = CommittedIdentityPermit {
-            journal: SelectionExchangePermit {
-                owner: std::sync::Arc::downgrade(&self.lifetime),
-                anchors: self
-                    .anchors
-                    .iter()
-                    .map(Anchor::try_clone)
-                    .collect::<Result<_>>()?,
-                name: self.name.clone(),
-                inode: self.inode,
-                bytes: self.bytes.clone(),
-                registration: checkpoint.registration,
-            },
-        };
-        registration.finalize_committed_identity(&permit, handoff)?;
-        candidates.published_sources(plan)?;
-        permit.verify_journal()?;
+        self.finalize_identity_handoff(
+            registration,
+            handoff,
+            plan,
+            candidates,
+            checkpoint.registration,
+        )?;
         self.runtime_identity_ready = true;
         Ok(())
     }
@@ -68,18 +58,13 @@ impl PreparedPublication {
             )?)),
         };
         recovery::validate_runtime_activated(&decision, &record)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&record)?);
-        if let Some(expected) = &self.runtime_activated {
-            ensure!(expected == &bytes, "Activated runtime receipt changed");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Activation receipt exceeds journal limit"
-            );
-            self.bytes.extend_from_slice(&bytes);
-            self.runtime_activated = Some(bytes);
-        }
+        self.append_journal_slot(
+            JournalSlot::RuntimeActivated,
+            &record,
+            "Activated runtime receipt changed",
+            "Activation receipt exceeds journal limit",
+            || Ok(()),
+        )?;
         self.write_pending_metadata()?;
         self.runtime_activated_ready = true;
         Ok(record.intent)
@@ -104,10 +89,7 @@ impl PreparedPublication {
             "Activation selection is not exchanged"
         );
         candidates.published_sources(plan)?;
-        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Activation preparation missing"))??;
+        let prepared = self.prepared_record("Activation preparation missing")?;
         let commit: RuntimeCommitRecord = serde_json::from_slice(
             self.runtime_commit
                 .as_ref()
@@ -139,22 +121,18 @@ impl PreparedPublication {
             candidate_profile_sha256: commit.candidate_profile_sha256.clone(),
         };
         recovery::validate_runtime_activation_decision(&prepared, &commit, &exchange, &record)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&record)?);
-        if let Some(expected) = &self.runtime_activation {
-            ensure!(expected == &bytes, "Activation decision is already bound");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Activation decision exceeds journal limit"
-            );
-            check()?;
-            candidates.sync_published_sources(plan)?;
-            check()?;
-            registration.fence_save_rollback()?;
-            self.bytes.extend_from_slice(&bytes);
-            self.runtime_activation = Some(bytes);
-        }
+        self.append_journal_slot(
+            JournalSlot::RuntimeActivation,
+            &record,
+            "Activation decision is already bound",
+            "Activation decision exceeds journal limit",
+            || {
+                check()?;
+                candidates.sync_published_sources(plan)?;
+                check()?;
+                registration.fence_save_rollback()
+            },
+        )?;
         self.write_pending_metadata()?;
         // Retain the marker and candidate-only binding. A separate completed
         // handoff must prove admission and runtime publication, not this intent.
@@ -173,23 +151,16 @@ impl PreparedPublication {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
         let (creations, candidates) = files;
-        check()?;
-        creations.sync_published_sources()?;
-        let guarded_check = || {
-            check()?;
-            creations.published_sources()?;
-            Ok(())
-        };
-        let intent = self.decide_runtime_activation(
-            registration,
-            handoff,
-            &plan.replacement_file_plan(),
-            candidates,
-            active,
-            &guarded_check,
-        )?;
-        creations.published_sources()?;
-        Ok(intent)
+        self.with_copy_creations_synced(creations, check, |publication, guarded_check| {
+            publication.decide_runtime_activation(
+                registration,
+                handoff,
+                &plan.replacement_file_plan(),
+                candidates,
+                active,
+                guarded_check,
+            )
+        })
     }
 
     pub(crate) fn finalize_copy_runtime_identity(

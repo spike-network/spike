@@ -99,35 +99,47 @@ impl EditorTailscaleAuthorizationSession {
                 &draft.target,
                 Arc::clone(&draft.snapshot.dns),
             )?;
-        Ok(Self {
-            draft: Some(draft),
-            storage,
-            login: Some(login),
-            identity: None,
-            staged: None,
-            save_preview: None,
-            copy_save_preview: None,
-            copy_creation_checkpoint: None,
-            copy_file_receipt: None,
-            publication: None,
-            file_receipt: None,
-            restore_receipt: None,
-            publication_token: None,
-            registration: None,
-            prepared_identity: None,
-            candidate_runtime: None,
-            production_candidate: None,
-            saved_intent: None,
-            #[cfg(test)]
-            candidate_build_gate: None,
-            #[cfg(test)]
-            activation_gate: None,
-            #[cfg(test)]
-            activation_receipt_gate: None,
-            #[cfg(test)]
-            activation_complete_gate: None,
-            phase: Phase::Ready,
-        })
+        let mut session = Self::unprepared(storage);
+        session.draft = Some(draft);
+        session.login = Some(login);
+        session.phase = Phase::Ready;
+        Ok(session)
+    }
+
+    fn ensure_publishing_token(&self, token: &str, error: &str) -> Result<()> {
+        ensure!(
+            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    fn verify_publishing_binding(
+        &self,
+        preview_id: &str,
+        publication_id: &str,
+        intent: Option<&str>,
+        preview_error: &str,
+        journal_missing: &str,
+        journal_changed: &str,
+    ) -> Result<()> {
+        ensure!(
+            self.active_preview_id() == Some(preview_id),
+            "{preview_error}"
+        );
+        let publication = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| anyhow!("{journal_missing}"))?;
+        let matches_intent = match intent {
+            Some(expected) => publication.runtime_commit_intent()? == expected,
+            None => true,
+        };
+        ensure!(
+            publication.id()? == publication_id && matches_intent,
+            "{journal_changed}"
+        );
+        Ok(())
     }
 
     pub fn is_authorized(&self) -> bool {
@@ -193,10 +205,7 @@ impl EditorTailscaleAuthorizationSession {
         intent: &str,
         timed_check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Current activation is not authorized"
-        );
+        self.ensure_publishing_token(token, "Current activation is not authorized")?;
         self.verify_production_candidate(control)?;
         let candidate = self
             .production_candidate
@@ -212,15 +221,14 @@ impl EditorTailscaleAuthorizationSession {
             Arc::strong_count(graph) == 1 && Arc::weak_count(graph) == 0,
             "Activation candidate is not exclusively owned"
         );
-        ensure!(
-            self.active_preview_id() == Some(preview_id),
-            "Current activation preview changed"
-        );
-        let publication = self.publication.as_ref().expect("verified journal");
-        ensure!(
-            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
-            "Current activation intent changed"
-        );
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            Some(intent),
+            "Current activation preview changed",
+            "Current activation journal missing",
+            "Current activation intent changed",
+        )?;
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
         let current = control.read_editor_test_runtime_snapshot(inputs)?;
         timed_check()?;
@@ -253,10 +261,7 @@ impl EditorTailscaleAuthorizationSession {
         intent: &str,
         timed_check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Inactive save is not authorized"
-        );
+        self.ensure_publishing_token(token, "Inactive save is not authorized")?;
         self.verify_production_candidate(control)?;
         let candidate = self
             .production_candidate
@@ -265,15 +270,14 @@ impl EditorTailscaleAuthorizationSession {
         let ProductionSavePlan::SaveOnly { .. } = &candidate.save_plan() else {
             return Err(anyhow!("Current profile requires a runtime commit"));
         };
-        ensure!(
-            self.active_preview_id() == Some(preview_id),
-            "Inactive save preview changed"
-        );
-        let publication = self.publication.as_ref().expect("verified journal");
-        ensure!(
-            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
-            "Inactive save intent changed"
-        );
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            Some(intent),
+            "Inactive save preview changed",
+            "Inactive save journal missing",
+            "Inactive save intent changed",
+        )?;
         let inputs = &self.draft.as_ref().expect("verified draft").inputs;
         timed_check()?;
         control.read_editor_test_runtime_snapshot(inputs)?;
@@ -412,6 +416,38 @@ impl EditorTailscaleAuthorizationSession {
         runtime::verify_ordinary_publishing_sources(publication.id()?, candidate, restore).await
     }
 
+    fn transition_to_publishing(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        errors: (&str, &str, &str),
+        verify_staged: impl Fn(&Self) -> Result<()>,
+    ) -> Result<String> {
+        let (journal_missing, journal_changed, token_changed) = errors;
+        let publication = self
+            .publication
+            .as_ref()
+            .ok_or_else(|| anyhow!("{journal_missing}"))?;
+        ensure!(publication.id()? == publication_id, "{journal_changed}");
+        if let Some(token) = &self.publication_token {
+            ensure!(
+                publication.file_publication_token()? == *token,
+                "{token_changed}"
+            );
+            return Ok(token.clone());
+        }
+        verify_staged(self)?;
+        let token = self
+            .publication
+            .as_mut()
+            .expect("verified journal")
+            .begin_file_publication(preview_id)?;
+        verify_staged(self)?;
+        self.publication_token = Some(token.clone());
+        self.phase = Phase::Publishing;
+        Ok(token)
+    }
+
     pub(super) fn begin_file_publication(
         &mut self,
         preview_id: &str,
@@ -420,51 +456,39 @@ impl EditorTailscaleAuthorizationSession {
         restore_id: &str,
     ) -> Result<String> {
         ensure!(self.is_authorized(), "Draft identity is not authorized");
-        let candidate = self
-            .file_receipt
-            .as_ref()
-            .filter(|receipt| {
+        ensure!(
+            self.file_receipt.as_ref().is_some_and(|receipt| {
                 receipt.id == candidate_id
                     && receipt.preview().id == preview_id
                     && receipt.publication_id() == publication_id
-            })
-            .ok_or_else(|| anyhow!("Candidate receipt changed"))?;
-        let restore = self
-            .restore_receipt
-            .as_ref()
-            .filter(|receipt| {
+            }),
+            "Candidate receipt changed"
+        );
+        ensure!(
+            self.restore_receipt.as_ref().is_some_and(|receipt| {
                 receipt.id == restore_id
                     && receipt.preview().id == preview_id
                     && receipt.publication_id() == publication_id
-            })
-            .ok_or_else(|| anyhow!("Restore receipt changed"))?;
-        let publication = self
-            .publication
-            .as_mut()
-            .ok_or_else(|| anyhow!("Publication journal missing"))?;
-        ensure!(
-            publication.id()? == publication_id,
-            "File publication changed"
+            }),
+            "Restore receipt changed"
         );
-        if let Some(token) = &self.publication_token {
-            ensure!(
-                publication.file_publication_token()? == *token,
-                "File publication token changed"
-            );
-            return Ok(token.clone());
-        }
-        candidate
-            .files()
-            .verify_staged(candidate.preview().plan())?;
-        restore.files().verify_staged(candidate.preview().plan())?;
-        let token = publication.begin_file_publication(preview_id)?;
-        candidate
-            .files()
-            .verify_staged(candidate.preview().plan())?;
-        restore.files().verify_staged(candidate.preview().plan())?;
-        self.publication_token = Some(token.clone());
-        self.phase = Phase::Publishing;
-        Ok(token)
+        self.transition_to_publishing(
+            preview_id,
+            publication_id,
+            (
+                "Publication journal missing",
+                "File publication changed",
+                "File publication token changed",
+            ),
+            |session| {
+                let candidate = session.file_receipt.as_ref().expect("verified candidate");
+                let restore = session.restore_receipt.as_ref().expect("verified restore");
+                candidate
+                    .files()
+                    .verify_staged(candidate.preview().plan())?;
+                restore.files().verify_staged(candidate.preview().plan())
+            },
+        )
     }
 
     pub(super) fn begin_copy_file_publication(
@@ -474,41 +498,39 @@ impl EditorTailscaleAuthorizationSession {
         receipt_id: &str,
     ) -> Result<String> {
         ensure!(self.is_authorized(), "Draft identity is not authorized");
-        let receipt = self
-            .copy_file_receipt
-            .as_ref()
-            .filter(|receipt| receipt.id == receipt_id && receipt.preview_id() == preview_id)
-            .ok_or_else(|| anyhow!("Copy publication receipt changed"))?;
-        let checkpoint = self
-            .copy_creation_checkpoint
-            .as_ref()
-            .ok_or_else(|| anyhow!("Copy creation checkpoint missing"))?;
-        let publication = self
-            .publication
-            .as_mut()
-            .ok_or_else(|| anyhow!("Copy publication journal missing"))?;
         ensure!(
-            publication.id()? == publication_id,
-            "Copy publication journal changed"
+            self.copy_file_receipt.as_ref().is_some_and(
+                |receipt| receipt.id == receipt_id && receipt.preview_id() == preview_id
+            ),
+            "Copy publication receipt changed"
         );
-        if let Some(token) = &self.publication_token {
-            ensure!(
-                publication.file_publication_token()? == *token,
-                "Copy publication token changed"
-            );
-            return Ok(token.clone());
-        }
-        let plan = receipt.creations().replacement_file_plan();
-        checkpoint.verify_receipt(receipt.creations())?;
-        receipt.candidates().verify_staged(&plan)?;
-        receipt.restores().verify_staged(&plan)?;
-        let token = publication.begin_file_publication(preview_id)?;
-        checkpoint.verify_receipt(receipt.creations())?;
-        receipt.candidates().verify_staged(&plan)?;
-        receipt.restores().verify_staged(&plan)?;
-        self.publication_token = Some(token.clone());
-        self.phase = Phase::Publishing;
-        Ok(token)
+        ensure!(
+            self.copy_creation_checkpoint.is_some(),
+            "Copy creation checkpoint missing"
+        );
+        self.transition_to_publishing(
+            preview_id,
+            publication_id,
+            (
+                "Copy publication journal missing",
+                "Copy publication journal changed",
+                "Copy publication token changed",
+            ),
+            |session| {
+                let receipt = session
+                    .copy_file_receipt
+                    .as_ref()
+                    .expect("verified copy receipt");
+                let checkpoint = session
+                    .copy_creation_checkpoint
+                    .as_ref()
+                    .expect("verified copy checkpoint");
+                let plan = receipt.creations().replacement_file_plan();
+                checkpoint.verify_receipt(receipt.creations())?;
+                receipt.candidates().verify_staged(&plan)?;
+                receipt.restores().verify_staged(&plan)
+            },
+        )
     }
 
     pub(super) fn publish_registration(
@@ -652,10 +674,7 @@ impl EditorTailscaleAuthorizationSession {
         publication_id: &str,
         token: &str,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Runtime commit preparation is not authorized"
-        );
+        self.ensure_publishing_token(token, "Runtime commit preparation is not authorized")?;
         self.verify_candidate_runtime(state_root)?;
         ensure!(
             self.active_preview_id() == Some(preview_id),
@@ -667,14 +686,14 @@ impl EditorTailscaleAuthorizationSession {
             .ok_or_else(|| anyhow!("Runtime commit authorization missing"))?
             .inputs
             .runtime_revision();
-        let publication = self
-            .publication
-            .as_ref()
-            .ok_or_else(|| anyhow!("Runtime commit journal missing"))?;
-        ensure!(
-            publication.id()? == publication_id,
-            "Runtime commit journal changed"
-        );
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            None,
+            "Runtime commit preview changed",
+            "Runtime commit journal missing",
+            "Runtime commit journal changed",
+        )?;
         let intent = self.prepare_runtime_commit_intent(revision)?;
         self.verify_candidate_runtime(state_root)?;
         Ok(intent)
@@ -689,24 +708,17 @@ impl EditorTailscaleAuthorizationSession {
         intent: &str,
         timed_check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Selection exchange is not authorized"
-        );
+        self.ensure_publishing_token(token, "Selection exchange is not authorized")?;
         self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         self.verify_production_candidate(control)?;
-        ensure!(
-            self.active_preview_id() == Some(preview_id),
-            "Selection preview changed"
-        );
-        let publication = self
-            .publication
-            .as_ref()
-            .ok_or_else(|| anyhow!("Selection journal missing"))?;
-        ensure!(
-            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
-            "Selection intent changed"
-        );
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            Some(intent),
+            "Selection preview changed",
+            "Selection journal missing",
+            "Selection intent changed",
+        )?;
         let receipt = self.exchange_registration_selection_files(control, timed_check)?;
         self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
         self.verify_production_candidate(control)?;
@@ -721,23 +733,16 @@ impl EditorTailscaleAuthorizationSession {
         token: &str,
         intent: &str,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Production candidate is not authorized"
-        );
+        self.ensure_publishing_token(token, "Production candidate is not authorized")?;
         self.verify_candidate_runtime(&control.plane().editor_directories().state_dir)?;
-        ensure!(
-            self.active_preview_id() == Some(preview_id),
-            "Production candidate preview changed"
-        );
-        let publication = self
-            .publication
-            .as_ref()
-            .ok_or_else(|| anyhow!("Production candidate journal missing"))?;
-        ensure!(
-            publication.id()? == publication_id && publication.runtime_commit_intent()? == intent,
-            "Production candidate intent changed"
-        );
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            Some(intent),
+            "Production candidate preview changed",
+            "Production candidate journal missing",
+            "Production candidate intent changed",
+        )?;
         if self.production_candidate.is_none() {
             let previous_selection = self
                 .registration
@@ -766,22 +771,15 @@ impl EditorTailscaleAuthorizationSession {
         publication_id: &str,
         token: &str,
     ) -> Result<String> {
-        ensure!(
-            self.phase == Phase::Publishing && self.publication_token.as_deref() == Some(token),
-            "Candidate runtime is not authorized"
-        );
-        ensure!(
-            self.active_preview_id() == Some(preview_id),
-            "Candidate preview changed"
-        );
-        ensure!(
-            self.publication
-                .as_ref()
-                .ok_or_else(|| anyhow!("Candidate journal missing"))?
-                .id()?
-                == publication_id,
-            "Candidate journal changed"
-        );
+        self.ensure_publishing_token(token, "Candidate runtime is not authorized")?;
+        self.verify_publishing_binding(
+            preview_id,
+            publication_id,
+            None,
+            "Candidate preview changed",
+            "Candidate journal missing",
+            "Candidate journal changed",
+        )?;
         let binding = self
             .prepared_identity
             .as_ref()
@@ -802,12 +800,21 @@ impl EditorTailscaleAuthorizationSession {
         Ok(publication_id.into())
     }
 
-    pub(super) fn seal_restore_files(
+    fn seal_ordinary_files<R: Clone>(
         &mut self,
-        preview_id: &str,
-        publication_id: &str,
+        ids: (&str, &str),
         files: &[super::EditorTailscaleCandidateFile],
-    ) -> Result<EditorTailscaleRestoreReceipt> {
+        slot: impl FnOnce(&mut Self) -> &mut Option<R>,
+        sealed_files: impl Fn(&R) -> &crate::tailscale::publication::files::SealedFiles,
+        seal_and_build: impl FnOnce(
+            String,
+            EditorTailscaleSavePreview,
+            &[super::EditorTailscaleCandidateFile],
+        ) -> Result<R>,
+        errors: (&str, &str, &str),
+    ) -> Result<R> {
+        let (preview_id, publication_id) = ids;
+        let (publication_changed, already_sealed, seal_failed) = errors;
         ensure!(
             self.phase == Phase::Authorized,
             "File publication has already begun"
@@ -816,31 +823,59 @@ impl EditorTailscaleAuthorizationSession {
             .save_preview
             .as_ref()
             .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?
+            .clone();
         ensure!(
             self.publication
                 .as_ref()
                 .ok_or_else(|| anyhow!("Identity publication is not prepared"))?
                 .id()?
                 == publication_id,
-            "Restore publication changed"
+            "{publication_changed}"
         );
-        if let Some(receipt) = &self.restore_receipt {
+        let slot = slot(self);
+        if let Some(receipt) = slot.as_ref() {
             ensure!(
-                receipt.files().matches_inputs(files),
-                "Restore files are already sealed"
+                sealed_files(receipt).matches_inputs(files),
+                "{already_sealed}"
             );
-            receipt.files().verify_staged(preview.plan())?;
+            sealed_files(receipt).verify_staged(preview.plan())?;
             return Ok(receipt.clone());
         }
-        let receipt = EditorTailscaleRestoreReceipt::new(
-            publication_id.into(),
-            preview.clone(),
-            crate::tailscale::publication::files::SealedFiles::seal_restore(preview.plan(), files)
-                .map_err(|_| anyhow!("Restore files are unavailable, unsafe or changed"))?,
-        );
-        self.restore_receipt = Some(receipt.clone());
+        let receipt = seal_and_build(publication_id.into(), preview, files)
+            .map_err(|_| anyhow!("{seal_failed}"))?;
+        *slot = Some(receipt.clone());
         Ok(receipt)
+    }
+
+    pub(super) fn seal_restore_files(
+        &mut self,
+        preview_id: &str,
+        publication_id: &str,
+        files: &[super::EditorTailscaleCandidateFile],
+    ) -> Result<EditorTailscaleRestoreReceipt> {
+        self.seal_ordinary_files(
+            (preview_id, publication_id),
+            files,
+            |session| &mut session.restore_receipt,
+            EditorTailscaleRestoreReceipt::files,
+            |publication_id, preview, files| {
+                let sealed = crate::tailscale::publication::files::SealedFiles::seal_restore(
+                    preview.plan(),
+                    files,
+                )?;
+                Ok(EditorTailscaleRestoreReceipt::new(
+                    publication_id,
+                    preview,
+                    sealed,
+                ))
+            },
+            (
+                "Restore publication changed",
+                "Restore files are already sealed",
+                "Restore files are unavailable, unsafe or changed",
+            ),
+        )
     }
 
     pub(super) fn checkpoint_files(
@@ -901,39 +936,58 @@ impl EditorTailscaleAuthorizationSession {
         publication_id: &str,
         files: &[super::EditorTailscaleCandidateFile],
     ) -> Result<EditorTailscaleFileReceipt> {
-        ensure!(
-            self.phase == Phase::Authorized,
-            "File publication has already begun"
-        );
-        let preview = self
-            .save_preview
-            .as_ref()
-            .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
-        ensure!(
-            self.publication
-                .as_ref()
-                .ok_or_else(|| anyhow!("Identity publication is not prepared"))?
-                .id()?
-                == publication_id,
-            "Candidate publication changed"
-        );
-        if let Some(receipt) = &self.file_receipt {
-            ensure!(
-                receipt.files().matches_inputs(files),
-                "Candidate files are already sealed"
-            );
-            receipt.files().verify_staged(preview.plan())?;
-            return Ok(receipt.clone());
+        self.seal_ordinary_files(
+            (preview_id, publication_id),
+            files,
+            |session| &mut session.file_receipt,
+            EditorTailscaleFileReceipt::files,
+            |publication_id, preview, files| {
+                let sealed =
+                    crate::tailscale::publication::files::SealedFiles::seal(preview.plan(), files)?;
+                Ok(EditorTailscaleFileReceipt::new(
+                    publication_id,
+                    preview,
+                    sealed,
+                ))
+            },
+            (
+                "Candidate publication changed",
+                "Candidate files are already sealed",
+                "Candidate files are unavailable, unsafe or changed",
+            ),
+        )
+    }
+
+    fn install_publication(
+        &mut self,
+        create: impl FnOnce(
+            &crate::runtime::outbound::tailscale::staging::StagedIdentity,
+            [u8; 32],
+        ) -> Result<crate::tailscale::publication::PreparedPublication>,
+    ) -> Result<String> {
+        if let Some(publication) = self.publication.as_mut() {
+            if let Ok(id) = publication.id() {
+                return Ok(id.to_owned());
+            }
+            publication.discard()?;
+            self.publication.take();
         }
-        let receipt = EditorTailscaleFileReceipt::new(
-            publication_id.into(),
-            preview.clone(),
-            crate::tailscale::publication::files::SealedFiles::seal(preview.plan(), files)
-                .map_err(|_| anyhow!("Candidate files are unavailable, unsafe or changed"))?,
-        );
-        self.file_receipt = Some(receipt.clone());
-        Ok(receipt)
+        let staged = self
+            .staged
+            .as_ref()
+            .ok_or_else(|| anyhow!("Identity is not staged"))?;
+        let scope = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| anyhow!("Identity is not authorized"))?
+            .scope_digest();
+        let publication = create(staged, scope)?;
+        // Own the file before its first write: a failed or interrupted write
+        // remains attached to this session and its acknowledged cleanup path.
+        self.publication = Some(publication);
+        let publication = self.publication.as_mut().expect("owned publication");
+        publication.populate()?;
+        Ok(publication.id()?.to_owned())
     }
 
     pub(super) fn prepare_publication(
@@ -949,6 +1003,7 @@ impl EditorTailscaleAuthorizationSession {
             .copy_save_preview
             .as_ref()
             .filter(|preview| preview.id == preview_id)
+            .cloned()
         {
             let checkpoint = self
                 .copy_creation_checkpoint
@@ -959,60 +1014,26 @@ impl EditorTailscaleAuthorizationSession {
                 "Copy creation checkpoint changed"
             );
             checkpoint.verify_own_receipt()?;
-            if let Some(publication) = self.publication.as_mut() {
-                if let Ok(id) = publication.id() {
-                    return Ok(id.to_owned());
-                }
-                publication.discard()?;
-                self.publication.take();
-            }
-            let publication = checkpoint.create_publication(
-                state_root,
-                self.staged
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Identity is not staged"))?,
-                self.identity
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Identity is not authorized"))?
-                    .scope_digest(),
-                preview_id,
-                preview.plan(),
-            )?;
-            self.publication = Some(publication);
-            let publication = self.publication.as_mut().expect("owned copy journal");
-            publication.populate()?;
-            return Ok(publication.id()?.to_owned());
+            let checkpoint = checkpoint.clone();
+            return self.install_publication(|staged, scope| {
+                checkpoint.create_publication(state_root, staged, scope, preview_id, preview.plan())
+            });
         }
         let preview = self
             .save_preview
             .as_ref()
             .filter(|preview| preview.id == preview_id)
-            .ok_or_else(|| anyhow!("Identity save preview changed"))?;
-        if let Some(publication) = self.publication.as_mut() {
-            if let Ok(id) = publication.id() {
-                return Ok(id.to_owned());
-            }
-            publication.discard()?;
-            self.publication.take();
-        }
-        let publication = crate::tailscale::publication::PreparedPublication::create(
-            state_root,
-            self.staged
-                .as_ref()
-                .ok_or_else(|| anyhow!("Identity is not staged"))?,
-            self.identity
-                .as_ref()
-                .expect("authorized identity")
-                .scope_digest(),
-            preview_id,
-            preview.plan(),
-        )?;
-        // Own the file before its first write: a failed or interrupted write
-        // remains attached to this session and its acknowledged cleanup path.
-        self.publication = Some(publication);
-        let publication = self.publication.as_mut().expect("owned publication");
-        publication.populate()?;
-        Ok(publication.id()?.to_owned())
+            .ok_or_else(|| anyhow!("Identity save preview changed"))?
+            .clone();
+        self.install_publication(|staged, scope| {
+            crate::tailscale::publication::PreparedPublication::create(
+                state_root,
+                staged,
+                scope,
+                preview_id,
+                preview.plan(),
+            )
+        })
     }
 
     pub(super) fn stage_identity(&mut self, state_root: &std::path::Path) -> Result<String> {
@@ -1169,12 +1190,7 @@ impl EditorTailscaleAuthorizationSession {
         Ok(id)
     }
 
-    pub(super) async fn prepare_copy_save_preview(
-        &mut self,
-        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
-        acknowledge_shared_references: bool,
-    ) -> Result<EditorTailscaleCopySavePreview> {
+    fn ensure_preview_preparable(&self) -> Result<()> {
         ensure!(
             self.phase == Phase::Authorized,
             "File publication has already begun"
@@ -1187,6 +1203,16 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .ok_or_else(|| anyhow!("Identity is not staged"))?
             .id()?;
+        Ok(())
+    }
+
+    pub(super) async fn prepare_copy_save_preview(
+        &mut self,
+        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
+        acknowledge_shared_references: bool,
+    ) -> Result<EditorTailscaleCopySavePreview> {
+        self.ensure_preview_preparable()?;
         let preview = self
             .prepare_copy_save_preview_plan(node, keystore, acknowledge_shared_references)
             .await?;
@@ -1204,18 +1230,7 @@ impl EditorTailscaleAuthorizationSession {
         keystore: Option<&crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<EditorTailscaleSavePreview> {
-        ensure!(
-            self.phase == Phase::Authorized,
-            "File publication has already begun"
-        );
-        ensure!(
-            self.publication.is_none(),
-            "Identity publication is already prepared"
-        );
-        self.staged
-            .as_ref()
-            .ok_or_else(|| anyhow!("Identity is not staged"))?
-            .id()?;
+        self.ensure_preview_preparable()?;
         let preview = self
             .prepare_save_preview_plan(node, keystore, acknowledge_shared_references)
             .await?;
@@ -1599,25 +1614,7 @@ impl EditorTailscaleAuthorizationSession {
             self.prepared_identity.take();
             publication.discard()?;
         }
-        self.publication.take();
-        self.file_receipt.take();
-        self.restore_receipt.take();
-        self.publication_token.take();
-        self.candidate_runtime.take();
-        self.production_candidate.take();
-        if let Some(staged) = self.staged.as_mut() {
-            staged.discard()?;
-        }
-        self.save_preview.take();
-        self.copy_save_preview.take();
-        self.copy_creation_checkpoint.take();
-        self.copy_file_receipt.take();
-        self.staged.take();
-        self.draft.take();
-        self.identity.take();
-        self.storage.cleanup()?;
-        self.phase = Phase::Cleaned;
-        Ok(())
+        self.clear_transient_state_and_cleanup()
     }
 
     async fn finish_saved_cleanup(&mut self) -> Result<()> {
@@ -1633,18 +1630,24 @@ impl EditorTailscaleAuthorizationSession {
         if let Some(publication) = &mut self.publication {
             publication.finish_saved()?;
         }
+        self.clear_transient_state_and_cleanup()
+    }
+
+    fn clear_transient_state_and_cleanup(&mut self) -> Result<()> {
         self.publication.take();
         self.file_receipt.take();
         self.restore_receipt.take();
         self.publication_token.take();
-        if let Some(staged) = &mut self.staged {
+        self.candidate_runtime.take();
+        self.production_candidate.take();
+        if let Some(staged) = self.staged.as_mut() {
             staged.discard()?;
         }
-        self.staged.take();
         self.save_preview.take();
         self.copy_save_preview.take();
         self.copy_creation_checkpoint.take();
         self.copy_file_receipt.take();
+        self.staged.take();
         self.draft.take();
         self.identity.take();
         self.storage.cleanup()?;

@@ -201,7 +201,84 @@ impl Default for EditorTailscaleAuthorizationTasks {
     }
 }
 
+fn check_receipt_ids(ids: &[&str], error: &str) -> Result<()> {
+    ensure!(ids.iter().all(|id| id.len() == 32), "{error}");
+    Ok(())
+}
+
+async fn run_until_deadline<T>(
+    plane: &ControlPlane,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    cancelled: &str,
+    expired: &str,
+    fut: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("{cancelled}")),
+        _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
+        _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("{expired}")),
+        result = fut => result,
+    }
+}
+
+async fn join_until_deadline<T>(
+    plane: &ControlPlane,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    cancelled: &str,
+    expired: &str,
+    interrupted: &str,
+    worker: JoinHandle<Result<T>>,
+) -> Result<T> {
+    run_until_deadline(plane, cancel, deadline, cancelled, expired, async move {
+        worker.await.map_err(|_| anyhow::anyhow!("{interrupted}"))?
+    })
+    .await
+}
+
 impl EditorTailscaleAuthorizationTasks {
+    fn authorized_session(
+        &self,
+        owner: &str,
+        id: &str,
+        not_ready: &str,
+        mark_preparing: bool,
+    ) -> Result<(
+        Arc<tokio::sync::Mutex<EditorTailscaleAuthorizationSession>>,
+        CancellationToken,
+        tokio::time::Instant,
+    )> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        ensure!(
+            !state.closed && state.owners.contains(owner),
+            "Authorization owner is closed"
+        );
+        let entry = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.owner == owner && entry.task.id == id)
+            .context("Unknown authorization")?;
+        ensure!(
+            entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
+                && entry.permit.is_some(),
+            "{not_ready}"
+        );
+        if mark_preparing {
+            ensure!(
+                !entry.preparing_candidate,
+                "Candidate construction is already in progress"
+            );
+            entry.preparing_candidate = true;
+        }
+        Ok((
+            Arc::clone(&entry.session),
+            entry.cancel.clone(),
+            entry.deadline,
+        ))
+    }
+
     pub(super) async fn prepare_candidate_runtime(
         &self,
         control: impl Into<Arc<ControlPlane>>,
@@ -221,7 +298,7 @@ impl EditorTailscaleAuthorizationTasks {
         ids: (&str, &str, &str),
         intent: &str,
     ) -> Result<EditorPreparedTailscalePublication> {
-        ensure!(intent.len() == 32, "Runtime intent ID is invalid");
+        check_receipt_ids(&[intent], "Runtime intent ID is invalid")?;
         self.prepare_runtime_candidate(control.into(), owner, id, ids, Some(intent.to_owned()))
             .await
     }
@@ -235,39 +312,16 @@ impl EditorTailscaleAuthorizationTasks {
         intent: Option<String>,
     ) -> Result<EditorPreparedTailscalePublication> {
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Candidate receipt ID is invalid"
-        );
-        let (session, cancel, deadline) = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter_mut()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for candidate construction"
-            );
-            ensure!(
-                !entry.preparing_candidate,
-                "Candidate construction is already in progress"
-            );
-            entry.preparing_candidate = true;
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
+        check_receipt_ids(
+            &[preview, publication, token],
+            "Candidate receipt ID is invalid",
+        )?;
+        let (session, cancel, deadline) = self.authorized_session(
+            owner,
+            id,
+            "Authorization is not ready for candidate construction",
+            true,
+        )?;
         let guard = CandidatePreparationGuard {
             completion: CompletionGuard {
                 state: Arc::clone(&self.state),
@@ -284,22 +338,28 @@ impl EditorTailscaleAuthorizationTasks {
         let worker = tokio::spawn(async move {
             let mut guard = guard;
             let result = async {
-                let mut session = tokio::select! {
-                    biased;
-                    _ = worker_cancel.cancelled() => return Err(anyhow::anyhow!("Candidate construction cancelled")),
-                    _ = worker_plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                    _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Candidate construction expired")),
-                    session = session.lock() => session,
-                };
+                let mut session = run_until_deadline(
+                    &worker_plane,
+                    &worker_cancel,
+                    deadline,
+                    "Candidate construction cancelled",
+                    "Candidate construction expired",
+                    async { Ok(session.lock().await) },
+                )
+                .await?;
                 let worker_control = DraftControl::new(&worker_plane);
                 session
                     .verify_authorized_until(worker_control, &worker_cancel, deadline)
                     .await?;
                 session.verify_save_preview(&ids.0).await?;
                 let id = if let Some(intent) = intent {
-                    session.prepare_production_runtime(worker_control, &ids.0, &ids.1, &ids.2, &intent).await?
+                    session
+                        .prepare_production_runtime(worker_control, &ids.0, &ids.1, &ids.2, &intent)
+                        .await?
                 } else {
-                    session.prepare_candidate_runtime(worker_control, &ids.0, &ids.1, &ids.2).await?
+                    session
+                        .prepare_candidate_runtime(worker_control, &ids.0, &ids.1, &ids.2)
+                        .await?
                 };
                 session.verify_save_preview(&ids.0).await?;
                 session
@@ -311,13 +371,16 @@ impl EditorTailscaleAuthorizationTasks {
             guard.completion.completed = true;
             result
         });
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Candidate construction cancelled")),
-            _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Candidate construction expired")),
-            result = worker => result.map_err(|_| anyhow::anyhow!("Candidate construction worker interrupted"))?,
-        }
+        join_until_deadline(
+            &plane,
+            &cancel,
+            deadline,
+            "Candidate construction cancelled",
+            "Candidate construction expired",
+            "Candidate construction worker interrupted",
+            worker,
+        )
+        .await
     }
 
     pub(super) async fn publish_registration(
@@ -329,12 +392,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<EditorPreparedTailscalePublication> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Registration receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token],
+            "Registration receipt ID is invalid",
+        )?;
         let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
         let state_root = plane.editor_directories().state_dir.clone();
         let id = self
@@ -355,12 +416,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<String> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token, intent]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Selection exchange receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token, intent],
+            "Selection exchange receipt ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -391,12 +450,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<String> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token, intent]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Activation receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token, intent],
+            "Activation receipt ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -435,12 +492,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<String> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token, intent]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Activation receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token, intent],
+            "Activation receipt ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -479,12 +534,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<String> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token, intent]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Save receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token, intent],
+            "Save receipt ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -522,12 +575,10 @@ impl EditorTailscaleAuthorizationTasks {
     ) -> Result<String> {
         let plane = control.into();
         let (preview, publication, token) = ids;
-        ensure!(
-            [preview, publication, token]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Runtime commit receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, token],
+            "Runtime commit receipt ID is invalid",
+        )?;
         let owned = [preview.to_owned(), publication.to_owned(), token.to_owned()];
         let state_root = plane.editor_directories().state_dir.clone();
         self.with_prepared_session(plane, owner, id, preview, move |session| {
@@ -535,6 +586,7 @@ impl EditorTailscaleAuthorizationTasks {
         })
         .await
     }
+
     pub(super) async fn begin_file_publication(
         &self,
         control: impl Into<Arc<ControlPlane>>,
@@ -543,12 +595,10 @@ impl EditorTailscaleAuthorizationTasks {
         ids: (&str, &str, &str, &str),
     ) -> Result<String> {
         let (preview, publication, candidate, restore) = ids;
-        ensure!(
-            [preview, publication, candidate, restore]
-                .iter()
-                .all(|id| id.len() == 32),
-            "Publication receipt ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, candidate, restore],
+            "Publication receipt ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -608,10 +658,10 @@ impl EditorTailscaleAuthorizationTasks {
         seal: FileSealer<T>,
     ) -> Result<T> {
         let (preview_id, publication_id, files) = request;
-        ensure!(
-            preview_id.len() == 32 && publication_id.len() == 32,
-            "File preview or publication ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview_id, publication_id],
+            "File preview or publication ID is invalid",
+        )?;
         ensure!(
             files.len() <= 256
                 && files.iter().all(
@@ -637,12 +687,10 @@ impl EditorTailscaleAuthorizationTasks {
         ids: (&str, &str, &str, &str),
     ) -> Result<EditorPreparedTailscalePublication> {
         let (preview, publication, candidate, restore) = ids;
-        ensure!(
-            [preview, publication, candidate, restore]
-                .iter()
-                .all(|id| id.len() == 32),
-            "File checkpoint ID is invalid"
-        );
+        check_receipt_ids(
+            &[preview, publication, candidate, restore],
+            "File checkpoint ID is invalid",
+        )?;
         let owned = [
             preview.to_owned(),
             publication.to_owned(),
@@ -702,40 +750,28 @@ impl EditorTailscaleAuthorizationTasks {
         + Send
         + 'static,
     ) -> Result<T> {
-        let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for file sealing"
-            );
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
+        let (session, cancel, deadline) = self.authorized_session(
+            owner,
+            id,
+            "Authorization is not ready for file sealing",
+            false,
+        )?;
         let verify = || async {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(anyhow::anyhow!("File sealing cancelled")),
-                _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("File sealing expired")),
-                result = async {
+            run_until_deadline(
+                &plane,
+                &cancel,
+                deadline,
+                "File sealing cancelled",
+                "File sealing expired",
+                async {
                     let session = session.lock().await;
-                    session.verify_authorized_until(DraftControl::new(&plane), &cancel, deadline).await?;
+                    session
+                        .verify_authorized_until(DraftControl::new(&plane), &cancel, deadline)
+                        .await?;
                     session.verify_save_preview(preview_id).await
-                } => result,
-            }
+                },
+            )
+            .await
         };
         verify().await?;
         let worker_session = Arc::clone(&session);
@@ -755,13 +791,16 @@ impl EditorTailscaleAuthorizationTasks {
             check()?;
             operation(&mut session, &check)
         });
-        let receipt = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(anyhow::anyhow!("File sealing cancelled")),
-            _ = plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("File sealing expired")),
-            result = worker => result.map_err(|_| anyhow::anyhow!("File sealing worker interrupted"))??,
-        };
+        let receipt = join_until_deadline(
+            &plane,
+            &cancel,
+            deadline,
+            "File sealing cancelled",
+            "File sealing expired",
+            "File sealing worker interrupted",
+            worker,
+        )
+        .await?;
         if verify_after {
             verify().await?;
         }
@@ -787,40 +826,28 @@ impl EditorTailscaleAuthorizationTasks {
         preview_id: &str,
         copy_checkpoint: Option<super::EditorTailscaleCopyCreationCheckpoint>,
     ) -> Result<EditorPreparedTailscalePublication> {
-        let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for publication"
-            );
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
+        let (session, cancel, deadline) = self.authorized_session(
+            owner,
+            id,
+            "Authorization is not ready for publication",
+            false,
+        )?;
         let verify = || async {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity publication cancelled")),
-                _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity publication expired")),
-                result = async {
+            run_until_deadline(
+                &plane,
+                &cancel,
+                deadline,
+                "Identity publication cancelled",
+                "Identity publication expired",
+                async {
                     let session = session.lock().await;
-                    session.verify_authorized_until(DraftControl::new(&plane), &cancel, deadline).await?;
+                    session
+                        .verify_authorized_until(DraftControl::new(&plane), &cancel, deadline)
+                        .await?;
                     session.verify_save_preview(preview_id).await
-                } => result,
-            }
+                },
+            )
+            .await
         };
         verify().await?;
         if let Some(checkpoint) = copy_checkpoint {
@@ -828,17 +855,21 @@ impl EditorTailscaleAuthorizationTasks {
                 checkpoint.preview_id() == preview_id,
                 "Copy creation checkpoint preview changed"
             );
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
-                _ = plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
-                result = async {
+            run_until_deadline(
+                &plane,
+                &cancel,
+                deadline,
+                "Identity publication cancelled",
+                "Identity publication expired",
+                async {
                     let mut session = session.lock().await;
-                    session.verify_authorized_until(DraftControl::new(&plane), &cancel, deadline).await?;
+                    session
+                        .verify_authorized_until(DraftControl::new(&plane), &cancel, deadline)
+                        .await?;
                     session.bind_copy_creation_checkpoint(checkpoint).await
-                } => result?,
-            }
+                },
+            )
+            .await?;
         }
         let worker_session = Arc::clone(&session);
         let worker_plane = Arc::clone(&plane);
@@ -854,15 +885,68 @@ impl EditorTailscaleAuthorizationTasks {
             );
             session.prepare_publication(&worker_plane.editor_directories().state_dir, &preview)
         });
-        let prepared = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Identity publication cancelled")),
-            _ = plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Identity publication expired")),
-            result = worker => result.map_err(|_| anyhow::anyhow!("Identity publication worker interrupted"))??,
-        };
+        let prepared = join_until_deadline(
+            &plane,
+            &cancel,
+            deadline,
+            "Identity publication cancelled",
+            "Identity publication expired",
+            "Identity publication worker interrupted",
+            worker,
+        )
+        .await?;
         verify().await?;
         Ok(EditorPreparedTailscalePublication { id: prepared })
+    }
+
+    async fn prepare_preview_common<N, R>(
+        &self,
+        plane: Arc<ControlPlane>,
+        owner: &str,
+        id: &str,
+        node: N,
+        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
+        prepare: impl for<'a> FnOnce(
+            &'a mut EditorTailscaleAuthorizationSession,
+            N,
+            Option<&'a crate::section::preview::EditorKeystoreDraft>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<R>> + Send + 'a>,
+        >,
+    ) -> Result<R>
+    where
+        N: Serialize,
+    {
+        ensure!(
+            serde_json::to_vec(&(&node, &keystore))?.len() <= 4 * 1024 * 1024,
+            "Identity save draft exceeds the input limit"
+        );
+        let (session, cancel, deadline) = self.authorized_session(
+            owner,
+            id,
+            "Authorization is not ready for save preview",
+            false,
+        )?;
+        run_until_deadline(
+            &plane,
+            &cancel,
+            deadline,
+            "Identity save preview cancelled",
+            "Identity save preview expired",
+            async {
+                let mut session = session.lock().await;
+                let draft_control = DraftControl::new(&plane);
+                session
+                    .verify_authorized_until(draft_control, &cancel, deadline)
+                    .await?;
+                let preview = prepare(&mut session, node, keystore.as_ref()).await?;
+                session
+                    .verify_authorized_until(draft_control, &cancel, deadline)
+                    .await?;
+                Ok(preview)
+            },
+        )
+        .await
     }
 
     pub(super) async fn prepare_save_preview(
@@ -874,54 +958,21 @@ impl EditorTailscaleAuthorizationTasks {
         keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleSavePreview> {
-        let plane = control.into();
-        ensure!(
-            serde_json::to_vec(&(&node, &keystore))?.len() <= 4 * 1024 * 1024,
-            "Identity save draft exceeds the input limit"
-        );
-        let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for save preview"
-            );
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
-        let operation = async {
-            let mut session = session.lock().await;
-            let draft_control = DraftControl::new(&plane);
-            session
-                .verify_authorized_until(draft_control, &cancel, deadline)
-                .await?;
-            let preview = session
-                .prepare_save_preview(node, keystore.as_ref(), acknowledge_shared_references)
-                .await?;
-            session
-                .verify_authorized_until(draft_control, &cancel, deadline)
-                .await?;
-            Ok(preview)
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity save preview cancelled")),
-            _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity save preview expired")),
-            result = operation => result,
-        }
+        self.prepare_preview_common(
+            control.into(),
+            owner,
+            id,
+            node,
+            keystore,
+            move |session, node, keystore| {
+                Box::pin(session.prepare_save_preview(
+                    node,
+                    keystore,
+                    acknowledge_shared_references,
+                ))
+            },
+        )
+        .await
     }
 
     pub(super) async fn prepare_copy_save_preview(
@@ -933,53 +984,21 @@ impl EditorTailscaleAuthorizationTasks {
         keystore: Option<crate::section::preview::EditorKeystoreDraft>,
         acknowledge_shared_references: bool,
     ) -> Result<super::EditorTailscaleCopySavePreview> {
-        ensure!(
-            serde_json::to_vec(&(&node, &keystore))?.len() <= 4 * 1024 * 1024,
-            "Identity save draft exceeds the input limit"
-        );
-        let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for save preview"
-            );
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
-        let operation = async {
-            let mut session = session.lock().await;
-            let draft_control = DraftControl::new(&plane);
-            session
-                .verify_authorized_until(draft_control, &cancel, deadline)
-                .await?;
-            let preview = session
-                .prepare_copy_save_preview(node, keystore.as_ref(), acknowledge_shared_references)
-                .await?;
-            session
-                .verify_authorized_until(draft_control, &cancel, deadline)
-                .await?;
-            Ok(preview)
-        };
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow::anyhow!("Identity save preview cancelled")),
-            _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Identity save preview expired")),
-            result = operation => result,
-        }
+        self.prepare_preview_common(
+            plane,
+            owner,
+            id,
+            node,
+            keystore,
+            move |session, node, keystore| {
+                Box::pin(session.prepare_copy_save_preview(
+                    node,
+                    keystore,
+                    acknowledge_shared_references,
+                ))
+            },
+        )
+        .await
     }
 
     pub(super) fn create_owner(&self) -> Result<String> {
@@ -1328,38 +1347,24 @@ impl EditorTailscaleAuthorizationTasks {
         id: &str,
     ) -> Result<EditorStagedTailscaleIdentity> {
         let plane = control.into();
-        let (session, cancel, deadline) = {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            ensure!(
-                !state.closed && state.owners.contains(owner),
-                "Authorization owner is closed"
-            );
-            let entry = state
-                .entries
-                .iter()
-                .find(|entry| entry.owner == owner && entry.task.id == id)
-                .context("Unknown authorization")?;
-            ensure!(
-                entry.task.status == EditorTailscaleAuthorizationTaskStatus::Authorized
-                    && entry.permit.is_some(),
-                "Authorization is not ready for staging"
-            );
-            (
-                Arc::clone(&entry.session),
-                entry.cancel.clone(),
-                entry.deadline,
-            )
-        };
+        let (session, cancel, deadline) =
+            self.authorized_session(owner, id, "Authorization is not ready for staging", false)?;
         let verify = || async {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(anyhow::anyhow!("Authorization staging cancelled")),
-                _ = plane.editor_stop_token().cancelled() => Err(anyhow::anyhow!("Authorization runtime is stopping")),
-                _ = tokio::time::sleep_until(deadline) => Err(anyhow::anyhow!("Authorization staging expired")),
-                result = async {
-                    session.lock().await.verify_authorized_until(DraftControl::new(&plane), &cancel, deadline).await
-                } => result,
-            }
+            run_until_deadline(
+                &plane,
+                &cancel,
+                deadline,
+                "Authorization staging cancelled",
+                "Authorization staging expired",
+                async {
+                    session
+                        .lock()
+                        .await
+                        .verify_authorized_until(DraftControl::new(&plane), &cancel, deadline)
+                        .await
+                },
+            )
+            .await
         };
         verify().await?;
         let staging_session = Arc::clone(&session);
@@ -1377,13 +1382,16 @@ impl EditorTailscaleAuthorizationTasks {
             );
             session.stage_identity(&staging_plane.editor_directories().state_dir)
         });
-        let staged = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(anyhow::anyhow!("Authorization staging cancelled")),
-            _ = plane.editor_stop_token().cancelled() => return Err(anyhow::anyhow!("Authorization runtime is stopping")),
-            _ = tokio::time::sleep_until(deadline) => return Err(anyhow::anyhow!("Authorization staging expired")),
-            result = worker => result.map_err(|_| anyhow::anyhow!("Authorization staging worker interrupted"))??,
-        };
+        let staged = join_until_deadline(
+            &plane,
+            &cancel,
+            deadline,
+            "Authorization staging cancelled",
+            "Authorization staging expired",
+            "Authorization staging worker interrupted",
+            worker,
+        )
+        .await?;
         verify().await?;
         Ok(EditorStagedTailscaleIdentity { id: staged })
     }

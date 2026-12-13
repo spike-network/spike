@@ -333,11 +333,7 @@ impl EditorControl {
         &self,
         id: String,
     ) -> Result<bool> {
-        let admission = self
-            .plane
-            .extensions()
-            .get_or_init::<authorization_tasks::EditorTailscaleAuthorizationTasks>()
-            .reserve_recovery()?;
+        let admission = self.auth_tasks().reserve_recovery()?;
         let root = self.plane.editor_directories().state_dir.clone();
         let cancel = self.plane.editor_stop_token().clone();
         tokio::task::spawn_blocking(move || {
@@ -868,292 +864,153 @@ impl DraftControl<'_> {
     }
 }
 
+macro_rules! forward_auth_tasks {
+    (
+        $(
+            $(#[$meta:meta])*
+            async $name:ident ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty
+                => $target:ident ( @plane $(, $call_arg:expr)* $(,)? );
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[doc(hidden)]
+            pub async fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.auth_tasks().$target(Arc::clone(&self.plane) $(, $call_arg)*).await
+            }
+        )*
+    };
+    (
+        @sync
+        $(
+            $(#[$meta:meta])*
+            $name:ident ($($arg:ident : $ty:ty),* $(,)?) -> $ret:ty
+                => $target:ident ($($call_arg:expr),* $(,)?);
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[doc(hidden)]
+            pub fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.auth_tasks().$target($($call_arg),*)
+            }
+        )*
+    };
+}
+
 impl EditorControl {
-    /// Commits the current profile's identity and uniquely owned runtime graph.
-    /// Once decided, the original worker retains ownership if the caller leaves.
-    #[doc(hidden)]
-    pub async fn commit_editor_tailscale_current_save(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-        intent: &str,
-    ) -> Result<String> {
+    fn auth_tasks(&self) -> Arc<EditorTailscaleAuthorizationTasks> {
         self.plane
             .extensions()
             .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .commit_current(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-                intent,
-            )
-            .await
     }
 
-    /// Records a current-profile decision only. Retains candidate admission and
-    /// artifacts for the final activation/recovery handoff; does not report saved.
-    #[doc(hidden)]
-    pub async fn decide_editor_tailscale_current_activation(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-        intent: &str,
-    ) -> Result<String> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .decide_current_activation(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-                intent,
-            )
-            .await
-    }
-    /// Commits only an inactive profile's saved identity, never selecting it.
-    #[doc(hidden)]
-    pub async fn commit_editor_tailscale_inactive_save(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-        intent: &str,
-    ) -> Result<String> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .commit_save_only(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-                intent,
-            )
-            .await
-    }
-    /// Reversible record exchange only; the new identity remains non-runnable.
-    #[doc(hidden)]
-    pub async fn exchange_editor_tailscale_registration_selection(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-        intent: &str,
-    ) -> Result<String> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .exchange_registration_selection(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-                intent,
-            )
-            .await
+    forward_auth_tasks! {
+        /// Commits the current profile's identity and uniquely owned runtime graph.
+        /// Once decided, the original worker retains ownership if the caller leaves.
+        async commit_editor_tailscale_current_save(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str, intent: &str
+        ) -> Result<String>
+            => commit_current(@plane, owner, id, (preview_id, publication_id, token), intent);
+
+        /// Records a current-profile decision only. Retains candidate admission and
+        /// artifacts for the final activation/recovery handoff; does not report saved.
+        async decide_editor_tailscale_current_activation(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str, intent: &str
+        ) -> Result<String>
+            => decide_current_activation(@plane, owner, id, (preview_id, publication_id, token), intent);
+
+        /// Commits only an inactive profile's saved identity, never selecting it.
+        async commit_editor_tailscale_inactive_save(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str, intent: &str
+        ) -> Result<String>
+            => commit_save_only(@plane, owner, id, (preview_id, publication_id, token), intent);
+
+        /// Reversible record exchange only; the new identity remains non-runnable.
+        async exchange_editor_tailscale_registration_selection(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str, intent: &str
+        ) -> Result<String>
+            => exchange_registration_selection(@plane, owner, id, (preview_id, publication_id, token), intent);
+
+        /// Constructs a retained production-backed graph without activating it.
+        async prepare_editor_tailscale_production_runtime(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str, intent: &str
+        ) -> Result<EditorPreparedTailscalePublication>
+            => prepare_production_runtime(@plane, owner, id, (preview_id, publication_id, token), intent);
+
+        /// Durable preparation only, not permission to switch registry or runtime.
+        async prepare_editor_tailscale_runtime_commit(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str
+        ) -> Result<String>
+            => prepare_runtime_commit(@plane, owner, id, (preview_id, publication_id, token));
+
+        async prepare_editor_tailscale_candidate_runtime(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str
+        ) -> Result<EditorPreparedTailscalePublication>
+            => prepare_candidate_runtime(@plane, owner, id, (preview_id, publication_id, token));
+
+        async publish_editor_tailscale_registration(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, token: &str
+        ) -> Result<EditorPreparedTailscalePublication>
+            => publish_registration(@plane, owner, id, (preview_id, publication_id, token));
+
+        async begin_editor_tailscale_file_publication(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, candidate_id: &str, restore_id: &str
+        ) -> Result<String>
+            => begin_file_publication(@plane, owner, id, (preview_id, publication_id, candidate_id, restore_id));
+
+        async checkpoint_editor_tailscale_publication_files(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, candidate_id: &str, restore_id: &str
+        ) -> Result<EditorPreparedTailscalePublication>
+            => checkpoint_files(@plane, owner, id, (preview_id, publication_id, candidate_id, restore_id));
+
+        async seal_editor_tailscale_restore_files(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, files: Vec<super::EditorTailscaleCandidateFile>
+        ) -> Result<super::EditorTailscaleRestoreReceipt>
+            => seal_restore_files(@plane, owner, id, preview_id, publication_id, files);
+
+        async seal_editor_tailscale_candidate_files(
+            owner: &str, id: &str, preview_id: &str, publication_id: &str, files: Vec<super::EditorTailscaleCandidateFile>
+        ) -> Result<super::EditorTailscaleFileReceipt>
+            => seal_candidate_files(@plane, owner, id, preview_id, publication_id, files);
+
+        async prepare_editor_tailscale_publication(
+            owner: &str, id: &str, preview_id: &str
+        ) -> Result<EditorPreparedTailscalePublication>
+            => prepare_publication(@plane, owner, id, preview_id);
+
+        async prepare_editor_tailscale_copy_save_preview(
+            owner: &str,
+            id: &str,
+            node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+            keystore: Option<crate::section::preview::EditorKeystoreDraft>,
+            acknowledge_shared_references: bool
+        ) -> Result<super::EditorTailscaleCopySavePreview>
+            => prepare_copy_save_preview(@plane, owner, id, node, keystore, acknowledge_shared_references);
+
+        async prepare_editor_tailscale_save_preview(
+            owner: &str,
+            id: &str,
+            node: crate::section::preview::EditorProxySaveDraft,
+            keystore: Option<crate::section::preview::EditorKeystoreDraft>,
+            acknowledge_shared_references: bool
+        ) -> Result<super::EditorTailscaleSavePreview>
+            => prepare_save_preview(@plane, owner, id, node, keystore, acknowledge_shared_references);
+
+        async stage_editor_tailscale_identity(
+            owner: &str, id: &str
+        ) -> Result<EditorStagedTailscaleIdentity>
+            => stage_identity(@plane, owner, id);
     }
 
-    /// Constructs a retained production-backed graph without activating it.
-    #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_production_runtime(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-        intent: &str,
-    ) -> Result<EditorPreparedTailscalePublication> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_production_runtime(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-                intent,
-            )
-            .await
-    }
-
-    /// Durable preparation only, not permission to switch registry or runtime.
-    #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_runtime_commit(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-    ) -> Result<String> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_runtime_commit(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_candidate_runtime(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-    ) -> Result<EditorPreparedTailscalePublication> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_candidate_runtime(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn publish_editor_tailscale_registration(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        token: &str,
-    ) -> Result<EditorPreparedTailscalePublication> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .publish_registration(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, token),
-            )
-            .await
-    }
-    #[doc(hidden)]
-    pub async fn begin_editor_tailscale_file_publication(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        candidate_id: &str,
-        restore_id: &str,
-    ) -> Result<String> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .begin_file_publication(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, candidate_id, restore_id),
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn checkpoint_editor_tailscale_publication_files(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        candidate_id: &str,
-        restore_id: &str,
-    ) -> Result<EditorPreparedTailscalePublication> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .checkpoint_files(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                (preview_id, publication_id, candidate_id, restore_id),
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn seal_editor_tailscale_restore_files(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        files: Vec<super::EditorTailscaleCandidateFile>,
-    ) -> Result<super::EditorTailscaleRestoreReceipt> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .seal_restore_files(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                preview_id,
-                publication_id,
-                files,
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn seal_editor_tailscale_candidate_files(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-        publication_id: &str,
-        files: Vec<super::EditorTailscaleCandidateFile>,
-    ) -> Result<super::EditorTailscaleFileReceipt> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .seal_candidate_files(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                preview_id,
-                publication_id,
-                files,
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_publication(
-        &self,
-        owner: &str,
-        id: &str,
-        preview_id: &str,
-    ) -> Result<EditorPreparedTailscalePublication> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_publication(Arc::clone(&self.plane), owner, id, preview_id)
-            .await
+    forward_auth_tasks! {
+        @sync
+        close_editor_tailscale_authorization_owner(owner: &str) -> Vec<EditorTailscaleAuthorizationTask>
+            => close_owner(owner);
+        editor_tailscale_authorization(owner: &str, id: &str) -> Option<EditorTailscaleAuthorizationTaskView>
+            => get(owner, id);
+        cancel_editor_tailscale_authorization(owner: &str, id: &str) -> Option<EditorTailscaleAuthorizationTask>
+            => cancel(owner, id);
     }
 
     #[doc(hidden)]
@@ -1164,9 +1021,7 @@ impl EditorControl {
         checkpoint: super::EditorTailscaleCopyCreationCheckpoint,
     ) -> Result<EditorPreparedTailscalePublication> {
         let preview = checkpoint.preview_id().to_owned();
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+        self.auth_tasks()
             .prepare_publication_with_copy_checkpoint(
                 Arc::clone(&self.plane),
                 owner,
@@ -1189,9 +1044,7 @@ impl EditorControl {
         let preview = receipt.preview_id().to_owned();
         let publication = publication.to_owned();
         let id = self
-            .plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+            .auth_tasks()
             .with_prepared_session(
                 Arc::clone(&self.plane),
                 owner,
@@ -1223,38 +1076,13 @@ impl EditorControl {
             publication.to_owned(),
             receipt.to_owned(),
         ];
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+        self.auth_tasks()
             .with_prepared_session(
                 Arc::clone(&self.plane),
                 owner,
                 id,
                 preview,
                 move |session| session.begin_copy_file_publication(&ids[0], &ids[1], &ids[2]),
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_copy_save_preview(
-        &self,
-        owner: &str,
-        id: &str,
-        node: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
-        acknowledge_shared_references: bool,
-    ) -> Result<super::EditorTailscaleCopySavePreview> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_copy_save_preview(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                node,
-                keystore,
-                acknowledge_shared_references,
             )
             .await
     }
@@ -1292,9 +1120,7 @@ impl EditorControl {
         );
         let state_root = self.plane.editor_directories().state_dir.clone();
         let owned_preview = preview.to_owned();
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
+        self.auth_tasks()
             .with_prepared_session(
                 Arc::clone(&self.plane),
                 owner,
@@ -1312,105 +1138,29 @@ impl EditorControl {
     }
 
     #[doc(hidden)]
-    pub async fn prepare_editor_tailscale_save_preview(
-        &self,
-        owner: &str,
-        id: &str,
-        node: crate::section::preview::EditorProxySaveDraft,
-        keystore: Option<crate::section::preview::EditorKeystoreDraft>,
-        acknowledge_shared_references: bool,
-    ) -> Result<super::EditorTailscaleSavePreview> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .prepare_save_preview(
-                Arc::clone(&self.plane),
-                owner,
-                id,
-                node,
-                keystore,
-                acknowledge_shared_references,
-            )
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn stage_editor_tailscale_identity(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> Result<EditorStagedTailscaleIdentity> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .stage_identity(Arc::clone(&self.plane), owner, id)
-            .await
-    }
-
-    #[doc(hidden)]
     pub fn create_editor_tailscale_authorization_owner(&self) -> Result<String> {
         ensure!(
             !self.plane.editor_stop_token().is_cancelled(),
             "Editor authorization is stopping"
         );
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .create_owner()
+        self.auth_tasks().create_owner()
     }
-    #[doc(hidden)]
-    pub fn close_editor_tailscale_authorization_owner(
-        &self,
-        owner: &str,
-    ) -> Vec<EditorTailscaleAuthorizationTask> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .close_owner(owner)
-    }
+
     #[doc(hidden)]
     pub fn start_editor_tailscale_authorization(
         &self,
         request: EditorTailscaleAuthorizationRequest,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .start(Arc::clone(&self.plane), request)
+        self.auth_tasks().start(Arc::clone(&self.plane), request)
     }
-    #[doc(hidden)]
-    pub fn editor_tailscale_authorization(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> Option<EditorTailscaleAuthorizationTaskView> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .get(owner, id)
-    }
-    #[doc(hidden)]
-    pub fn cancel_editor_tailscale_authorization(
-        &self,
-        owner: &str,
-        id: &str,
-    ) -> Option<EditorTailscaleAuthorizationTask> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .cancel(owner, id)
-    }
+
     #[doc(hidden)]
     pub async fn retry_editor_tailscale_authorization_cleanup(
         &self,
         owner: &str,
         id: &str,
     ) -> Result<EditorTailscaleAuthorizationTask> {
-        self.plane
-            .extensions()
-            .get_or_init::<EditorTailscaleAuthorizationTasks>()
-            .retry_cleanup(owner, id)
-            .await
+        self.auth_tasks().retry_cleanup(owner, id).await
     }
 }
 

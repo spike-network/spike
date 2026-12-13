@@ -14,6 +14,42 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+enum PublicationTarget<'a> {
+    Copy(&'a super::EditorTailscaleCopyFileReceipt),
+    Ordinary(
+        &'a EditorTailscaleSavePreview,
+        &'a EditorTailscaleFileReceipt,
+    ),
+}
+
+impl<'a> PublicationTarget<'a> {
+    fn select(
+        is_copy: bool,
+        copy_files: Option<&'a super::EditorTailscaleCopyFileReceipt>,
+        save_preview: Option<&'a EditorTailscaleSavePreview>,
+        ordinary_files: Option<&'a EditorTailscaleFileReceipt>,
+    ) -> Self {
+        if is_copy {
+            Self::Copy(copy_files.expect("verified copy files"))
+        } else {
+            Self::Ordinary(
+                save_preview.expect("verified preview"),
+                ordinary_files.expect("verified files"),
+            )
+        }
+    }
+
+    fn verify_published(&self) -> Result<()> {
+        match self {
+            Self::Copy(receipt) => receipt.verify_published_batch(),
+            Self::Ordinary(preview, receipt) => {
+                receipt.files().published_sources(preview.plan())?;
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) struct ProductionCandidate {
     graph: EditorDraftBuildGraph,
     save_plan: ProductionSavePlan,
@@ -528,49 +564,38 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .expect("verified production candidate")
             .previous_selection();
-        let runtime_check = || -> Result<()> {
+        let target = PublicationTarget::select(
+            self.copy_save_preview.is_some(),
+            self.copy_file_receipt.as_ref(),
+            self.save_preview.as_ref(),
+            self.file_receipt.as_ref(),
+        );
+        let check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
+            target.verify_published()
         };
-        if self.copy_save_preview.is_some() {
-            let receipt = self
-                .copy_file_receipt
-                .as_ref()
-                .expect("verified copy files");
-            let plan = receipt.creations().replacement_file_plan();
-            let check = || {
-                runtime_check()?;
-                receipt.verify_published_batch()
-            };
-            let exchanged = publication.exchange_registration_selection(
-                registration,
-                handoff,
-                &plan,
-                receipt.candidates(),
-                &check,
-            )?;
-            check()?;
-            Ok(exchanged)
-        } else {
-            let preview = self.save_preview.as_ref().expect("verified preview");
-            let files = self
-                .file_receipt
-                .as_ref()
-                .expect("verified candidate files")
-                .files();
-            let check = || {
-                runtime_check()?;
-                files.published_sources(preview.plan())?;
-                Ok(())
-            };
-            publication.exchange_registration_selection(
-                registration,
-                handoff,
-                preview.plan(),
-                files,
-                &check,
-            )
+        match target {
+            PublicationTarget::Copy(receipt) => {
+                let plan = receipt.creations().replacement_file_plan();
+                let exchanged = publication.exchange_registration_selection(
+                    registration,
+                    handoff,
+                    &plan,
+                    receipt.candidates(),
+                    &check,
+                )?;
+                check()?;
+                Ok(exchanged)
+            }
+            PublicationTarget::Ordinary(preview, receipt) => publication
+                .exchange_registration_selection(
+                    registration,
+                    handoff,
+                    preview.plan(),
+                    receipt.files(),
+                    &check,
+                ),
         }
     }
 
@@ -588,44 +613,34 @@ impl EditorTailscaleAuthorizationSession {
             .as_ref()
             .expect("verified candidate")
             .previous_selection();
-        let runtime_check = || -> Result<()> {
+        let target = PublicationTarget::select(
+            self.copy_save_preview.is_some(),
+            self.copy_file_receipt.as_ref(),
+            self.save_preview.as_ref(),
+            self.file_receipt.as_ref(),
+        );
+        let check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
+            target.verify_published()
         };
-        if self.copy_save_preview.is_some() {
-            let receipt = self
-                .copy_file_receipt
-                .as_ref()
-                .expect("verified copy files");
-            let check = || {
-                runtime_check()?;
-                receipt.verify_published_batch()
-            };
-            receipt.creations().decide_runtime_activation(
+        match target {
+            PublicationTarget::Copy(receipt) => receipt.creations().decide_runtime_activation(
                 publication,
                 registration,
                 handoff,
                 receipt.candidates(),
                 runtime,
                 &check,
-            )
-        } else {
-            let preview = self.save_preview.as_ref().expect("verified preview");
-            let files = self.file_receipt.as_ref().expect("verified files").files();
-            let check = || {
-                runtime_check()?;
-                files.published_sources(preview.plan())?;
-                Ok(())
-            };
-            publication.decide_runtime_activation(
+            ),
+            PublicationTarget::Ordinary(preview, receipt) => publication.decide_runtime_activation(
                 registration,
                 handoff,
                 preview.plan(),
-                files,
+                receipt.files(),
                 runtime,
                 &check,
-            )
+            ),
         }
     }
 
@@ -651,44 +666,34 @@ impl EditorTailscaleAuthorizationSession {
         };
         let original = (original_profile.as_path(), *original_revision);
         let handoff = candidate.previous_selection();
-        let runtime_check = || -> Result<()> {
+        let target = PublicationTarget::select(
+            self.copy_save_preview.is_some(),
+            self.copy_file_receipt.as_ref(),
+            self.save_preview.as_ref(),
+            self.file_receipt.as_ref(),
+        );
+        let check = || -> Result<()> {
             timed_check()?;
             control.read_editor_test_runtime_snapshot(inputs)?;
-            Ok(())
+            target.verify_published()
         };
-        if self.copy_save_preview.is_some() {
-            let receipt = self
-                .copy_file_receipt
-                .as_ref()
-                .expect("verified copy files");
-            let check = || {
-                runtime_check()?;
-                receipt.verify_published_batch()
-            };
-            receipt.creations().commit_save_only(
+        match target {
+            PublicationTarget::Copy(receipt) => receipt.creations().commit_save_only(
                 publication,
                 registration,
                 handoff,
                 receipt.candidates(),
                 original,
                 &check,
-            )
-        } else {
-            let preview = self.save_preview.as_ref().expect("verified preview");
-            let files = self.file_receipt.as_ref().expect("verified files").files();
-            let check = || {
-                runtime_check()?;
-                files.published_sources(preview.plan())?;
-                Ok(())
-            };
-            publication.commit_save_only(
+            ),
+            PublicationTarget::Ordinary(preview, receipt) => publication.commit_save_only(
                 registration,
                 handoff,
                 preview.plan(),
-                files,
+                receipt.files(),
                 original,
                 &check,
-            )
+            ),
         }
     }
 
@@ -766,39 +771,30 @@ impl EditorTailscaleAuthorizationSession {
         let publication = self.publication.as_mut().expect("decided journal");
         let registration = self.registration.as_mut().expect("verified registration");
         let draft_inputs = &self.draft.as_ref().expect("owned draft").inputs;
-        let copy_files = self.copy_file_receipt.as_ref();
-        let ordinary_files = self.file_receipt.as_ref();
+        let target = PublicationTarget::select(
+            self.copy_file_receipt.is_some(),
+            self.copy_file_receipt.as_ref(),
+            self.save_preview.as_ref(),
+            self.file_receipt.as_ref(),
+        );
         #[cfg(test)]
         let activation_receipt_gate = self.activation_receipt_gate.take();
 
-        let verify_files = || -> Result<()> {
-            if let Some(receipt) = copy_files {
-                receipt.verify_published_batch()?;
-            } else {
-                let receipt = ordinary_files.expect("verified files");
-                receipt
-                    .files()
-                    .published_sources(receipt.preview().plan())?;
-            }
-            Ok(())
-        };
-        verify_files()?;
+        target.verify_published()?;
         let handoff = candidate.previous_selection();
-        if let Some(receipt) = copy_files {
-            receipt.creations().finalize_runtime_identity(
+        match target {
+            PublicationTarget::Copy(receipt) => receipt.creations().finalize_runtime_identity(
                 publication,
                 registration,
                 handoff,
                 receipt.candidates(),
-            )?;
-        } else {
-            let receipt = ordinary_files.expect("verified files");
-            publication.finalize_runtime_identity(
+            )?,
+            PublicationTarget::Ordinary(_, receipt) => publication.finalize_runtime_identity(
                 registration,
                 handoff,
                 receipt.preview().plan(),
                 receipt.files(),
-            )?;
+            )?,
         }
         // The owning blocking worker completes this handoff even when its caller
         // stops waiting. A durable decision no longer grants cancellation rollback.
@@ -813,7 +809,7 @@ impl EditorTailscaleAuthorizationSession {
             .warm_dynamic_policy_routes(Arc::clone(&candidate.graph().dns))
             .await;
         control.read_editor_test_runtime_snapshot(draft_inputs)?;
-        verify_files()?;
+        target.verify_published()?;
         let expected_address =
             Arc::as_ptr(candidate.graph().0.as_ref().expect("owned graph")) as usize;
         let snapshot = Arc::get_mut(candidate.graph_mut().0.as_mut().expect("owned graph"))
@@ -845,7 +841,7 @@ impl EditorTailscaleAuthorizationSession {
             started.notify_one();
             gate.acquire_owned().await?.forget();
         }
-        verify_files()?;
+        target.verify_published()?;
         publication.record_runtime_activation(&active)
     }
 }

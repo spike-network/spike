@@ -212,7 +212,163 @@ pub(crate) struct PreparedPublication {
     runtime_activated_ready: bool,
 }
 
+#[derive(Clone, Copy)]
+enum JournalSlot {
+    Checkpoint,
+    Publishing,
+    Registration,
+    RuntimeCommit,
+    SelectionExchange,
+    SaveOnly,
+    RuntimeActivation,
+    RuntimeActivated,
+}
+
+fn build_source_guards(
+    fingerprints: &[spike_profile_files::fingerprint::ProfileFileFingerprint],
+    source_targets: &[crate::profile_source_edit::ProfileSourceTarget],
+    validate_absolute: bool,
+    missing_target: &str,
+    missing_identity: &str,
+    candidate_sha256: impl Fn(&Path, &str) -> String,
+) -> Result<Vec<SourceGuard>> {
+    let targets: BTreeMap<_, _> = source_targets
+        .iter()
+        .map(|source| (&source.path, &source.target))
+        .collect();
+    fingerprints
+        .iter()
+        .map(|original| {
+            let target = targets
+                .get(&original.path)
+                .ok_or_else(|| anyhow!("{missing_target}"))?;
+            if validate_absolute {
+                ensure!(
+                    original.path.is_absolute() && target.is_absolute(),
+                    "Identity publication source is invalid"
+                );
+            }
+            Ok(SourceGuard {
+                path: original.path.clone(),
+                target: (*target).clone(),
+                original_identity: original
+                    .identity
+                    .ok_or_else(|| anyhow!("{missing_identity}"))?,
+                original_sha256: original.sha256.clone(),
+                candidate_sha256: candidate_sha256(target, &original.sha256),
+            })
+        })
+        .collect()
+}
+
 impl PreparedPublication {
+    fn prepared_record(&self, missing: &str) -> Result<PreparedRecord> {
+        serde_json::Deserializer::from_slice(&self.bytes)
+            .into_iter::<PreparedRecord>()
+            .next()
+            .ok_or_else(|| anyhow!("{missing}"))?
+            .map_err(Into::into)
+    }
+
+    fn slot_mut(&mut self, slot: JournalSlot) -> &mut Option<Vec<u8>> {
+        match slot {
+            JournalSlot::Checkpoint => &mut self.checkpoint,
+            JournalSlot::Publishing => &mut self.publishing,
+            JournalSlot::Registration => &mut self.registration,
+            JournalSlot::RuntimeCommit => &mut self.runtime_commit,
+            JournalSlot::SelectionExchange => &mut self.selection_exchange,
+            JournalSlot::SaveOnly => &mut self.save_only,
+            JournalSlot::RuntimeActivation => &mut self.runtime_activation,
+            JournalSlot::RuntimeActivated => &mut self.runtime_activated,
+        }
+    }
+
+    fn append_journal_slot(
+        &mut self,
+        slot: JournalSlot,
+        record: &impl Serialize,
+        bound_error: &str,
+        limit_error: &str,
+        before_append: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut bytes = vec![b'\n'];
+        bytes.extend(serde_json::to_vec(record)?);
+        let existing = match slot {
+            JournalSlot::Checkpoint => &self.checkpoint,
+            JournalSlot::Publishing => &self.publishing,
+            JournalSlot::Registration => &self.registration,
+            JournalSlot::RuntimeCommit => &self.runtime_commit,
+            JournalSlot::SelectionExchange => &self.selection_exchange,
+            JournalSlot::SaveOnly => &self.save_only,
+            JournalSlot::RuntimeActivation => &self.runtime_activation,
+            JournalSlot::RuntimeActivated => &self.runtime_activated,
+        };
+        if let Some(expected) = existing {
+            ensure!(expected == &bytes, "{bound_error}");
+        } else {
+            ensure!(
+                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
+                "{limit_error}"
+            );
+            before_append()?;
+            self.bytes.extend_from_slice(&bytes);
+            *self.slot_mut(slot) = Some(bytes);
+        }
+        Ok(())
+    }
+
+    fn selection_exchange_permit(
+        &self,
+        registration: registration::RegistrationGuard,
+    ) -> Result<SelectionExchangePermit> {
+        Ok(SelectionExchangePermit {
+            owner: std::sync::Arc::downgrade(&self.lifetime),
+            anchors: self
+                .anchors
+                .iter()
+                .map(Anchor::try_clone)
+                .collect::<Result<_>>()?,
+            name: self.name.clone(),
+            inode: self.inode,
+            bytes: self.bytes.clone(),
+            registration,
+        })
+    }
+
+    fn finalize_identity_handoff(
+        &self,
+        registration: &mut registration::Registration,
+        handoff: &registration::PreviousSelectionHandoff,
+        plan: &impl files::FilePlan,
+        candidates: &files::SealedFiles,
+        guard: registration::RegistrationGuard,
+    ) -> Result<()> {
+        let permit = CommittedIdentityPermit {
+            journal: self.selection_exchange_permit(guard)?,
+        };
+        registration.finalize_committed_identity(&permit, handoff)?;
+        candidates.published_sources(plan)?;
+        permit.verify_journal()
+    }
+
+    fn with_copy_creations_synced<T>(
+        &mut self,
+        creations: &creations::SealedCreations,
+        check: &dyn Fn() -> Result<()>,
+        op: impl FnOnce(&mut Self, &dyn Fn() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        check()?;
+        creations.sync_published_sources()?;
+        let guarded_check = || {
+            check()?;
+            creations.published_sources()?;
+            Ok(())
+        };
+        let result = op(self, &guarded_check)?;
+        creations.published_sources()?;
+        Ok(result)
+    }
+
     pub(crate) fn create(
         state_root: &Path,
         staged: &StagedIdentity,
@@ -247,45 +403,37 @@ impl PreparedPublication {
             .filter(|section| plan.sections.len() == 1 && section.name == "Tailscale")
             .and_then(|section| section.arg.clone())
             .ok_or_else(|| anyhow!("Identity publication tunnel is invalid"))?;
-        let documents: BTreeMap<_, _> = plan.documents.iter().map(|doc| (&doc.path, doc)).collect();
-        let targets: BTreeMap<_, _> = plan
+        let documents: BTreeMap<_, _> = plan
+            .documents
+            .iter()
+            .map(|doc| (doc.path.as_path(), doc))
+            .collect();
+        let target_count = plan
             .source_targets
             .iter()
-            .map(|source| (&source.path, &source.target))
-            .collect();
+            .map(|source| &source.path)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         ensure!(
             !plan.fingerprints.is_empty()
                 && plan.fingerprints.len() <= 1024
                 && documents.len() == plan.documents.len()
-                && targets.len() == plan.source_targets.len(),
+                && target_count == plan.source_targets.len(),
             "Identity publication sources are invalid"
         );
-        let sources = plan
-            .fingerprints
-            .iter()
-            .map(|original| {
-                let target = targets
-                    .get(&original.path)
-                    .ok_or_else(|| anyhow!("Identity publication target is missing"))?;
-                ensure!(
-                    original.path.is_absolute() && target.is_absolute(),
-                    "Identity publication source is invalid"
-                );
-                let candidate = documents.get(*target).map_or_else(
-                    || original.sha256.clone(),
+        let sources = build_source_guards(
+            &plan.fingerprints,
+            &plan.source_targets,
+            true,
+            "Identity publication target is missing",
+            "Identity publication source identity is missing",
+            |target, original| {
+                documents.get(target).map_or_else(
+                    || original.to_owned(),
                     |doc| hex::encode(Sha256::digest(doc.source.as_bytes())),
-                );
-                Ok(SourceGuard {
-                    path: original.path.clone(),
-                    target: (*target).clone(),
-                    original_identity: original.identity.ok_or_else(|| {
-                        anyhow!("Identity publication source identity is missing")
-                    })?,
-                    original_sha256: original.sha256.clone(),
-                    candidate_sha256: candidate,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+                )
+            },
+        )?;
         let id = format!("{:032x}", rand::random::<u128>());
         // Serialize the existing secret-bearing plan only in memory, then persist
         // its digest. Neither official state nor configuration text enters JSON.
@@ -327,31 +475,17 @@ impl PreparedPublication {
         plan.verify_original_sources(&binding.fingerprints, &binding.targets)?;
         let section =
             plan.tailscale_section_name("Copy publication requires a Tailscale tunnel")?;
-        let targets: BTreeMap<_, _> = binding
-            .targets
-            .iter()
-            .map(|source| (&source.path, &source.target))
-            .collect();
-        let sources = binding
-            .fingerprints
-            .iter()
-            .map(|original| {
-                let target = targets
-                    .get(&original.path)
-                    .ok_or_else(|| anyhow!("Copy publication source target is missing"))?;
-                Ok(SourceGuard {
-                    path: original.path.clone(),
-                    target: (*target).clone(),
-                    original_identity: original
-                        .identity
-                        .ok_or_else(|| anyhow!("Copy publication source identity is missing"))?,
-                    original_sha256: original.sha256.clone(),
-                    candidate_sha256: plan
-                        .candidate_source_sha256(target)
-                        .unwrap_or_else(|| original.sha256.clone()),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let sources = build_source_guards(
+            &binding.fingerprints,
+            &binding.targets,
+            false,
+            "Copy publication source target is missing",
+            "Copy publication source identity is missing",
+            |target, original| {
+                plan.candidate_source_sha256(target)
+                    .unwrap_or_else(|| original.to_owned())
+            },
+        )?;
         plan.verify_creation_guards(
             creations
                 .iter()
@@ -520,10 +654,7 @@ impl PreparedPublication {
         candidates: &files::SealedFiles,
         restores: &files::SealedFiles,
     ) -> Result<&str> {
-        let record = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Prepared copy journal is unavailable"))??;
+        let record = self.prepared_record("Prepared copy journal is unavailable")?;
         ensure!(
             record.creations == creations,
             "Copy creation checkpoint changed"
@@ -553,10 +684,7 @@ impl PreparedPublication {
             "File publication has already begun"
         );
         self.id()?;
-        let record: PreparedRecord = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Prepared journal is unavailable"))??;
+        let record = self.prepared_record("Prepared journal is unavailable")?;
         ensure!(
             record.version == version
                 && record.preview == preview
@@ -572,20 +700,15 @@ impl PreparedPublication {
             restores: restores.checkpoint_guards(plan, true)?,
         };
         recovery::validate_checkpoint(&record, &checkpoint)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&checkpoint)?);
-        if let Some(expected) = &self.checkpoint {
-            ensure!(expected == &bytes, "File checkpoint is already bound");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "File checkpoint exceeds the journal limit"
-            );
-            // Retain exact expected bytes before writing so partial appends can
-            // be retried or guardedly retired by this same journal owner.
-            self.bytes.extend_from_slice(&bytes);
-            self.checkpoint = Some(bytes);
-        }
+        // Retain exact expected bytes before writing so partial appends can
+        // be retried or guardedly retired by this same journal owner.
+        self.append_journal_slot(
+            JournalSlot::Checkpoint,
+            &checkpoint,
+            "File checkpoint is already bound",
+            "File checkpoint exceeds the journal limit",
+            || Ok(()),
+        )?;
         self.write_pending_metadata()?;
         candidates.verify_staged(plan)?;
         restores.verify_staged(plan)?;
@@ -600,10 +723,7 @@ impl PreparedPublication {
 
     pub(crate) fn begin_file_publication(&mut self, preview: &str) -> Result<String> {
         self.checkpoint_id()?;
-        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+        let prepared = self.prepared_record("Prepared journal missing")?;
         ensure!(prepared.preview == preview, "Publication preview changed");
         if self.publishing.is_none() {
             let record = PublishingRecord {
@@ -613,14 +733,13 @@ impl PreparedPublication {
                 plan_sha256: prepared.plan_sha256,
                 token: format!("{:032x}", rand::random::<u128>()),
             };
-            let mut bytes = vec![b'\n'];
-            bytes.extend(serde_json::to_vec(&record)?);
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Publication transition exceeds the journal limit"
-            );
-            self.bytes.extend_from_slice(&bytes);
-            self.publishing = Some(bytes);
+            self.append_journal_slot(
+                JournalSlot::Publishing,
+                &record,
+                "",
+                "Publication transition exceeds the journal limit",
+                || Ok(()),
+            )?;
         }
         self.write_pending_metadata()?;
         self.publishing_ready = true;
@@ -682,10 +801,7 @@ impl PreparedPublication {
         let token = self.file_publication_token()?;
         candidates.published_sources(plan)?;
         if self.registration.is_none() {
-            let prepared = serde_json::Deserializer::from_slice(&self.bytes)
-                .into_iter::<PreparedRecord>()
-                .next()
-                .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+            let prepared = self.prepared_record("Prepared journal missing")?;
             let guard = registration.checkpoint()?;
             let root = self.anchors[0].stat()?;
             ensure!(
@@ -706,14 +822,13 @@ impl PreparedPublication {
                 registration: guard,
             };
             recovery::validate_registration(&prepared.scope, &record)?;
-            let mut bytes = vec![b'\n'];
-            bytes.extend(serde_json::to_vec(&record)?);
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Registration checkpoint exceeds the limit"
-            );
-            self.bytes.extend_from_slice(&bytes);
-            self.registration = Some(bytes);
+            self.append_journal_slot(
+                JournalSlot::Registration,
+                &record,
+                "",
+                "Registration checkpoint exceeds the limit",
+                || Ok(()),
+            )?;
         }
         self.write_pending_metadata()?;
         let checkpoint: RegistrationCheckpoint =
@@ -779,10 +894,7 @@ impl PreparedPublication {
         self.file_publication_token()?;
         candidates.published_sources(plan)?;
         registration.verify()?;
-        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Prepared journal missing"))??;
+        let prepared = self.prepared_record("Prepared journal missing")?;
         let checkpoint: RegistrationCheckpoint = serde_json::from_slice(
             self.registration
                 .as_ref()
@@ -813,18 +925,13 @@ impl PreparedPublication {
                 .ok_or_else(|| anyhow!("Runtime revision exhausted"))?,
         };
         recovery::validate_runtime_commit(&prepared, &checkpoint, &record)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&record)?);
-        if let Some(expected) = &self.runtime_commit {
-            ensure!(expected == &bytes, "Runtime commit is already bound");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Runtime commit exceeds the journal limit"
-            );
-            self.bytes.extend_from_slice(&bytes);
-            self.runtime_commit = Some(bytes);
-        }
+        self.append_journal_slot(
+            JournalSlot::RuntimeCommit,
+            &record,
+            "Runtime commit is already bound",
+            "Runtime commit exceeds the journal limit",
+            || Ok(()),
+        )?;
         self.write_pending_metadata()?;
         registration.verify_checkpoint(&checkpoint.registration)?;
         candidates.published_sources(plan)?;
@@ -870,34 +977,18 @@ impl PreparedPublication {
             runtime_commit_sha256: hex::encode(Sha256::digest(serde_json::to_vec(&commit)?)),
         };
         recovery::validate_selection_exchange(&commit, &record)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&record)?);
-        if let Some(expected) = &self.selection_exchange {
-            ensure!(expected == &bytes, "Selection exchange is already bound");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Selection exchange exceeds the journal limit"
-            );
-            self.bytes.extend_from_slice(&bytes);
-            self.selection_exchange = Some(bytes);
-        }
+        self.append_journal_slot(
+            JournalSlot::SelectionExchange,
+            &record,
+            "Selection exchange is already bound",
+            "Selection exchange exceeds the journal limit",
+            || Ok(()),
+        )?;
         self.write_pending_metadata()?;
         registration.verify_checkpoint(&checkpoint.registration)?;
         candidates.published_sources(plan)?;
         self.selection_exchange_ready = true;
-        Ok(SelectionExchangePermit {
-            owner: std::sync::Arc::downgrade(&self.lifetime),
-            anchors: self
-                .anchors
-                .iter()
-                .map(Anchor::try_clone)
-                .collect::<Result<_>>()?,
-            name: self.name.clone(),
-            inode: self.inode,
-            bytes: self.bytes.clone(),
-            registration: checkpoint.registration,
-        })
+        self.selection_exchange_permit(checkpoint.registration)
     }
 
     pub(crate) fn exchange_registration_selection(

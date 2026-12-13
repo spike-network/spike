@@ -32,10 +32,7 @@ impl PreparedPublication {
             "Save selection is not exchanged"
         );
         candidates.published_sources(plan)?;
-        let prepared = serde_json::Deserializer::from_slice(&self.bytes)
-            .into_iter::<PreparedRecord>()
-            .next()
-            .ok_or_else(|| anyhow!("Save preparation missing"))??;
+        let prepared = self.prepared_record("Save preparation missing")?;
         let commit: RuntimeCommitRecord = serde_json::from_slice(
             self.runtime_commit
                 .as_ref()
@@ -61,41 +58,27 @@ impl PreparedPublication {
             active_revision: active.1,
         };
         recovery::validate_save_only(&prepared, &commit, &exchange, &record)?;
-        let mut bytes = vec![b'\n'];
-        bytes.extend(serde_json::to_vec(&record)?);
-        if let Some(expected) = &self.save_only {
-            ensure!(expected == &bytes, "Save decision is already bound");
-        } else {
-            ensure!(
-                self.bytes.len() + bytes.len() <= MAX_JOURNAL_BYTES,
-                "Save decision exceeds journal limit"
-            );
-            check()?;
-            candidates.sync_published_sources(plan)?;
-            check()?;
-            registration.fence_save_rollback()?;
-            self.bytes.extend_from_slice(&bytes);
-            self.save_only = Some(bytes);
-        }
+        self.append_journal_slot(
+            JournalSlot::SaveOnly,
+            &record,
+            "Save decision is already bound",
+            "Save decision exceeds journal limit",
+            || {
+                check()?;
+                candidates.sync_published_sources(plan)?;
+                check()?;
+                registration.fence_save_rollback()
+            },
+        )?;
         self.write_pending_metadata()?;
         // Once this decision is durable, cancellation cannot turn it into rollback.
-        let permit = CommittedIdentityPermit {
-            journal: SelectionExchangePermit {
-                owner: std::sync::Arc::downgrade(&self.lifetime),
-                anchors: self
-                    .anchors
-                    .iter()
-                    .map(Anchor::try_clone)
-                    .collect::<Result<_>>()?,
-                name: self.name.clone(),
-                inode: self.inode,
-                bytes: self.bytes.clone(),
-                registration: checkpoint.registration,
-            },
-        };
-        registration.finalize_committed_identity(&permit, handoff)?;
-        candidates.published_sources(plan)?;
-        permit.verify_journal()?;
+        self.finalize_identity_handoff(
+            registration,
+            handoff,
+            plan,
+            candidates,
+            checkpoint.registration,
+        )?;
         self.save_only_complete = true;
         Ok(record.intent)
     }
@@ -110,22 +93,15 @@ impl PreparedPublication {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
         let (creations, candidates) = files;
-        check()?;
-        creations.sync_published_sources()?;
-        let guarded_check = || {
-            check()?;
-            creations.published_sources()?;
-            Ok(())
-        };
-        let intent = self.commit_save_only(
-            registration,
-            handoff,
-            &plan.replacement_file_plan(),
-            candidates,
-            active,
-            &guarded_check,
-        )?;
-        creations.published_sources()?;
-        Ok(intent)
+        self.with_copy_creations_synced(creations, check, |publication, guarded_check| {
+            publication.commit_save_only(
+                registration,
+                handoff,
+                &plan.replacement_file_plan(),
+                candidates,
+                active,
+                guarded_check,
+            )
+        })
     }
 }
