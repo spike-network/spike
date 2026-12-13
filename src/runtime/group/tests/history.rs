@@ -104,15 +104,7 @@ async fn automatic_underlying_winner_invalidates_dependent_probe_history() {
         .unwrap()
         .remove(0);
     engine
-        .record_target_probe_result(
-            &target,
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(19),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-            Instant::now(),
-        )
+        .record_target_probe_result(&target, probe_ok(19), Instant::now())
         .await;
     engine.finalize_group_test(group).await;
     assert!(!engine.group_probe_due(group).await);
@@ -121,15 +113,7 @@ async fn automatic_underlying_winner_invalidates_dependent_probe_history() {
     assert!(engine.group_probe_due(group).await);
     assert!(
         !engine
-            .record_target_probe_result(
-                &target,
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(20),
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-                Instant::now()
-            )
+            .record_target_probe_result(&target, probe_ok(20), Instant::now())
             .await
     );
 }
@@ -203,15 +187,7 @@ async fn automatic_underlying_health_change_preserves_unrelated_history() {
                 .remove(0);
             assert!(
                 engine
-                    .record_target_probe_result(
-                        &resolved,
-                        GroupProbeSnapshot {
-                            ok: true,
-                            latency_ms: Some(31),
-                            checked_at_unix_ms: unix_time_ms()
-                        },
-                        Instant::now(),
-                    )
+                    .record_target_probe_result(&resolved, probe_ok(31), Instant::now(),)
                     .await
             );
             engine.finalize_group_test(group).await;
@@ -238,15 +214,7 @@ async fn automatic_underlying_health_change_preserves_unrelated_history() {
             assert!(engine.group_probe_snapshots(unrelated).await[&unrelated.members[0]].ok);
             assert!(
                 !engine
-                    .record_target_probe_result(
-                        &target,
-                        GroupProbeSnapshot {
-                            ok: true,
-                            latency_ms: Some(31),
-                            checked_at_unix_ms: unix_time_ms()
-                        },
-                        Instant::now(),
-                    )
+                    .record_target_probe_result(&target, probe_ok(31), Instant::now(),)
                     .await,
                 "{kind}: late observation survived a transport transition"
             );
@@ -259,11 +227,7 @@ async fn underlying_manual_switch_invalidates_only_dependent_probe_history() {
     let source = ROUTED_PROFILE.replace("underlying-proxy=RelayA", "underlying-proxy=Transport")
         + "Transport=select,RelayA,RelayB\nDirectVia=url-test,Leaf,underlying-proxy=Transport\n";
     let engine = engine_from_profile(&source);
-    let sample = GroupProbeSnapshot {
-        ok: true,
-        latency_ms: Some(17),
-        checked_at_unix_ms: unix_time_ms(),
-    };
+    let sample = probe_ok(17);
     let udp_sample = GroupUdpProbeSnapshot {
         ok: true,
         latency_ms: Some(23),
@@ -351,15 +315,7 @@ async fn seeded_routes() -> Arc<PolicyEngine> {
         assert_eq!(targets.len(), 1);
         assert!(
             engine
-                .record_target_probe_result(
-                    &targets[0],
-                    GroupProbeSnapshot {
-                        ok: true,
-                        latency_ms: Some(latency),
-                        checked_at_unix_ms: unix_time_ms(),
-                    },
-                    Instant::now()
-                )
+                .record_target_probe_result(&targets[0], probe_ok(latency), Instant::now())
                 .await
         );
         assert!(
@@ -643,15 +599,7 @@ async fn manual_underlying_identity_gates_reload_and_persisted_health() {
             .await
             .unwrap();
         previous
-            .record_target_probe_result(
-                &targets[0],
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(&targets[0], probe_ok(17), Instant::now())
             .await;
         previous.finalize_group_test(group).await;
     }
@@ -706,15 +654,7 @@ async fn seeded_engine(profile: &str) -> Arc<PolicyEngine> {
         let target = engine.direct_probe_target(group, member).await.unwrap();
         assert!(
             engine
-                .record_target_probe_result(
-                    &target,
-                    GroupProbeSnapshot {
-                        ok: true,
-                        latency_ms: Some(latency),
-                        checked_at_unix_ms: unix_time_ms(),
-                    },
-                    Instant::now()
-                )
+                .record_target_probe_result(&target, probe_ok(latency), Instant::now())
                 .await
         );
     }
@@ -1056,15 +996,7 @@ async fn referenced_transport_configuration_and_choice_gate_history() {
     for (member, latency) in [("Leaf", 17), ("Other", 41)] {
         previous.mark_alive("Group", member, Some(latency)).await;
         previous
-            .record_probe_snapshot(
-                group,
-                member,
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(latency),
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-            )
+            .record_probe_snapshot(group, member, probe_ok(latency))
             .await;
     }
     previous.finalize_group_test(group).await;

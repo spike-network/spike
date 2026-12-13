@@ -13,6 +13,110 @@ mod projection;
 mod smart_retry;
 mod smart_transfer;
 
+pub(super) fn probe_ok(latency_ms: u64) -> GroupProbeSnapshot {
+    probe_ok_at(latency_ms, unix_time_ms())
+}
+
+pub(super) fn probe_ok_at(latency_ms: u64, checked_at_unix_ms: u64) -> GroupProbeSnapshot {
+    GroupProbeSnapshot {
+        ok: true,
+        latency_ms: Some(latency_ms),
+        checked_at_unix_ms,
+    }
+}
+
+pub(super) fn probe_fail(latency_ms: Option<u64>) -> GroupProbeSnapshot {
+    probe_fail_at(latency_ms, unix_time_ms())
+}
+
+pub(super) fn probe_fail_at(
+    latency_ms: Option<u64>,
+    checked_at_unix_ms: u64,
+) -> GroupProbeSnapshot {
+    GroupProbeSnapshot {
+        ok: false,
+        latency_ms,
+        checked_at_unix_ms,
+    }
+}
+
+pub(super) async fn spawn_silent_listener() -> (u16, TcpListener) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (port, listener)
+}
+
+pub(super) async fn spawn_tcp_echo_once(len: usize) -> (u16, tokio::task::JoinHandle<()>) {
+    let (port, listener) = spawn_silent_listener().await;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+    });
+    (port, task)
+}
+
+async fn read_http_head<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Some(request);
+        }
+    }
+}
+
+pub(super) async fn spawn_http_probe_server(
+    requests: usize,
+    response: &'static [u8],
+) -> (u16, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+    let (port, listener) = spawn_silent_listener().await;
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut pending = Vec::new();
+        let mut seen = Vec::with_capacity(requests);
+        let mut buf = [0u8; 4096];
+        while seen.len() < requests {
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(n > 0, "client closed before request {}", seen.len() + 1);
+            pending.extend_from_slice(&buf[..n]);
+            while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
+                let request: Vec<u8> = pending.drain(..=end + 3).collect();
+                seen.push(request);
+                stream.write_all(response).await.unwrap();
+                if seen.len() >= requests {
+                    break;
+                }
+            }
+        }
+        seen
+    });
+    (port, task)
+}
+
+async fn spawn_udp_probe_echo_once() -> (u16, tokio::task::JoinHandle<()>) {
+    let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let udp_port = udp_server.local_addr().unwrap().port();
+    let udp_task = tokio::spawn(async move {
+        let mut buffer = [0_u8; 512];
+        let (length, peer) = udp_server.recv_from(&mut buffer).await.unwrap();
+        let mut response = buffer[..length].to_vec();
+        response[2] |= 0x80;
+        udp_server.send_to(&response, peer).await.unwrap();
+    });
+    (udp_port, udp_task)
+}
+
+const EDITOR_FORK_PROFILE: &str = "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,interval=600\nSmart = smart,A,B\nSticky = load-balance,A,B,persistent=true\n";
+
 struct EditorForkFixture {
     root: PathBuf,
     active: crate::runtime::RuntimeDirectories,
@@ -47,10 +151,12 @@ impl Drop for EditorForkFixture {
     }
 }
 
-#[tokio::test]
-async fn editor_state_inheritance_filters_changed_dependencies_and_omits_displayed_results() {
-    let fixture = EditorForkFixture::new();
-    let text = "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,interval=600\nSmart = smart,A,B\nSticky = load-balance,A,B,persistent=true\n";
+async fn seed_editor_fork_source(
+    fixture: &EditorForkFixture,
+    text: &str,
+    auto_member: &str,
+    network_epoch: Option<u64>,
+) -> (crate::profile::Profile, Arc<PolicyEngine>) {
     let profile = parse_str(text, &ParseOptions::default()).unwrap();
     let source = PolicyEngine::with_runtime_context(
         PolicyTable::from_profile(&profile).unwrap(),
@@ -59,21 +165,19 @@ async fn editor_state_inheritance_filters_changed_dependencies_and_omits_display
         fixture.active.clone(),
     );
     source.select_member("Manual", "B").await.unwrap();
-    source.mark_alive("Auto", "B", Some(42)).await;
+    source.mark_alive("Auto", auto_member, Some(42)).await;
+    let group = source.table().find_group("Auto").unwrap().clone();
     source
-        .record_probe_snapshot(
-            source.table().find_group("Auto").unwrap(),
-            "B",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(42),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&group, auto_member, probe_ok(42))
         .await;
     {
         let mut state = source.state.write().await;
-        state.url_test_winner.insert("Auto".into(), "B".into());
+        if let Some(epoch) = network_epoch {
+            state.network_epoch = epoch;
+        }
+        state
+            .url_test_winner
+            .insert("Auto".into(), auto_member.into());
         state.last_eval.insert("Auto".into(), Instant::now());
         state
             .smart_cursor
@@ -83,11 +187,19 @@ async fn editor_state_inheritance_filters_changed_dependencies_and_omits_display
         state.sticky.insert(
             "Sticky\\0probe.example.test".into(),
             StickyAffinity {
-                member: "B".into(),
+                member: auto_member.into(),
                 last_access: AtomicU64::new(11),
             },
         );
     }
+    (profile, source)
+}
+
+#[tokio::test]
+async fn editor_state_inheritance_filters_changed_dependencies_and_omits_displayed_results() {
+    let fixture = EditorForkFixture::new();
+    let text = EDITOR_FORK_PROFILE;
+    let (_, source) = seed_editor_fork_source(&fixture, text, "B", None).await;
     for changed in [false, true] {
         let edited = parse_str(
             &if changed {
@@ -185,48 +297,8 @@ async fn editor_state_inheritance_filters_changed_dependencies_and_omits_display
 #[tokio::test]
 async fn proxy_editor_fork_preserves_dependency_decisions_without_shared_state() {
     let fixture = EditorForkFixture::new();
-    let profile = parse_str(
-        "[Proxy]\nA = direct\nB = reject\n[Proxy Group]\nManual = select,A,B\nAuto = url-test,A,B,interval=600\nSmart = smart,A,B\nSticky = load-balance,A,B,persistent=true\n",
-        &ParseOptions::default(),
-    ).unwrap();
-    let source = PolicyEngine::with_runtime_context(
-        PolicyTable::from_profile(&profile).unwrap(),
-        outbound::DialOptions::default(),
-        RuntimeMetrics::new(),
-        fixture.active.clone(),
-    );
-    source.select_member("Manual", "B").await.unwrap();
-    source.mark_alive("Auto", "A", Some(42)).await;
-    let group = source.table().find_group("Auto").unwrap().clone();
-    source
-        .record_probe_snapshot(
-            &group,
-            "A",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(42),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
-        .await;
-    {
-        let mut state = source.state.write().await;
-        state.network_epoch = 5;
-        state.url_test_winner.insert("Auto".into(), "A".into());
-        state.last_eval.insert("Auto".into(), Instant::now());
-        state
-            .smart_cursor
-            .get("Smart")
-            .unwrap()
-            .store(7, Ordering::Relaxed);
-        state.sticky.insert(
-            "Sticky\\0probe.example.test".into(),
-            StickyAffinity {
-                member: "A".into(),
-                last_access: AtomicU64::new(11),
-            },
-        );
-    }
+    let (profile, source) =
+        seed_editor_fork_source(&fixture, EDITOR_FORK_PROFILE, "A", Some(5)).await;
     let sentinel = fixture.active.state_dir.join("untouched");
     std::fs::write(&sentinel, "mock-state").unwrap();
     let definition = crate::profile::parse_proxy_definition(
@@ -442,15 +514,7 @@ async fn compatible_probe_state_survives_engine_reload() {
     let previous_group = previous.table().find_group("Auto").unwrap().clone();
     previous.mark_alive("Auto", "Keep", Some(42)).await;
     previous
-        .record_probe_snapshot(
-            &previous_group,
-            "Keep",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(42),
-                checked_at_unix_ms: 123,
-            },
-        )
+        .record_probe_snapshot(&previous_group, "Keep", probe_ok_at(42, 123))
         .await;
     previous
         .record_udp_probe_snapshot(
@@ -484,14 +548,7 @@ async fn compatible_probe_state_survives_engine_reload() {
 
     let current_group = current.table().find_group("Auto").unwrap();
     let snapshots = current.group_probe_snapshots(current_group).await;
-    assert_eq!(
-        snapshots.get("Keep"),
-        Some(&GroupProbeSnapshot {
-            ok: true,
-            latency_ms: Some(42),
-            checked_at_unix_ms: 123,
-        })
-    );
+    assert_eq!(snapshots.get("Keep"), Some(&probe_ok_at(42, 123)));
     assert!(!snapshots.contains_key("New"));
     assert_eq!(
         current
@@ -611,15 +668,7 @@ async fn automatic_group_runtime_state_survives_process_restart() {
     let group = previous.table().find_group("Smart").unwrap().clone();
     previous.mark_alive("Smart", "Leaf", Some(42)).await;
     previous
-        .record_probe_snapshot(
-            &group,
-            "Leaf",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(42),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&group, "Leaf", probe_ok(42))
         .await;
     previous
         .record_smart_handshake_success("Smart", "Leaf", Duration::from_millis(8))
@@ -667,26 +716,11 @@ async fn nested_group_probe_snapshot_resolves_through_multiple_groups() {
     );
     let top = engine.table().find_group("Top").unwrap().clone();
     engine
-        .record_probe_snapshot(
-            &top,
-            "LeafA",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(17),
-                checked_at_unix_ms: 456,
-            },
-        )
+        .record_probe_snapshot(&top, "LeafA", probe_ok_at(17, 456))
         .await;
 
     let top_snapshots = engine.group_probe_snapshots(&top).await;
-    assert_eq!(
-        top_snapshots.get("Middle"),
-        Some(&GroupProbeSnapshot {
-            ok: true,
-            latency_ms: Some(17),
-            checked_at_unix_ms: 456,
-        })
-    );
+    assert_eq!(top_snapshots.get("Middle"), Some(&probe_ok_at(17, 456)));
     let middle = engine.table().find_group("Middle").unwrap();
     assert_eq!(
         engine
@@ -755,11 +789,7 @@ async fn nested_group_probe_snapshot_follows_current_override() {
             .health
             .entry(health_key("Parent", "Child"))
             .or_default();
-        parent_health.last_probe = Some(GroupProbeSnapshot {
-            ok: true,
-            latency_ms: Some(196),
-            checked_at_unix_ms: 100,
-        });
+        parent_health.last_probe = Some(probe_ok_at(196, 100));
         parent_health.last_udp_probe = Some(GroupUdpProbeSnapshot {
             ok: true,
             latency_ms: Some(190),
@@ -781,15 +811,7 @@ async fn nested_group_probe_snapshot_follows_current_override() {
     );
 
     engine
-        .record_probe_snapshot(
-            &child,
-            "Current",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(48),
-                checked_at_unix_ms: 200,
-            },
-        )
+        .record_probe_snapshot(&child, "Current", probe_ok_at(48, 200))
         .await;
     engine
         .record_udp_probe_snapshot(
@@ -904,10 +926,9 @@ async fn nested_auto_groups_keep_manual_override_after_parent_finalize() {
             "Slow" => Some(200),
             _ => None,
         };
-        let snapshot = GroupProbeSnapshot {
-            ok: latency_ms.is_some(),
-            latency_ms,
-            checked_at_unix_ms: unix_time_ms(),
+        let snapshot = match latency_ms {
+            Some(ms) => probe_ok(ms),
+            None => probe_fail(None),
         };
         assert!(
             engine
@@ -1659,11 +1680,7 @@ C = select, Leaf, underlying-proxy=EntryA
         .direct_probe_target(group, "Leaf (via EntryA)")
         .await
         .unwrap();
-    let snapshot = GroupProbeSnapshot {
-        ok: true,
-        latency_ms: Some(10),
-        checked_at_unix_ms: unix_time_ms(),
-    };
+    let snapshot = probe_ok(10);
     assert!(
         engine
             .record_target_probe_result(&target, snapshot, Instant::now())
@@ -2252,23 +2269,15 @@ async fn start_counted_http_connect_proxy() -> (
     Arc<spike_transport::PhysicalTrafficCounters>,
     tokio::task::JoinHandle<()>,
 ) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = spawn_silent_listener().await;
     let counters = Arc::new(spike_transport::PhysicalTrafficCounters::default());
     let observed = Arc::clone(&counters);
     let task = tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
         let mut client = spike_transport::MeteredStream::new(client, observed);
-        let mut request = Vec::new();
-        loop {
-            let mut chunk = [0u8; 1024];
-            let read = client.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "CONNECT client closed before request headers");
-            request.extend_from_slice(&chunk[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        let request = read_http_head(&mut client)
+            .await
+            .expect("CONNECT client closed before request headers");
         let request = String::from_utf8(request).unwrap();
         let authority = request
             .lines()
@@ -2290,8 +2299,7 @@ async fn start_repeating_http_connect_proxy() -> (
     Arc<std::sync::atomic::AtomicUsize>,
     tokio::task::JoinHandle<()>,
 ) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = spawn_silent_listener().await;
     let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&accepts);
     let task = tokio::spawn(async move {
@@ -2301,20 +2309,9 @@ async fn start_repeating_http_connect_proxy() -> (
             };
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             tokio::spawn(async move {
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 1024];
-                    let Ok(read) = client.read(&mut chunk).await else {
-                        return;
-                    };
-                    if read == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
+                let Some(request) = read_http_head(&mut client).await else {
+                    return;
+                };
                 let request = String::from_utf8(request).unwrap();
                 let Some(authority) = request
                     .lines()
@@ -2413,16 +2410,9 @@ fn start_connect_recorder_on(
     let (authority_tx, authority_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let (mut client, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        loop {
-            let mut chunk = [0u8; 1024];
-            let read = client.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "CONNECT client closed before request headers");
-            request.extend_from_slice(&chunk[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
+        let request = read_http_head(&mut client)
+            .await
+            .expect("CONNECT client closed before request headers");
         let authority = String::from_utf8(request)
             .unwrap()
             .lines()
@@ -2440,25 +2430,11 @@ fn start_connect_recorder_on(
 }
 
 async fn start_http_forward_proxy() -> (u16, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, server) =
+        spawn_http_probe_server(1, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
     let task = tokio::spawn(async move {
-        let (mut client, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        loop {
-            let mut chunk = [0u8; 1024];
-            let read = client.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "HTTP client closed before request headers");
-            request.extend_from_slice(&chunk[..read]);
-            if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-        assert!(request.starts_with(b"GET http://origin.test/ HTTP/1.1\r\n"));
-        client
-            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with(b"GET http://origin.test/ HTTP/1.1\r\n"));
     });
     (port, task)
 }
@@ -2493,8 +2469,7 @@ Home = fallback, A, B
 #[tokio::test]
 async fn url_test_and_fallback_overrides_are_strict_until_cleared() {
     for kind in ["url-test", "fallback"] {
-        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let target_port = target.local_addr().unwrap().port();
+        let (target_port, target) = spawn_silent_listener().await;
         let engine = engine_from_profile(&format!(
             r#"
 [Proxy Group]
@@ -2598,8 +2573,7 @@ async fn alias_proxy_target_sends_the_alias_hostname() {
 
 #[tokio::test]
 async fn direct_ignores_proxy_target_override() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = target.local_addr().unwrap().port();
+    let (port, target) = spawn_silent_listener().await;
     let engine = engine_from_profile("");
 
     let stream = engine
@@ -2622,8 +2596,7 @@ async fn direct_ignores_proxy_target_override() {
 
 #[tokio::test]
 async fn smart_override_does_not_start_backup_connectors() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
+    let (target_port, target) = spawn_silent_listener().await;
     let (proxy_port, proxy_task) = start_http_connect_proxy().await;
     let engine = engine_from_profile(&format!(
         r#"
@@ -3570,14 +3543,7 @@ fn smart_interval_is_fixed_to_five_minutes() {
 
 #[tokio::test]
 async fn smart_tcp_falls_back_and_reports_real_traffic() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
-    let target_task = tokio::spawn(async move {
-        let (mut stream, _) = target.accept().await.unwrap();
-        let mut payload = [0u8; 4];
-        stream.read_exact(&mut payload).await.unwrap();
-        stream.write_all(&payload).await.unwrap();
-    });
+    let (target_port, target_task) = spawn_tcp_echo_once(4).await;
     let (proxy_port, proxy_task) = start_http_connect_proxy().await;
     let engine = engine_from_profile(&format!(
         r#"
@@ -3622,8 +3588,7 @@ Adaptive = smart, Bad, Good, timeout=1
 
 #[tokio::test]
 async fn smart_tcp_fails_over_from_an_unreachable_ipv6_only_member() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
+    let (target_port, _target) = spawn_silent_listener().await;
     // A literal IPv6 server with IPv6 disabled, a refused IPv6 loopback, and a
     // name restricted to IPv6 all fail at once and must hand over to `Good`.
     for (general, bad) in [
@@ -3774,33 +3739,11 @@ fn probe_reuses_http11_unless_connection_close() {
 
 #[tokio::test]
 async fn probe_scores_second_head_on_keep_alive_reuse() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut heads = 0u8;
-        let mut pending = Vec::new();
-        let mut buf = vec![0u8; 4096];
-        while heads < 2 {
-            let n = stream.read(&mut buf).await.unwrap();
-            assert!(n > 0, "client closed before second HEAD");
-            pending.extend_from_slice(&buf[..n]);
-            while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
-                let _request: Vec<u8> = pending.drain(..=end + 3).collect();
-                heads += 1;
-                stream
-                        .write_all(
-                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
-                        )
-                        .await
-                        .unwrap();
-                if heads >= 2 {
-                    break;
-                }
-            }
-        }
-        assert_eq!(heads, 2);
-    });
+    let (port, server) = spawn_http_probe_server(
+        2,
+        b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
 
     let engine = engine_from_profile(&format!(
         r#"
@@ -3815,33 +3758,14 @@ G = url-test, DIRECT
     assert_eq!(results.len(), 1);
     assert!(results[0].ok, "{:?}", results[0].error);
     assert!(results[0].latency_ms.is_some());
-    server.await.unwrap();
+    assert_eq!(server.await.unwrap().len(), 2);
 }
 
 #[tokio::test]
 async fn udp_probe_round_trip_is_reported_without_changing_tcp_health() {
-    let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let udp_port = udp_server.local_addr().unwrap().port();
-    let udp_task = tokio::spawn(async move {
-        let mut buffer = [0_u8; 512];
-        let (length, peer) = udp_server.recv_from(&mut buffer).await.unwrap();
-        let mut response = buffer[..length].to_vec();
-        response[2] |= 0x80;
-        udp_server.send_to(&response, peer).await.unwrap();
-    });
-    let http_server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let http_port = http_server.local_addr().unwrap().port();
-    let http_task = tokio::spawn(async move {
-        let (mut stream, _) = http_server.accept().await.unwrap();
-        let mut request = [0_u8; 1024];
-        let _ = stream.read(&mut request).await.unwrap();
-        stream
-            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-            .await
-            .unwrap();
-    });
+    let (udp_port, udp_task) = spawn_udp_probe_echo_once().await;
+    let (http_port, http_task) =
+        spawn_http_probe_server(1, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
 
     let engine = engine_from_profile(&format!(
         "[General]\nproxy-test-url=http://127.0.0.1:{http_port}/probe\ntest-timeout=2\n[Proxy Group]\nG=url-test,DIRECT\n"
@@ -3892,17 +3816,7 @@ async fn udp_probe_round_trip_is_reported_without_changing_tcp_health() {
 
 #[tokio::test]
 async fn named_udp_policy_test_uses_selected_leaf_and_configured_target() {
-    let udp_server = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .unwrap();
-    let udp_port = udp_server.local_addr().unwrap().port();
-    let udp_task = tokio::spawn(async move {
-        let mut buffer = [0_u8; 512];
-        let (length, peer) = udp_server.recv_from(&mut buffer).await.unwrap();
-        let mut response = buffer[..length].to_vec();
-        response[2] |= 0x80;
-        udp_server.send_to(&response, peer).await.unwrap();
-    });
+    let (udp_port, udp_task) = spawn_udp_probe_echo_once().await;
     let engine = engine_from_profile(
         "[General]\nproxy-test-udp=probe.example.test@127.0.0.1\ntest-timeout=2\n[Proxy Group]\nG=select,DIRECT\n",
     );
@@ -4157,20 +4071,11 @@ async fn external_ip_test_reads_bounded_response_through_named_policy() {
 
 #[tokio::test]
 async fn external_ip_test_uses_http_forward_proxy() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0_u8; 1024];
-        let length = stream.read(&mut request).await.unwrap();
-        assert!(request[..length].starts_with(b"GET http://origin.example.test/ip HTTP/1.1"));
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n198.51.100.9",
-            )
-            .await
-            .unwrap();
-    });
+    let (port, task) = spawn_http_probe_server(
+        1,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n198.51.100.9",
+    )
+    .await;
     let engine = engine_from_profile(&format!(
         "[General]\ntest-timeout=2\n[Proxy]\nForward=http,127.0.0.1,{port}\n"
     ));
@@ -4180,7 +4085,8 @@ async fn external_ip_test_uses_http_forward_proxy() {
         .await
         .unwrap();
     assert_eq!(result.ip.unwrap().to_string(), "198.51.100.9");
-    task.await.unwrap();
+    let requests = task.await.unwrap();
+    assert!(requests[0].starts_with(b"GET http://origin.example.test/ip HTTP/1.1"));
 }
 
 #[tokio::test]
@@ -4188,15 +4094,7 @@ async fn udp_probe_snapshot_is_stored_separately_from_tcp_snapshot() {
     let engine = engine_from_profile("[Proxy]\nLeaf=direct\n[Proxy Group]\nG=url-test,Leaf\n");
     let group = engine.table().find_group("G").unwrap();
     engine
-        .record_probe_snapshot(
-            group,
-            "Leaf",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(31),
-                checked_at_unix_ms: 100,
-            },
-        )
+        .record_probe_snapshot(group, "Leaf", probe_ok_at(31, 100))
         .await;
     engine
         .record_udp_probe_snapshot(
@@ -4418,15 +4316,7 @@ async fn network_change_invalidates_automatic_state_but_keeps_manual_selection()
     let chosen = engine.table().find_group("Chosen").unwrap();
     engine.mark_alive("Chosen", "DIRECT", Some(23)).await;
     engine
-        .record_probe_snapshot(
-            chosen,
-            "DIRECT",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(23),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(chosen, "DIRECT", probe_ok(23))
         .await;
     assert!(
         engine
@@ -4488,17 +4378,8 @@ async fn system_wake_keeps_manual_overrides_and_retires_only_old_transport_prefi
 
 #[tokio::test]
 async fn group_probe_honors_underlying_proxy() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mock_proxy = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![0u8; 1024];
-        let _ = stream.read(&mut request).await.unwrap();
-        stream
-            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-    });
+    let (port, mock_proxy) =
+        spawn_http_probe_server(1, b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
     let engine = engine_from_profile(&format!(
         r#"
 [Proxy]
@@ -4520,8 +4401,7 @@ G = url-test, Leaf, timeout=1
 
 #[tokio::test]
 async fn direct_group_probe_does_not_fall_back_after_configured_dns_failure() {
-    let trap = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let trap_port = trap.local_addr().unwrap().port();
+    let (trap_port, trap) = spawn_silent_listener().await;
     let engine = engine_from_profile(&format!(
         r#"
 [General]
@@ -4554,40 +4434,12 @@ G = url-test, DIRECT
 
 #[tokio::test]
 async fn proxy_group_probe_keeps_target_hostname_for_remote_resolution() {
-    let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let proxy_port = proxy.local_addr().unwrap().port();
-    // Surge-style probe issues two HEADs on keep-alive; answer both.
-    let proxy_task = tokio::spawn(async move {
-        let (mut stream, _) = proxy.accept().await.unwrap();
-        let mut pending = Vec::new();
-        let mut heads = 0u8;
-        let mut buf = [0u8; 256];
-        while heads < 2 {
-            let length = stream.read(&mut buf).await.unwrap();
-            assert!(length > 0, "probe closed before request headers");
-            pending.extend_from_slice(&buf[..length]);
-            while let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n") {
-                let request: Vec<u8> = pending.drain(..=end + 3).collect();
-                heads += 1;
-                if heads == 1 {
-                    assert!(
-                        request.starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
-                        "{}",
-                        String::from_utf8_lossy(&request)
-                    );
-                }
-                stream
-                        .write_all(
-                            b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
-                        )
-                        .await
-                        .unwrap();
-                if heads >= 2 {
-                    break;
-                }
-            }
-        }
-    });
+    // Keep-alive probe issues two HEADs on one connection; answer both.
+    let (proxy_port, proxy_task) = spawn_http_probe_server(
+        2,
+        b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await;
     let engine = engine_from_profile(&format!(
         r#"
 [Proxy]
@@ -4609,13 +4461,17 @@ G = url-test, Leaf, timeout=1
 
     assert_eq!(results.len(), 1);
     assert!(results[0].ok, "{:?}", results[0].error);
-    proxy_task.await.unwrap();
+    let requests = proxy_task.await.unwrap();
+    assert!(
+        requests[0].starts_with(b"HEAD http://localhost:9/probe HTTP/1.1\r\n"),
+        "{}",
+        String::from_utf8_lossy(&requests[0])
+    );
 }
 
 #[tokio::test]
 async fn quic_datagram_underlying_keeps_probe_resolver() {
-    let trap = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let trap_port = trap.local_addr().unwrap().port();
+    let (trap_port, trap) = spawn_silent_listener().await;
     let engine = engine_from_profile(&format!(
         r#"
 [Proxy]
@@ -4700,14 +4556,7 @@ Other = fallback, Leaf
 
 #[tokio::test]
 async fn five_http_proxy_layers_reach_the_target() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
-    let target_task = tokio::spawn(async move {
-        let (mut stream, _) = target.accept().await.unwrap();
-        let mut payload = [0u8; 12];
-        stream.read_exact(&mut payload).await.unwrap();
-        stream.write_all(&payload).await.unwrap();
-    });
+    let (target_port, target_task) = spawn_tcp_echo_once(12).await;
     let (bottom_port, bottom_traffic, bottom_task) = start_counted_http_connect_proxy().await;
     let (fourth_port, fourth_task) = start_http_connect_proxy().await;
     let (third_port, third_task) = start_http_connect_proxy().await;
@@ -4766,14 +4615,7 @@ Top = http, 127.0.0.1, {top_port}, underlying-proxy=Second
 
 #[tokio::test]
 async fn group_underlying_proxy_reaches_the_target() {
-    let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let target_port = target.local_addr().unwrap().port();
-    let target_task = tokio::spawn(async move {
-        let (mut stream, _) = target.accept().await.unwrap();
-        let mut payload = [0_u8; 11];
-        stream.read_exact(&mut payload).await.unwrap();
-        stream.write_all(&payload).await.unwrap();
-    });
+    let (target_port, target_task) = spawn_tcp_echo_once(11).await;
     let (leaf_port, leaf_task) = start_http_connect_proxy().await;
     let (entry_port, entry_task) = start_http_connect_proxy().await;
     let engine = engine_from_profile(&format!(
@@ -5146,8 +4988,7 @@ B = trojan, 127.0.0.1, 10002, password=x, skip-cert-verify=true, underlying-prox
 
 #[tokio::test]
 async fn select_does_not_fall_through_to_another_member() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, _listener) = spawn_silent_listener().await;
     let engine = engine_from_profile(
         r#"
 [Proxy Group]
@@ -5205,8 +5046,7 @@ async fn every_builtin_reject_is_terminal_from_rules_and_groups() {
 
 #[tokio::test]
 async fn empty_groups_use_direct_substitute() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = spawn_silent_listener().await;
 
     for kind in ["select", "load-balance"] {
         let source =
@@ -5244,8 +5084,7 @@ async fn empty_groups_use_direct_substitute() {
 
 #[tokio::test]
 async fn configured_member_dial_failure_does_not_substitute_direct() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (port, listener) = spawn_silent_listener().await;
     let engine = engine_from_profile(
         "[Proxy]\nBroken = http, 127.0.0.1, 1\n[Proxy Group]\nG = select, Broken\n",
     );
@@ -5440,31 +5279,13 @@ async fn fallback_full_test_reapplies_probe_batch_after_live_dial_health() {
 
     engine.mark_dead("Home", "A").await;
     engine
-        .record_probe_snapshot(
-            &group,
-            "A",
-            GroupProbeSnapshot {
-                ok: false,
-                latency_ms: Some(500),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&group, "A", probe_fail(Some(500)))
         .await;
     // A live dial completes while the remaining members are still being
     // probed and would otherwise make the failed first member win again.
     engine.mark_alive("Home", "A", None).await;
     engine.mark_alive("Home", "B", Some(8)).await;
-    engine
-        .record_probe_snapshot(
-            &group,
-            "B",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(8),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
-        .await;
+    engine.record_probe_snapshot(&group, "B", probe_ok(8)).await;
     assert_eq!(engine.current_selection("Home").await.as_deref(), Some("A"));
 
     engine.finalize_group_test(&group).await;
@@ -5495,27 +5316,9 @@ async fn url_test_reapplies_probe_batch_before_selecting_winner() {
     let group = engine.table().find_group("Auto").unwrap().clone();
 
     engine
-        .record_probe_snapshot(
-            &group,
-            "A",
-            GroupProbeSnapshot {
-                ok: false,
-                latency_ms: Some(500),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&group, "A", probe_fail(Some(500)))
         .await;
-    engine
-        .record_probe_snapshot(
-            &group,
-            "B",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(8),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
-        .await;
+    engine.record_probe_snapshot(&group, "B", probe_ok(8)).await;
     engine.mark_alive("Auto", "A", Some(1)).await;
     engine.mark_alive("Auto", "B", Some(8)).await;
 
@@ -5539,27 +5342,9 @@ async fn load_balance_reapplies_probe_batch_before_building_candidate_pool() {
     let group = engine.table().find_group("Pool").unwrap().clone();
 
     engine
-        .record_probe_snapshot(
-            &group,
-            "A",
-            GroupProbeSnapshot {
-                ok: false,
-                latency_ms: Some(500),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&group, "A", probe_fail(Some(500)))
         .await;
-    engine
-        .record_probe_snapshot(
-            &group,
-            "B",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(8),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
-        .await;
+    engine.record_probe_snapshot(&group, "B", probe_ok(8)).await;
     engine.mark_alive("Pool", "A", Some(1)).await;
     engine.mark_alive("Pool", "B", Some(8)).await;
 
@@ -5587,27 +5372,9 @@ async fn smart_probe_batch_reselects_shared_parent_after_live_health_race() {
     engine.set_smart_last_selected("Parent", "A").await;
 
     engine
-        .record_probe_snapshot(
-            &child,
-            "A",
-            GroupProbeSnapshot {
-                ok: false,
-                latency_ms: Some(500),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(&child, "A", probe_fail(Some(500)))
         .await;
-    engine
-        .record_probe_snapshot(
-            &child,
-            "B",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(8),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
-        .await;
+    engine.record_probe_snapshot(&child, "B", probe_ok(8)).await;
 
     // Concurrent live dials can make the failed member look healthier
     // than the successful end-to-end probe before the batch finalizes.

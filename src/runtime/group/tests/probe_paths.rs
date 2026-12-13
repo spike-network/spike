@@ -613,15 +613,7 @@ async fn parent_probe_projection_does_not_reuse_child_under_another_underlying()
     engine.mark_alive("Inner", "Leaf", Some(11)).await;
     let inner = engine.table().find_group("Inner").unwrap();
     engine
-        .record_probe_snapshot(
-            inner,
-            "Leaf",
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(11),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-        )
+        .record_probe_snapshot(inner, "Leaf", probe_ok(11))
         .await;
     let outer = engine.table().find_group("Outer").unwrap();
     engine.sync_group_member_health(outer).await;
@@ -1292,15 +1284,7 @@ async fn network_invalidation_cannot_split_probe_finalization() {
         .unwrap();
     assert!(
         engine
-            .record_target_probe_result(
-                &targets[0],
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: unix_time_ms()
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(&targets[0], probe_ok(17), Instant::now(),)
             .await
     );
     let coverage = ProbeBatchCoverage::from_targets(&targets);
@@ -1343,15 +1327,7 @@ async fn obsolete_probe_batch_cannot_change_current_network_history() {
     assert_ne!(old_targets[0].network_epoch, targets[0].network_epoch);
     assert!(
         engine
-            .record_target_probe_result(
-                &targets[0],
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: unix_time_ms()
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(&targets[0], probe_ok(17), Instant::now(),)
             .await
     );
     engine
@@ -1361,15 +1337,7 @@ async fn obsolete_probe_batch_cannot_change_current_network_history() {
     let revision = engine.group_runtime_revision.load(Ordering::Relaxed);
     assert!(
         !engine
-            .record_target_probe_result(
-                &old_targets[0],
-                GroupProbeSnapshot {
-                    ok: false,
-                    latency_ms: Some(200),
-                    checked_at_unix_ms: unix_time_ms()
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(&old_targets[0], probe_fail(Some(200)), Instant::now(),)
             .await
     );
     assert!(
@@ -1426,15 +1394,7 @@ async fn network_invalidation_drops_parent_scoped_route_observations() {
         .unwrap()
         .remove(0);
     engine
-        .record_target_probe_result(
-            &target,
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(17),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-            Instant::now(),
-        )
+        .record_target_probe_result(&target, probe_ok(17), Instant::now())
         .await;
     engine
         .record_target_udp_probe_snapshot(
@@ -1551,15 +1511,7 @@ async fn parent_probe_does_not_complete_a_partially_measured_child_interval() {
     targets.retain(|target| target.member == "LeafA");
     for target in &targets {
         engine
-            .record_target_probe_result(
-                target,
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(target, probe_ok(17), Instant::now())
             .await;
     }
     let coverage = ProbeBatchCoverage::from_targets(&targets);
@@ -1614,15 +1566,7 @@ async fn invalid_ancestry_does_not_poison_a_shared_valid_probe_transport() {
         .unwrap();
     assert_eq!(valid.route, invalid.route);
     engine
-        .record_target_probe_result(
-            valid,
-            GroupProbeSnapshot {
-                ok: true,
-                latency_ms: Some(17),
-                checked_at_unix_ms: unix_time_ms(),
-            },
-            Instant::now(),
-        )
+        .record_target_probe_result(valid, probe_ok(17), Instant::now())
         .await;
     let result = engine.probe_target_health(group, invalid, None).await;
     assert!(result.0.is_err());
@@ -1670,15 +1614,7 @@ async fn separate_route_samples_project_to_the_correct_direct_member_slots() {
             20
         };
         engine
-            .record_target_probe_result(
-                target,
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(latency),
-                    checked_at_unix_ms: unix_time_ms(),
-                },
-                Instant::now(),
-            )
+            .record_target_probe_result(target, probe_ok(latency), Instant::now())
             .await;
         engine
             .record_target_udp_probe_snapshot(
@@ -1802,25 +1738,13 @@ async fn delayed_probe_publication_does_not_replace_a_newer_completed_result() {
             completed_tx.send(()).unwrap();
             publish_rx.await.unwrap();
             engine
-                .record_target_probe_result(
-                    &target,
-                    GroupProbeSnapshot {
-                        ok: false,
-                        latency_ms: Some(200),
-                        checked_at_unix_ms: unix_time_ms(),
-                    },
-                    earlier,
-                )
+                .record_target_probe_result(&target, probe_fail(Some(200)), earlier)
                 .await;
         })
     };
     completed_rx.await.unwrap();
     let later = Instant::now();
-    let snapshot = GroupProbeSnapshot {
-        ok: true,
-        latency_ms: Some(17),
-        checked_at_unix_ms: unix_time_ms(),
-    };
+    let snapshot = probe_ok(17);
     engine
         .record_target_probe_result(&target, snapshot, later)
         .await;
@@ -1888,15 +1812,7 @@ async fn delayed_udp_publication_preserves_newer_evidence_and_tcp_health() {
     let later = Instant::now();
     assert!(
         engine
-            .record_target_probe_result(
-                &target,
-                GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: 100
-                },
-                later,
-            )
+            .record_target_probe_result(&target, probe_ok_at(17, 100), later,)
             .await
     );
     assert!(
@@ -1965,10 +1881,10 @@ async fn overlapping_probe_publications_keep_health_and_snapshot_consistent() {
                 engine
                     .record_target_probe_result(
                         &target,
-                        GroupProbeSnapshot {
-                            ok,
-                            latency_ms: Some(if ok { 17 } else { 200 }),
-                            checked_at_unix_ms: unix_time_ms(),
+                        if ok {
+                            probe_ok(17)
+                        } else {
+                            probe_fail(Some(200))
                         },
                         Instant::now(),
                     )

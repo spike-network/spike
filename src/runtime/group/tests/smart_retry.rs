@@ -59,11 +59,7 @@ fn known_failed_and_unknown_members_do_not_displace_a_healthy_choice() {
 }
 
 fn failed_probe() -> GroupProbeSnapshot {
-    GroupProbeSnapshot {
-        ok: false,
-        latency_ms: None,
-        checked_at_unix_ms: 1,
-    }
+    probe_fail_at(None, 1)
 }
 
 #[test]

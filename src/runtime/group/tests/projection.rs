@@ -42,11 +42,7 @@ async fn seeded_projection_engine(source: &str) -> Arc<PolicyEngine> {
                 health.alive = true;
                 health.rtt_ms = Some(17);
                 health.checked_at = Some(Instant::now());
-                health.last_probe = Some(GroupProbeSnapshot {
-                    ok: true,
-                    latency_ms: Some(17),
-                    checked_at_unix_ms: 1,
-                });
+                health.last_probe = Some(probe_ok_at(17, 1));
                 health.displayed_test.tcp = health.last_probe.clone();
             }
         }
@@ -143,11 +139,7 @@ async fn derived_members_keep_distinct_tcp_udp_samples() {
                         alive: true,
                         rtt_ms: Some(rtt),
                         checked_at: Some(now),
-                        last_probe: Some(GroupProbeSnapshot {
-                            ok: true,
-                            latency_ms: Some(rtt),
-                            checked_at_unix_ms: 1,
-                        }),
+                        last_probe: Some(probe_ok_at(rtt, 1)),
                         last_udp_probe: Some(GroupUdpProbeSnapshot {
                             ok: true,
                             latency_ms: Some(rtt + 5),
@@ -156,11 +148,7 @@ async fn derived_members_keep_distinct_tcp_udp_samples() {
                         ..DecisionHealth::default()
                     },
                     displayed_test: DisplayedTestResult {
-                        tcp: Some(GroupProbeSnapshot {
-                            ok: true,
-                            latency_ms: Some(rtt),
-                            checked_at_unix_ms: 1,
-                        }),
+                        tcp: Some(probe_ok_at(rtt, 1)),
                         udp: Some(GroupUdpProbeSnapshot {
                             ok: true,
                             latency_ms: Some(rtt + 5),
