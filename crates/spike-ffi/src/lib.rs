@@ -692,7 +692,7 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun(
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
     // SAFETY: Same contract as this function.
-    unsafe { create_runtime_with_tun(config_json, tun_descriptor, error_out, set_error) }
+    unsafe { create_runtime_inner(config_json, Some(tun_descriptor), error_out, set_error) }
 }
 
 #[cfg(unix)]
@@ -707,42 +707,13 @@ pub unsafe extern "C" fn spike_runtime_create_with_tun_ex(
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
     // SAFETY: Same contract as this function.
-    unsafe { create_runtime_with_tun(config_json, tun_descriptor, error_out, set_error_envelope) }
-}
-
-#[cfg(unix)]
-/// # Safety
-/// Same contract as `spike_runtime_create_with_tun`.
-unsafe fn create_runtime_with_tun(
-    config_json: *const c_char,
-    tun_descriptor: std::os::fd::RawFd,
-    error_out: *mut *mut c_char,
-    report: fn(*mut *mut c_char, anyhow::Error),
-) -> *mut SpikeRuntime {
-    if !error_out.is_null() {
-        unsafe { *error_out = ptr::null_mut() };
-    }
-    let result = guarded_result(|| {
-        if tun_descriptor < 0 {
-            anyhow::bail!("helper-managed TUN descriptor is invalid");
-        }
-        // SAFETY: the C caller keeps this valid borrowed descriptor open for
-        // this call. Only our CLOEXEC duplicate is ever consumed or closed.
-        let descriptor = unsafe { BorrowedFd::borrow_raw(tun_descriptor) }
-            .try_clone_to_owned()
-            .context("duplicate helper-managed TUN descriptor")?;
-        // SAFETY: required by this function's C contract.
-        let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
-        let config: EmbeddedConfig =
-            serde_json::from_str(config_json).context("parse engine configuration")?;
-        SpikeRuntime::start_with_tun(config, Some(descriptor))
-    });
-    match result {
-        Ok(runtime) => Box::into_raw(Box::new(runtime)),
-        Err(error) => {
-            report(error_out, error);
-            ptr::null_mut()
-        }
+    unsafe {
+        create_runtime_inner(
+            config_json,
+            Some(tun_descriptor),
+            error_out,
+            set_error_envelope,
+        )
     }
 }
 
@@ -834,7 +805,15 @@ pub unsafe extern "C" fn spike_runtime_create(
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
     // SAFETY: Same contract as this function.
-    unsafe { create_runtime(config_json, error_out, set_error) }
+    unsafe {
+        create_runtime_inner(
+            config_json,
+            #[cfg(unix)]
+            None,
+            error_out,
+            set_error,
+        )
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -848,14 +827,24 @@ pub unsafe extern "C" fn spike_runtime_create_ex(
     error_out: *mut *mut c_char,
 ) -> *mut SpikeRuntime {
     // SAFETY: Same contract as this function.
-    unsafe { create_runtime(config_json, error_out, set_error_envelope) }
+    unsafe {
+        create_runtime_inner(
+            config_json,
+            #[cfg(unix)]
+            None,
+            error_out,
+            set_error_envelope,
+        )
+    }
 }
 
 /// # Safety
 /// `config_json` is a valid NUL-terminated UTF-8 string. If non-null,
-/// `error_out` points to writable storage for one pointer.
-unsafe fn create_runtime(
+/// `error_out` points to writable storage for one pointer. When `tun_descriptor`
+/// is `Some`, it must be a valid open descriptor kept alive for this call.
+unsafe fn create_runtime_inner(
     config_json: *const c_char,
+    #[cfg(unix)] tun_descriptor: Option<std::os::fd::RawFd>,
     error_out: *mut *mut c_char,
     report: fn(*mut *mut c_char, anyhow::Error),
 ) -> *mut SpikeRuntime {
@@ -864,11 +853,24 @@ unsafe fn create_runtime(
         unsafe { *error_out = ptr::null_mut() };
     }
     let result = guarded_result(|| {
+        #[cfg(unix)]
+        let descriptor = tun_descriptor
+            .map(|fd| {
+                anyhow::ensure!(fd >= 0, "helper-managed TUN descriptor is invalid");
+                // SAFETY: the C caller keeps this valid borrowed descriptor open for
+                // this call. Only our CLOEXEC duplicate is ever consumed or closed.
+                unsafe { BorrowedFd::borrow_raw(fd) }
+                    .try_clone_to_owned()
+                    .context("duplicate helper-managed TUN descriptor")
+            })
+            .transpose()?;
+        #[cfg(not(unix))]
+        let descriptor = None;
         // SAFETY: Required by this function's public contract.
         let config_json = unsafe { parse_c_string(config_json, "config_json") }?;
         let config: EmbeddedConfig =
             serde_json::from_str(config_json).context("parse engine configuration")?;
-        SpikeRuntime::start(config)
+        SpikeRuntime::start_with_tun(config, descriptor)
     });
     match result {
         Ok(runtime) => Box::into_raw(Box::new(runtime)),
@@ -879,15 +881,22 @@ unsafe fn create_runtime(
     }
 }
 
+unsafe fn with_runtime(
+    runtime: *mut SpikeRuntime,
+    body: impl FnOnce(&SpikeRuntime) -> Result<Value>,
+) -> *mut c_char {
+    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
+        return response(Err(anyhow!("runtime must not be null")));
+    };
+    guarded(|| body(runtime))
+}
+
 #[unsafe(no_mangle)]
 /// # Safety
 ///
 /// `runtime` must be null or a live pointer returned by `spike_runtime_create`.
 pub unsafe extern "C" fn spike_runtime_wait_ready(runtime: *mut SpikeRuntime) -> *mut c_char {
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
-        return response(Err(anyhow!("runtime must not be null")));
-    };
-    guarded(|| runtime.wait_ready(None))
+    unsafe { with_runtime(runtime, |runtime| runtime.wait_ready(None)) }
 }
 
 #[unsafe(no_mangle)]
@@ -900,10 +909,11 @@ pub unsafe extern "C" fn spike_runtime_wait_ready_timeout(
     runtime: *mut SpikeRuntime,
     timeout_ms: u64,
 ) -> *mut c_char {
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
-        return response(Err(anyhow!("runtime must not be null")));
-    };
-    guarded(|| runtime.wait_ready(Some(Duration::from_millis(timeout_ms))))
+    unsafe {
+        with_runtime(runtime, |runtime| {
+            runtime.wait_ready(Some(Duration::from_millis(timeout_ms)))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -915,15 +925,14 @@ pub unsafe extern "C" fn spike_runtime_request(
     runtime: *mut SpikeRuntime,
     request_json: *const c_char,
 ) -> *mut c_char {
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
-        return response(Err(anyhow!("runtime must not be null")));
-    };
-    guarded(|| {
-        // SAFETY: Required by this function's public contract.
-        let request_json = unsafe { parse_c_string(request_json, "request_json") }?;
-        let request = serde_json::from_str(request_json).context("parse runtime request")?;
-        runtime.request(request)
-    })
+    unsafe {
+        with_runtime(runtime, |runtime| {
+            // SAFETY: Required by this function's public contract.
+            let request_json = parse_c_string(request_json, "request_json")?;
+            let request = serde_json::from_str(request_json).context("parse runtime request")?;
+            runtime.request(request)
+        })
+    }
 }
 
 /// Receives one `spike_runtime_request_async` envelope, which the callee owns
@@ -1015,10 +1024,11 @@ pub unsafe extern "C" fn spike_runtime_next_event(
     runtime: *mut SpikeRuntime,
     timeout_ms: u64,
 ) -> *mut c_char {
-    let Some(runtime) = (unsafe { runtime.as_ref() }) else {
-        return response(Err(anyhow!("runtime must not be null")));
-    };
-    guarded(|| runtime.next_event(Duration::from_millis(timeout_ms)))
+    unsafe {
+        with_runtime(runtime, |runtime| {
+            runtime.next_event(Duration::from_millis(timeout_ms))
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
