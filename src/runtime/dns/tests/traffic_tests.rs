@@ -51,13 +51,8 @@ async fn plain_dns_uses_its_resolver_owner_and_cache_hits_do_not_add_wire_bytes(
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
             let server = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
-            let (resolver, metrics) = owned_resolver(DnsConfig {
-                servers: vec![server.local_addr().unwrap()],
-                ipv6: false,
-                read_etc_hosts: false,
-                use_system_resolvers: false,
-                ..Default::default()
-            });
+            let (resolver, metrics) =
+                owned_resolver(test_udp_config(vec![server.local_addr().unwrap()]));
             let peer = tokio::spawn(async move {
                 let mut buffer = [0; 512];
                 let (length, source) = server.recv_from(&mut buffer).await.unwrap();
@@ -90,13 +85,8 @@ async fn plain_dns_uses_its_resolver_owner_and_cache_hits_do_not_add_wire_bytes(
 async fn rejected_dns_response_still_counts_the_bytes_received() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (resolver, metrics) = owned_resolver(DnsConfig {
-            servers: vec![server.local_addr().unwrap()],
-            ipv6: false,
-            read_etc_hosts: false,
-            use_system_resolvers: false,
-            ..Default::default()
-        });
+        let (resolver, metrics) =
+            owned_resolver(test_udp_config(vec![server.local_addr().unwrap()]));
         let peer = tokio::spawn(async move {
             let mut query = [0; 512];
             let (length, source) = server.recv_from(&mut query).await.unwrap();
@@ -113,13 +103,7 @@ async fn rejected_dns_response_still_counts_the_bytes_received() {
 async fn truncated_dns_falls_back_to_tcp(raw_message: bool) {
     let (tcp, udp) = super::bind_tcp_udp_pair(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
     let address = tcp.local_addr().unwrap();
-    let (resolver, metrics) = owned_resolver(DnsConfig {
-        servers: vec![address],
-        ipv6: false,
-        read_etc_hosts: false,
-        use_system_resolvers: false,
-        ..Default::default()
-    });
+    let (resolver, metrics) = owned_resolver(test_udp_config(vec![address]));
     let peer = tokio::spawn(async move {
         let mut buffer = [0; 512];
         let (udp_length, source) = udp.recv_from(&mut buffer).await.unwrap();
@@ -175,31 +159,13 @@ async fn address_and_raw_dns_tcp_retries_count_both_sockets_once() {
 #[tokio::test]
 async fn standalone_resolver_does_not_adopt_an_ambient_engine() {
     tokio::time::timeout(Duration::from_secs(3), async {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (server_address, peer) =
+            spawn_udp_dns_once(|query| a_response(query, Ipv4Addr::new(203, 0, 113, 9))).await;
         let unrelated = RuntimeMetrics::new();
         let resolver = unrelated
             .outbound_traffic_context()
-            .scope(async {
-                DnsResolver::new(DnsConfig {
-                    servers: vec![server.local_addr().unwrap()],
-                    ipv6: false,
-                    use_system_resolvers: false,
-                    read_etc_hosts: false,
-                    ..Default::default()
-                })
-            })
+            .scope(async { DnsResolver::new(test_udp_config(vec![server_address])) })
             .await;
-        let peer = tokio::spawn(async move {
-            let mut buffer = [0; 512];
-            let (length, source) = server.recv_from(&mut buffer).await.unwrap();
-            server
-                .send_to(
-                    &a_response(&buffer[..length], Ipv4Addr::new(203, 0, 113, 9)),
-                    source,
-                )
-                .await
-                .unwrap();
-        });
         assert_eq!(
             unrelated
                 .outbound_traffic_context()
@@ -219,13 +185,7 @@ async fn explicit_interface_and_protected_dns_keep_the_same_physical_accounting(
     tokio::time::timeout(Duration::from_secs(5), async {
         for protected in [false, true] {
             let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let mut config = DnsConfig {
-                servers: vec![server.local_addr().unwrap()],
-                ipv6: false,
-                use_system_resolvers: false,
-                read_etc_hosts: false,
-                ..Default::default()
-            };
+            let mut config = test_udp_config(vec![server.local_addr().unwrap()]);
             if protected {
                 config.capture_dns = Some(Arc::new(CaptureDnsContext::from_test_snapshot(
                     "resolver #1\n nameserver[0] : 127.0.0.1\n",
@@ -260,17 +220,11 @@ async fn pooled_dns_tcp_keeps_its_owner_for_later_queries() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (resolver, metrics) = owned_resolver(DnsConfig {
-            encrypted: vec![EncryptedUpstream::Tcp {
+        let (resolver, metrics) =
+            owned_resolver(test_encrypted_config(vec![EncryptedUpstream::Tcp {
                 host: "127.0.0.1".into(),
                 port: address.port(),
-            }],
-            encrypted_configured: true,
-            ipv6: false,
-            read_etc_hosts: false,
-            use_system_resolvers: false,
-            ..Default::default()
-        });
+            }]));
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut sent = 0;
@@ -341,14 +295,11 @@ async fn protected_dns_tcp_retry_counts_both_sockets_for_its_resolver_owner() {
                         )
                     });
                     let (resolver, metrics) = owned_resolver(DnsConfig {
-                        servers: vec![upstream],
-                        use_system_resolvers: false,
-                        read_etc_hosts: false,
                         tfo_override,
                         capture_dns: Some(Arc::new(CaptureDnsContext::from_test_snapshot(
                             "resolver #1\n nameserver[0] : 127.0.0.1\n",
                         ))),
-                        ..Default::default()
+                        ..test_udp_config(vec![upstream])
                     });
                     let other = RuntimeMetrics::new();
                     other
@@ -405,15 +356,9 @@ async fn direct_doq_and_doh3_queries_use_the_resolver_owner() {
                 }
             };
             let (resolver, metrics) = owned_resolver(DnsConfig {
-                encrypted: vec![upstream],
-                encrypted_configured: true,
                 skip_cert_verify: true,
-                ipv6: false,
-                read_etc_hosts: false,
-                use_system_resolvers: false,
-                static_hosts: [("dns.example.test".into(), vec![Ipv4Addr::LOCALHOST.into()])]
-                    .into(),
-                ..Default::default()
+                static_hosts: loopback_static_host("dns.example.test"),
+                ..test_encrypted_config(vec![upstream])
             });
             let server = tokio::spawn(async move {
                 if doq {
@@ -462,13 +407,8 @@ async fn direct_doq_and_doh3_queries_use_the_resolver_owner() {
 async fn cancelled_dns_query_keeps_private_worker_retirement_and_only_counts_its_send() {
     tokio::time::timeout(Duration::from_secs(4), async {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (resolver, metrics) = owned_resolver(DnsConfig {
-            servers: vec![server.local_addr().unwrap()],
-            ipv6: false,
-            use_system_resolvers: false,
-            read_etc_hosts: false,
-            ..Default::default()
-        });
+        let (resolver, metrics) =
+            owned_resolver(test_udp_config(vec![server.local_addr().unwrap()]));
         let context = ConnectorDnsContext::new(None);
         let workers = context
             .scope(async { spike_transport::tasks::WorkerContext::capture() })
@@ -492,15 +432,12 @@ async fn dns_listeners_count_queued_udp_and_persistent_tcp_on_both_families() {
             IpAddr::V6(Ipv6Addr::LOCALHOST),
         ] {
             let (resolver, metrics) = owned_resolver(DnsConfig {
-                fake_ip_enabled: false,
-                use_system_resolvers: false,
-                read_etc_hosts: false,
                 static_hosts: [(
                     "listener.example.test".into(),
                     vec![IpAddr::from([203, 0, 113, 15])],
                 )]
                 .into(),
-                ..Default::default()
+                ..test_dns_config()
             });
             let (udp, tcp, local, tcp_local) = bind_test_pair(address);
             let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
@@ -625,14 +562,8 @@ async fn malformed_dns_tcp_frame_only_counts_bytes_actually_read() {
 async fn dns_listener_and_upstream_are_distinct_physical_sockets() {
     tokio::time::timeout(Duration::from_secs(4), async {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (resolver, metrics) = owned_resolver(DnsConfig {
-            servers: vec![upstream.local_addr().unwrap()],
-            ipv6: false,
-            fake_ip_enabled: false,
-            use_system_resolvers: false,
-            read_etc_hosts: false,
-            ..Default::default()
-        });
+        let (resolver, metrics) =
+            owned_resolver(test_udp_config(vec![upstream.local_addr().unwrap()]));
         let upstream_worker = tokio::spawn(async move {
             let mut buffer = [0; 512];
             let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
@@ -664,15 +595,12 @@ async fn dns_listener_and_upstream_are_distinct_physical_sockets() {
 async fn concurrent_dns_udp_replies_keep_each_response_and_the_physical_total() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (resolver, metrics) = owned_resolver(DnsConfig {
-            fake_ip_enabled: false,
-            use_system_resolvers: false,
-            read_etc_hosts: false,
             static_hosts: [(
                 "parallel.example.test".into(),
                 vec![IpAddr::from([203, 0, 113, 17])],
             )]
             .into(),
-            ..Default::default()
+            ..test_dns_config()
         });
         let (udp, tcp, local, _) = bind_test_pair(Ipv4Addr::LOCALHOST.into());
         let listener = tokio::spawn(run_hijack_pair(udp, tcp, resolver, false));

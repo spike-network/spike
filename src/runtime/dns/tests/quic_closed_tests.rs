@@ -87,11 +87,9 @@ async fn quic_dns_connection_closed_after_handshake_redials_at_once() {
             }
         };
         let resolver = DnsResolver::new(DnsConfig {
-            encrypted: vec![upstream.clone()],
             skip_cert_verify: true,
-            read_etc_hosts: false,
-            static_hosts: HashMap::from([(host.into(), vec![Ipv4Addr::LOCALHOST.into()])]),
-            ..Default::default()
+            static_hosts: loopback_static_host(host),
+            ..test_encrypted_config(vec![upstream.clone()])
         });
         let started = Instant::now();
         let query = build_query("closed.example.test", 1).unwrap();

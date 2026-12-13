@@ -54,13 +54,7 @@ async fn editor_dns_wire_traffic_never_uses_the_active_engines_counters() {
         let fixture = EditorDnsFixture::new(&profile);
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let source = crate::runtime::snapshot::new_dns_with_outbound(
-            DnsConfig {
-                servers: vec![server.local_addr().unwrap()],
-                ipv6: false,
-                use_system_resolvers: false,
-                read_etc_hosts: false,
-                ..Default::default()
-            },
+            test_udp_config(vec![server.local_addr().unwrap()]),
             Arc::new(Router::from_profile(&profile, fixture.root.clone())),
             fixture.active.clone(),
             GeoDb::empty(),
@@ -209,11 +203,7 @@ async fn editor_context_retirement_preserves_ownership_until_tasks_and_children_
         fixture.active.clone(),
     );
     let source = crate::runtime::snapshot::new_dns_with_outbound(
-        DnsConfig {
-            use_system_resolvers: false,
-            read_etc_hosts: false,
-            ..Default::default()
-        },
+        test_dns_config(),
         Arc::new(Router::from_profile(&profile, fixture.parent.clone())),
         Arc::clone(&active),
         GeoDb::empty(),
@@ -529,15 +519,11 @@ async fn editor_dns_fork_uses_its_own_router_for_dedicated_upstream_connections(
     let address = listener.local_addr().unwrap();
     let source = crate::runtime::snapshot::new_dns_with_outbound(
         DnsConfig {
-            encrypted: vec![EncryptedUpstream::Tcp {
+            follow_outbound: true,
+            ..test_encrypted_config(vec![EncryptedUpstream::Tcp {
                 host: "127.0.0.1".into(),
                 port: address.port(),
-            }],
-            encrypted_configured: true,
-            follow_outbound: true,
-            use_system_resolvers: false,
-            read_etc_hosts: false,
-            ..Default::default()
+            }])
         },
         Arc::clone(&router),
         Arc::clone(&fixture.active),

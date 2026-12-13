@@ -175,19 +175,14 @@ async fn proxy_endpoint_worker_inherits_snapshot_but_bootstrap_shadows_it() {
 
 #[tokio::test]
 async fn proxy_endpoint_host_doh_uses_the_existing_wire_exchange() {
-    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = doh.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let (mut stream, _) = doh.accept().await.unwrap();
-        let query = read_http_request(&mut stream).await;
+    let (address, task) = spawn_http_doh_once(|query| {
         assert_eq!(
-            parse_dns_question(&query).unwrap().name,
+            parse_dns_question(query).unwrap().name,
             "entry.proxy.example.test"
         );
-        let response = a_response(&query, Ipv4Addr::new(192, 0, 2, 16));
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).as_bytes()).await.unwrap();
-        stream.write_all(&response).await.unwrap();
-    });
+        a_response(query, Ipv4Addr::new(192, 0, 2, 16))
+    })
+    .await;
     let resolver = resolver_for(&format!(
         "[Host]\n*.proxy.example.test = server:http://{address}/dns-query\n"
     ));
@@ -359,28 +354,17 @@ async fn proxy_endpoint_ip_version_enables_ipv6_when_global_ipv6_is_off() {
 
 #[tokio::test]
 async fn proxy_endpoint_global_doh_is_used_when_no_host_mapping_matches() {
-    let doh = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = doh.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let (mut stream, _) = doh.accept().await.unwrap();
-        let query = read_http_request(&mut stream).await;
+    let (address, task) = spawn_http_doh_once(|query| {
         assert_eq!(
-            parse_dns_question(&query).unwrap().name,
+            parse_dns_question(query).unwrap().name,
             "entry.proxy.example.test"
         );
-        let response = a_response(&query, Ipv4Addr::new(192, 0, 2, 17));
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).as_bytes()).await.unwrap();
-        stream.write_all(&response).await.unwrap();
-    });
-    let resolver = DnsResolver::new(DnsConfig {
-        encrypted: vec![EncryptedUpstream::Doh {
-            url: format!("http://{address}/dns-query"),
-        }],
-        encrypted_configured: true,
-        read_etc_hosts: false,
-        use_system_resolvers: false,
-        ..Default::default()
-    });
+        a_response(query, Ipv4Addr::new(192, 0, 2, 17))
+    })
+    .await;
+    let resolver = DnsResolver::new(test_encrypted_config(vec![EncryptedUpstream::Doh {
+        url: format!("http://{address}/dns-query"),
+    }]));
     let result = DnsResolver::scope_proxy_resolver(
         Some(resolver),
         crate::runtime::outbound::resolve_addresses(

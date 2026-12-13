@@ -38,8 +38,7 @@ async fn resolver(store: Arc<FakeIpStore>, previous: Option<&DnsResolver>) -> Ar
         DnsConfig {
             ipv6: true,
             fake_ip_enabled: true,
-            read_etc_hosts: false,
-            ..Default::default()
+            ..test_dns_config()
         },
         None,
         store,
