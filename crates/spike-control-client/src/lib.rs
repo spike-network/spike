@@ -16,6 +16,26 @@ use std::time::Duration;
 
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+macro_rules! ensure_valid {
+    ($cond:expr, $variant:ident, $($arg:tt)+) => {
+        if !($cond) {
+            return Err(ControlClientError::$variant(format!($($arg)+)));
+        }
+    };
+}
+
+macro_rules! task_state {
+    ($enum:ident, $val:expr) => {
+        match $val {
+            $enum::Queued => TaskState::Queued,
+            $enum::Running => TaskState::Running,
+            $enum::Completed => TaskState::Completed,
+            $enum::Cancelled => TaskState::Cancelled,
+            $enum::Failed => TaskState::Failed,
+        }
+    };
+}
+
 /// Authentication attached to every control API request.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ControlAuth {
@@ -206,33 +226,10 @@ impl<G> ControlApiClientImpl<G> {
         generation: Option<&str>,
         timeout: Duration,
     ) -> Result<Self, ControlClientError> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let invalid = || {
-            ControlClientError::Configuration("invalid private control client configuration".into())
-        };
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| invalid())?;
-        let metadata = file.metadata().map_err(|_| invalid())?;
-        let uid = unsafe { libc::geteuid() };
-        if !metadata.is_file()
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.nlink() != 1
-            || (uid != 0 && metadata.uid() != uid)
-        {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        file.take(65537)
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid())?;
-        if bytes.len() > 65536 {
-            return Err(invalid());
-        }
+        let error_message = "invalid private control client configuration";
+        let invalid = || ControlClientError::Configuration(error_message.into());
         let config: ControlLocalClientConfig =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            read_private_json_file(path, 65536, true, error_message)?;
         if config.format != CONTROL_LOCAL_CLIENT_FORMAT
             || config.schema_version != 1
             || config.event_namespace.is_empty()
@@ -265,38 +262,15 @@ impl<G> ControlApiClientImpl<G> {
         path: &Path,
         timeout: Duration,
     ) -> Result<Self, ControlClientError> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
         #[derive(serde::Deserialize)]
         struct Connection {
             port: u16,
             token: String,
         }
 
-        let invalid =
-            || ControlClientError::Configuration("invalid private Mac app connection file".into());
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| invalid())?;
-        let metadata = file.metadata().map_err(|_| invalid())?;
-        let uid = unsafe { libc::geteuid() };
-        if !metadata.is_file()
-            || metadata.mode() & 0o777 != 0o600
-            || metadata.nlink() != 1
-            || metadata.uid() != uid
-        {
-            return Err(invalid());
-        }
-        let mut bytes = Vec::new();
-        file.take(4097)
-            .read_to_end(&mut bytes)
-            .map_err(|_| invalid())?;
-        if bytes.len() > 4096 {
-            return Err(invalid());
-        }
-        let connection: Connection = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let error_message = "invalid private Mac app connection file";
+        let invalid = || ControlClientError::Configuration(error_message.into());
+        let connection: Connection = read_private_json_file(path, 4096, false, error_message)?;
         if connection.port == 0
             || connection.token.len() != 64
             || !connection
@@ -395,32 +369,27 @@ impl<G> ControlApiClientImpl<G> {
         G: DeserializeOwned,
     {
         let status: ControlStatusPayload<G> = self.get_json("status")?;
-        if status.schema_version != CONTROL_STATUS_SCHEMA_VERSION {
-            return Err(ControlClientError::InvalidStatus(format!(
-                "schema version {} is not supported (expected {CONTROL_STATUS_SCHEMA_VERSION})",
-                status.schema_version
-            )));
-        }
-        if !status.ok {
-            return Err(ControlClientError::InvalidStatus(
-                "server reported ok=false".into(),
-            ));
-        }
+        ensure_valid!(
+            status.schema_version == CONTROL_STATUS_SCHEMA_VERSION,
+            InvalidStatus,
+            "schema version {} is not supported (expected {CONTROL_STATUS_SCHEMA_VERSION})",
+            status.schema_version
+        );
+        ensure_valid!(status.ok, InvalidStatus, "server reported ok=false");
         Ok(status)
     }
 
     pub fn outbound(&self) -> Result<ControlOutbound, ControlClientError> {
-        let outbound: ControlOutbound = self.get_json("outbound")?;
-        validate_control_outbound(outbound)
+        validate_control_outbound(self.get_json("outbound")?)
     }
 
     pub fn policies(&self) -> Result<ControlPolicies, ControlClientError> {
         let policies: ControlPolicies = self.get_json("policies")?;
-        if policies.schema_version != CONTROL_POLICIES_SCHEMA_VERSION || !policies.ok {
-            return Err(ControlClientError::InvalidStatus(
-                "policy inventory response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            policies.schema_version == CONTROL_POLICIES_SCHEMA_VERSION && policies.ok,
+            InvalidStatus,
+            "policy inventory response invariants are invalid"
+        );
         Ok(policies)
     }
 
@@ -428,14 +397,13 @@ impl<G> ControlApiClientImpl<G> {
         &self,
         request: &ControlOutboundRequest,
     ) -> Result<ControlOutbound, ControlClientError> {
-        let outbound: ControlOutbound = self.put_json_body("outbound", request)?;
-        validate_control_outbound(outbound)
+        validate_control_outbound(self.put_json_body("outbound", request)?)
     }
 
     pub fn set_global_policy(&self, policy: &str) -> Result<ControlOutbound, ControlClientError> {
-        let outbound: ControlOutbound =
-            self.put_json_body("outbound/global", &serde_json::json!({ "policy": policy }))?;
-        validate_control_outbound(outbound)
+        validate_control_outbound(
+            self.put_json_body("outbound/global", &serde_json::json!({ "policy": policy }))?,
+        )
     }
 
     pub fn metrics(&self) -> Result<ControlMetrics, ControlClientError> {
@@ -473,21 +441,21 @@ impl<G> ControlApiClientImpl<G> {
 
     pub fn performance(&self) -> Result<ControlPerformance, ControlClientError> {
         let performance: ControlPerformance = self.get_json("performance")?;
-        if performance.schema_version != CONTROL_PERFORMANCE_SCHEMA_VERSION || !performance.ok {
-            return Err(ControlClientError::InvalidStatus(
-                "performance response schema/ok is invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            performance.schema_version == CONTROL_PERFORMANCE_SCHEMA_VERSION && performance.ok,
+            InvalidStatus,
+            "performance response schema/ok is invalid"
+        );
         Ok(performance)
     }
 
     pub fn traffic_overview(&self) -> Result<ControlTrafficOverview, ControlClientError> {
         let overview: ControlTrafficOverview = self.get_json("traffic-overview")?;
-        if overview.schema_version != CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION || !overview.ok {
-            return Err(ControlClientError::InvalidStatus(
-                "traffic overview response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            overview.schema_version == CONTROL_TRAFFIC_OVERVIEW_SCHEMA_VERSION && overview.ok,
+            InvalidStatus,
+            "traffic overview response invariants are invalid"
+        );
         Ok(overview)
     }
 
@@ -497,14 +465,13 @@ impl<G> ControlApiClientImpl<G> {
     ) -> Result<ControlTrafficStatRecords, ControlClientError> {
         let records: ControlTrafficStatRecords =
             self.get_json(&format!("traffic-stat-records/{}", period.as_str()))?;
-        if records.schema_version != CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION
-            || !records.ok
-            || records.period != period
-        {
-            return Err(ControlClientError::InvalidStatus(
-                "traffic stat records response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            records.schema_version == CONTROL_TRAFFIC_STAT_RECORDS_SCHEMA_VERSION
+                && records.ok
+                && records.period == period,
+            InvalidStatus,
+            "traffic stat records response invariants are invalid"
+        );
         Ok(records)
     }
 
@@ -526,12 +493,12 @@ impl<G> ControlApiClientImpl<G> {
 
     pub fn preview_reload(&self) -> Result<ControlReloadPreview, ControlClientError> {
         let preview: ControlReloadPreview = self.post_json("reload/preview")?;
-        if preview.schema_version != CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION {
-            return Err(ControlClientError::InvalidReload(format!(
-                "reload preview schema version {} is not supported (expected {CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION})",
-                preview.schema_version
-            )));
-        }
+        ensure_valid!(
+            preview.schema_version == CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION,
+            InvalidReload,
+            "reload preview schema version {} is not supported (expected {CONTROL_RELOAD_PREVIEW_SCHEMA_VERSION})",
+            preview.schema_version
+        );
         let valid_shape = match preview.classification {
             ControlReloadClassification::Invalid => {
                 !preview.ok
@@ -548,11 +515,11 @@ impl<G> ControlApiClientImpl<G> {
                         == preview.classification
             }
         };
-        if !valid_shape {
-            return Err(ControlClientError::InvalidReload(
-                "reload preview invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            valid_shape,
+            InvalidReload,
+            "reload preview invariants are invalid"
+        );
         Ok(preview)
     }
 
@@ -561,37 +528,36 @@ impl<G> ControlApiClientImpl<G> {
         request: &ControlRouteExplainRequest,
     ) -> Result<ControlRouteExplanation, ControlClientError> {
         let explanation: ControlRouteExplanation = self.post_json_body("rules/explain", request)?;
-        if explanation.schema_version != CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION {
-            return Err(ControlClientError::InvalidRoute(format!(
-                "schema version {} is not supported (expected {CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION})",
-                explanation.schema_version
-            )));
-        }
-        if explanation.context.host.is_empty()
-            || explanation.context.port == 0
-            || explanation.context.protocol.is_empty()
-            || explanation.matched_rule.id.is_empty()
-            || explanation.matched_rule.kind.is_empty()
-            || explanation.rule_policy.is_empty()
-            || explanation.ok != explanation.resolution.error.is_none()
-            || (explanation.ok
-                && explanation.resolution.final_node.is_none()
-                && explanation.resolution.builtin_action.is_none())
-        {
-            return Err(ControlClientError::InvalidRoute(
-                "route explanation invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            explanation.schema_version == CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION,
+            InvalidRoute,
+            "schema version {} is not supported (expected {CONTROL_ROUTE_EXPLAIN_SCHEMA_VERSION})",
+            explanation.schema_version
+        );
+        ensure_valid!(
+            !(explanation.context.host.is_empty()
+                || explanation.context.port == 0
+                || explanation.context.protocol.is_empty()
+                || explanation.matched_rule.id.is_empty()
+                || explanation.matched_rule.kind.is_empty()
+                || explanation.rule_policy.is_empty()
+                || explanation.ok != explanation.resolution.error.is_none()
+                || (explanation.ok
+                    && explanation.resolution.final_node.is_none()
+                    && explanation.resolution.builtin_action.is_none())),
+            InvalidRoute,
+            "route explanation invariants are invalid"
+        );
         Ok(explanation)
     }
 
     pub fn providers(&self) -> Result<ControlProviders, ControlClientError> {
         let providers: ControlProviders = self.get_json("providers")?;
-        if providers.schema_version != CONTROL_PROVIDERS_SCHEMA_VERSION || !providers.ok {
-            return Err(ControlClientError::InvalidReload(
-                "provider list response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            providers.schema_version == CONTROL_PROVIDERS_SCHEMA_VERSION && providers.ok,
+            InvalidReload,
+            "provider list response invariants are invalid"
+        );
         Ok(providers)
     }
 
@@ -619,16 +585,15 @@ impl<G> ControlApiClientImpl<G> {
             } else {
                 self.post_json("providers/refresh")?
             };
-        if refreshed.schema_version != CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION
-            || !refreshed.ok
-            || !refreshed.reload.ok
-            || refreshed.reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION
-            || refreshed.reload.revision == 0
-        {
-            return Err(ControlClientError::InvalidReload(
-                "provider refresh response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            refreshed.schema_version == CONTROL_PROVIDER_REFRESH_SCHEMA_VERSION
+                && refreshed.ok
+                && refreshed.reload.ok
+                && refreshed.reload.schema_version == CONTROL_RELOAD_SCHEMA_VERSION
+                && refreshed.reload.revision != 0,
+            InvalidReload,
+            "provider refresh response invariants are invalid"
+        );
         // providers inventory is optional for older cores; accept empty.
         Ok(refreshed)
     }
@@ -691,23 +656,13 @@ impl<G> ControlApiClientImpl<G> {
         member: &str,
         retest_active: bool,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        let body = if retest_active {
-            serde_json::json!({ "group": group, "member": member })
-        } else {
-            serde_json::json!({
-                "group": group,
-                "member": member,
-                "retest_active": false,
-            })
-        };
-        let selection: ControlGroupSelection = self.post_json_body("select", &body)?;
-        validate_group_payload(selection.schema_version, selection.ok, "group selection")?;
-        if retest_active && selection.active_retest.is_none() {
-            return Err(ControlClientError::InvalidGroup(
-                "server did not confirm the requested active-route retest".into(),
-            ));
-        }
-        Ok(selection)
+        self.mutate_group_selection(
+            Method::POST,
+            group,
+            Some(member),
+            retest_active,
+            "group selection",
+        )
     }
 
     pub fn clear_group_selection(
@@ -722,27 +677,42 @@ impl<G> ControlApiClientImpl<G> {
         group: &str,
         retest_active: bool,
     ) -> Result<ControlGroupSelection, ControlClientError> {
-        let body = if retest_active {
-            serde_json::json!({ "group": group })
-        } else {
-            serde_json::json!({ "group": group, "retest_active": false })
-        };
-        let selection: ControlGroupSelection = self.delete_json_body("select", &body)?;
-        validate_group_payload(
-            selection.schema_version,
-            selection.ok,
+        self.mutate_group_selection(
+            Method::DELETE,
+            group,
+            None,
+            retest_active,
             "group selection clear",
-        )?;
-        if selection.override_active {
-            return Err(ControlClientError::InvalidGroup(
-                "cleared group selection still reports an active override".into(),
-            ));
+        )
+    }
+
+    fn mutate_group_selection(
+        &self,
+        method: Method,
+        group: &str,
+        member: Option<&str>,
+        retest_active: bool,
+        operation: &str,
+    ) -> Result<ControlGroupSelection, ControlClientError> {
+        let mut body = serde_json::json!({ "group": group });
+        if let Some(member) = member {
+            body["member"] = serde_json::json!(member);
         }
-        if retest_active && selection.active_retest.is_none() {
-            return Err(ControlClientError::InvalidGroup(
-                "server did not confirm the requested active-route retest".into(),
-            ));
+        if !retest_active {
+            body["retest_active"] = serde_json::json!(false);
         }
+        let selection: ControlGroupSelection = self.request_json_body(method, "select", &body)?;
+        validate_group_payload(selection.schema_version, selection.ok, operation)?;
+        ensure_valid!(
+            member.is_some() || !selection.override_active,
+            InvalidGroup,
+            "cleared group selection still reports an active override"
+        );
+        ensure_valid!(
+            !retest_active || selection.active_retest.is_some(),
+            InvalidGroup,
+            "server did not confirm the requested active-route retest"
+        );
         Ok(selection)
     }
 
@@ -755,20 +725,19 @@ impl<G> ControlApiClientImpl<G> {
             "groups/test",
             &serde_json::json!({ "group": group, "member": member }),
         )?;
-        if test.schema_version != CONTROL_GROUP_SCHEMA_VERSION {
-            return Err(ControlClientError::InvalidGroup(format!(
-                "group test schema version {} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})",
-                test.schema_version
-            )));
-        }
-        if test.results.is_empty()
-            || test.ok != test.results.iter().all(|result| result.ok)
-            || test.results.iter().any(group_test_result_is_invalid)
-        {
-            return Err(ControlClientError::InvalidGroup(
-                "group test result invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            test.schema_version == CONTROL_GROUP_SCHEMA_VERSION,
+            InvalidGroup,
+            "group test schema version {} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})",
+            test.schema_version
+        );
+        ensure_valid!(
+            !(test.results.is_empty()
+                || test.ok != test.results.iter().all(|result| result.ok)
+                || test.results.iter().any(group_test_result_is_invalid)),
+            InvalidGroup,
+            "group test result invariants are invalid"
+        );
         Ok(test)
     }
 
@@ -790,43 +759,50 @@ impl<G> ControlApiClientImpl<G> {
         limit: usize,
     ) -> Result<ControlGroupTestTasks, ControlClientError> {
         let tasks: ControlGroupTestTasks = self.get_json(&format!("group-tests?limit={limit}"))?;
-        if tasks.schema_version != CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION || !tasks.ok {
-            return Err(ControlClientError::InvalidGroup(format!(
-                "group test task list schema/ok is invalid (schema_version={}, ok={})",
-                tasks.schema_version, tasks.ok
-            )));
-        }
+        ensure_valid!(
+            tasks.schema_version == CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION && tasks.ok,
+            InvalidGroup,
+            "group test task list schema/ok is invalid (schema_version={}, ok={})",
+            tasks.schema_version,
+            tasks.ok
+        );
         for task in &tasks.tasks {
             validate_group_test_task(task)?;
         }
         for task in &tasks.active_tasks {
             validate_group_test_task(task)?;
-            if matches!(
-                task.status,
-                ControlGroupTestTaskStatus::Completed
-                    | ControlGroupTestTaskStatus::Cancelled
-                    | ControlGroupTestTaskStatus::Failed
-            ) {
-                return Err(ControlClientError::InvalidGroup(
-                    "group test active task list contains a terminal task".into(),
-                ));
-            }
+            ensure_valid!(
+                !task_state!(ControlGroupTestTaskStatus, task.status).is_terminal(),
+                InvalidGroup,
+                "group test active task list contains a terminal task"
+            );
         }
         Ok(tasks)
     }
 
     pub fn group_test_task(&self, id: u64) -> Result<ControlGroupTestTask, ControlClientError> {
-        let task: ControlGroupTestTask = self.get_json(&format!("group-tests/{id}"))?;
-        validate_requested_group_test_task(&task, id)?;
-        Ok(task)
+        self.request_group_test_task(Method::GET, id)
     }
 
     pub fn cancel_group_test_task(
         &self,
         id: u64,
     ) -> Result<ControlGroupTestTask, ControlClientError> {
-        let task: ControlGroupTestTask = self.delete_json(&format!("group-tests/{id}"))?;
-        validate_requested_group_test_task(&task, id)?;
+        self.request_group_test_task(Method::DELETE, id)
+    }
+
+    fn request_group_test_task(
+        &self,
+        method: Method,
+        id: u64,
+    ) -> Result<ControlGroupTestTask, ControlClientError> {
+        let task: ControlGroupTestTask = self.request_json(method, &format!("group-tests/{id}"))?;
+        validate_group_test_task(&task)?;
+        ensure_valid!(
+            task.id == id,
+            InvalidGroup,
+            "group test task response does not match the request"
+        );
         Ok(task)
     }
 
@@ -845,12 +821,13 @@ impl<G> ControlApiClientImpl<G> {
     ) -> Result<ControlThroughputTestTasks, ControlClientError> {
         let tasks: ControlThroughputTestTasks =
             self.get_json(&format!("throughput-tests?limit={limit}"))?;
-        if tasks.schema_version != CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION || !tasks.ok {
-            return Err(ControlClientError::InvalidThroughput(format!(
-                "throughput task list schema/ok is invalid (schema_version={}, ok={})",
-                tasks.schema_version, tasks.ok
-            )));
-        }
+        ensure_valid!(
+            tasks.schema_version == CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION && tasks.ok,
+            InvalidThroughput,
+            "throughput task list schema/ok is invalid (schema_version={}, ok={})",
+            tasks.schema_version,
+            tasks.ok
+        );
         for task in &tasks.tasks {
             validate_throughput_test_task(task)?;
         }
@@ -861,29 +838,41 @@ impl<G> ControlApiClientImpl<G> {
         &self,
         id: u64,
     ) -> Result<ControlThroughputTestTask, ControlClientError> {
-        let task: ControlThroughputTestTask = self.get_json(&format!("throughput-tests/{id}"))?;
-        validate_requested_throughput_test_task(&task, id)?;
-        Ok(task)
+        self.request_throughput_test_task(Method::GET, id)
     }
 
     pub fn cancel_throughput_test(
         &self,
         id: u64,
     ) -> Result<ControlThroughputTestTask, ControlClientError> {
+        self.request_throughput_test_task(Method::DELETE, id)
+    }
+
+    fn request_throughput_test_task(
+        &self,
+        method: Method,
+        id: u64,
+    ) -> Result<ControlThroughputTestTask, ControlClientError> {
         let task: ControlThroughputTestTask =
-            self.delete_json(&format!("throughput-tests/{id}"))?;
-        validate_requested_throughput_test_task(&task, id)?;
+            self.request_json(method, &format!("throughput-tests/{id}"))?;
+        validate_throughput_test_task(&task)?;
+        ensure_valid!(
+            task.id == id,
+            InvalidThroughput,
+            "throughput test response does not match the request"
+        );
         Ok(task)
     }
 
     pub fn connections(&self) -> Result<ControlConnections, ControlClientError> {
         let connections: ControlConnections = self.get_json("connections")?;
-        if connections.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION || !connections.ok {
-            return Err(ControlClientError::InvalidConnection(format!(
-                "connection list schema/ok is invalid (schema_version={}, ok={})",
-                connections.schema_version, connections.ok
-            )));
-        }
+        ensure_valid!(
+            connections.schema_version == CONTROL_CONNECTION_SCHEMA_VERSION && connections.ok,
+            InvalidConnection,
+            "connection list schema/ok is invalid (schema_version={}, ok={})",
+            connections.schema_version,
+            connections.ok
+        );
         Ok(connections)
     }
 
@@ -920,11 +909,11 @@ impl<G> ControlApiClientImpl<G> {
             None => "http-capture/records".into(),
         };
         let records: ControlHttpCaptureRecords = self.get_json(&path)?;
-        if records.schema_version != CONTROL_HTTP_CAPTURE_SCHEMA_VERSION || !records.ok {
-            return Err(ControlClientError::InvalidConnection(
-                "HTTP capture records response is incompatible".into(),
-            ));
-        }
+        ensure_valid!(
+            records.schema_version == CONTROL_HTTP_CAPTURE_SCHEMA_VERSION && records.ok,
+            InvalidConnection,
+            "HTTP capture records response is incompatible"
+        );
         Ok(records)
     }
 
@@ -963,14 +952,13 @@ impl<G> ControlApiClientImpl<G> {
 
     pub fn kill_connection(&self, id: u64) -> Result<ControlConnectionKill, ControlClientError> {
         let killed: ControlConnectionKill = self.delete_json(&format!("connections/{id}"))?;
-        if killed.schema_version != CONTROL_CONNECTION_SCHEMA_VERSION
-            || !killed.ok
-            || killed.id != id
-        {
-            return Err(ControlClientError::InvalidConnection(
-                "connection kill response does not match the request".into(),
-            ));
-        }
+        ensure_valid!(
+            killed.schema_version == CONTROL_CONNECTION_SCHEMA_VERSION
+                && killed.ok
+                && killed.id == id,
+            InvalidConnection,
+            "connection kill response does not match the request"
+        );
         Ok(killed)
     }
 
@@ -1036,22 +1024,22 @@ impl<G> ControlApiClientImpl<G> {
 
     pub fn flush_dns(&self) -> Result<ControlDnsFlush, ControlClientError> {
         let flushed: ControlDnsFlush = self.post_json("dns/flush")?;
-        if flushed.schema_version != CONTROL_DNS_SCHEMA_VERSION || !flushed.ok {
-            return Err(ControlClientError::InvalidDns(
-                "DNS flush response schema/ok is invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            flushed.schema_version == CONTROL_DNS_SCHEMA_VERSION && flushed.ok,
+            InvalidDns,
+            "DNS flush response schema/ok is invalid"
+        );
         Ok(flushed)
     }
 
     pub fn geoip_lookup(&self, ip: IpAddr) -> Result<ControlGeoIpLookup, ControlClientError> {
         let lookup: ControlGeoIpLookup =
             self.post_json_body("geoip/lookup", &ControlGeoIpLookupRequest { ip })?;
-        if lookup.schema_version != CONTROL_GEOIP_SCHEMA_VERSION || !lookup.ok || lookup.ip != ip {
-            return Err(ControlClientError::InvalidGeoIp(
-                "GeoIP lookup response invariants are invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            lookup.schema_version == CONTROL_GEOIP_SCHEMA_VERSION && lookup.ok && lookup.ip == ip,
+            InvalidGeoIp,
+            "GeoIP lookup response invariants are invalid"
+        );
         Ok(lookup)
     }
 
@@ -1065,11 +1053,11 @@ impl<G> ControlApiClientImpl<G> {
                 query: query.to_string(),
             },
         )?;
-        if lookup.schema_version != CONTROL_VIRTUAL_IP_SCHEMA_VERSION || !lookup.ok {
-            return Err(ControlClientError::InvalidVirtualIp(
-                "virtual IP response schema/ok is invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            lookup.schema_version == CONTROL_VIRTUAL_IP_SCHEMA_VERSION && lookup.ok,
+            InvalidVirtualIp,
+            "virtual IP response schema/ok is invalid"
+        );
         Ok(lookup)
     }
 
@@ -1078,11 +1066,11 @@ impl<G> ControlApiClientImpl<G> {
         request: &ControlHttpProbeRequest,
     ) -> Result<ControlHttpProbe, ControlClientError> {
         let probe: ControlHttpProbe = self.post_json_body("http/probe", request)?;
-        if probe.schema_version != CONTROL_HTTP_PROBE_SCHEMA_VERSION || probe.url != request.url {
-            return Err(ControlClientError::InvalidHttpProbe(
-                "HTTP probe response schema/URL is invalid".into(),
-            ));
-        }
+        ensure_valid!(
+            probe.schema_version == CONTROL_HTTP_PROBE_SCHEMA_VERSION && probe.url == request.url,
+            InvalidHttpProbe,
+            "HTTP probe response schema/URL is invalid"
+        );
         Ok(probe)
     }
 
@@ -1143,16 +1131,7 @@ impl<G> ControlApiClientImpl<G> {
         path: &str,
         body: &B,
     ) -> Result<T, ControlClientError> {
-        let endpoint = self.endpoint(path)?;
-        let body = serde_json::to_vec(body).map_err(|error| {
-            ControlClientError::Configuration(format!("cannot encode request JSON: {error}"))
-        })?;
-        let request = self
-            .client
-            .post(endpoint.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        self.execute_json(endpoint, request)
+        self.request_json_body(Method::POST, path, body)
     }
 
     pub fn put_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
@@ -1160,20 +1139,20 @@ impl<G> ControlApiClientImpl<G> {
         path: &str,
         body: &B,
     ) -> Result<T, ControlClientError> {
-        let endpoint = self.endpoint(path)?;
-        let body = serde_json::to_vec(body).map_err(|error| {
-            ControlClientError::Configuration(format!("cannot encode request JSON: {error}"))
-        })?;
-        let request = self
-            .client
-            .put(endpoint.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        self.execute_json(endpoint, request)
+        self.request_json_body(Method::PUT, path, body)
     }
 
     pub fn delete_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ControlClientError> {
+        self.request_json_body(Method::DELETE, path, body)
+    }
+
+    fn request_json_body<T: DeserializeOwned, B: Serialize + ?Sized>(
+        &self,
+        method: Method,
         path: &str,
         body: &B,
     ) -> Result<T, ControlClientError> {
@@ -1183,7 +1162,7 @@ impl<G> ControlApiClientImpl<G> {
         })?;
         let request = self
             .client
-            .delete(endpoint.clone())
+            .request(method, endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         self.execute_json(endpoint, request)
@@ -1258,6 +1237,69 @@ impl<G> ControlApiClientImpl<G> {
     }
 }
 
+#[cfg(unix)]
+fn read_private_json_file<T: DeserializeOwned>(
+    path: &Path,
+    max_bytes: usize,
+    allow_root: bool,
+    error_message: &str,
+) -> Result<T, ControlClientError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let invalid = || ControlClientError::Configuration(error_message.into());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(|_| invalid())?;
+    let uid = unsafe { libc::geteuid() };
+    let owner_ok = metadata.uid() == uid || (allow_root && uid == 0);
+    if !metadata.is_file() || metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 || !owner_ok
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    if bytes.len() > max_bytes {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+#[derive(Clone, Copy)]
+enum TaskState {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl TaskState {
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+
+    fn valid_lifecycle(
+        self,
+        started: Option<u64>,
+        completed: Option<u64>,
+        cancel_requested: bool,
+        error: Option<&str>,
+    ) -> bool {
+        self.is_terminal() == completed.is_some()
+            && match self {
+                Self::Queued => started.is_none() && error.is_none(),
+                Self::Running | Self::Completed => started.is_some() && error.is_none(),
+                Self::Cancelled => cancel_requested && error.is_none(),
+                Self::Failed => error.is_some_and(|error| !error.is_empty()),
+            }
+    }
+}
+
 fn validate_provider_refresh_task(
     task: &ControlProviderRefreshTask,
 ) -> Result<(), ControlClientError> {
@@ -1303,36 +1345,31 @@ fn validate_provider_refresh_task(
 }
 
 fn validate_reload(reload: &ControlReload) -> Result<(), ControlClientError> {
-    if reload.schema_version != CONTROL_RELOAD_SCHEMA_VERSION {
-        return Err(ControlClientError::InvalidReload(format!(
-            "reload schema version {} is not supported (expected {CONTROL_RELOAD_SCHEMA_VERSION})",
-            reload.schema_version
-        )));
-    }
-    if !reload.ok {
-        return Err(ControlClientError::InvalidReload(
-            "server reported reload ok=false".into(),
-        ));
-    }
-    if reload.classification
-        != classification_for_changes(&reload.hot_applied, &reload.restart_required)
-        || reload.classification == ControlReloadClassification::Invalid
-    {
-        return Err(ControlClientError::InvalidReload(
-            "reload change classification is invalid".into(),
-        ));
-    }
+    ensure_valid!(
+        reload.schema_version == CONTROL_RELOAD_SCHEMA_VERSION,
+        InvalidReload,
+        "reload schema version {} is not supported (expected {CONTROL_RELOAD_SCHEMA_VERSION})",
+        reload.schema_version
+    );
+    ensure_valid!(reload.ok, InvalidReload, "server reported reload ok=false");
+    ensure_valid!(
+        reload.classification
+            == classification_for_changes(&reload.hot_applied, &reload.restart_required)
+            && reload.classification != ControlReloadClassification::Invalid,
+        InvalidReload,
+        "reload change classification is invalid"
+    );
     Ok(())
 }
 
 fn validate_http_capture_status(
     status: ControlHttpCaptureStatus,
 ) -> Result<ControlHttpCaptureStatus, ControlClientError> {
-    if status.schema_version != CONTROL_HTTP_CAPTURE_SCHEMA_VERSION || !status.ok {
-        return Err(ControlClientError::InvalidConnection(
-            "HTTP capture status response is incompatible".into(),
-        ));
-    }
+    ensure_valid!(
+        status.schema_version == CONTROL_HTTP_CAPTURE_SCHEMA_VERSION && status.ok,
+        InvalidConnection,
+        "HTTP capture status response is incompatible"
+    );
     Ok(status)
 }
 
@@ -1376,11 +1413,11 @@ fn validate_control_outbound(
         OutboundMode::Global => outbound.global_policy.is_some(),
         OutboundMode::Direct | OutboundMode::Rule => true,
     };
-    if outbound.schema_version != CONTROL_OUTBOUND_SCHEMA_VERSION || !outbound.ok || !valid_policy {
-        return Err(ControlClientError::InvalidStatus(
-            "outbound mode response invariants are invalid".into(),
-        ));
-    }
+    ensure_valid!(
+        outbound.schema_version == CONTROL_OUTBOUND_SCHEMA_VERSION && outbound.ok && valid_policy,
+        InvalidStatus,
+        "outbound mode response invariants are invalid"
+    );
     Ok(outbound)
 }
 
@@ -1389,148 +1426,73 @@ fn validate_group_payload(
     ok: bool,
     operation: &str,
 ) -> Result<(), ControlClientError> {
-    if schema_version != CONTROL_GROUP_SCHEMA_VERSION {
-        return Err(ControlClientError::InvalidGroup(format!(
-            "{operation} schema version {schema_version} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})"
-        )));
-    }
-    if !ok {
-        return Err(ControlClientError::InvalidGroup(format!(
-            "server reported {operation} ok=false"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_requested_group_test_task(
-    task: &ControlGroupTestTask,
-    expected_id: u64,
-) -> Result<(), ControlClientError> {
-    validate_group_test_task(task)?;
-    if task.id != expected_id {
-        return Err(ControlClientError::InvalidGroup(
-            "group test task response does not match the request".into(),
-        ));
-    }
+    ensure_valid!(
+        schema_version == CONTROL_GROUP_SCHEMA_VERSION,
+        InvalidGroup,
+        "{operation} schema version {schema_version} is not supported (expected {CONTROL_GROUP_SCHEMA_VERSION})"
+    );
+    ensure_valid!(ok, InvalidGroup, "server reported {operation} ok=false");
     Ok(())
 }
 
 fn validate_group_test_task(task: &ControlGroupTestTask) -> Result<(), ControlClientError> {
-    let terminal = matches!(
-        task.status,
-        ControlGroupTestTaskStatus::Completed
-            | ControlGroupTestTaskStatus::Cancelled
-            | ControlGroupTestTaskStatus::Failed
-    );
-    let valid_status = match task.status {
-        ControlGroupTestTaskStatus::Queued => {
-            task.started_at_unix_ms.is_none()
-                && task.completed_at_unix_ms.is_none()
-                && task.completed == 0
-                && task.results.is_empty()
-                && task.result_ok.is_none()
-                && task.error.is_none()
+    let state = task_state!(ControlGroupTestTaskStatus, task.status);
+    let valid_state_fields = match state {
+        TaskState::Queued => {
+            task.completed == 0 && task.results.is_empty() && task.result_ok.is_none()
         }
-        ControlGroupTestTaskStatus::Running => {
-            task.started_at_unix_ms.is_some()
-                && task.completed_at_unix_ms.is_none()
-                && task.result_ok.is_none()
-                && task.error.is_none()
-        }
-        ControlGroupTestTaskStatus::Completed => {
-            task.started_at_unix_ms.is_some()
-                && task.completed_at_unix_ms.is_some()
-                && task.completed == task.total
+        TaskState::Completed => {
+            task.completed == task.total
                 && task.result_ok == Some(task.results.iter().all(|result| result.ok))
-                && task.error.is_none()
         }
-        ControlGroupTestTaskStatus::Cancelled => {
-            task.cancel_requested
-                && task.completed_at_unix_ms.is_some()
-                && task.result_ok.is_none()
-                && task.error.is_none()
-        }
-        ControlGroupTestTaskStatus::Failed => {
-            task.completed_at_unix_ms.is_some()
-                && task.result_ok.is_none()
-                && task.error.as_ref().is_some_and(|error| !error.is_empty())
-        }
+        TaskState::Running | TaskState::Cancelled | TaskState::Failed => task.result_ok.is_none(),
     };
-    if task.schema_version != CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION
-        || task.id == 0
-        || task.group.is_empty()
-        || task.total == 0
-        || task.completed > task.total
-        || task.results.len() != task.completed
-        || task.results.iter().any(group_test_result_is_invalid)
-        || terminal != task.completed_at_unix_ms.is_some()
-        || !valid_status
-    {
-        return Err(ControlClientError::InvalidGroup(
-            "group test task invariants are invalid".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_requested_throughput_test_task(
-    task: &ControlThroughputTestTask,
-    expected_id: u64,
-) -> Result<(), ControlClientError> {
-    validate_throughput_test_task(task)?;
-    if task.id != expected_id {
-        return Err(ControlClientError::InvalidThroughput(
-            "throughput test response does not match the request".into(),
-        ));
-    }
+    ensure_valid!(
+        task.schema_version == CONTROL_GROUP_TEST_TASK_SCHEMA_VERSION
+            && task.id != 0
+            && !task.group.is_empty()
+            && task.total != 0
+            && task.completed <= task.total
+            && task.results.len() == task.completed
+            && !task.results.iter().any(group_test_result_is_invalid)
+            && valid_state_fields
+            && state.valid_lifecycle(
+                task.started_at_unix_ms,
+                task.completed_at_unix_ms,
+                task.cancel_requested,
+                task.error.as_deref(),
+            ),
+        InvalidGroup,
+        "group test task invariants are invalid"
+    );
     Ok(())
 }
 
 fn validate_throughput_test_task(
     task: &ControlThroughputTestTask,
 ) -> Result<(), ControlClientError> {
-    let terminal = task.status.is_terminal();
-    let valid_status = match task.status {
-        ControlThroughputTestStatus::Queued => {
-            task.started_at_unix_ms.is_none()
-                && task.completed_at_unix_ms.is_none()
-                && task.bytes == 0
-                && task.bytes_per_second == 0
-                && task.error.is_none()
-        }
-        ControlThroughputTestStatus::Running => {
-            task.started_at_unix_ms.is_some()
-                && task.completed_at_unix_ms.is_none()
-                && task.error.is_none()
-        }
-        ControlThroughputTestStatus::Completed => {
-            task.started_at_unix_ms.is_some()
-                && task.completed_at_unix_ms.is_some()
-                && task.error.is_none()
-        }
-        ControlThroughputTestStatus::Cancelled => {
-            task.cancel_requested && task.completed_at_unix_ms.is_some() && task.error.is_none()
-        }
-        ControlThroughputTestStatus::Failed => {
-            task.completed_at_unix_ms.is_some()
-                && task.error.as_ref().is_some_and(|error| !error.is_empty())
-        }
-    };
-    if task.schema_version != CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION
-        || task.id == 0
-        || task.policy.is_empty()
-        || task.url.is_empty()
-        || task.concurrency == 0
-        || task.duration_ms == 0
-        || task.byte_limit == 0
-        || task.bytes > task.byte_limit
-        || terminal != task.completed_at_unix_ms.is_some()
-        || !valid_status
-    {
-        return Err(ControlClientError::InvalidThroughput(
-            "throughput task invariants are invalid".into(),
-        ));
-    }
+    let state = task_state!(ControlThroughputTestStatus, task.status);
+    let valid_state_fields =
+        !matches!(state, TaskState::Queued) || (task.bytes == 0 && task.bytes_per_second == 0);
+    ensure_valid!(
+        task.schema_version == CONTROL_THROUGHPUT_TEST_SCHEMA_VERSION
+            && task.id != 0
+            && !task.policy.is_empty()
+            && !task.url.is_empty()
+            && task.concurrency != 0
+            && task.duration_ms != 0
+            && task.byte_limit != 0
+            && task.bytes <= task.byte_limit
+            && valid_state_fields
+            && state.valid_lifecycle(
+                task.started_at_unix_ms,
+                task.completed_at_unix_ms,
+                task.cancel_requested,
+                task.error.as_deref(),
+            ),
+        InvalidThroughput,
+        "throughput task invariants are invalid"
+    );
     Ok(())
 }
 
