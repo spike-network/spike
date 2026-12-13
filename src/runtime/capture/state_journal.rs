@@ -350,6 +350,7 @@ pub(crate) fn read_private_json_journal<T: DeserializeOwned>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParentSync {
     BestEffort,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Strict,
 }
 
@@ -475,6 +476,7 @@ pub(crate) fn sync_parent(parent: &Path) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn sync_parent_strict(parent: &Path, label: &str) -> Result<()> {
     let dir_label = label.strip_suffix(" journal").unwrap_or(label);
     std::fs::File::open(parent)
