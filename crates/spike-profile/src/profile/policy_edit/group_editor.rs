@@ -1,6 +1,6 @@
 //! Offline, annotation-preserving policy group editing for native clients.
 
-use crate::profile::{Entry, ParseOptions, parse_group_body, parse_str};
+use crate::profile::{Entry, ParseOptions, parse_group_body, parse_physical_str, parse_str};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,10 +97,7 @@ pub fn delete_proxy_profile_entry(
     let mut result = source.to_string();
     result.replace_range(offset..offset + selected.raw_line.len(), "");
     crate::profile::proxy_profile_entries(&result)?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
     let mut candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
     if !candidate
@@ -149,14 +146,7 @@ pub fn parse_group_definition(body: &str) -> Result<GroupDefinition, String> {
 }
 
 pub fn group_profile_entries(source: &str) -> Result<Vec<GroupProfileEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut result = Vec::new();
     for section in profile.sections_named("Proxy Group") {
@@ -294,10 +284,7 @@ fn replace_group_profile_entry(
 }
 
 fn validate_group_edit(source: &str, candidate: &str) -> Result<(), String> {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
     let profile = parse_str(candidate, &options).map_err(|error| error.to_string())?;
     crate::profile::base::validate_local_edit(&original, &profile)
@@ -422,14 +409,7 @@ pub fn delete_group_profile_entry(
         .sum();
     let mut result = source.to_string();
     result.replace_range(offset..offset + selected.raw_line.len(), "");
-    let profile = parse_str(
-        &result,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(&result).map_err(|error| error.to_string())?;
     if !profile
         .all_policy_names()
         .iter()

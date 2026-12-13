@@ -640,11 +640,12 @@ fn expand_one(
             if state.budget_exhausted {
                 break;
             }
-            let text = match entry {
-                Entry::List { value, .. } => value.clone(),
-                Entry::KeyValue { key, value, .. } => format!("{key} = {value}"),
-                Entry::Named { name, body, .. } => format!("{name} = {body}"),
-                _ => continue,
+            let text = if let Some((left, right)) = entry.kv_or_named() {
+                format!("{left} = {right}")
+            } else if let Entry::List { value, .. } = entry {
+                value.clone()
+            } else {
+                continue;
             };
             if is_comment_or_empty(&text) {
                 continue;
@@ -1133,22 +1134,20 @@ pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diag
     }
     for section in profile.sections_named("Host") {
         for entry in &section.entries {
-            let (name, line, file) = match entry {
-                Entry::Named {
-                    name, line, file, ..
-                }
-                | Entry::KeyValue {
-                    key: name,
-                    line,
-                    file,
-                    ..
-                } => (name.as_str(), *line, file.as_deref()),
-                _ => continue,
+            let Some((name, _)) = entry.kv_or_named() else {
+                continue;
             };
             let Some((set_type, reference)) = host_set_reference(name) else {
                 continue;
             };
-            let report = expand_set_reference(profile, set_type, reference, line, file, options);
+            let report = expand_set_reference(
+                profile,
+                set_type,
+                reference,
+                entry.line(),
+                entry.file().map(PathBuf::as_path),
+                options,
+            );
             diagnostics.extend(report.diagnostics);
         }
     }
@@ -1184,9 +1183,8 @@ pub fn collect_remote_rulesets(
     }
     for section in profile.sections_named("Host") {
         for entry in &section.entries {
-            let name = match entry {
-                Entry::Named { name, .. } | Entry::KeyValue { key: name, .. } => name,
-                _ => continue,
+            let Some((name, _)) = entry.kv_or_named() else {
+                continue;
             };
             let Some((_, reference)) = host_set_reference(name) else {
                 continue;

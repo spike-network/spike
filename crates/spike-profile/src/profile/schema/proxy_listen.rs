@@ -182,14 +182,8 @@ pub fn serialize_proxy_listener_fields(
         ProxyListenProtocol::Http => "http-listen",
         ProxyListenProtocol::Socks5 => "socks5-listen",
     };
-    let parsed = crate::profile::parse_str(
-        &format!("[General]\n{key} = {value}\n"),
-        &crate::profile::ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "listener configuration cannot be represented on one profile line")?;
+    let parsed = crate::profile::parse_physical_str(&format!("[General]\n{key} = {value}\n"))
+        .map_err(|_| "listener configuration cannot be represented on one profile line")?;
     let mut kv_entries = parsed
         .sections
         .iter()

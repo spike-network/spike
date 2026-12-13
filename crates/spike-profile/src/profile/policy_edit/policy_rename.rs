@@ -31,10 +31,7 @@ pub fn rename_policy_profile_entries(
     expected_raw_line: &str,
     name: &str,
 ) -> Result<PolicyRenameResult, String> {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let original = parse_str(source, &options).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let (selected_section, old) = original

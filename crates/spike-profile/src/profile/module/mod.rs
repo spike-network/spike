@@ -8,7 +8,9 @@
 //! from the Profile directory.
 
 use crate::profile::ast::{Entry, Meta, Profile, Section};
-use crate::profile::parse::{ParseError, ParseOptions, parse_str, read_bounded_text};
+use crate::profile::parse::{
+    ParseError, ParseOptions, parse_physical_str, parse_str, read_bounded_text,
+};
 use crate::profile::rule_schema::{parse_rule_line, unquote_token};
 use crate::profile::{classify_section, normalize_section_name, split_rule_csv};
 use serde::Serialize;
@@ -66,13 +68,7 @@ pub fn inspect_module_source(source: &str) -> Result<ModuleSourceInfo, ParseErro
             "module exceeds the 1 MiB size limit".into(),
         ));
     }
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )?;
+    let profile = parse_physical_str(source)?;
     let value = |key: &str| {
         profile
             .meta
@@ -878,10 +874,7 @@ pub fn update_module_default_argument(
         "Module source exceeds the size limit"
     );
     validate_module_argument_overrides(&BTreeMap::from([(key.to_string(), value.to_string())]))?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let parsed = parse_str(source, &options)?;
     let mut selected = None;
     for meta in &parsed.meta {
@@ -971,10 +964,7 @@ pub fn update_module_declaration_argument(
         "Module declaration exceeds the edit limits"
     );
     validate_module_argument_overrides(&BTreeMap::from([(key.to_string(), value.to_string())]))?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let parsed = parse_str(source, &options)?;
     let mut expected = physical_module_declarations(&parsed)?;
     let reference = expected
@@ -1061,13 +1051,7 @@ pub fn read_module_declaration_arguments(
         source.len() <= 8 * 1024 * 1024,
         "Module declaration exceeds the edit limits"
     );
-    let parsed = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )?;
+    let parsed = parse_physical_str(source)?;
     physical_module_declarations(&parsed)?
         .into_iter()
         .find(|reference| reference.line == line)

@@ -13,10 +13,7 @@ pub fn delete_named_profile_section(
         return Err("unsupported named section deletion".into());
     }
     crate::profile::section_keys::check_named_editor_target("", section, name, true)?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let profile = parse_str(source, &options).map_err(|_| "invalid named section source syntax")?;
     if profile
         .meta

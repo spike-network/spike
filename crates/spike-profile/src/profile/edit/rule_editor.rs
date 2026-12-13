@@ -1,7 +1,9 @@
 //! Physical-line rule editing; policy references are validated by the complete-profile caller.
 
 use crate::profile::rule_schema::unquote_token;
-use crate::profile::{Entry, ParseOptions, RuleArity, parse_rule_line, parse_str, split_rule_csv};
+use crate::profile::{
+    Entry, ParseOptions, RuleArity, parse_physical_str, parse_rule_line, parse_str, split_rule_csv,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -139,14 +141,7 @@ pub fn serialize_rule_definition(definition: &RuleDefinition) -> Result<String, 
 }
 
 pub fn rule_profile_entries(source: &str) -> Result<Vec<RuleProfileEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for section in profile.sections_named("Rule") {

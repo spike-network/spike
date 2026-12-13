@@ -1,7 +1,7 @@
 //! Structural validation for parsed Surge profiles.
 
 use crate::profile::ast::{Entry, Profile, SectionKind};
-use crate::profile::diag::{Diagnostic, Severity, ValidationReport};
+use crate::profile::diag::{Diagnostic, SchemaStrictness, ValidationReport};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -84,16 +84,15 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     for section in &profile.sections {
         for entry in &section.entries {
             if entry.include_has_no_matching_section() {
-                diags.push(Diagnostic {
-                    severity: Severity::Warning,
-                    message: format!(
+                diags.push(Diagnostic::warning(
+                    format!(
                         "included document has no matching [{}] section",
                         section.name
                     ),
-                    line: Some(entry.line()),
-                    file: entry.file().cloned(),
-                    section: Some(section.name.clone()),
-                });
+                    Some(entry.line()),
+                    entry.file().cloned(),
+                    Some(section.name.as_str()),
+                ));
             }
         }
     }
@@ -110,31 +109,25 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     // Unknown sections
     for section in &profile.sections {
         if section.kind == SectionKind::Unknown {
-            let sev = if options.strict_unknown_sections {
-                Severity::Error
-            } else {
-                Severity::Warning
-            };
-            diags.push(Diagnostic {
-                severity: sev,
-                message: format!("unknown section [{}]", section.raw_name),
-                line: Some(section.line),
-                file: section.file.clone(),
-                section: Some(section.name.clone()),
-            });
+            diags.push(Diagnostic::new(
+                SchemaStrictness::severity(options.strict_unknown_sections),
+                format!("unknown section [{}]", section.raw_name),
+                Some(section.line),
+                section.file.clone(),
+                Some(section.name.as_str()),
+            ));
         }
     }
 
     if let Err(error) = crate::profile::TestingConfig::from_profile(profile) {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: error.to_string(),
-            line: profile.first_section("Testing").map(|section| section.line),
-            file: profile
+        diags.push(Diagnostic::error(
+            error.to_string(),
+            profile.first_section("Testing").map(|section| section.line),
+            profile
                 .first_section("Testing")
                 .and_then(|section| section.file.clone()),
-            section: Some("Testing".into()),
-        });
+            Some("Testing"),
+        ));
     }
 
     diags.extend(super::ip_rewrite::validate_ip_rewrite(profile));
@@ -167,21 +160,16 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     }
 
     if saw_rule_section && !saw_final {
-        let sev = if options.require_final {
-            Severity::Error
-        } else {
-            Severity::Warning
-        };
-        diags.push(Diagnostic {
-            severity: sev,
-            message: "[Rule] section has no FINAL rule (Surge requires a FINAL rule)".into(),
-            line: profile.first_section("Rule").map(|s| s.line),
-            file: profile
+        diags.push(Diagnostic::new(
+            SchemaStrictness::severity(options.require_final),
+            "[Rule] section has no FINAL rule (Surge requires a FINAL rule)",
+            profile.first_section("Rule").map(|s| s.line),
+            profile
                 .first_section("Rule")
                 .and_then(|s| s.file.clone())
                 .or_else(|| profile.path.clone()),
-            section: Some("Rule".into()),
-        });
+            Some("Rule"),
+        ));
     }
 
     // Proxy groups: schema + member refs
@@ -205,26 +193,24 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
     }
 
     if let Err(error) = crate::profile::parse_port_forwarding(profile) {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: error.to_string(),
-            line: None,
-            file: profile.path.clone(),
-            section: Some("Port Forwarding".into()),
-        });
+        diags.push(Diagnostic::error(
+            error.to_string(),
+            None,
+            profile.path.clone(),
+            Some("Port Forwarding"),
+        ));
     }
 
     if let Err(error) = crate::profile::parse_devices(profile) {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: error.to_string(),
-            line: profile.first_section("Device").map(|section| section.line),
-            file: profile
+        diags.push(Diagnostic::error(
+            error.to_string(),
+            profile.first_section("Device").map(|section| section.line),
+            profile
                 .first_section("Device")
                 .and_then(|section| section.file.clone())
                 .or_else(|| profile.path.clone()),
-            section: Some("Device".into()),
-        });
+            Some("Device"),
+        ));
     }
 
     // Local RULE-SET / DOMAIN-SET expansion
@@ -253,13 +239,12 @@ pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationRepor
 
     // Empty profile info
     if profile.sections.is_empty() && profile.meta.is_empty() {
-        diags.push(Diagnostic {
-            severity: Severity::Warning,
-            message: "profile is empty".into(),
-            line: None,
-            file: profile.path.clone(),
-            section: None,
-        });
+        diags.push(Diagnostic::warning(
+            "profile is empty",
+            None,
+            profile.path.clone(),
+            None,
+        ));
     }
 
     ValidationReport::from_diagnostics(diags)
@@ -282,34 +267,28 @@ fn check_unique_named(diags: &mut Vec<Diagnostic>, profile: &Profile, section_na
                 if let Some((prev_line, prev_file, prev_req)) = seen.get(name) {
                     // Platform-conditional redefinitions via #!REQUIREMENT are valid
                     // (e.g. macOS vs !macOS variants of the same group name).
+                    let prev_file_suffix = prev_file
+                        .as_ref()
+                        .map(|f| format!(" in {}", f.display()))
+                        .unwrap_or_default();
                     if *prev_req && has_req {
-                        diags.push(Diagnostic {
-                            severity: Severity::Info,
-                            message: format!(
-                                "platform-conditional {section_name} name `{name}` (also at line {prev_line}{}); both have #!REQUIREMENT",
-                                prev_file
-                                    .as_ref()
-                                    .map(|f| format!(" in {}", f.display()))
-                                    .unwrap_or_default()
+                        diags.push(Diagnostic::info(
+                            format!(
+                                "platform-conditional {section_name} name `{name}` (also at line {prev_line}{prev_file_suffix}); both have #!REQUIREMENT"
                             ),
-                            line: Some(*line),
-                            file: file.clone(),
-                            section: Some(section_name.into()),
-                        });
+                            Some(*line),
+                            file.clone(),
+                            Some(section_name),
+                        ));
                     } else {
-                        diags.push(Diagnostic {
-                            severity: Severity::Error,
-                            message: format!(
-                                "duplicate {section_name} name `{name}` (first at line {prev_line}{})",
-                                prev_file
-                                    .as_ref()
-                                    .map(|f| format!(" in {}", f.display()))
-                                    .unwrap_or_default()
+                        diags.push(Diagnostic::error(
+                            format!(
+                                "duplicate {section_name} name `{name}` (first at line {prev_line}{prev_file_suffix})"
                             ),
-                            line: Some(*line),
-                            file: file.clone(),
-                            section: Some(section_name.into()),
-                        });
+                            Some(*line),
+                            file.clone(),
+                            Some(section_name),
+                        ));
                     }
                 } else {
                     seen.insert(name.clone(), (*line, file.clone(), has_req));
@@ -401,17 +380,16 @@ fn check_policy_name_collisions(diags: &mut Vec<Diagnostic>, profile: &Profile) 
                             .unwrap_or_default()
                     )
                 });
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    message: format!(
+                diags.push(Diagnostic::error(
+                    format!(
                         "policy name collision: {} `{name}` conflicts with {} `{name}`{first_location}",
                         kind.description(),
                         existing.kind.description(),
                     ),
-                    line: Some(*line),
-                    file: file.clone(),
-                    section: Some(section_name.into()),
-                });
+                    Some(*line),
+                    file.clone(),
+                    Some(section_name),
+                ));
             }
         }
     }
@@ -420,16 +398,13 @@ fn check_policy_name_collisions(diags: &mut Vec<Diagnostic>, profile: &Profile) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{ParseOptions, parse_str};
+    use crate::profile::diag::Severity;
+    use crate::profile::parse::parse_physical_str;
 
     #[test]
     fn missing_policy_is_error() {
-        let p = parse_str(
+        let p = parse_physical_str(
             "[Proxy]\nA = http, 1.2.3.4, 80\n[Rule]\nDOMAIN-SUFFIX,x.com,Missing\nFINAL,DIRECT\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
@@ -444,12 +419,8 @@ mod tests {
 
     #[test]
     fn duplicate_proxy() {
-        let p = parse_str(
+        let p = parse_physical_str(
             "[Proxy]\nA = http, 1.1.1.1, 80\nA = socks5, 1.1.1.1, 1080\n[Rule]\nFINAL,A\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
@@ -521,19 +492,12 @@ mod tests {
     }
 
     fn parse_without_includes(source: &str) -> Profile {
-        parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap()
+        parse_physical_str(source).unwrap()
     }
 
     #[test]
     fn requirement_conditional_duplicate_group_ok() {
-        let p = parse_str(
+        let p = parse_physical_str(
             r#"[Proxy]
 A = http, 1.1.1.1, 80
 [Proxy Group]
@@ -542,10 +506,6 @@ G = select, A #!REQUIREMENT SYSTEM!="macOS"
 [Rule]
 FINAL,G
 "#,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
@@ -560,7 +520,7 @@ FINAL,G
 
     #[test]
     fn reject_no_drop_and_quoted_policy_ok() {
-        let p = parse_str(
+        let p = parse_physical_str(
             r#"[Proxy]
 HK-Node = http, 1.1.1.1, 80
 [Proxy Group]
@@ -571,10 +531,6 @@ AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
 DOMAIN,example.com,"HK-Node"
 FINAL,Media
 "#,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
@@ -589,13 +545,9 @@ FINAL,Media
             .enumerate()
             .map(|(index, policy)| format!("DOMAIN,reject-{index}.test,{policy}\n"))
             .collect::<String>();
-        let profile = parse_str(
-            &format!("[Proxy Group]\nRejects = select, {members}\n[Rule]\n{rules}FINAL,DIRECT\n"),
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
+        let profile = parse_physical_str(&format!(
+            "[Proxy Group]\nRejects = select, {members}\n[Rule]\n{rules}FINAL,DIRECT\n"
+        ))
         .unwrap();
         let report = validate(&profile, &ValidateOptions::default());
         assert!(report.ok(), "expected OK, got: {:?}", report.diagnostics);
@@ -603,12 +555,8 @@ FINAL,Media
 
     #[test]
     fn mtproto_section_known() {
-        let p = parse_str(
+        let p = parse_physical_str(
             "[MTProto]\ninterface = 127.0.0.1\nport = 5753\n[Rule]\nFINAL,DIRECT\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let report = validate(&p, &ValidateOptions::default());
@@ -624,14 +572,8 @@ FINAL,Media
 
     #[test]
     fn proxy_schema_missing_required() {
-        let p = parse_str(
-            "[Proxy]\nBad = trojan, example.com, 443\n[Rule]\nFINAL,Bad\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let p = parse_physical_str("[Proxy]\nBad = trojan, example.com, 443\n[Rule]\nFINAL,Bad\n")
+            .unwrap();
         let report = validate(&p, &ValidateOptions::default());
         assert!(!report.ok());
         assert!(
@@ -644,14 +586,9 @@ FINAL,Media
 
     #[test]
     fn unmatched_include_section_is_reported_without_source_contents() {
-        let mut profile = parse_str(
-            "[Proxy]\nLeaf = http, 203.0.113.1, 80\n[Rule]\nFINAL,DIRECT\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let mut profile =
+            parse_physical_str("[Proxy]\nLeaf = http, 203.0.113.1, 80\n[Rule]\nFINAL,DIRECT\n")
+                .unwrap();
         profile.sections[0].entries.push(Entry::Include {
             module: None,
             paths: vec!["https://provider.example.test/private?token=mock-secret".into()],

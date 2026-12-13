@@ -52,14 +52,7 @@ pub fn testing_editor_fields() -> Vec<TestingEditorField> {
 }
 
 fn parse_source(source: &str) -> Result<Profile, String> {
-    crate::profile::parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "Invalid Testing source syntax".into())
+    crate::profile::parse_physical_str(source).map_err(|_| "Invalid Testing source syntax".into())
 }
 
 fn validate_fields(profile: &Profile) -> Result<(), String> {

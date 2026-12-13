@@ -2,7 +2,7 @@
 
 use crate::profile::{
     BUILTIN_POLICIES, Entry, ParseOptions, ProxyDefinition, ProxyLayout, lookup_proxy_type,
-    parse_proxy_body, parse_str,
+    parse_physical_str, parse_proxy_body, parse_str,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -38,14 +38,7 @@ pub struct ProxyProfileEntry {
 
 /// Read only declarations in this source. Includes are retained, never opened.
 pub fn proxy_profile_entries(source: &str) -> Result<Vec<ProxyProfileEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for section in profile
@@ -137,14 +130,7 @@ pub fn update_proxy_profile_entry(
 }
 
 pub(in crate::profile) fn validate_new_policy_name(source: &str, name: &str) -> Result<(), String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     validate_policy_name(&profile, name, None)
 }
 
@@ -229,14 +215,7 @@ pub(in crate::profile) fn insert_named_profile_declaration(
     } else {
         "\n"
     };
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let mut result = source.to_string();
     if let Some(index) = profile
         .sections
@@ -399,13 +378,7 @@ pub(in crate::profile) fn line_matches(
     value: &str,
     requirement: Option<&str>,
 ) -> bool {
-    let Ok(profile) = parse_str(
-        &format!("[{section}]\n{raw}"),
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    ) else {
+    let Ok(profile) = parse_physical_str(&format!("[{section}]\n{raw}")) else {
         return false;
     };
     let entries: Vec<_> = profile
@@ -416,36 +389,21 @@ pub(in crate::profile) fn line_matches(
     if entries.len() != 1 {
         return false;
     }
-    match entries[0] {
-        Entry::Named {
-            name: actual_name,
-            body,
-            requirement: actual_requirement,
-            ..
-        } => {
-            Some(actual_name.as_str()) == name
-                && body == value
-                && actual_requirement.as_deref() == requirement
-        }
-        Entry::KeyValue {
-            key,
-            value: actual_value,
-            requirement: actual_requirement,
-            ..
-        } => {
-            Some(key.as_str()) == name
-                && actual_value == value
-                && actual_requirement.as_deref() == requirement
-        }
+    if let Some((actual_name, actual_value)) = entries[0].kv_or_named() {
+        return Some(actual_name) == name
+            && actual_value == value
+            && entries[0].requirement() == requirement;
+    }
+    matches!(
+        entries[0],
         Entry::List {
             value: actual_value,
             requirement: actual_requirement,
             ..
-        } => {
-            name.is_none() && actual_value == value && actual_requirement.as_deref() == requirement
-        }
-        _ => false,
-    }
+        } if name.is_none()
+            && actual_value == value
+            && actual_requirement.as_deref() == requirement
+    )
 }
 
 pub(in crate::profile) fn replace_line_value(
@@ -510,10 +468,7 @@ pub(in crate::profile) fn validate_source_edit(
     {
         return Err("managed profiles are read-only; create a local copy first".into());
     }
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let mut candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
     // A malformed original has no reliable semantic baseline; a repair must
     // pass validation against an empty document rather than retain old errors.

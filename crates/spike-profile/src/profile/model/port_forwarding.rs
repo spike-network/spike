@@ -100,16 +100,10 @@ pub fn parse_line(value: &str) -> Result<PortForwardingConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{ParseOptions, parse_str};
+    use crate::profile::parse_physical_str;
 
     fn parse(source: &str) -> Result<Vec<PortForwardingConfig>> {
-        let profile = parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )?;
+        let profile = parse_physical_str(source)?;
         parse_port_forwarding(&profile)
     }
 

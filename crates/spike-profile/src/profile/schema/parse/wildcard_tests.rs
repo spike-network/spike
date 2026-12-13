@@ -165,13 +165,9 @@ fn wildcard_bodies_are_include_only_and_unexpanded_links_remain_visible() {
             )
             .is_err()
         );
-        let p = parse_str(
-            &format!("[{section} *]\n#!include https://source.example.test/shared.conf\n"),
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
+        let p = parse_physical_str(&format!(
+            "[{section} *]\n#!include https://source.example.test/shared.conf\n"
+        ))
         .unwrap();
         assert!(matches!(p.sections[0].entries[0], Entry::Include { .. }));
         assert!(

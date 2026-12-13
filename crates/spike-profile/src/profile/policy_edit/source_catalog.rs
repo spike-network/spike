@@ -1,6 +1,6 @@
 //! Local physical sources for structured section editors, without network I/O.
 
-use crate::profile::{Entry, ParseOptions, parse_str};
+use crate::profile::{Entry, ParseOptions, parse_physical_str};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -305,14 +305,7 @@ impl Visitor<'_> {
         } else if self.snapshots.get(&path) != Some(&source) {
             return Err("profile sources changed; reopen the editor".into());
         }
-        let profile = parse_str(
-            &source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let profile = parse_physical_str(&source).map_err(|error| error.to_string())?;
         let read_only = inherited_read_only
             || profile
                 .meta
@@ -610,7 +603,7 @@ mod tests {
 }
 #[test]
 fn named_section_inventory_preserves_order_exact_names_and_size_bounds() {
-    let profile = parse_str("[Ruleset Zeta]\nDOMAIN,example.test\n[Ruleset Alpha]\n[Ruleset Zeta]\n[Ruleset alpha]\n[Tailscale Tail]\nauth-key = mock-secret\n", &ParseOptions { expand_includes: false, ..Default::default() }).unwrap();
+    let profile = parse_physical_str("[Ruleset Zeta]\nDOMAIN,example.test\n[Ruleset Alpha]\n[Ruleset Zeta]\n[Ruleset alpha]\n[Tailscale Tail]\nauth-key = mock-secret\n").unwrap();
     assert_eq!(
         profile_named_section_names(&profile, "Ruleset").unwrap(),
         ["Zeta", "Alpha", "alpha"]
@@ -620,7 +613,7 @@ fn named_section_inventory_preserves_order_exact_names_and_size_bounds() {
         ["Tail"]
     );
     assert!(profile_named_section_names(&profile, "General").is_err());
-    let unnamed = parse_str("[Ruleset]\n", &ParseOptions::default()).unwrap();
+    let unnamed = crate::profile::parse_str("[Ruleset]\n", &ParseOptions::default()).unwrap();
     assert!(profile_named_section_names(&unnamed, "Ruleset").is_err());
     let mut huge = profile.clone();
     let template = huge.sections[0].clone();

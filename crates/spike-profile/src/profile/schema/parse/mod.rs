@@ -59,6 +59,16 @@ impl Default for ParseOptions {
     }
 }
 
+impl ParseOptions {
+    /// Parse one physical document without expanding `#!include` directives.
+    pub fn physical() -> Self {
+        Self {
+            expand_includes: false,
+            ..Default::default()
+        }
+    }
+}
+
 /// Parse error.
 #[derive(Debug, Error)]
 pub enum ParseError {
@@ -179,6 +189,11 @@ impl ParseError {
             },
         }
     }
+}
+
+/// Parse a single physical profile string without expanding `#!include` directives.
+pub fn parse_physical_str(input: &str) -> Result<Profile, ParseError> {
+    parse_str(input, &ParseOptions::physical())
 }
 
 /// Parse a profile from a UTF-8 string (no includes resolved unless base_dir set).
@@ -1168,14 +1183,7 @@ mod tests {
         ] {
             let text = format!("[Rule]\n{directive}\nFINAL,DIRECT\n");
             let root = temp_profile(&text);
-            let physical = parse_file(
-                &root,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let physical = parse_file(&root, &ParseOptions::physical()).unwrap();
             assert!(matches!(
                 &physical.sections[0].entries[0],
                 Entry::Include { paths, raw, line: 2, .. }

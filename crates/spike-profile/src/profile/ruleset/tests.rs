@@ -246,12 +246,8 @@ fn source_types_follow_actual_nested_expansion() {
 
 #[test]
 fn expand_remote_ruleset_from_map() {
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Rule]\nRULE-SET,https://rules.example.test/ads.list,REJECT\nFINAL,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let mut remote = std::collections::HashMap::new();
@@ -329,15 +325,11 @@ fn nested_remote_refresh_metadata_tracks_reachable_named_sets() {
 
 #[test]
 fn wildcard_rules_inherit_policy_and_flags() {
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Ruleset Wildcards]\n\
          DOMAIN-WILDCARD,cdn[1-3]-*.example.test\n\
          [Rule]\n\
          RULE-SET,Wildcards,REJECT,extended-matching\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let report = expand_profile_rules(
@@ -364,17 +356,13 @@ fn wildcard_rules_inherit_policy_and_flags() {
 
 #[test]
 fn one_extended_domain_entry_enables_matching_for_the_whole_set() {
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Ruleset Domains]\n\
          DOMAIN,first.example.test\n\
          IP-CIDR,192.0.2.0/24\n\
          DOMAIN-KEYWORD,trigger,extended-matching\n\
          [Rule]\n\
          RULE-SET,Domains,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let report = expand_profile_rules(
@@ -414,17 +402,13 @@ fn one_extended_domain_entry_enables_matching_for_the_whole_set() {
 
 #[test]
 fn remote_inventory_includes_host_set_bindings_once() {
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Host]\n\
          DOMAIN-SET:https://sets.example.test/domains.list = 192.0.2.10\n\
          RULE-SET:https://sets.example.test/rules.list = server:192.0.2.53\n\
          [Rule]\n\
          RULE-SET,https://sets.example.test/rules.list,DIRECT\n\
          FINAL,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
 
@@ -439,7 +423,7 @@ fn remote_inventory_includes_host_set_bindings_once() {
 
 #[test]
 fn remote_inventory_merges_effective_update_intervals() {
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Host]\n\
          DOMAIN-SET:https://sets.example.test/hosts.list = 192.0.2.10\n\
          [Rule]\n\
@@ -449,10 +433,6 @@ fn remote_inventory_merges_effective_update_intervals() {
          RULE-SET,https://sets.example.test/disabled.list,DIRECT,update-interval=-1\n\
          DOMAIN-SET,https://sets.example.test/zero.list,DIRECT,update-interval=0\n\
          FINAL,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
 
@@ -527,13 +507,9 @@ fn ruleset_file_members_drop_inline_comments() {
     let dir = tempfile_dir();
     fs::write(dir.join("notes.list"), text).unwrap();
     for reference in [url, "notes.list"] {
-        let profile = crate::profile::parse_str(
-            &format!("[Rule]\nRULE-SET,{reference},REJECT\nFINAL,DIRECT\n"),
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
+        let profile = crate::profile::parse_physical_str(&format!(
+            "[Rule]\nRULE-SET,{reference},REJECT\nFINAL,DIRECT\n"
+        ))
         .unwrap();
         let report = expand_profile_rules(
             &profile,
@@ -602,14 +578,7 @@ fn expand_local_ruleset() {
     )
     .unwrap();
 
-    let profile = parse_file(
-        &conf,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let profile = parse_file(&conf, &ParseOptions::physical()).unwrap();
     let report = expand_profile_rules(
         &profile,
         &ExpandOptions {
@@ -643,12 +612,8 @@ fn pre_matching_ruleset_rejects_unsupported_child_types() {
          AND,((DEST-PORT,443),(PROTOCOL,TCP))\n",
     )
     .unwrap();
-    let profile = crate::profile::parse_str(
+    let profile = crate::profile::parse_physical_str(
         "[Rule]\nRULE-SET,invalid-pre-match.list,REJECT,pre-matching\nFINAL,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let diagnostics = validate_rulesets(
@@ -883,14 +848,9 @@ fn expand_builtin_rulesets_into_runtime_rules() {
 
 #[test]
 fn missing_file_errors() {
-    let profile = crate::profile::parse_str(
-        "[Rule]\nRULE-SET,nope.list,DIRECT\nFINAL,DIRECT\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let profile =
+        crate::profile::parse_physical_str("[Rule]\nRULE-SET,nope.list,DIRECT\nFINAL,DIRECT\n")
+            .unwrap();
     let diags = validate_rulesets(&profile, &ExpandOptions::default());
     assert!(diags.iter().any(|d| d.message.contains("not found")));
 }

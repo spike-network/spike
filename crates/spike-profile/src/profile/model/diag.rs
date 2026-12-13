@@ -25,6 +25,51 @@ pub struct Diagnostic {
     pub section: Option<String>,
 }
 
+impl Diagnostic {
+    pub fn new(
+        severity: Severity,
+        message: impl Into<String>,
+        line: Option<usize>,
+        file: Option<PathBuf>,
+        section: Option<&str>,
+    ) -> Self {
+        Self {
+            severity,
+            message: message.into(),
+            line,
+            file,
+            section: section.map(str::to_owned),
+        }
+    }
+
+    pub fn error(
+        message: impl Into<String>,
+        line: Option<usize>,
+        file: Option<PathBuf>,
+        section: Option<&str>,
+    ) -> Self {
+        Self::new(Severity::Error, message, line, file, section)
+    }
+
+    pub fn warning(
+        message: impl Into<String>,
+        line: Option<usize>,
+        file: Option<PathBuf>,
+        section: Option<&str>,
+    ) -> Self {
+        Self::new(Severity::Warning, message, line, file, section)
+    }
+
+    pub fn info(
+        message: impl Into<String>,
+        line: Option<usize>,
+        file: Option<PathBuf>,
+        section: Option<&str>,
+    ) -> Self {
+        Self::new(Severity::Info, message, line, file, section)
+    }
+}
+
 /// Validation result.
 #[derive(Debug, Clone, Serialize)]
 pub struct ValidationReport {
@@ -62,9 +107,36 @@ pub(crate) struct DiagnosticSite<'a> {
     pub(crate) file: &'a Option<PathBuf>,
 }
 
+impl DiagnosticSite<'_> {
+    pub(crate) fn diag(
+        self,
+        severity: Severity,
+        section: &str,
+        message: impl Into<String>,
+    ) -> Diagnostic {
+        Diagnostic::new(
+            severity,
+            message,
+            Some(self.line),
+            self.file.clone(),
+            Some(section),
+        )
+    }
+}
+
 /// Whether unknown types and schema violations are errors or warnings.
 #[derive(Clone, Copy)]
 pub(crate) struct SchemaStrictness {
     pub(crate) unknown_type_as_error: bool,
     pub(crate) schema_as_error: bool,
+}
+
+impl SchemaStrictness {
+    pub(crate) fn severity(strict: bool) -> Severity {
+        if strict {
+            Severity::Error
+        } else {
+            Severity::Warning
+        }
+    }
 }

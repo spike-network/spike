@@ -382,14 +382,7 @@ mod tests {
             assert!(!error.contains("mock-secret"));
         }
         let unresolved = "[Rule]\n#!include https://config.example.test/mock-secret\n";
-        let profile = parse_str(
-            unresolved,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let profile = crate::profile::parse_physical_str(unresolved).unwrap();
         assert!(
             materialize_linked_profile_section(&profile, &[document(unresolved)], &target("Rule"))
                 .is_err()

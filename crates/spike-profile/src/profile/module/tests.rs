@@ -127,10 +127,7 @@ fn planned_module_expands_nested_sources_without_files() {
 
 #[test]
 fn module_merge_retains_include_condition_diagnostics() {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let mut profile = parse_str("[Rule]\n#!include root.conf #!MACOS-ONLY\n", &options).unwrap();
     let module = parse_str("[Rule]\n#!include module.conf #!IOS-ONLY\n", &options).unwrap();
     merge_module(&mut profile, module).unwrap();
@@ -481,10 +478,7 @@ fn comment_preserving_key_value_modules_match_runtime_values() {
 
 #[test]
 fn key_value_module_sections_reject_bare_entries() {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let mut profile = parse_str("[General]\nloglevel = notify\n", &options).unwrap();
     let module = parse_str("[General]\nunsupported bare entry\n", &options).unwrap();
 
@@ -722,10 +716,7 @@ fn runtime_loads_skip_modules_for_other_systems() {
 
 #[test]
 fn multiple_modules_prepend_in_declaration_order() {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let mut profile = parse_str(
         "[General]\nloglevel = notify\n[Rule]\nFINAL,DIRECT\n",
         &options,

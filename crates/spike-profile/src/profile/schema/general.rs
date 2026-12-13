@@ -8,7 +8,7 @@
 //! Surge keys do not hard-break validation.
 
 use crate::profile::ast::{Entry, Profile};
-use crate::profile::diag::{Diagnostic, Severity};
+use crate::profile::diag::{Diagnostic, SchemaStrictness};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -41,431 +41,146 @@ pub struct GeneralKeySpec {
     pub platform: GeneralPlatform,
 }
 
+impl GeneralKeySpec {
+    const fn new(name: &'static str, kind: GeneralValueKind, platform: GeneralPlatform) -> Self {
+        Self {
+            name,
+            kind,
+            platform,
+        }
+    }
+
+    const fn all(name: &'static str, kind: GeneralValueKind) -> Self {
+        Self::new(name, kind, GeneralPlatform::All)
+    }
+
+    const fn ios(name: &'static str, kind: GeneralValueKind) -> Self {
+        Self::new(name, kind, GeneralPlatform::Ios)
+    }
+
+    const fn mac(name: &'static str, kind: GeneralValueKind) -> Self {
+        Self::new(name, kind, GeneralPlatform::Mac)
+    }
+}
+
 /// Full whitelist compiled from the Surge manual (misc options + common keys).
 pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     // --- Logging / IP ---
-    GeneralKeySpec {
-        name: "loglevel",
-        kind: GeneralValueKind::Enum(&["verbose", "info", "notify", "warning"]),
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "log-file-size-limit",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "ipv6",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "ipv6-vif",
-        kind: GeneralValueKind::Enum(&["disabled", "off", "auto", "always"]),
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all(
+        "loglevel",
+        GeneralValueKind::Enum(&["verbose", "info", "notify", "warning"]),
+    ),
+    GeneralKeySpec::all("log-file-size-limit", GeneralValueKind::Integer),
+    GeneralKeySpec::all("ipv6", GeneralValueKind::Bool),
+    GeneralKeySpec::all(
+        "ipv6-vif",
+        GeneralValueKind::Enum(&["disabled", "off", "auto", "always"]),
+    ),
     // --- DNS ---
-    GeneralKeySpec {
-        name: "dns-server",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "encrypted-dns-server",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "encrypted-dns-skip-cert-verification",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "encrypted-dns-follow-outbound-mode",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "hijack-dns",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "always-real-ip",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "allow-dns-svcb",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "use-local-host-item-for-proxy",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("dns-server", GeneralValueKind::String),
+    GeneralKeySpec::all("encrypted-dns-server", GeneralValueKind::String),
+    GeneralKeySpec::all(
+        "encrypted-dns-skip-cert-verification",
+        GeneralValueKind::Bool,
+    ),
+    GeneralKeySpec::all("encrypted-dns-follow-outbound-mode", GeneralValueKind::Bool),
+    GeneralKeySpec::all("hijack-dns", GeneralValueKind::String),
+    GeneralKeySpec::all("always-real-ip", GeneralValueKind::String),
+    GeneralKeySpec::all("allow-dns-svcb", GeneralValueKind::Bool),
+    GeneralKeySpec::all("use-local-host-item-for-proxy", GeneralValueKind::Bool),
     // --- Proxy / VIF routing ---
-    GeneralKeySpec {
-        name: "skip-proxy",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "exclude-simple-hostnames",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "bypass-system",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "bypass-tun",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "tun-excluded-routes",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "tun-included-routes",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "replica",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "force-http-engine-hosts",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "always-raw-tcp-hosts",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "always-raw-tcp-keywords",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "http-rewrite-enabled",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("skip-proxy", GeneralValueKind::String),
+    GeneralKeySpec::all("exclude-simple-hostnames", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("bypass-system", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("bypass-tun", GeneralValueKind::String),
+    GeneralKeySpec::all("tun-excluded-routes", GeneralValueKind::String),
+    GeneralKeySpec::all("tun-included-routes", GeneralValueKind::String),
+    GeneralKeySpec::all("replica", GeneralValueKind::Bool),
+    GeneralKeySpec::all("force-http-engine-hosts", GeneralValueKind::String),
+    GeneralKeySpec::all("always-raw-tcp-hosts", GeneralValueKind::String),
+    GeneralKeySpec::mac("always-raw-tcp-keywords", GeneralValueKind::String),
+    GeneralKeySpec::all("http-rewrite-enabled", GeneralValueKind::Bool),
     // --- Testing ---
-    GeneralKeySpec {
-        name: "internet-test-url",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "proxy-test-url",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "test-timeout",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "proxy-test-udp",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("internet-test-url", GeneralValueKind::String),
+    GeneralKeySpec::all("proxy-test-url", GeneralValueKind::String),
+    GeneralKeySpec::all("test-timeout", GeneralValueKind::Integer),
+    GeneralKeySpec::all("proxy-test-udp", GeneralValueKind::String),
     // --- Controller / API ---
-    GeneralKeySpec {
-        name: "external-controller-access",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "http-api",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "http-api-tls",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "http-api-web-dashboard",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("external-controller-access", GeneralValueKind::String),
+    GeneralKeySpec::all("http-api", GeneralValueKind::String),
+    GeneralKeySpec::all("http-api-tls", GeneralValueKind::Bool),
+    GeneralKeySpec::all("http-api-web-dashboard", GeneralValueKind::Bool),
     // --- Error pages / HTTP ---
-    GeneralKeySpec {
-        name: "show-error-page",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "show-error-page-for-reject",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "full-header-mode",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::mac("show-error-page", GeneralValueKind::Bool),
+    GeneralKeySpec::all("show-error-page-for-reject", GeneralValueKind::Bool),
+    GeneralKeySpec::all("full-header-mode", GeneralValueKind::Bool),
     // --- GeoIP ---
-    GeneralKeySpec {
-        name: "geoip-maxmind-url",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "asn-maxmind-url",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "disable-geoip-db-auto-update",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("geoip-maxmind-url", GeneralValueKind::String),
+    GeneralKeySpec::all("asn-maxmind-url", GeneralValueKind::String),
+    GeneralKeySpec::all("disable-geoip-db-auto-update", GeneralValueKind::Bool),
     // --- UDP / QUIC / ICMP ---
-    GeneralKeySpec {
-        name: "udp-policy-not-supported-behaviour",
-        kind: GeneralValueKind::Enum(&["direct", "reject"]),
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "udp-priority",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "block-quic",
-        kind: GeneralValueKind::Enum(&["per-policy", "all-proxy", "all", "always-allow"]),
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "icmp-forwarding",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all(
+        "udp-policy-not-supported-behaviour",
+        GeneralValueKind::Enum(&["direct", "reject"]),
+    ),
+    GeneralKeySpec::all("udp-priority", GeneralValueKind::Bool),
+    GeneralKeySpec::all(
+        "block-quic",
+        GeneralValueKind::Enum(&["per-policy", "all-proxy", "all", "always-allow"]),
+    ),
+    GeneralKeySpec::all("icmp-forwarding", GeneralValueKind::Bool),
     // --- Access restriction ---
-    GeneralKeySpec {
-        name: "proxy-restricted-to-lan",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "gateway-restricted-to-lan",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
+    GeneralKeySpec::all("proxy-restricted-to-lan", GeneralValueKind::Bool),
+    GeneralKeySpec::all("gateway-restricted-to-lan", GeneralValueKind::Bool),
     // --- iOS-only ---
-    GeneralKeySpec {
-        name: "allow-wifi-access",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "allow-hotspot-access",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "wifi-access-http-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "wifi-access-socks5-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "wifi-access-http-auth",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "wifi-assist",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "all-networks",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "all-hybrid",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "compatibility-mode",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "auto-suspend",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
+    GeneralKeySpec::ios("allow-wifi-access", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("allow-hotspot-access", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("wifi-access-http-port", GeneralValueKind::Integer),
+    GeneralKeySpec::ios("wifi-access-socks5-port", GeneralValueKind::Integer),
+    GeneralKeySpec::ios("wifi-access-http-auth", GeneralValueKind::String),
+    GeneralKeySpec::ios("wifi-assist", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("all-networks", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("all-hybrid", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("compatibility-mode", GeneralValueKind::Integer),
+    GeneralKeySpec::ios("auto-suspend", GeneralValueKind::Bool),
     // --- Mac-only ---
-    GeneralKeySpec {
-        name: "use-default-policy-if-wifi-not-primary",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "show-primary-interface-changed-notification",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "proxy-settings-interface",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "network-framework",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "read-etc-hosts",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "set-system-socks-proxy",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "subnet-exp-wifi-always-match",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "http-listen",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "socks5-listen",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
+    GeneralKeySpec::mac(
+        "use-default-policy-if-wifi-not-primary",
+        GeneralValueKind::Bool,
+    ),
+    GeneralKeySpec::mac(
+        "show-primary-interface-changed-notification",
+        GeneralValueKind::Bool,
+    ),
+    GeneralKeySpec::mac("proxy-settings-interface", GeneralValueKind::String),
+    GeneralKeySpec::mac("network-framework", GeneralValueKind::Bool),
+    GeneralKeySpec::mac("read-etc-hosts", GeneralValueKind::Bool),
+    GeneralKeySpec::mac("set-system-socks-proxy", GeneralValueKind::Bool),
+    GeneralKeySpec::mac("subnet-exp-wifi-always-match", GeneralValueKind::Bool),
+    GeneralKeySpec::mac("http-listen", GeneralValueKind::String),
+    GeneralKeySpec::mac("socks5-listen", GeneralValueKind::String),
     // Common listen ports (widely used in real profiles / older docs)
-    GeneralKeySpec {
-        name: "interface",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "socks-interface",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "socks-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "http-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "socks5-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "debug-cpu-usage",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
-    GeneralKeySpec {
-        name: "debug-memory-usage",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Mac,
-    },
+    GeneralKeySpec::mac("interface", GeneralValueKind::String),
+    GeneralKeySpec::mac("socks-interface", GeneralValueKind::String),
+    GeneralKeySpec::all("port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("socks-port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("http-port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("socks5-port", GeneralValueKind::Integer),
+    GeneralKeySpec::mac("debug-cpu-usage", GeneralValueKind::Bool),
+    GeneralKeySpec::mac("debug-memory-usage", GeneralValueKind::Bool),
     // --- Keys commonly present in real profiles / modules (not always in misc page) ---
-    GeneralKeySpec {
-        name: "mixed-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "http-listen-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "socks-listen-port",
-        kind: GeneralValueKind::Integer,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "dns-failed-server",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "doh-server",
-        kind: GeneralValueKind::String,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "doh-skip-cert-verification",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "doh-follow-outbound-mode",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "include-all-networks",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "include-local-networks",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::All,
-    },
-    GeneralKeySpec {
-        name: "include-apns",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "include-cellular-services",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
-    GeneralKeySpec {
-        name: "hide-vpn-icon",
-        kind: GeneralValueKind::Bool,
-        platform: GeneralPlatform::Ios,
-    },
+    GeneralKeySpec::all("mixed-port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("http-listen-port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("socks-listen-port", GeneralValueKind::Integer),
+    GeneralKeySpec::all("dns-failed-server", GeneralValueKind::String),
+    GeneralKeySpec::all("doh-server", GeneralValueKind::String),
+    GeneralKeySpec::all("doh-skip-cert-verification", GeneralValueKind::Bool),
+    GeneralKeySpec::all("doh-follow-outbound-mode", GeneralValueKind::Bool),
+    GeneralKeySpec::all("include-all-networks", GeneralValueKind::Bool),
+    GeneralKeySpec::all("include-local-networks", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("include-apns", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("include-cellular-services", GeneralValueKind::Bool),
+    GeneralKeySpec::ios("hide-vpn-icon", GeneralValueKind::Bool),
 ];
 
 fn key_index() -> &'static HashMap<&'static str, &'static GeneralKeySpec> {
@@ -576,67 +291,40 @@ pub fn validate_general_keys(
     let mut diags = Vec::new();
     for section in profile.sections_named("General") {
         for entry in &section.entries {
-            let (key, value, line, file) = match entry {
-                Entry::KeyValue {
-                    key,
-                    value,
-                    line,
-                    file,
-                    ..
-                } => (key.as_str(), value.as_str(), *line, file.clone()),
-                Entry::Named {
-                    name,
-                    body,
-                    line,
-                    file,
-                    ..
-                } => (name.as_str(), body.as_str(), *line, file.clone()),
-                Entry::List {
+            let Some((key, value)) = entry.kv_or_named() else {
+                if let Entry::List {
                     value, line, file, ..
-                } => {
-                    diags.push(Diagnostic {
-                        severity: Severity::Warning,
-                        message: format!(
-                            "[General] unexpected bare line (expected key = value): {value}"
-                        ),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some("General".into()),
-                    });
-                    continue;
+                } = entry
+                {
+                    diags.push(Diagnostic::warning(
+                        format!("[General] unexpected bare line (expected key = value): {value}"),
+                        Some(*line),
+                        file.clone(),
+                        Some("General"),
+                    ));
                 }
-                Entry::Include { .. } | Entry::Comment { .. } => continue,
+                continue;
             };
+            let line = entry.line();
+            let file = entry.file().cloned();
 
             match lookup_general_key(key) {
-                None => {
-                    let sev = if unknown_as_error {
-                        Severity::Error
-                    } else {
-                        Severity::Warning
-                    };
-                    diags.push(Diagnostic {
-                        severity: sev,
-                        message: format!("unknown [General] key `{key}`"),
-                        line: Some(line),
-                        file,
-                        section: Some("General".into()),
-                    });
-                }
+                None => diags.push(Diagnostic::new(
+                    SchemaStrictness::severity(unknown_as_error),
+                    format!("unknown [General] key `{key}`"),
+                    Some(line),
+                    file,
+                    Some("General"),
+                )),
                 Some(spec) => {
                     if let Some(msg) = check_general_value(spec, value) {
-                        let sev = if invalid_value_as_error {
-                            Severity::Error
-                        } else {
-                            Severity::Warning
-                        };
-                        diags.push(Diagnostic {
-                            severity: sev,
-                            message: msg,
-                            line: Some(line),
+                        diags.push(Diagnostic::new(
+                            SchemaStrictness::severity(invalid_value_as_error),
+                            msg,
+                            Some(line),
                             file,
-                            section: Some("General".into()),
-                        });
+                            Some("General"),
+                        ));
                     }
                 }
             }
@@ -648,7 +336,8 @@ pub fn validate_general_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{ParseOptions, parse_str};
+    use crate::profile::diag::Severity;
+    use crate::profile::parse::{ParseOptions, parse_physical_str, parse_str};
 
     #[test]
     fn known_keys() {
@@ -684,14 +373,7 @@ mod tests {
 
     #[test]
     fn validate_unknown_key() {
-        let p = parse_str(
-            "[General]\nloglevel = info\nfrobnicate = yes\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let p = parse_physical_str("[General]\nloglevel = info\nfrobnicate = yes\n").unwrap();
         let diags = validate_general_keys(&p, false, false);
         assert!(diags.iter().any(|d| d.message.contains("frobnicate")));
         assert!(!diags.iter().any(|d| d.message.contains("loglevel")));
@@ -699,14 +381,7 @@ mod tests {
 
     #[test]
     fn validate_bad_enum() {
-        let p = parse_str(
-            "[General]\nloglevel = super-loud\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let p = parse_physical_str("[General]\nloglevel = super-loud\n").unwrap();
         let diags = validate_general_keys(&p, false, true);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].severity, Severity::Error);

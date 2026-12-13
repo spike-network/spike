@@ -23,6 +23,20 @@ pub struct GroupTypeSchema {
     pub requires_member: bool,
 }
 
+impl GroupTypeSchema {
+    const fn new(
+        name: &'static str,
+        params: &'static [&'static str],
+        requires_member: bool,
+    ) -> Self {
+        Self {
+            name,
+            params,
+            requires_member,
+        }
+    }
+}
+
 /// Parameters allowed on most groups.
 pub const COMMON_GROUP_PARAMS: &[&str] = &[
     "include-all-proxies",
@@ -46,47 +60,17 @@ pub const COMMON_GROUP_PARAMS: &[&str] = &[
 ];
 
 pub static GROUP_TYPES: &[GroupTypeSchema] = &[
-    GroupTypeSchema {
-        name: "select",
-        params: &[],
-        requires_member: true,
-    },
-    GroupTypeSchema {
-        name: "url-test",
-        params: &["tolerance"],
-        requires_member: true,
-    },
-    GroupTypeSchema {
-        name: "fallback",
-        params: &[],
-        requires_member: true,
-    },
-    GroupTypeSchema {
-        name: "load-balance",
-        params: &["persistent"],
-        requires_member: true,
-    },
-    GroupTypeSchema {
-        name: "subnet",
-        // default= required conceptually; SSID/TYPE expressions as bare or kv
-        params: &["default", "cellular"],
-        requires_member: false, // uses default= and condition mappings
-    },
-    GroupTypeSchema {
-        name: "ssid", // legacy alias of subnet
-        params: &["default", "cellular"],
-        requires_member: false,
-    },
-    GroupTypeSchema {
-        name: "smart",
-        params: &["tolerance", "policy-priority"],
-        requires_member: true,
-    },
-    GroupTypeSchema {
-        name: "url", // legacy alias used in requirement docs for url-test-like
-        params: &["tolerance"],
-        requires_member: true,
-    },
+    GroupTypeSchema::new("select", &[], true),
+    GroupTypeSchema::new("url-test", &["tolerance"], true),
+    GroupTypeSchema::new("fallback", &[], true),
+    GroupTypeSchema::new("load-balance", &["persistent"], true),
+    // default= required conceptually; SSID/TYPE expressions as bare or kv; uses default= and condition mappings
+    GroupTypeSchema::new("subnet", &["default", "cellular"], false),
+    // legacy alias of subnet
+    GroupTypeSchema::new("ssid", &["default", "cellular"], false),
+    GroupTypeSchema::new("smart", &["tolerance", "policy-priority"], true),
+    // legacy alias used in requirement docs for url-test-like
+    GroupTypeSchema::new("url", &["tolerance"], true),
 ];
 
 /// Parsed proxy group definition.
@@ -250,15 +234,14 @@ pub fn validate_groups(
                 Entry::List {
                     value, line, file, ..
                 } => {
-                    diags.push(Diagnostic {
-                        severity: Severity::Warning,
-                        message: format!(
+                    diags.push(Diagnostic::warning(
+                        format!(
                             "[Proxy Group] unexpected bare line (expected name = definition): {value}"
                         ),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                        Some(*line),
+                        file.clone(),
+                        Some("Proxy Group"),
+                    ));
                 }
                 _ => {}
             }
@@ -276,55 +259,44 @@ fn validate_one_group(
     check_members: bool,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let DiagnosticSite { line, file } = site;
     let SchemaStrictness {
         unknown_type_as_error,
         schema_as_error,
     } = strictness;
+    let schema_sev = SchemaStrictness::severity(schema_as_error);
+    let push = |diags: &mut Vec<Diagnostic>, severity: Severity, message: String| {
+        diags.push(site.diag(severity, "Proxy Group", message));
+    };
     let parsed = match parse_group_body(body) {
         Ok(p) => p,
         Err(msg) => {
-            diags.push(Diagnostic {
-                severity: Severity::Error,
-                message: format!("proxy group `{name}`: {msg}"),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Proxy Group".into()),
-            });
+            push(
+                diags,
+                Severity::Error,
+                format!("proxy group `{name}`: {msg}"),
+            );
             return;
         }
     };
 
-    let sev = |is_err: bool| {
-        if is_err {
-            Severity::Error
-        } else {
-            Severity::Warning
-        }
-    };
-
     let Some(schema) = lookup_group_type(&parsed.type_name) else {
-        diags.push(Diagnostic {
-            severity: sev(unknown_type_as_error),
-            message: format!(
+        push(
+            diags,
+            SchemaStrictness::severity(unknown_type_as_error),
+            format!(
                 "proxy group `{name}` has unknown type `{}`",
                 parsed.type_name
             ),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
+        );
         // still check members if possible
         if check_members {
             for m in &parsed.members {
                 if !policy_exists(policies, m) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!("proxy group `{name}` references undefined policy `{m}`"),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        Severity::Error,
+                        format!("proxy group `{name}` references undefined policy `{m}`"),
+                    );
                 }
             }
         }
@@ -336,42 +308,34 @@ fn validate_one_group(
         // subnet expressions are policy mappings rather than ordinary params.
         if matches!(schema.name, "subnet" | "ssid") && is_subnet_condition_parameter(key) {
             if !valid_subnet_expression(key) {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!(
-                        "proxy group `{name}` contains invalid subnet expression `{key}`"
-                    ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Proxy Group".into()),
-                });
+                push(
+                    diags,
+                    schema_sev,
+                    format!("proxy group `{name}` contains invalid subnet expression `{key}`"),
+                );
                 continue;
             }
             if check_members && !policy_exists(policies, val) {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    message: format!(
+                push(
+                    diags,
+                    Severity::Error,
+                    format!(
                         "proxy group `{name}` condition `{key}` references undefined policy `{val}`"
                     ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Proxy Group".into()),
-                });
+                );
             }
             continue;
         }
 
         if !allowed.iter().any(|a| a.eq_ignore_ascii_case(key)) {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: format!(
+            push(
+                diags,
+                schema_sev,
+                format!(
                     "proxy group `{name}` ({}): unknown parameter `{key}`",
                     schema.name
                 ),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Proxy Group".into()),
-            });
+            );
             continue;
         }
 
@@ -380,15 +344,13 @@ fn validate_one_group(
         match kl.as_str() {
             "interval" | "timeout" | "tolerance" => {
                 if val.parse::<u64>().is_err() {
-                    diags.push(Diagnostic {
-                        severity: sev(schema_as_error),
-                        message: format!(
+                    push(
+                        diags,
+                        schema_sev,
+                        format!(
                             "proxy group `{name}`: parameter `{key}` expects integer, got `{val}`"
                         ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    );
                 }
             }
             "evaluate-before-use"
@@ -397,71 +359,51 @@ fn validate_one_group(
             | "hidden"
             | "no-alert" => {
                 if !is_boolish(val) {
-                    diags.push(Diagnostic {
-                        severity: sev(schema_as_error),
-                        message: format!(
+                    push(
+                        diags,
+                        schema_sev,
+                        format!(
                             "proxy group `{name}`: parameter `{key}` expects boolean, got `{val}`"
                         ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    );
                 }
             }
             "default" | "cellular" => {
                 if check_members && !policy_exists(policies, val) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!(
-                            "proxy group `{name}` {key} references undefined policy `{val}`"
-                        ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        Severity::Error,
+                        format!("proxy group `{name}` {key} references undefined policy `{val}`"),
+                    );
                 }
             }
             "underlying-proxy" => {
                 if matches!(schema.name, "subnet" | "ssid") {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!(
-                            "subnet policy group `{name}` does not support underlying-proxy"
-                        ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        Severity::Error,
+                        format!("subnet policy group `{name}` does not support underlying-proxy"),
+                    );
                 } else if val.trim().eq(name) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!(
-                            "proxy group `{name}` cannot use itself as underlying-proxy"
-                        ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        Severity::Error,
+                        format!("proxy group `{name}` cannot use itself as underlying-proxy"),
+                    );
                 } else if val.trim().is_empty() {
-                    diags.push(Diagnostic {
-                        severity: sev(schema_as_error),
-                        message: format!(
-                            "proxy group `{name}`: parameter `{key}` expects a policy name"
-                        ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        schema_sev,
+                        format!("proxy group `{name}`: parameter `{key}` expects a policy name"),
+                    );
                 } else if check_members && !policy_exists(policies, val) {
-                    diags.push(Diagnostic {
-                        severity: Severity::Error,
-                        message: format!(
+                    push(
+                        diags,
+                        Severity::Error,
+                        format!(
                             "proxy group `{name}` underlying-proxy references undefined policy `{val}`"
                         ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    );
                 }
             }
             "include-other-group" => {
@@ -472,42 +414,34 @@ fn validate_one_group(
                         continue;
                     }
                     if check_members && !policy_exists(policies, g) {
-                        diags.push(Diagnostic {
-                            severity: Severity::Error,
-                            message: format!(
+                        push(
+                            diags,
+                            Severity::Error,
+                            format!(
                                 "proxy group `{name}` include-other-group references undefined `{g}`"
                             ),
-                            line: Some(line),
-                            file: file.clone(),
-                            section: Some("Proxy Group".into()),
-                        });
+                        );
                     }
                 }
             }
             "policy-priority" => {
                 if let Err(error) = crate::profile::policy_priority::compile_policy_priority(val) {
-                    diags.push(Diagnostic {
-                        severity: sev(schema_as_error),
-                        message: format!(
-                            "proxy group `{name}`: invalid policy-priority value ({error})"
-                        ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Proxy Group".into()),
-                    });
+                    push(
+                        diags,
+                        schema_sev,
+                        format!("proxy group `{name}`: invalid policy-priority value ({error})"),
+                    );
                 }
             }
             "policy-path" => {
                 // Loaded at runtime by PolicyTable::load_policy_paths.
-                diags.push(Diagnostic {
-                    severity: Severity::Info,
-                    message: format!(
+                push(
+                    diags,
+                    Severity::Info,
+                    format!(
                         "proxy group `{name}` declares policy-path (loaded on run/group list): {val}"
                     ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Proxy Group".into()),
-                });
+                );
             }
             _ => {}
         }
@@ -520,16 +454,14 @@ fn validate_one_group(
         .any(|k| k.eq_ignore_ascii_case("tolerance"))
         && !matches!(schema.name, "url-test" | "smart" | "url")
     {
-        diags.push(Diagnostic {
-            severity: Severity::Warning,
-            message: format!(
+        push(
+            diags,
+            Severity::Warning,
+            format!(
                 "proxy group `{name}` ({}): `tolerance` is typically for url-test/smart",
                 schema.name
             ),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
+        );
     }
 
     if parsed
@@ -538,29 +470,25 @@ fn validate_one_group(
         .any(|k| k.eq_ignore_ascii_case("persistent"))
         && schema.name != "load-balance"
     {
-        diags.push(Diagnostic {
-            severity: Severity::Warning,
-            message: format!(
+        push(
+            diags,
+            Severity::Warning,
+            format!(
                 "proxy group `{name}` ({}): `persistent` is typically for load-balance",
                 schema.name
             ),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
+        );
     }
 
     // Members
     if check_members {
         for m in &parsed.members {
             if !policy_exists(policies, m) {
-                diags.push(Diagnostic {
-                    severity: Severity::Error,
-                    message: format!("proxy group `{name}` references undefined policy `{m}`"),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Proxy Group".into()),
-                });
+                push(
+                    diags,
+                    Severity::Error,
+                    format!("proxy group `{name}` references undefined policy `{m}`"),
+                );
             }
         }
     }
@@ -572,16 +500,14 @@ fn validate_one_group(
                 || k.eq_ignore_ascii_case("policy-path")
         });
         if parsed.members.is_empty() && !has_include {
-            diags.push(Diagnostic {
-                severity: Severity::Warning,
-                message: format!(
+            push(
+                diags,
+                Severity::Warning,
+                format!(
                     "proxy group `{name}` ({}): no member policies listed; runtime will substitute DIRECT",
                     schema.name
                 ),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Proxy Group".into()),
-            });
+            );
         }
         // policy-path-only groups are valid in Surge (external node list); warn only.
         if parsed.members.is_empty()
@@ -605,16 +531,14 @@ fn validate_one_group(
             .keys()
             .any(|k| k.eq_ignore_ascii_case("default"))
     {
-        diags.push(Diagnostic {
-            severity: sev(schema_as_error),
-            message: format!(
+        push(
+            diags,
+            schema_sev,
+            format!(
                 "proxy group `{name}` ({}): missing required parameter `default`",
                 schema.name
             ),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy Group".into()),
-        });
+        );
     }
 }
 
@@ -649,7 +573,7 @@ pub(in crate::profile) fn valid_subnet_expression(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::parse::{ParseOptions, parse_str};
+    use crate::profile::parse::{ParseOptions, parse_physical_str, parse_str};
 
     fn policies_from(profile: &Profile) -> BTreeSet<String> {
         profile.all_policy_names()
@@ -667,12 +591,8 @@ mod tests {
 
     #[test]
     fn group_underlying_proxy_is_parsed_and_validated() {
-        let profile = parse_str(
+        let profile = parse_physical_str(
             "[Proxy]\nLeaf = http, proxy.example.test, 8080\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nG = select, Leaf, underlying-proxy=Entry\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let group = profile
@@ -694,12 +614,8 @@ mod tests {
 
     #[test]
     fn group_underlying_proxy_rejects_subnet_groups_and_itself() {
-        let profile = parse_str(
+        let profile = parse_physical_str(
             "[Proxy]\nLeaf = http, proxy.example.test, 8080\nEntry = socks5, entry.example.test, 1080\n[Proxy Group]\nNet = subnet, default=Leaf, underlying-proxy=Entry\nSelf = select, Leaf, underlying-proxy=Self\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let diagnostics = validate_groups(&profile, &policies_from(&profile), false, true, true);
@@ -819,7 +735,7 @@ mod tests {
 
     #[test]
     fn external_policy_modifier_allowed() {
-        let profile = parse_str(
+        let profile = parse_physical_str(
             r#"[Proxy]
 A = http, 1.1.1.1, 80
 [Proxy Group]
@@ -827,10 +743,6 @@ G = select, policy-path=https://example.test/list.spp, external-policy-modifier=
 [Rule]
 FINAL,G
 "#,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
@@ -844,12 +756,8 @@ FINAL,G
 
     #[test]
     fn unknown_param() {
-        let profile = parse_str(
+        let profile = parse_physical_str(
             "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = select, A, not-real-param=1\n[Rule]\nFINAL,G\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
@@ -858,12 +766,8 @@ FINAL,G
 
     #[test]
     fn missing_member() {
-        let profile = parse_str(
+        let profile = parse_physical_str(
             "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = select, Missing\n[Rule]\nFINAL,G\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let diags = validate_groups(&profile, &policies_from(&profile), false, true, true);
@@ -872,12 +776,8 @@ FINAL,G
 
     #[test]
     fn smart_policy_priority_is_validated() {
-        let valid = parse_str(
+        let valid = parse_physical_str(
             "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"^(?!Backup).*:0.5;\\x{1F1ED}\\x{1F1F0}:1.2\"\n",
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let diagnostics = validate_groups(&valid, &policies_from(&valid), false, true, true);
@@ -889,15 +789,9 @@ FINAL,G
         );
 
         for value in ["missing-factor", "[broken:1", "A:0", "A:-1", "A:NaN"] {
-            let profile = parse_str(
-                &format!(
-                    "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"{value}\"\n"
-                ),
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
+            let profile = parse_physical_str(&format!(
+                "[Proxy]\nA = http, 1.1.1.1, 80\n[Proxy Group]\nG = smart, A, policy-priority=\"{value}\"\n"
+            ))
             .unwrap();
             let diagnostics =
                 validate_groups(&profile, &policies_from(&profile), false, true, true);

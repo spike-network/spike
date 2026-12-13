@@ -7,7 +7,7 @@
 //! item names an entry of the profile's `[Keystore]`.
 
 use crate::profile::{
-    Entry, ImportedProxy, ParseOptions, ProfileSectionSourceCatalog, ProxyDefinition, parse_str,
+    Entry, ImportedProxy, ProfileSectionSourceCatalog, ProxyDefinition, parse_physical_str,
     proxy_profile_entries, serialize_proxy_definition,
 };
 
@@ -50,14 +50,7 @@ pub fn shareable_profile_proxy_line(
         else {
             continue;
         };
-        let profile = parse_str(
-            &document.source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let profile = parse_physical_str(&document.source).map_err(|error| error.to_string())?;
         let declaration = profile
             .sections
             .iter()

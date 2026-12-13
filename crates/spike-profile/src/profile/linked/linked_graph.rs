@@ -1,7 +1,9 @@
 //! Source-only section graph copying. Binding, resource relocation and publication
 //! belong to the caller; an include target supplied here is not a trusted receipt.
 
-use crate::profile::{Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, parse_str};
+use crate::profile::{
+    Entry, LinkedProfileSection, ParseOptions, PolicyFileEdit, parse_physical_str, parse_str,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -128,10 +130,7 @@ fn plan_named_tunnel_copy_graph_at(
         folder,
         false,
     )?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     for document in documents {
         let parsed = parse_str(&document.original, &options)
             .map_err(|_| "Cannot inspect named tunnel graph namespace")?;
@@ -365,14 +364,7 @@ impl Graph<'_> {
             .sources
             .get(origin)
             .ok_or("Section graph source is not bound")?;
-        let parsed = parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| "Section graph source is invalid")?;
+        let parsed = parse_physical_str(source).map_err(|_| "Section graph source is invalid")?;
         let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
         let selected: Vec<_> = parsed
             .sections
@@ -477,14 +469,8 @@ fn retarget(raw: &str, expected: &[String], replacements: &[String]) -> Result<S
     let mut updated = raw.to_string();
     updated.replace_range(start..start + paths.len(), &replacements.join(","));
     let parse = |line: &str| {
-        parse_str(
-            &format!("[Rule]\n{line}"),
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| "Include reference cannot be represented")
+        parse_physical_str(&format!("[Rule]\n{line}"))
+            .map_err(|_| "Include reference cannot be represented")
     };
     let before = parse(raw)?;
     let after = parse(&updated)?;

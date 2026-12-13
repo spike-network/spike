@@ -1,6 +1,6 @@
 //! Local Keystore declarations. Key material must never be logged.
 
-use crate::profile::{Entry, ParseOptions, Profile, parse_proxy_body, parse_str};
+use crate::profile::{Entry, Profile, parse_physical_str, parse_proxy_body};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -336,14 +336,7 @@ pub fn update_keystore_form_values(
 }
 
 pub fn keystore_profile_entries(source: &str) -> Result<Vec<KeystoreProfileEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "unable to parse Keystore source")?;
+    let profile = parse_physical_str(source).map_err(|_| "unable to parse Keystore source")?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for section in profile.sections_named("Keystore") {
@@ -768,6 +761,7 @@ pub fn keystore_definitions_valid(profile: &Profile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::{ParseOptions, parse_str};
 
     #[test]
     fn reference_changes_follow_node_last_and_mitm_first_material() {

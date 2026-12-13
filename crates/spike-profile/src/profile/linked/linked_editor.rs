@@ -129,10 +129,7 @@ fn linked_managed_profile_edit_copy_kind(
 }
 
 fn options() -> ParseOptions {
-    ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    }
+    ParseOptions::physical()
 }
 
 /// List physical section identities in source order, without expanding includes.

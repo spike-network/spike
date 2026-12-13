@@ -213,6 +213,15 @@ impl Entry {
             _ => None,
         }
     }
+
+    /// Key/name and value/body for `KeyValue` and `Named` entries.
+    pub fn kv_or_named(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::KeyValue { key, value, .. } => Some((key.as_str(), value.as_str())),
+            Self::Named { name, body, .. } => Some((name.as_str(), body.as_str())),
+            _ => None,
+        }
+    }
 }
 
 /// Built-in policy names that are always valid rule/group targets.

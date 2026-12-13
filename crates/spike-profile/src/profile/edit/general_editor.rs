@@ -1,6 +1,6 @@
 //! Physical-line key/value edits for native forms, without expanding other files.
 
-use crate::profile::{Entry, ParseOptions, check_general_value, lookup_general_key, parse_str};
+use crate::profile::{Entry, check_general_value, lookup_general_key, parse_physical_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -380,14 +380,7 @@ fn key_value_entries(
     source: &str,
     target: EditableSection<'_>,
 ) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for section in profile
@@ -396,39 +389,26 @@ fn key_value_entries(
         .filter(|section| section.name == target.name() && section.arg.as_deref() == target.arg())
     {
         for entry in &section.entries {
+            let allow_named = matches!(
+                target,
+                EditableSection::Dhcp | EditableSection::SnellServer | EditableSection::Ponte
+            );
             let fields = match entry {
-                Entry::KeyValue {
-                    key,
-                    value,
-                    line,
-                    requirement,
-                    ..
-                } => Some((key, value, line, requirement)),
-                Entry::Named {
-                    name,
-                    body,
-                    line,
-                    requirement,
-                    ..
-                } if matches!(
-                    target,
-                    EditableSection::Dhcp | EditableSection::SnellServer | EditableSection::Ponte
-                ) =>
-                {
-                    Some((name, body, line, requirement))
-                }
+                Entry::KeyValue { .. } => entry.kv_or_named(),
+                Entry::Named { .. } if allow_named => entry.kv_or_named(),
                 _ => None,
             };
-            if let Some((key, value, line, requirement)) = fields {
+            if let Some((key, value)) = fields {
+                let line = entry.line();
                 entries.push(GeneralProfileEntry {
-                    key: key.clone(),
-                    value: value.clone(),
-                    line: *line,
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    line,
                     raw_line: lines
                         .get(line - 1)
                         .ok_or("profile source line is missing")?
                         .to_string(),
-                    requirement: requirement.clone(),
+                    requirement: entry.requirement().map(str::to_string),
                 });
             }
         }
@@ -446,14 +426,7 @@ pub fn update_general_profile_values(
 /// Normalize independent, unconditional numeric legacy listeners in an editor draft.
 /// Complex declarations remain physical source edits, not inferred flat settings.
 pub fn migrate_general_proxy_listeners(source: &str) -> Result<String, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let sections: Vec<_> = profile
         .sections
         .iter()

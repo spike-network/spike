@@ -1,6 +1,8 @@
 //! Plan policy renames across writable sources in a complete profile namespace.
 
-use crate::profile::{Entry, ParseOptions, PolicyFileEdit, Profile, parse_file, parse_str};
+use crate::profile::{
+    Entry, ParseOptions, PolicyFileEdit, Profile, parse_file, parse_physical_str, parse_str,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -70,14 +72,7 @@ pub fn plan_file_policy_delete(
         crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
     )
     .map_err(|error| error.to_string())?;
-    let local = parse_str(
-        &local_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let local = parse_physical_str(&local_source).map_err(|error| error.to_string())?;
     let name = local
         .sections
         .iter()
@@ -167,14 +162,8 @@ pub fn plan_file_policy_delete(
                     Some(lines),
                 )?;
                 if changed > 0 {
-                    let profile = parse_str(
-                        &document.original,
-                        &ParseOptions {
-                            expand_includes: false,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
+                    let profile = parse_physical_str(&document.original)
+                        .map_err(|error| error.to_string())?;
                     if profile
                         .meta
                         .iter()
@@ -350,10 +339,7 @@ pub fn plan_resolved_file_policy_delete(
         .iter_mut()
         .find(|document| document.path == selected_path)
         .ok_or("selected declaration is not part of this profile")?;
-    let local_options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let local_options = ParseOptions::physical();
     let local = parse_str(&document.original, &local_options).map_err(|error| error.to_string())?;
     if local
         .meta
@@ -563,10 +549,7 @@ fn plan_resolved_rename(
             crate::profile::keystore_editor::validate_keystore_name(original, name, old)?
         }
     }
-    let local_options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let local_options = ParseOptions::physical();
     let mut plan = PolicyFileRenamePlan {
         documents: Vec::new(),
         external_references: crate::profile::policy_rename::has_external_references(original),
@@ -1077,14 +1060,7 @@ mod tests {
                         .contains("Unused = https, unused.example.test, 443, client-cert=Key")
                 );
             } else {
-                let parsed = parse_str(
-                    &document.source,
-                    &ParseOptions {
-                        expand_includes: false,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+                let parsed = parse_physical_str(&document.source).unwrap();
                 let proxies = &parsed.sections_named("Proxy").next().unwrap().entries;
                 for (index, parameter) in [(0, "client-cert"), (1, "private-key")] {
                     let Entry::Named { body, .. } = &proxies[index] else {

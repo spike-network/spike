@@ -31,6 +31,20 @@ pub struct RuleTypeSchema {
     pub modifiers: &'static [&'static str],
 }
 
+impl RuleTypeSchema {
+    const fn new(name: &'static str, arity: RuleArity, modifiers: &'static [&'static str]) -> Self {
+        Self {
+            name,
+            arity,
+            modifiers,
+        }
+    }
+
+    const fn value_policy(name: &'static str, modifiers: &'static [&'static str]) -> Self {
+        Self::new(name, RuleArity::ValuePolicy, modifiers)
+    }
+}
+
 /// Flag-style modifiers (no `=`).
 pub const FLAG_MODIFIERS: &[&str] = &[
     "no-resolve",
@@ -43,161 +57,45 @@ pub const FLAG_MODIFIERS: &[&str] = &[
 ];
 
 pub static RULE_TYPES: &[RuleTypeSchema] = &[
-    RuleTypeSchema {
-        name: "DOMAIN",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "DOMAIN-SUFFIX",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "DOMAIN-KEYWORD",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "DOMAIN-WILDCARD",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "DOMAIN-SET",
-        arity: RuleArity::SetRef,
-        modifiers: &["extended-matching", "no-resolve"],
-    },
-    RuleTypeSchema {
-        name: "IP-CIDR",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["no-resolve"],
-    },
-    RuleTypeSchema {
-        name: "IP-CIDR6",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["no-resolve"],
-    },
-    RuleTypeSchema {
-        name: "GEOIP",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["no-resolve"],
-    },
-    RuleTypeSchema {
-        name: "IP-ASN",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["no-resolve"],
-    },
-    RuleTypeSchema {
-        name: "USER-AGENT",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "URL-REGEX",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "PROCESS-NAME",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["include-children"],
-    },
-    RuleTypeSchema {
-        name: "PROCESS-PATH",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "PROCESS-CGROUP",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "MAC-ADDRESS",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "DEVICE-NAME",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "SRC-IP",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "SRC-PORT",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "IN-PORT",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "DEST-PORT",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "PROTOCOL",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "HOSTNAME-TYPE",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "CELLULAR-RADIO",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "CELLULAR-CARRIER",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "SUBNET",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "SCRIPT",
-        arity: RuleArity::ValuePolicy,
-        modifiers: &["requires-resolve"],
-    },
-    RuleTypeSchema {
-        name: "RULE-SET",
-        arity: RuleArity::SetRef,
-        modifiers: &["no-resolve", "extended-matching"],
-    },
-    RuleTypeSchema {
-        name: "AND",
-        arity: RuleArity::Logical,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "OR",
-        arity: RuleArity::Logical,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "NOT",
-        arity: RuleArity::Logical,
-        modifiers: &[],
-    },
-    RuleTypeSchema {
-        name: "FINAL",
-        arity: RuleArity::Final,
-        modifiers: &["dns-failed"],
-    },
+    RuleTypeSchema::value_policy("DOMAIN", &["extended-matching"]),
+    RuleTypeSchema::value_policy("DOMAIN-SUFFIX", &["extended-matching"]),
+    RuleTypeSchema::value_policy("DOMAIN-KEYWORD", &["extended-matching"]),
+    RuleTypeSchema::value_policy("DOMAIN-WILDCARD", &["extended-matching"]),
+    RuleTypeSchema::new(
+        "DOMAIN-SET",
+        RuleArity::SetRef,
+        &["extended-matching", "no-resolve"],
+    ),
+    RuleTypeSchema::value_policy("IP-CIDR", &["no-resolve"]),
+    RuleTypeSchema::value_policy("IP-CIDR6", &["no-resolve"]),
+    RuleTypeSchema::value_policy("GEOIP", &["no-resolve"]),
+    RuleTypeSchema::value_policy("IP-ASN", &["no-resolve"]),
+    RuleTypeSchema::value_policy("USER-AGENT", &[]),
+    RuleTypeSchema::value_policy("URL-REGEX", &["extended-matching"]),
+    RuleTypeSchema::value_policy("PROCESS-NAME", &["include-children"]),
+    RuleTypeSchema::value_policy("PROCESS-PATH", &[]),
+    RuleTypeSchema::value_policy("PROCESS-CGROUP", &[]),
+    RuleTypeSchema::value_policy("MAC-ADDRESS", &[]),
+    RuleTypeSchema::value_policy("DEVICE-NAME", &[]),
+    RuleTypeSchema::value_policy("SRC-IP", &[]),
+    RuleTypeSchema::value_policy("SRC-PORT", &[]),
+    RuleTypeSchema::value_policy("IN-PORT", &[]),
+    RuleTypeSchema::value_policy("DEST-PORT", &[]),
+    RuleTypeSchema::value_policy("PROTOCOL", &[]),
+    RuleTypeSchema::value_policy("HOSTNAME-TYPE", &[]),
+    RuleTypeSchema::value_policy("CELLULAR-RADIO", &[]),
+    RuleTypeSchema::value_policy("CELLULAR-CARRIER", &[]),
+    RuleTypeSchema::value_policy("SUBNET", &[]),
+    RuleTypeSchema::value_policy("SCRIPT", &["requires-resolve"]),
+    RuleTypeSchema::new(
+        "RULE-SET",
+        RuleArity::SetRef,
+        &["no-resolve", "extended-matching"],
+    ),
+    RuleTypeSchema::new("AND", RuleArity::Logical, &[]),
+    RuleTypeSchema::new("OR", RuleArity::Logical, &[]),
+    RuleTypeSchema::new("NOT", RuleArity::Logical, &[]),
+    RuleTypeSchema::new("FINAL", RuleArity::Final, &["dns-failed"]),
 ];
 
 /// Parsed rule line for validation / later matching.
@@ -473,13 +371,12 @@ pub fn validate_rules(
                         );
                     }
                     Err(msg) => {
-                        diags.push(Diagnostic {
-                            severity: Severity::Error,
-                            message: format!("invalid rule: {msg} ({value})"),
-                            line: Some(*line),
-                            file: file.clone(),
-                            section: Some("Rule".into()),
-                        });
+                        diags.push(Diagnostic::error(
+                            format!("invalid rule: {msg} ({value})"),
+                            Some(*line),
+                            file.clone(),
+                            Some("Rule"),
+                        ));
                     }
                 },
                 Entry::Include {
@@ -487,13 +384,12 @@ pub fn validate_rules(
                 } => {
                     for p in paths {
                         if p.starts_with("http://") || p.starts_with("https://") {
-                            diags.push(Diagnostic {
-                                severity: Severity::Info,
-                                message: format!("remote include not expanded during parse: {p}"),
-                                line: Some(*line),
-                                file: file.clone(),
-                                section: Some("Rule".into()),
-                            });
+                            diags.push(Diagnostic::info(
+                                format!("remote include not expanded during parse: {p}"),
+                                Some(*line),
+                                file.clone(),
+                                Some("Rule"),
+                            ));
                         }
                     }
                 }
@@ -513,38 +409,30 @@ fn validate_parsed_rule(
     strictness: SchemaStrictness,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let DiagnosticSite { line, file } = site;
     let SchemaStrictness {
         unknown_type_as_error,
         schema_as_error,
     } = strictness;
-    let sev = |strict: bool| {
-        if strict {
-            Severity::Error
-        } else {
-            Severity::Warning
-        }
+    let schema_sev = SchemaStrictness::severity(schema_as_error);
+    let push = |diags: &mut Vec<Diagnostic>, severity: Severity, message: String| {
+        diags.push(site.diag(severity, "Rule", message));
     };
 
     let Some(schema) = lookup_rule_type(&rule.rtype) else {
-        diags.push(Diagnostic {
-            severity: sev(unknown_type_as_error),
-            message: format!("unknown rule type `{}`", rule.rtype),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Rule".into()),
-        });
+        push(
+            diags,
+            SchemaStrictness::severity(unknown_type_as_error),
+            format!("unknown rule type `{}`", rule.rtype),
+        );
         if check_policies
             && let Some(p) = &rule.policy
             && !policy_exists(policies, p)
         {
-            diags.push(Diagnostic {
-                severity: Severity::Error,
-                message: format!("rule references undefined policy `{p}`"),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                Severity::Error,
+                format!("rule references undefined policy `{p}`"),
+            );
         }
         return;
     };
@@ -554,33 +442,27 @@ fn validate_parsed_rule(
         RuleArity::Final => {
             // policy optional in syntax but recommended
             if rule.policy.is_none() {
-                diags.push(Diagnostic {
-                    severity: Severity::Warning,
-                    message: "FINAL rule without policy (defaults to ambiguous behavior)".into(),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                push(
+                    diags,
+                    Severity::Warning,
+                    "FINAL rule without policy (defaults to ambiguous behavior)".into(),
+                );
             }
         }
         RuleArity::ValuePolicy | RuleArity::SetRef | RuleArity::Logical => {
             if rule.value.as_ref().map(|s| s.is_empty()).unwrap_or(true) {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!("rule `{}` missing value", schema.name),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                push(
+                    diags,
+                    schema_sev,
+                    format!("rule `{}` missing value", schema.name),
+                );
             }
             if rule.policy.is_none() {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!("rule `{}` missing policy", schema.name),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                push(
+                    diags,
+                    schema_sev,
+                    format!("rule `{}` missing policy", schema.name),
+                );
             }
         }
         RuleArity::PolicyOnly => {}
@@ -591,30 +473,26 @@ fn validate_parsed_rule(
         match schema.name {
             "IP-CIDR" | "IP-CIDR6" => {
                 if !val.contains('/') {
-                    diags.push(Diagnostic {
-                        severity: Severity::Warning,
-                        message: format!(
+                    push(
+                        diags,
+                        Severity::Warning,
+                        format!(
                             "{} value `{val}` does not look like CIDR (missing /prefix)",
                             schema.name
                         ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Rule".into()),
-                    });
+                    );
                 }
             }
             "IN-PORT" | "DEST-PORT" | "SRC-PORT" => {
                 if !valid_port_expression(val) {
-                    diags.push(Diagnostic {
-                        severity: sev(schema_as_error),
-                        message: format!(
+                    push(
+                        diags,
+                        schema_sev,
+                        format!(
                             "{} value `{val}` is not a valid port expression",
                             schema.name
                         ),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Rule".into()),
-                    });
+                    );
                 }
             }
             "PROTOCOL" => {
@@ -625,25 +503,21 @@ fn validate_parsed_rule(
                 .iter()
                 .any(|protocol| protocol.eq_ignore_ascii_case(val));
                 if !ok {
-                    diags.push(Diagnostic {
-                        severity: Severity::Info,
-                        message: format!("PROTOCOL value `{val}` is non-standard"),
-                        line: Some(line),
-                        file: file.clone(),
-                        section: Some("Rule".into()),
-                    });
+                    push(
+                        diags,
+                        Severity::Info,
+                        format!("PROTOCOL value `{val}` is non-standard"),
+                    );
                 }
             }
             "HOSTNAME-TYPE" if !matches!(val.as_str(), "IPv4" | "IPv6" | "DOMAIN" | "SIMPLE") => {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!(
+                push(
+                    diags,
+                    schema_sev,
+                    format!(
                         "HOSTNAME-TYPE value `{val}` must be one of IPv4, IPv6, DOMAIN, SIMPLE"
                     ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                );
             }
             "CELLULAR-RADIO"
                 if !matches!(
@@ -664,35 +538,29 @@ fn validate_parsed_rule(
                         | "NR"
                 ) =>
             {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!("CELLULAR-RADIO value `{val}` is not a recognized radio type"),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                push(
+                    diags,
+                    schema_sev,
+                    format!("CELLULAR-RADIO value `{val}` is not a recognized radio type"),
+                );
             }
             "CELLULAR-CARRIER"
                 if val.is_empty() || !val.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!("CELLULAR-CARRIER value `{val}` must contain MCC+MNC digits"),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                push(
+                    diags,
+                    schema_sev,
+                    format!("CELLULAR-CARRIER value `{val}` must contain MCC+MNC digits"),
+                );
             }
             "MAC-ADDRESS" if crate::profile::normalize_mac_address(val).is_none() => {
-                diags.push(Diagnostic {
-                    severity: sev(schema_as_error),
-                    message: format!(
+                push(
+                    diags,
+                    schema_sev,
+                    format!(
                         "MAC-ADDRESS value `{val}` must contain six colon-separated hexadecimal octets"
                     ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                );
             }
             _ => {}
         }
@@ -707,29 +575,25 @@ fn validate_parsed_rule(
             .any(|m| m.eq_ignore_ascii_case(flag));
         if !known_global {
             // Unknown parameters are ignored, like unknown `key=value` parameters.
-            diags.push(Diagnostic {
-                severity: Severity::Warning,
-                message: format!("unknown rule modifier `{flag}` is ignored"),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                Severity::Warning,
+                format!("unknown rule modifier `{flag}` is ignored"),
+            );
         } else if !known_type && flag.eq_ignore_ascii_case("no-resolve") {
             // no-resolve on pure domain rules is unusual
             if matches!(
                 schema.name,
                 "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD"
             ) {
-                diags.push(Diagnostic {
-                    severity: Severity::Info,
-                    message: format!(
+                push(
+                    diags,
+                    Severity::Info,
+                    format!(
                         "`no-resolve` on {} has no effect for domain matching",
                         schema.name
                     ),
-                    line: Some(line),
-                    file: file.clone(),
-                    section: Some("Rule".into()),
-                });
+                );
             }
         }
     }
@@ -739,35 +603,28 @@ fn validate_parsed_rule(
             && matches!(schema.name, "RULE-SET" | "DOMAIN-SET")
             && value.trim().parse::<i64>().is_err()
         {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: format!(
+            push(
+                diags,
+                schema_sev,
+                format!(
                     "{} update-interval `{value}` must be an integer number of seconds",
                     schema.name
                 ),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            );
         } else if key.eq_ignore_ascii_case("notification-interval")
             && value.trim().parse::<u64>().is_err()
         {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: "notification-interval must be a non-negative integer number of seconds"
-                    .into(),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                schema_sev,
+                "notification-interval must be a non-negative integer number of seconds".into(),
+            );
         } else if key.eq_ignore_ascii_case("always-capture") && value.trim().is_empty() {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: "always-capture requires a non-empty session name".into(),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                schema_sev,
+                "always-capture requires a non-empty session name".into(),
+            );
         }
     }
 
@@ -777,22 +634,18 @@ fn validate_parsed_rule(
         .any(|flag| flag.eq_ignore_ascii_case("pre-matching"))
     {
         for unsupported in unsupported_pre_matching_types(rule) {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: format!("`pre-matching` is not supported on rule type `{unsupported}`"),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                schema_sev,
+                format!("`pre-matching` is not supported on rule type `{unsupported}`"),
+            );
         }
         if !rule.policy.as_deref().is_some_and(is_builtin_reject_policy) {
-            diags.push(Diagnostic {
-                severity: sev(schema_as_error),
-                message: "`pre-matching` requires a REJECT-family policy".into(),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Rule".into()),
-            });
+            push(
+                diags,
+                schema_sev,
+                "`pre-matching` requires a REJECT-family policy".into(),
+            );
         }
     }
 
@@ -809,26 +662,22 @@ fn validate_parsed_rule(
         {
             continue;
         }
-        diags.push(Diagnostic {
-            severity: Severity::Warning,
-            message: format!("unrecognized rule parameter `{k}=...`"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Rule".into()),
-        });
+        push(
+            diags,
+            Severity::Warning,
+            format!("unrecognized rule parameter `{k}=...`"),
+        );
     }
 
     if check_policies
         && let Some(p) = &rule.policy
         && !policy_exists(policies, p)
     {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("rule references undefined policy `{p}`"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Rule".into()),
-        });
+        push(
+            diags,
+            Severity::Error,
+            format!("rule references undefined policy `{p}`"),
+        );
     }
 }
 
@@ -883,22 +732,20 @@ pub fn validate_expanded_pre_matching_rule(
     }
     let mut diagnostics = Vec::new();
     for unsupported in unsupported_pre_matching_types(rule) {
-        diagnostics.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("`pre-matching` set contains unsupported rule type `{unsupported}`"),
+        diagnostics.push(Diagnostic::error(
+            format!("`pre-matching` set contains unsupported rule type `{unsupported}`"),
             line,
-            file: file.clone(),
-            section: Some("Rule".into()),
-        });
+            file.clone(),
+            Some("Rule"),
+        ));
     }
     if !rule.policy.as_deref().is_some_and(is_builtin_reject_policy) {
-        diagnostics.push(Diagnostic {
-            severity: Severity::Error,
-            message: "`pre-matching` requires a REJECT-family policy".into(),
+        diagnostics.push(Diagnostic::error(
+            "`pre-matching` requires a REJECT-family policy",
             line,
             file,
-            section: Some("Rule".into()),
-        });
+            Some("Rule"),
+        ));
     }
     diagnostics
 }
@@ -1431,12 +1278,8 @@ mod tests {
 
     #[test]
     fn pre_matching_rejects_unsupported_types_and_non_reject_policies() {
-        let profile = crate::profile::parse_str(
+        let profile = crate::profile::parse_physical_str(
             "[Rule]\nPROTOCOL,TCP,REJECT,pre-matching\nDOMAIN,blocked.example.test,DIRECT,pre-matching\nFINAL,DIRECT\n",
-            &crate::profile::ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let policies = profile.all_policy_names();
@@ -1455,14 +1298,10 @@ mod tests {
 
     #[test]
     fn pre_matching_rejects_unsupported_nested_logical_types() {
-        let profile = crate::profile::parse_str(
+        let profile = crate::profile::parse_physical_str(
             "[Rule]\n\
              AND,((DOMAIN,blocked.example.test),(OR,((DEST-PORT,443),(PROTOCOL,TCP)))),REJECT,pre-matching\n\
              FINAL,DIRECT\n",
-            &crate::profile::ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
         )
         .unwrap();
         let policies = profile.all_policy_names();

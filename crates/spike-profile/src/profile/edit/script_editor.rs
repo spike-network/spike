@@ -1,6 +1,6 @@
 //! Lossless physical-line Script edits. Declaration validation belongs to Core.
 
-use crate::profile::{Entry, ParseOptions, parse_str};
+use crate::profile::{Entry, parse_physical_str};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,14 +21,7 @@ pub struct ScriptProfileEntry {
 }
 
 pub fn script_profile_entries(source: &str) -> Result<Vec<ScriptProfileEntry>, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for section in profile

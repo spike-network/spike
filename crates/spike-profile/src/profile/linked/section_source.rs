@@ -119,10 +119,7 @@ pub fn plan_profile_section_replacement(
 /// every other byte. Appends the section when the document lacks it.
 pub fn replace_section_text(source: &str, section: &str, body: &str) -> Result<String, String> {
     let target = SectionName::parse(section)?;
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let parsed =
         parse_str(source, &options).map_err(|error| format!("invalid profile: {error}"))?;
     if ManagedConfig::from_profile(&parsed)
@@ -221,10 +218,7 @@ impl Block {
 }
 
 fn find_block(source: &str, target: &SectionName, path: &Path) -> Result<Option<Block>, String> {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let parsed = parse_str(source, &options)
         .map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
     let line_count = source.split_inclusive('\n').count();

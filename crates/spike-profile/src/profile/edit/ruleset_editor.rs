@@ -1,6 +1,6 @@
 //! Ordered physical Ruleset edits. Expanded reference validation belongs to the publisher.
 
-use crate::profile::{Entry, ParseOptions, RuleArity, RuleDefinition, parse_str};
+use crate::profile::{Entry, ParseOptions, RuleArity, RuleDefinition, parse_physical_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -125,14 +125,7 @@ pub fn serialize_ruleset_definition(definition: &RulesetDefinition) -> Result<St
 
 fn checked_profile(source: &str, name: &str) -> Result<crate::profile::Profile, String> {
     crate::profile::section_keys::check_named_editor_target(source, "Ruleset", name, true)?;
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "invalid ruleset source syntax")?;
+    let profile = parse_physical_str(source).map_err(|_| "invalid ruleset source syntax")?;
     let matching: Vec<_> = profile
         .sections_named("Ruleset")
         .filter(|section| {
@@ -716,7 +709,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(deleted, source.replace(&entries[0].raw_line, ""));
-        let profile = parse_str(&updated, &ParseOptions::default()).unwrap();
+        let profile = crate::profile::parse_str(&updated, &ParseOptions::default()).unwrap();
         let report = expand_profile_rules(
             &profile,
             &ExpandOptions {

@@ -1,7 +1,7 @@
 //! Physical declarations for HTTP rewrites, mappings and port forwarding.
 
 use crate::profile::base::line_comment;
-use crate::profile::{Entry, ParseOptions, parse_str};
+use crate::profile::{Entry, ParseOptions, parse_physical_str, parse_str};
 use serde::{Deserialize, Serialize};
 
 pub const REWRITE_EDITOR_SECTIONS: &[&str] = &[
@@ -230,14 +230,7 @@ pub(in crate::profile) fn ordered_profile_entries(
     if !REWRITE_EDITOR_SECTIONS.contains(&section) && section != "SSID Setting" {
         return Err("unsupported ordered editor section".into());
     }
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut entries = Vec::new();
     for block in profile.sections_named(section) {
@@ -468,14 +461,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
                 .get(destination)
                 .filter(|target| target.section_line == entry.section_line)
                 .ok_or("rewrites cannot be moved across section boundaries")?;
-            let profile = parse_str(
-                source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| error.to_string())?;
+            let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
             let minimum = entry.line.min(target.line);
             let maximum = entry.line.max(target.line);
             if section == "SSID Setting"

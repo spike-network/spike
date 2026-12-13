@@ -46,6 +46,58 @@ pub struct ProxyTypeSchema {
     pub supports_udp_flag: bool,
 }
 
+impl ProxyTypeSchema {
+    const fn new(
+        name: &'static str,
+        layout: ProxyLayout,
+        required_params: &'static [&'static str],
+        optional_params: &'static [&'static str],
+        supports_udp_flag: bool,
+    ) -> Self {
+        Self {
+            name,
+            layout,
+            required_params,
+            optional_params,
+            supports_udp_flag,
+        }
+    }
+
+    const fn server_port(
+        name: &'static str,
+        required_params: &'static [&'static str],
+        optional_params: &'static [&'static str],
+        supports_udp_flag: bool,
+    ) -> Self {
+        Self::new(
+            name,
+            ProxyLayout::ServerPort,
+            required_params,
+            optional_params,
+            supports_udp_flag,
+        )
+    }
+
+    const fn params_only(
+        name: &'static str,
+        required_params: &'static [&'static str],
+        optional_params: &'static [&'static str],
+        supports_udp_flag: bool,
+    ) -> Self {
+        Self::new(
+            name,
+            ProxyLayout::ParamsOnly,
+            required_params,
+            optional_params,
+            supports_udp_flag,
+        )
+    }
+
+    const fn type_only(name: &'static str) -> Self {
+        Self::new(name, ProxyLayout::TypeOnly, &[], &[], false)
+    }
+}
+
 /// Common policy parameters (egress + testing + shadow-tls + chaining).
 /// Allowed on essentially all proxy policies.
 pub const COMMON_PROXY_PARAMS: &[&str] = &[
@@ -485,53 +537,31 @@ pub fn proxy_editor_presentation(definition: &ProxyDefinition) -> Option<ProxyEd
 
 /// Known proxy protocol schemas.
 pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
-    ProxyTypeSchema {
-        name: "http",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["always-use-connect", "headers"],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "https",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["always-use-connect", "headers"],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "h2-connect",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["headers", "max-streams", "udp-relay"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "masque",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["port-hopping", "port-hopping-interval"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "socks5",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["udp-relay"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "socks5-tls",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &["udp-relay", "skip-common-name-verify"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "ss",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["encrypt-method"],
-        optional_params: &[
+    ProxyTypeSchema::server_port("http", &[], &["always-use-connect", "headers"], false),
+    ProxyTypeSchema::server_port("https", &[], &["always-use-connect", "headers"], false),
+    ProxyTypeSchema::server_port(
+        "h2-connect",
+        &[],
+        &["headers", "max-streams", "udp-relay"],
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "masque",
+        &[],
+        &["port-hopping", "port-hopping-interval"],
+        true,
+    ),
+    ProxyTypeSchema::server_port("socks5", &[], &["udp-relay"], true),
+    ProxyTypeSchema::server_port(
+        "socks5-tls",
+        &[],
+        &["udp-relay", "skip-common-name-verify"],
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "ss",
+        &["encrypt-method"],
+        &[
             "password",
             "udp-relay",
             "obfs",
@@ -541,13 +571,12 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "plugin-opts",
             "udp-port",
         ],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "snell",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["psk"],
-        optional_params: &[
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "snell",
+        &["psk"],
+        &[
             "version",
             "reuse",
             "obfs",
@@ -559,13 +588,12 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "ech-config",
             "udp-relay",
         ],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "vmess",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["username"],
-        optional_params: &[
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "vmess",
+        &["username"],
+        &[
             "ws",
             "ws-path",
             "ws-headers",
@@ -574,14 +602,13 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "vmess-aead",
             "tls",
         ],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        // The user id is also accepted as `uuid`, so neither key is required.
-        name: "vless",
-        layout: ProxyLayout::ServerPort,
-        required_params: &[],
-        optional_params: &[
+        false,
+    ),
+    // The user id is also accepted as `uuid`, so neither key is required.
+    ProxyTypeSchema::server_port(
+        "vless",
+        &[],
+        &[
             "username",
             "uuid",
             "ws",
@@ -594,42 +621,38 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "reality-short-id",
             "reality-mldsa65-verify",
         ],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "trojan",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["password"],
-        optional_params: &[
+        false,
+    ),
+    ProxyTypeSchema::server_port(
+        "trojan",
+        &["password"],
+        &[
             "ws",
             "ws-path",
             "ws-headers",
             "ws-http-upgrade",
             "udp-relay",
         ],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        // `token` selects v4; `uuid` and `password` without a token select v5.
-        name: "tuic",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["token"],
-        optional_params: &["uuid", "alpn", "port-hopping", "port-hopping-interval"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        // Surge's official TUIC v5 policy type uses UUID/password auth.
-        name: "tuic-v5",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["uuid", "password"],
-        optional_params: &["alpn", "port-hopping", "port-hopping-interval"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "hysteria2",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["password"],
-        optional_params: &[
+        true,
+    ),
+    // `token` selects v4; `uuid` and `password` without a token select v5.
+    ProxyTypeSchema::server_port(
+        "tuic",
+        &["token"],
+        &["uuid", "alpn", "port-hopping", "port-hopping-interval"],
+        true,
+    ),
+    // Surge's official TUIC v5 policy type uses UUID/password auth.
+    ProxyTypeSchema::server_port(
+        "tuic-v5",
+        &["uuid", "password"],
+        &["alpn", "port-hopping", "port-hopping-interval"],
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "hysteria2",
+        &["password"],
+        &[
             "download-bandwidth",
             "upload-bandwidth",
             "port-hopping",
@@ -637,96 +660,50 @@ pub static PROXY_TYPES: &[ProxyTypeSchema] = &[
             "salamander-password",
             "gecko-password",
         ],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "anytls",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["password"],
-        optional_params: &["reuse", "udp-relay", "obfs", "obfs-host", "obfs-uri", "tls"],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "trust-tunnel",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["username", "password"],
-        optional_params: &[
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "anytls",
+        &["password"],
+        &["reuse", "udp-relay", "obfs", "obfs-host", "obfs-uri", "tls"],
+        true,
+    ),
+    ProxyTypeSchema::server_port(
+        "trust-tunnel",
+        &["username", "password"],
+        &[
             "headers",
             "max-streams",
             "h3",
             "client-random-auth-key",
             "client-random-prefix",
         ],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "ssh",
-        layout: ProxyLayout::ServerPort,
-        required_params: &["username"],
-        optional_params: &[
+        false,
+    ),
+    ProxyTypeSchema::server_port(
+        "ssh",
+        &["username"],
+        &[
             "password",
             "private-key",
             "idle-timeout",
             "server-fingerprint",
         ],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "wireguard",
-        layout: ProxyLayout::ParamsOnly,
-        required_params: &["section-name"],
-        optional_params: &[],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "tailscale",
-        layout: ProxyLayout::ParamsOnly,
-        required_params: &["section-name"],
-        optional_params: &[],
-        supports_udp_flag: true,
-    },
-    ProxyTypeSchema {
-        name: "direct",
-        layout: ProxyLayout::TypeOnly,
-        required_params: &[],
-        optional_params: &[],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "reject",
-        layout: ProxyLayout::TypeOnly,
-        required_params: &[],
-        optional_params: &[],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "reject-drop",
-        layout: ProxyLayout::TypeOnly,
-        required_params: &[],
-        optional_params: &[],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "reject-no-drop",
-        layout: ProxyLayout::TypeOnly,
-        required_params: &[],
-        optional_params: &[],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "reject-tinygif",
-        layout: ProxyLayout::TypeOnly,
-        required_params: &[],
-        optional_params: &[],
-        supports_udp_flag: false,
-    },
-    ProxyTypeSchema {
-        name: "external",
-        layout: ProxyLayout::ParamsOnly,
-        required_params: &["exec", "local-port"],
-        optional_params: &["addresses", "args"],
-        supports_udp_flag: true,
-    },
+        false,
+    ),
+    ProxyTypeSchema::params_only("wireguard", &["section-name"], &[], true),
+    ProxyTypeSchema::params_only("tailscale", &["section-name"], &[], true),
+    ProxyTypeSchema::type_only("direct"),
+    ProxyTypeSchema::type_only("reject"),
+    ProxyTypeSchema::type_only("reject-drop"),
+    ProxyTypeSchema::type_only("reject-no-drop"),
+    ProxyTypeSchema::type_only("reject-tinygif"),
+    ProxyTypeSchema::params_only(
+        "external",
+        &["exec", "local-port"],
+        &["addresses", "args"],
+        true,
+    ),
 ];
 
 /// Parsed proxy definition (structural, not fully typed).
@@ -744,6 +721,28 @@ pub struct ParsedProxy {
 }
 
 impl ParsedProxy {
+    /// First matching parameter value in `BTreeMap` key order (case-insensitive).
+    pub fn param(&self, key: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn has_param(&self, key: &str) -> bool {
+        self.param(key).is_some()
+    }
+
+    pub fn param_enabled(&self, key: &str, trim: bool) -> bool {
+        self.param(key).is_some_and(|value| {
+            let value = if trim { value.trim() } else { value };
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+    }
+
     /// Check an explicit TLS flag on an AnyTLS definition, where TLS is mandatory.
     pub fn validate_anytls_tls(&self) -> Result<(), &'static str> {
         for (key, value) in &self.ordered_params {
@@ -1024,15 +1023,14 @@ pub fn validate_proxies(
                 Entry::List {
                     value, line, file, ..
                 } => {
-                    diags.push(Diagnostic {
-                        severity: Severity::Warning,
-                        message: format!(
+                    diags.push(Diagnostic::warning(
+                        format!(
                             "[Proxy] unexpected bare line (expected name = definition): {value}"
                         ),
-                        line: Some(*line),
-                        file: file.clone(),
-                        section: Some("Proxy".into()),
-                    });
+                        Some(*line),
+                        file.clone(),
+                        Some("Proxy"),
+                    ));
                 }
                 Entry::Include { .. } | Entry::Comment { .. } | Entry::KeyValue { .. } => {}
             }
@@ -1050,65 +1048,38 @@ fn validate_one_proxy(
     strictness: SchemaStrictness,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let DiagnosticSite { line, file } = site;
     let SchemaStrictness {
         unknown_type_as_error,
         schema_as_error: schema_errors_as_error,
     } = strictness;
     if body.trim().is_empty() {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("proxy `{name}` has empty definition"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy".into()),
-        });
+        diags.push(site.diag(
+            Severity::Error,
+            "Proxy",
+            format!("proxy `{name}` has empty definition"),
+        ));
         return;
     }
 
     let parsed = match parse_proxy_body(body) {
         Ok(p) => p,
         Err(msg) => {
-            diags.push(Diagnostic {
-                severity: Severity::Error,
-                message: format!("proxy `{name}`: {msg}"),
-                line: Some(line),
-                file: file.clone(),
-                section: Some("Proxy".into()),
-            });
+            diags.push(site.diag(Severity::Error, "Proxy", format!("proxy `{name}`: {msg}")));
             return;
         }
     };
 
     let Some(schema) = lookup_proxy_type(&parsed.type_name) else {
-        let sev = if unknown_type_as_error {
-            Severity::Error
-        } else {
-            Severity::Warning
-        };
-        diags.push(Diagnostic {
-            severity: sev,
-            message: format!("proxy `{name}` has unknown type `{}`", parsed.type_name),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy".into()),
-        });
+        diags.push(site.diag(
+            SchemaStrictness::severity(unknown_type_as_error),
+            "Proxy",
+            format!("proxy `{name}` has unknown type `{}`", parsed.type_name),
+        ));
         return;
     };
 
-    let err = |msg: String| -> Diagnostic {
-        Diagnostic {
-            severity: if schema_errors_as_error {
-                Severity::Error
-            } else {
-                Severity::Warning
-            },
-            message: msg,
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy".into()),
-        }
-    };
+    let schema_sev = SchemaStrictness::severity(schema_errors_as_error);
+    let err = |msg: String| site.diag(schema_sev, "Proxy", msg);
 
     // Layout checks
     match schema.layout {
@@ -1130,9 +1101,9 @@ fn validate_one_proxy(
     }
 
     // Required params
-    let has_param = |key: &str| parsed.params.keys().any(|k| k.eq_ignore_ascii_case(key));
-    let tuic_v5_auth = schema.name == "tuic" && has_param("uuid") && !has_param("token");
-    if tuic_v5_auth && !has_param("password") {
+    let tuic_v5_auth =
+        schema.name == "tuic" && parsed.has_param("uuid") && !parsed.has_param("token");
+    if tuic_v5_auth && !parsed.has_param("password") {
         diags.push(err(format!(
             "proxy `{name}` (tuic): `uuid` without `token` selects TUIC v5 and requires `password`"
         )));
@@ -1141,7 +1112,7 @@ fn validate_one_proxy(
         if tuic_v5_auth && *req == "token" {
             continue;
         }
-        if !parsed.params.keys().any(|k| k.eq_ignore_ascii_case(req)) {
+        if !parsed.has_param(req) {
             // ssh: username required but password OR private-key
             if schema.name == "ssh" && *req == "username" {
                 // still required
@@ -1154,42 +1125,21 @@ fn validate_one_proxy(
     }
 
     // ssh special: need password or private-key
-    if schema.name == "ssh" {
-        let has_pw = parsed
-            .params
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("password"));
-        let has_key = parsed
-            .params
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("private-key"));
-        if !has_pw && !has_key {
-            diags.push(err(format!(
-                "proxy `{name}` (ssh): need `password` or `private-key`"
-            )));
-        }
+    if schema.name == "ssh" && !parsed.has_param("password") && !parsed.has_param("private-key") {
+        diags.push(err(format!(
+            "proxy `{name}` (ssh): need `password` or `private-key`"
+        )));
     }
 
     if schema.name == "trust-tunnel" {
         for credential in ["username", "password"] {
-            if parsed
-                .params
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(credential))
-                .is_some_and(|(_, value)| value.is_empty())
-            {
+            if parsed.param(credential).is_some_and(str::is_empty) {
                 diags.push(err(format!(
                     "proxy `{name}` (trust-tunnel): required parameter `{credential}` must not be empty"
                 )));
             }
         }
-        let has = |parameter: &str| {
-            parsed
-                .params
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case(parameter))
-        };
-        if has("client-random-auth-key") && has("client-random-prefix") {
+        if parsed.has_param("client-random-auth-key") && parsed.has_param("client-random-prefix") {
             diags.push(err(format!(
                 "proxy `{name}` (trust-tunnel): client-random-prefix and client-random-auth-key \
                  cannot be used together. The server ignores the prefix when it checks an auth \
@@ -1198,31 +1148,18 @@ fn validate_one_proxy(
         }
     }
 
-    if schema.name == "h2-connect" {
-        let enabled = |parameter: &str| {
-            parsed
-                .params
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(parameter))
-                .is_some_and(|(_, value)| {
-                    matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "true" | "yes" | "on" | "1"
-                    )
-                })
-        };
-        if enabled("udp-relay")
-            && parsed.params.keys().any(|key| {
-                matches!(
-                    key.to_ascii_lowercase().as_str(),
-                    "shadow-tls-password" | "shadow-tls-sni" | "shadow-tls-version"
-                )
-            })
-        {
-            diags.push(err(format!(
-                "proxy `{name}` (h2-connect): `udp-relay` cannot be combined with ShadowTLS"
-            )));
-        }
+    if schema.name == "h2-connect"
+        && parsed.param_enabled("udp-relay", false)
+        && parsed.params.keys().any(|key| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "shadow-tls-password" | "shadow-tls-sni" | "shadow-tls-version"
+            )
+        })
+    {
+        diags.push(err(format!(
+            "proxy `{name}` (h2-connect): `udp-relay` cannot be combined with ShadowTLS"
+        )));
     }
 
     if schema.name == "external" {
@@ -1239,11 +1176,7 @@ fn validate_one_proxy(
                 )));
             }
         }
-        if let Some(value) = parsed
-            .params
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("local-port"))
-            .map(|(_, value)| value)
+        if let Some(value) = parsed.param("local-port")
             && value
                 .parse::<u16>()
                 .ok()
@@ -1267,29 +1200,18 @@ fn validate_one_proxy(
         }
     }
 
-    if schema.name == "hysteria2" {
-        let has_parameter = |name: &str| {
-            parsed
-                .params
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case(name))
-        };
-        if has_parameter("salamander-password") && has_parameter("gecko-password") {
-            diags.push(err(format!(
-                "proxy `{name}` (hysteria2): `salamander-password` and `gecko-password` are mutually exclusive"
-            )));
-        }
+    if schema.name == "hysteria2"
+        && parsed.has_param("salamander-password")
+        && parsed.has_param("gecko-password")
+    {
+        diags.push(err(format!(
+            "proxy `{name}` (hysteria2): `salamander-password` and `gecko-password` are mutually exclusive"
+        )));
     }
 
     if matches!(schema.name, "hysteria2" | "tuic" | "tuic-v5" | "masque") {
-        let nonempty_parameter = |name: &str| {
-            parsed
-                .params
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .is_some_and(|(_, value)| !value.trim().is_empty())
-        };
-        if nonempty_parameter("port-hopping") && nonempty_parameter("underlying-proxy") {
+        let nonempty = |key: &str| parsed.param(key).is_some_and(|v| !v.trim().is_empty());
+        if nonempty("port-hopping") && nonempty("underlying-proxy") {
             diags.push(err(format!(
                 "proxy `{name}` ({}): `port-hopping` cannot be combined with `underlying-proxy`",
                 schema.name
@@ -1300,51 +1222,32 @@ fn validate_one_proxy(
     // Surge permits an omitted password only for the plaintext `none`
     // method. All encrypted Shadowsocks methods still require it.
     if schema.name == "ss" {
-        let value = |name: &str| {
-            parsed
-                .params
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.as_str())
-        };
-        let method = parsed
-            .params
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("encrypt-method"))
-            .map(|(_, value)| value.as_str());
-        let has_password = parsed
-            .params
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case("password"));
-        if method.is_some_and(|value| !value.eq_ignore_ascii_case("none")) && !has_password {
+        if parsed
+            .param("encrypt-method")
+            .is_some_and(|value| !value.eq_ignore_ascii_case("none"))
+            && !parsed.has_param("password")
+        {
             diags.push(err(format!(
                 "proxy `{name}` (ss): missing required parameter `password`"
             )));
         }
-        let plugin = value("plugin");
+        let plugin = parsed.param("plugin");
         if plugin.is_some_and(|executable| executable.trim().is_empty()) {
             diags.push(err(format!(
                 "proxy `{name}` (ss): `plugin` executable must not be empty"
             )));
         }
-        if value("plugin-opts").is_some() && plugin.is_none() {
+        if parsed.has_param("plugin-opts") && plugin.is_none() {
             diags.push(err(format!(
                 "proxy `{name}` (ss): `plugin-opts` requires `plugin`"
             )));
         }
-        if plugin.is_some() && value("obfs").is_some() {
+        if plugin.is_some() && parsed.has_param("obfs") {
             diags.push(err(format!(
                 "proxy `{name}` (ss): SIP003 `plugin` cannot be combined with built-in `obfs`"
             )));
         }
-        if plugin.is_some()
-            && value("udp-relay").is_some_and(|enabled| {
-                matches!(
-                    enabled.trim().to_ascii_lowercase().as_str(),
-                    "true" | "1" | "yes" | "on"
-                )
-            })
-        {
+        if plugin.is_some() && parsed.param_enabled("udp-relay", true) {
             diags.push(err(format!(
                 "proxy `{name}` (ss): classic SIP003 plugins carry TCP only and cannot enable `udp-relay`"
             )));
@@ -1358,16 +1261,11 @@ fn validate_one_proxy(
         if let Err(message) = parsed.validate_anytls_tls() {
             diags.push(err(format!("proxy `{name}`: {message}")));
         }
-        let value = |key: &str| {
-            parsed
-                .params
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key))
-                .map(|(_, value)| value.as_str())
-        };
-        if let Err(message) =
-            super::AnyTlsCdn::parse(value("obfs"), value("obfs-host"), value("obfs-uri"))
-        {
+        if let Err(message) = super::AnyTlsCdn::parse(
+            parsed.param("obfs"),
+            parsed.param("obfs-host"),
+            parsed.param("obfs-uri"),
+        ) {
             diags.push(err(format!("proxy `{name}`: {message}")));
         }
     }
@@ -1400,18 +1298,7 @@ fn validate_one_proxy(
 
     // Validate handshake fields without exposing their configured values.
     if schema.name == "vless" {
-        let params: std::collections::BTreeMap<_, _> = parsed
-            .params
-            .iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
-            .collect();
-        let enabled = |value: &&str| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
-            )
-        };
-        if let Some(key) = params.get("reality-public-key") {
+        if let Some(key) = parsed.param("reality-public-key") {
             use base64::Engine as _;
             let decoded =
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(key.trim_end_matches('='));
@@ -1422,7 +1309,7 @@ fn validate_one_proxy(
                     "proxy `{name}`: REALITY requires a 32-byte base64url public key"
                 )));
             }
-            if params.get("sni").is_none_or(|v| {
+            if parsed.param("sni").is_none_or(|v| {
                 v.is_empty()
                     || v.eq_ignore_ascii_case("off")
                     || v.parse::<std::net::IpAddr>().is_ok()
@@ -1431,20 +1318,20 @@ fn validate_one_proxy(
                     "proxy `{name}`: REALITY requires a DNS server name in sni"
                 )));
             }
-            if params.get("reality-short-id").is_some_and(|v| {
+            if parsed.param("reality-short-id").is_some_and(|v| {
                 v.len() > 16
                     || !v.len().is_multiple_of(2)
                     || !v.bytes().all(|b| b.is_ascii_hexdigit())
             }) {
                 diags.push(err(format!("proxy `{name}`: REALITY short id must contain at most 16 even hexadecimal digits")));
             }
-            if params.get("reality-mldsa65-verify").is_some_and(|value| {
+            if parsed.param("reality-mldsa65-verify").is_some_and(|value| {
                 !matches!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(value.trim_end_matches('=')), Ok(bytes) if bytes.len() == 1952)
             }) {
                 diags.push(err(format!("proxy `{name}`: REALITY ML-DSA-65 public key must contain 1952 base64url-encoded bytes")));
             }
-            if params.get("ws").is_some_and(enabled)
-                || params.get("tls").is_some_and(|v| !enabled(v))
+            if parsed.param_enabled("ws", true)
+                || (parsed.has_param("tls") && !parsed.param_enabled("tls", true))
             {
                 diags.push(err(format!(
                     "proxy `{name}`: REALITY requires TLS over TCP without WebSocket"
@@ -1452,18 +1339,18 @@ fn validate_one_proxy(
             }
             if ["skip-cert-verify", "skip-server-cert-verify"]
                 .iter()
-                .any(|k| params.get(*k).is_some_and(enabled))
+                .any(|k| parsed.param_enabled(k, true))
                 || [
                     "server-cert-fingerprint-sha256",
                     "server-cert-verify-name",
                     "client-cert",
                 ]
                 .iter()
-                .any(|k| params.contains_key(*k))
+                .any(|k| parsed.has_param(k))
             {
                 diags.push(err(format!("proxy `{name}`: REALITY cannot be combined with ordinary TLS verification options")));
             }
-            if params.get("alpn").is_some_and(|value| {
+            if parsed.param("alpn").is_some_and(|value| {
                 value
                     .split([',', ';', '|'])
                     .map(str::trim)
@@ -1475,8 +1362,7 @@ fn validate_one_proxy(
                     "proxy `{name}`: REALITY requires alpn=h2,http/1.1"
                 )));
             }
-        } else if params.contains_key("reality-short-id")
-            || params.contains_key("reality-mldsa65-verify")
+        } else if parsed.has_param("reality-short-id") || parsed.has_param("reality-mldsa65-verify")
         {
             diags.push(err(format!(
                 "proxy `{name}`: REALITY parameters require reality-public-key"
@@ -1493,48 +1379,24 @@ fn validate_one_proxy(
         }
     }
 
-    // WireGuard section cross-ref
-    if schema.name == "wireguard"
-        && let Some(sec) = parsed
-            .params
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("section-name"))
-            .map(|(_, v)| v.as_str())
-        && !wg_sections.contains(sec)
+    // WireGuard / Tailscale section cross-ref
+    if let Some((section_title, sections)) = match schema.name {
+        "wireguard" => Some(("WireGuard", wg_sections)),
+        "tailscale" => Some(("Tailscale", tailscale_sections)),
+        _ => None,
+    } && let Some(sec) = parsed.param("section-name")
+        && !sections.contains(sec)
     {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("proxy `{name}` references missing [WireGuard {sec}]"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy".into()),
-        });
-    }
-
-    if schema.name == "tailscale"
-        && let Some(sec) = parsed
-            .params
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("section-name"))
-            .map(|(_, v)| v.as_str())
-        && !tailscale_sections.contains(sec)
-    {
-        diags.push(Diagnostic {
-            severity: Severity::Error,
-            message: format!("proxy `{name}` references missing [Tailscale {sec}]"),
-            line: Some(line),
-            file: file.clone(),
-            section: Some("Proxy".into()),
-        });
+        diags.push(site.diag(
+            Severity::Error,
+            "Proxy",
+            format!("proxy `{name}` references missing [{section_title} {sec}]"),
+        ));
     }
 
     // Bool-like flags light check
     for &flag in BOOLEAN_PROXY_PARAMS {
-        if let Some(v) = parsed
-            .params
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(flag))
-            .map(|(_, v)| v.as_str())
+        if let Some(v) = parsed.param(flag)
             && !is_boolish(v)
         {
             diags.push(err(format!(
@@ -1553,12 +1415,7 @@ fn validate_snell_parameters(
     // Spike supports Snell TCP v1-v6. Versions 1-3 use the legacy AEAD-2017
     // framing, v4/v5 use the shared padded framing, and v6 uses its own
     // PSK-derived profile plus `mode` transport selection.
-    let version_value = parsed
-        .params
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("version"))
-        .map(|(_, value)| value.as_str())
-        .unwrap_or("1");
+    let version_value = parsed.param("version").unwrap_or("1");
     let Ok(version) = version_value.parse::<u8>() else {
         diags.push(err(format!(
             "proxy `{name}` (snell): invalid version `{version_value}`"
@@ -1572,28 +1429,23 @@ fn validate_snell_parameters(
         return;
     }
 
-    let parameter = |key: &str| {
-        parsed
-            .params
-            .iter()
-            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(key))
-            .map(|(_, value)| value.as_str())
-    };
-
-    let ech = parameter("obfs").is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"));
+    let ech = parsed
+        .param("obfs")
+        .is_some_and(|value| value.eq_ignore_ascii_case("ech-tls"));
     if ech {
         if version != 4 {
             diags.push(err(format!(
                 "proxy `{name}` (snell): ech-tls requires version=4"
             )));
         }
-        if parameter("obfs-uri").is_some() {
+        if parsed.has_param("obfs-uri") {
             diags.push(err(format!(
                 "proxy `{name}` (snell): ech-tls does not support obfs-uri"
             )));
         }
         use base64::Engine as _;
-        let valid = parameter("ech-config")
+        let valid = parsed
+            .param("ech-config")
             .filter(|value| value.len() <= 87384)
             .and_then(|value| base64::engine::general_purpose::STANDARD.decode(value).ok())
             .is_some_and(|bytes| {
@@ -1605,7 +1457,7 @@ fn validate_snell_parameters(
                 "proxy `{name}` (snell): ech-tls requires a valid standard Base64 ECHConfigList"
             )));
         }
-    } else if parameter("ech-config").is_some() {
+    } else if parsed.has_param("ech-config") {
         diags.push(err(format!(
             "proxy `{name}` (snell): ech-config requires obfs=ech-tls"
         )));
@@ -1614,7 +1466,7 @@ fn validate_snell_parameters(
     // Surge allows HTTP/TLS obfuscating on v1-v3. Versions 4/5 reject TLS
     // obfuscating but still accept HTTP, while v6 has no obfs parameters.
     if version == 6 {
-        if let Some(mode) = parameter("mode")
+        if let Some(mode) = parsed.param("mode")
             && !matches!(
                 mode.to_ascii_lowercase().as_str(),
                 "default" | "unshaped" | "unsafe-raw"
@@ -1626,17 +1478,17 @@ fn validate_snell_parameters(
         }
         if ["obfs", "obfs-host", "obfs-uri"]
             .iter()
-            .any(|key| parameter(key).is_some())
+            .any(|key| parsed.has_param(key))
         {
             diags.push(err(format!(
                 "proxy `{name}` (snell): Snell v6 does not support obfuscation parameters"
             )));
         }
-    } else if parameter("mode").is_some() {
+    } else if parsed.has_param("mode") {
         diags.push(err(format!(
             "proxy `{name}` (snell): `mode` is only supported by Snell v6, not version {version}"
         )));
-    } else if let Some(obfs) = parameter("obfs").filter(|_| !ech) {
+    } else if let Some(obfs) = parsed.param("obfs").filter(|_| !ech) {
         if version <= 3 {
             if !matches!(obfs.to_ascii_lowercase().as_str(), "http" | "tls") {
                 diags.push(err(format!(

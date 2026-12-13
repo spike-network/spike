@@ -2,7 +2,7 @@
 //! Runtime validation precedes publishing a complete configuration.
 
 use crate::profile::section_keys::check_named_editor_target;
-use crate::profile::{Entry, ParseOptions, parse_str};
+use crate::profile::{Entry, ParseOptions, parse_physical_str, parse_str};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -27,14 +27,7 @@ pub fn wireguard_editor_blocks(
         return Err("WireGuard source exceeds the size limit".into());
     }
     check_named_editor_target("", "WireGuard", name, true)?;
-    let parsed = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "Invalid WireGuard source syntax")?;
+    let parsed = parse_physical_str(source).map_err(|_| "Invalid WireGuard source syntax")?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut offsets = Vec::with_capacity(lines.len() + 1);
     offsets.push(0);
@@ -143,14 +136,7 @@ pub(in crate::profile) fn materialize_named_profile_fragment(
         };
         let header = physical_line(block.file.as_ref(), block.line)
             .and_then(|line| {
-                let parsed = parse_str(
-                    line,
-                    &ParseOptions {
-                        expand_includes: false,
-                        ..Default::default()
-                    },
-                )
-                .ok()?;
+                let parsed = parse_physical_str(line).ok()?;
                 let section = parsed.sections.first()?;
                 (section.name == section_name && section.arg.as_deref() == Some(original_name))
                     .then_some(line)
@@ -286,14 +272,8 @@ pub(in crate::profile) fn materialize_named_profile_fragment(
             "{section_name} copy section is missing or exceeds the size limit"
         ));
     }
-    let parsed = parse_str(
-        &output,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| format!("{section_name} copy cannot be reparsed"))?;
+    let parsed = parse_physical_str(&output)
+        .map_err(|_| format!("{section_name} copy cannot be reparsed"))?;
     let actual: Vec<_> = parsed
         .sections_named(section_name)
         .filter(|block| block.arg.as_deref() == Some(new_name))
@@ -368,10 +348,7 @@ fn copy_named_profile_fragment_kind(
             "{section_name} copy requires an independent section name"
         ));
     }
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
+    let options = ParseOptions::physical();
     let parsed = parse_str(source, &options)
         .map_err(|_| format!("Cannot inspect the {section_name} copy source"))?;
     if parsed.sections_named(section_name).any(|section| {

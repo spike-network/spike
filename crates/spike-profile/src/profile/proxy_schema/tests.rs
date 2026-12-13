@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile::parse::{ParseOptions, parse_str};
+use crate::profile::parse::{ParseOptions, parse_physical_str, parse_str};
 
 #[test]
 fn reality_schema_validates_authentication_and_editor_choices() {
@@ -241,12 +241,8 @@ fn reject_unterminated_quoted_proxy_value() {
 
 #[test]
 fn validate_missing_ss_password() {
-    let profile = parse_str(
+    let profile = parse_physical_str(
         "[Proxy]\nBad = ss, 1.2.3.4, 8000, encrypt-method=aes-128-gcm\n[Rule]\nFINAL,Bad\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let diags = validate_proxies(&profile, false, true);
@@ -284,14 +280,9 @@ fn validates_sip003_parameter_combinations() {
 
 #[test]
 fn validate_unknown_param() {
-    let profile = parse_str(
-        "[Proxy]\nA = http, 1.2.3.4, 80, not-a-real-param=1\n[Rule]\nFINAL,A\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let profile =
+        parse_physical_str("[Proxy]\nA = http, 1.2.3.4, 80, not-a-real-param=1\n[Rule]\nFINAL,A\n")
+            .unwrap();
     let diags = validate_proxies(&profile, false, true);
     assert!(diags.iter().any(|d| d.message.contains("not-a-real-param")));
 }
@@ -1260,7 +1251,7 @@ fn validate_snell_version_specific_parameters() {
     // Align with Surge: v1-v3 accept HTTP/TLS obfs; v5+reuse and
     // v4+obfs=http are valid; v4/v5+obfs=tls is rejected; v6 accepts only
     // default/unshaped/unsafe-raw modes.
-    let profile = parse_str(
+    let profile = parse_physical_str(
         "[Proxy]\n\
 V1Tls = snell, 1.2.3.4, 8000, psk=secret, version=1, obfs=tls\n\
 DefaultV1 = snell, 1.2.3.4, 8000, psk=secret\n\
@@ -1278,10 +1269,6 @@ V1BadObfs = snell, 1.2.3.4, 8000, psk=secret, obfs=ws\n\
 V6Obfs = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs=http\n\
 V6ObfsHost = snell, 1.2.3.4, 8000, psk=secret, version=6, obfs-host=cdn.example.com\n\
 [Rule]\nFINAL,V6\n",
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
     )
     .unwrap();
     let diags = validate_proxies(&profile, false, true);

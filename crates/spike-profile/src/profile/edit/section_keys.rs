@@ -1,6 +1,6 @@
 //! Editor section key schemas and named-section target checks.
 
-use crate::profile::{Entry, ParseOptions, parse_str};
+use crate::profile::{Entry, parse_physical_str};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -17,62 +17,28 @@ pub struct MitmEditorKeySpec {
     pub sensitive: bool,
 }
 
+impl MitmEditorKeySpec {
+    const fn new(key: &'static str, kind: MitmEditorValueKind, sensitive: bool) -> Self {
+        Self {
+            key,
+            kind,
+            sensitive,
+        }
+    }
+}
+
 pub const MITM_EDITOR_KEYS: &[MitmEditorKeySpec] = &[
-    MitmEditorKeySpec {
-        key: "enabled",
-        kind: MitmEditorValueKind::Bool,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "hostname",
-        kind: MitmEditorValueKind::String,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "hostname-disabled",
-        kind: MitmEditorValueKind::String,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "client-source-address",
-        kind: MitmEditorValueKind::String,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "skip-server-cert-verify",
-        kind: MitmEditorValueKind::Bool,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "h2",
-        kind: MitmEditorValueKind::Bool,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "auto-quic-block",
-        kind: MitmEditorValueKind::Bool,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "ca-p12",
-        kind: MitmEditorValueKind::String,
-        sensitive: true,
-    },
-    MitmEditorKeySpec {
-        key: "ca-passphrase",
-        kind: MitmEditorValueKind::String,
-        sensitive: true,
-    },
-    MitmEditorKeySpec {
-        key: "ca-keystore-name",
-        kind: MitmEditorValueKind::String,
-        sensitive: false,
-    },
-    MitmEditorKeySpec {
-        key: "server-certificates",
-        kind: MitmEditorValueKind::String,
-        sensitive: false,
-    },
+    MitmEditorKeySpec::new("enabled", MitmEditorValueKind::Bool, false),
+    MitmEditorKeySpec::new("hostname", MitmEditorValueKind::String, false),
+    MitmEditorKeySpec::new("hostname-disabled", MitmEditorValueKind::String, false),
+    MitmEditorKeySpec::new("client-source-address", MitmEditorValueKind::String, false),
+    MitmEditorKeySpec::new("skip-server-cert-verify", MitmEditorValueKind::Bool, false),
+    MitmEditorKeySpec::new("h2", MitmEditorValueKind::Bool, false),
+    MitmEditorKeySpec::new("auto-quic-block", MitmEditorValueKind::Bool, false),
+    MitmEditorKeySpec::new("ca-p12", MitmEditorValueKind::String, true),
+    MitmEditorKeySpec::new("ca-passphrase", MitmEditorValueKind::String, true),
+    MitmEditorKeySpec::new("ca-keystore-name", MitmEditorValueKind::String, false),
+    MitmEditorKeySpec::new("server-certificates", MitmEditorValueKind::String, false),
 ];
 
 pub(in crate::profile) const DHCP_EDITOR_KEYS: &[&str] = &[
@@ -108,87 +74,33 @@ pub struct TailscaleEditorKeySpec {
     pub sensitive: bool,
 }
 
+impl TailscaleEditorKeySpec {
+    const fn new(key: &'static str, kind: &'static str, sensitive: bool) -> Self {
+        Self {
+            key,
+            kind,
+            sensitive,
+        }
+    }
+}
+
 pub const TAILSCALE_EDITOR_KEYS: &[TailscaleEditorKeySpec] = &[
-    TailscaleEditorKeySpec {
-        key: "auth-key",
-        kind: "string",
-        sensitive: true,
-    },
-    TailscaleEditorKeySpec {
-        key: "interactive-login",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "control-url",
-        kind: "string",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "hostname",
-        kind: "string",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "derp-only",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "auto-add-magic-dns-rule",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "magic-dns-short-name",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "exit-node",
-        kind: "string",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "idle-keepalive",
-        kind: "integer",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "prefer-ipv6",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "dns-server",
-        kind: "string",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "mtu",
-        kind: "integer",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "allow-peer-access",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "peer-passthrough-ports",
-        kind: "string",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "advertise-exit-node",
-        kind: "bool",
-        sensitive: false,
-    },
-    TailscaleEditorKeySpec {
-        key: "advertise-routes",
-        kind: "string",
-        sensitive: false,
-    },
+    TailscaleEditorKeySpec::new("auth-key", "string", true),
+    TailscaleEditorKeySpec::new("interactive-login", "bool", false),
+    TailscaleEditorKeySpec::new("control-url", "string", false),
+    TailscaleEditorKeySpec::new("hostname", "string", false),
+    TailscaleEditorKeySpec::new("derp-only", "bool", false),
+    TailscaleEditorKeySpec::new("auto-add-magic-dns-rule", "bool", false),
+    TailscaleEditorKeySpec::new("magic-dns-short-name", "bool", false),
+    TailscaleEditorKeySpec::new("exit-node", "string", false),
+    TailscaleEditorKeySpec::new("idle-keepalive", "integer", false),
+    TailscaleEditorKeySpec::new("prefer-ipv6", "bool", false),
+    TailscaleEditorKeySpec::new("dns-server", "string", false),
+    TailscaleEditorKeySpec::new("mtu", "integer", false),
+    TailscaleEditorKeySpec::new("allow-peer-access", "bool", false),
+    TailscaleEditorKeySpec::new("peer-passthrough-ports", "string", false),
+    TailscaleEditorKeySpec::new("advertise-exit-node", "bool", false),
+    TailscaleEditorKeySpec::new("advertise-routes", "string", false),
 ];
 
 #[derive(Clone, Copy, Serialize)]
@@ -199,74 +111,35 @@ pub struct WireGuardEditorKeySpec {
     pub default_value: &'static str,
 }
 
+impl WireGuardEditorKeySpec {
+    const fn new(
+        key: &'static str,
+        kind: &'static str,
+        sensitive: bool,
+        default_value: &'static str,
+    ) -> Self {
+        Self {
+            key,
+            kind,
+            sensitive,
+            default_value,
+        }
+    }
+}
+
 pub const WIREGUARD_EDITOR_KEYS: &[WireGuardEditorKeySpec] = &[
-    WireGuardEditorKeySpec {
-        key: "private-key",
-        kind: "string",
-        sensitive: true,
-        default_value: "",
-    },
+    WireGuardEditorKeySpec::new("private-key", "string", true, ""),
     // Names a wireguard-private-key [Keystore] item instead of private-key.
-    WireGuardEditorKeySpec {
-        key: "private-key-keystore-name",
-        kind: "string",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "self-ip",
-        kind: "string",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "self-ip-v6",
-        kind: "string",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "dns-server",
-        kind: "string",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "prefer-ipv6",
-        kind: "bool",
-        sensitive: false,
-        default_value: "false",
-    },
-    WireGuardEditorKeySpec {
-        key: "mtu",
-        kind: "integer",
-        sensitive: false,
-        default_value: "1280",
-    },
-    WireGuardEditorKeySpec {
-        key: "allow-peer-access",
-        kind: "bool",
-        sensitive: false,
-        default_value: "false",
-    },
-    WireGuardEditorKeySpec {
-        key: "listen-port",
-        kind: "integer",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "peer-passthrough-ports",
-        kind: "string",
-        sensitive: false,
-        default_value: "",
-    },
-    WireGuardEditorKeySpec {
-        key: "peer",
-        kind: "peers",
-        sensitive: true,
-        default_value: "",
-    },
+    WireGuardEditorKeySpec::new("private-key-keystore-name", "string", false, ""),
+    WireGuardEditorKeySpec::new("self-ip", "string", false, ""),
+    WireGuardEditorKeySpec::new("self-ip-v6", "string", false, ""),
+    WireGuardEditorKeySpec::new("dns-server", "string", false, ""),
+    WireGuardEditorKeySpec::new("prefer-ipv6", "bool", false, "false"),
+    WireGuardEditorKeySpec::new("mtu", "integer", false, "1280"),
+    WireGuardEditorKeySpec::new("allow-peer-access", "bool", false, "false"),
+    WireGuardEditorKeySpec::new("listen-port", "integer", false, ""),
+    WireGuardEditorKeySpec::new("peer-passthrough-ports", "string", false, ""),
+    WireGuardEditorKeySpec::new("peer", "peers", true, ""),
 ];
 
 pub(in crate::profile) fn check_mitm_editor_value(key: &str, value: &str) -> Result<(), String> {
@@ -303,11 +176,7 @@ pub(in crate::profile) fn check_named_editor_target(
     name: &str,
     allow_includes: bool,
 ) -> Result<(), String> {
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
-    let header = parse_str(&format!("[{section} {name}]\n"), &options)
+    let header = parse_physical_str(&format!("[{section} {name}]\n"))
         .map_err(|_| format!("invalid {section} section name"))?;
     if name.is_empty()
         || name.contains(['\r', '\n', '\0', '[', ']'])
@@ -319,7 +188,7 @@ pub(in crate::profile) fn check_named_editor_target(
         return Err(format!("invalid {section} section name"));
     }
     let profile =
-        parse_str(source, &options).map_err(|_| format!("invalid {section} source syntax"))?;
+        parse_physical_str(source).map_err(|_| format!("invalid {section} source syntax"))?;
     let sections: Vec<_> = profile
         .sections_named(section)
         .filter(|section| section.arg.as_deref() == Some(name))
