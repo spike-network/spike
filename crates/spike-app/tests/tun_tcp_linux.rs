@@ -2,30 +2,29 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/spike_binary.rs"]
-mod test_binary;
+#[path = "support/tun.rs"]
+mod tun;
 
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Output;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tun::{
+    ResolverServer, RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot, reserve_port,
+    spike_run_command,
+};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
-    fn new(api_port: u16, resolver: SocketAddr) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("spike-tun-tcp-{}-{api_port}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(
-            path.join("Profile.conf"),
+    fn new(_api_port: u16, resolver: SocketAddr) -> Self {
+        let root = SharedTempRoot::new("spike-tun-tcp");
+        root.write_file(
+            "Profile.conf",
             format!(
                 "[General]\n\
              loglevel = info\n\
@@ -36,195 +35,52 @@ impl TempRoot {
              DOMAIN,fake.example.test,DIRECT\n\
              FINAL,REJECT\n"
             ),
-        )
-        .unwrap();
-        Self(path)
+        );
+        Self(root)
     }
 }
 
-struct ResolverServer {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl ResolverServer {
-    fn start() -> Self {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        let address = socket.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            let mut query = [0_u8; 2048];
-            while !thread_stop.load(Ordering::Relaxed) {
-                let (read, peer) = match socket.recv_from(&mut query) {
-                    Ok(received) => received,
-                    Err(error)
-                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => panic!("resolver receive failed: {error}"),
-                };
-                assert!(read >= 16, "short resolver query");
-                let qtype = u16::from_be_bytes([query[read - 4], query[read - 3]]);
-                let answers = u16::from(qtype == 1);
-                let mut response = Vec::with_capacity(read + 16);
-                response.extend_from_slice(&query[..2]);
-                response.extend_from_slice(&[0x81, 0x80, 0, 1]);
-                response.extend_from_slice(&answers.to_be_bytes());
-                response.extend_from_slice(&[0, 0, 0, 0]);
-                response.extend_from_slice(&query[12..read]);
-                if qtype == 1 {
-                    response.extend_from_slice(&[
-                        0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1,
-                    ]);
-                }
-                socket.send_to(&response, peer).unwrap();
-            }
-        });
-        Self {
-            address,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for ResolverServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct RuntimeChild {
-    child: Option<Child>,
-    base_url: String,
-}
+struct RuntimeChild(SharedRuntimeChild);
 
 impl RuntimeChild {
     fn spawn(root: &TempRoot, name: &str, api_port: u16) -> Self {
-        let child = Command::new(test_binary::spike_binary())
-            .arg("--cache-dir")
-            .arg(root.0.join("cache"))
-            .arg("--state-dir")
-            .arg(root.0.join("state"))
-            .arg("--runtime-dir")
-            .arg(root.0.join("runtime"))
-            .args(["run", "--file"])
-            .arg(root.0.join("Profile.conf"))
-            .args([
-                "--api-port",
-                &api_port.to_string(),
-                "--tun",
-                "--tun-name",
-                name,
-                "--tun-mtu",
-                "1500",
-                "--tun-address",
-                "198.18.0.1/15",
-                "--tun-ipv6-address",
-                "fd00:6152:5::1/64",
-                "--tcp-idle-timeout",
-                "20",
-                "--shutdown-deadline",
-                "5",
-            ])
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child: Some(child),
-            base_url: format!("http://127.0.0.1:{api_port}"),
-        };
+        let mut command = spike_run_command(&root.0, &root.0.join("Profile.conf"));
+        command.args([
+            "--api-port",
+            &api_port.to_string(),
+            "--tun",
+            "--tun-name",
+            name,
+            "--tun-mtu",
+            "1500",
+            "--tun-address",
+            "198.18.0.1/15",
+            "--tun-ipv6-address",
+            "fd00:6152:5::1/64",
+            "--tcp-idle-timeout",
+            "20",
+            "--shutdown-deadline",
+            "5",
+        ]);
+        let mut runtime = SharedRuntimeChild::spawn(&mut command, Some(api_port));
         runtime.wait_for_api(api_port);
-        runtime
-    }
-
-    fn wait_for_api(&mut self, port: u16) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                let output = self.child.take().unwrap().wait_with_output().unwrap();
-                panic!(
-                    "Spike exited before control API startup: {status}: stdout={} stderr={}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            assert!(Instant::now() < deadline, "Spike control API did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn cli_json(&self, arguments: &[&str]) -> Value {
-        let mut command = Command::new(test_binary::spike_binary());
-        command
-            .args(arguments)
-            .args(["--url", &self.base_url, "--json"]);
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "control command failed ({}): stdout={} stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+        Self(runtime)
     }
 
     fn dns_fake_ip(&self, name: &str) -> Ipv4Addr {
-        let query = self.cli_json(&["dns", "query", name, "--client"]);
-        assert_eq!(query["mode"], "client");
-        query["addresses"][0].as_str().unwrap().parse().unwrap()
+        self.0.dns_fake_ip(name)
     }
 
     fn connections(&self) -> Value {
-        self.cli_json(&["connection", "list"])
+        self.0.connections()
     }
 
     fn kill_connection(&self, id: u64) -> Value {
-        self.cli_json(&["connection", "kill", &id.to_string()])
+        self.0.cli_json(&["connection", "kill", &id.to_string()])
     }
 
-    fn terminate_and_wait(mut self) -> Output {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: the child PID belongs to this test and remains alive here.
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(
-            result,
-            0,
-            "send SIGTERM: {}",
-            std::io::Error::last_os_error()
-        );
-        self.child.take().unwrap().wait_with_output().unwrap()
-    }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn terminate_and_wait(self) -> Output {
+        self.0.terminate_and_wait()
     }
 }
 
@@ -306,14 +162,6 @@ impl Drop for TestServer {
     }
 }
 
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn wait_for_recent(runtime: &RuntimeChild, id: u64) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -365,7 +213,7 @@ fn privileged_tun_tcp_roundtrip_half_close_backpressure_and_cancellation() {
     assert!(std::path::Path::new("/dev/net/tun").exists());
 
     let api_port = reserve_port();
-    let resolver = ResolverServer::start();
+    let resolver = ResolverServer::start_loopback_a();
     let root = TempRoot::new(api_port, resolver.address);
     let tun_name = format!("spt{:x}", std::process::id());
     assert!(tun_name.len() <= 15);

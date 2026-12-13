@@ -2,29 +2,26 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/spike_binary.rs"]
-mod test_binary;
+#[path = "support/tun.rs"]
+mod tun;
 
 use serde_json::Value;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, Instant};
+use tun::{
+    RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot, ip, ip_ok,
+    linux_route_journals as journal_files, reserve_port, spike_run_command,
+};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 const SPIKE_ROUTE_PROTOCOL: &str = "242";
 
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-tun-route-{}-{}",
-            std::process::id(),
-            reserve_port()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(SharedTempRoot::new("spike-tun-route"))
     }
 
     fn profile(&self) -> PathBuf {
@@ -32,7 +29,7 @@ impl TempRoot {
     }
 
     fn state(&self) -> PathBuf {
-        self.0.join("state")
+        self.0.state_dir()
     }
 
     fn write_profile(
@@ -42,8 +39,8 @@ impl TempRoot {
         ipv6_included: &[&str],
         ipv6_excluded: &[&str],
     ) {
-        std::fs::write(
-            self.profile(),
+        self.0.write_file(
+            "Profile.conf",
             format!(
                 "[General]\n\
                  loglevel = info\n\
@@ -66,156 +63,66 @@ impl TempRoot {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-        )
-        .unwrap();
+        );
     }
 }
 
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct RuntimeChild {
-    child: Option<Child>,
-    base_url: String,
-}
+struct RuntimeChild(SharedRuntimeChild);
 
 impl RuntimeChild {
     fn spawn(root: &TempRoot, name: &str, api_port: u16, table: u32, priority: u32) -> Self {
-        let child = Command::new(test_binary::spike_binary())
-            .arg("--cache-dir")
-            .arg(root.0.join("cache"))
-            .arg("--state-dir")
-            .arg(root.state())
-            .arg("--runtime-dir")
-            .arg(root.0.join("runtime"))
-            .args(["run", "--file"])
-            .arg(root.profile())
-            .args([
-                "--api-port",
-                &api_port.to_string(),
-                "--tun",
-                "--tun-name",
-                name,
-                "--tun-address",
-                "198.19.252.1/30",
-                "--tun-ipv6-address",
-                "fd00:6152:4::1/64",
-                "--tun-auto-route",
-                "--tun-route-table",
-                &table.to_string(),
-                "--tun-route-priority",
-                &priority.to_string(),
-                "--shutdown-deadline",
-                "2",
-            ])
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self {
-            child: Some(child),
-            base_url: format!("http://127.0.0.1:{api_port}"),
-        }
+        let mut command = spike_run_command(&root.0, &root.profile());
+        command.args([
+            "--api-port",
+            &api_port.to_string(),
+            "--tun",
+            "--tun-name",
+            name,
+            "--tun-address",
+            "198.19.252.1/30",
+            "--tun-ipv6-address",
+            "fd00:6152:4::1/64",
+            "--tun-auto-route",
+            "--tun-route-table",
+            &table.to_string(),
+            "--tun-route-priority",
+            &priority.to_string(),
+            "--shutdown-deadline",
+            "2",
+        ]);
+        Self(SharedRuntimeChild::spawn(&mut command, Some(api_port)).with_graceful_drop())
     }
 
     fn wait_for_api(&mut self, port: u16) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return;
-            }
-            self.assert_running("control API startup");
-            assert!(Instant::now() < deadline, "Spike control API did not start");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        self.0.wait_for_api(port);
     }
 
     fn assert_running(&mut self, operation: &str) {
-        if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-            let output = self.child.take().unwrap().wait_with_output().unwrap();
-            panic!(
-                "Spike exited during {operation}: {status}: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        self.0.assert_running(operation);
     }
 
     fn revision(&self) -> u64 {
-        let output = Command::new(test_binary::spike_binary())
-            .args(["status", "--url", &self.base_url, "--json"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "status failed ({}): stdout={} stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-        status["revision"].as_u64().unwrap()
+        self.0.cli_json(&["status"])["revision"].as_u64().unwrap()
     }
 
     fn reload(&self) -> Output {
-        Command::new(test_binary::spike_binary())
-            .args(["reload", "--url", &self.base_url])
-            .output()
-            .unwrap()
+        self.0.reload()
     }
 
     fn signal(&self, signal: libc::c_int) {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: the PID belongs to the live child held by this guard.
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
-        assert_eq!(
-            result,
-            0,
-            "send signal {signal}: {}",
-            std::io::Error::last_os_error()
-        );
+        self.0.signal(signal);
     }
 
-    fn wait_with_output(mut self) -> Output {
-        self.child.take().unwrap().wait_with_output().unwrap()
+    fn wait_with_output(self) -> Output {
+        self.0.wait_with_output()
     }
 
     fn terminate(self) -> Output {
-        self.signal(libc::SIGTERM);
-        self.wait_with_output()
+        self.0.terminate_and_wait()
     }
 
     fn crash(self) -> Output {
-        self.signal(libc::SIGKILL);
-        self.wait_with_output()
-    }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        // Prefer the route manager's recoverable SIGTERM path on test failure.
-        // SAFETY: the PID belongs to this child.
-        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        self.0.crash()
     }
 }
 
@@ -293,34 +200,6 @@ impl Drop for ForeignObjects {
             "static",
         ]);
     }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn ip(arguments: &[&str]) -> Output {
-    Command::new("ip")
-        .args(arguments)
-        .output()
-        .unwrap_or_else(|error| panic!("run `ip {}`: {error}", arguments.join(" ")))
-}
-
-fn ip_ok(arguments: &[&str]) -> Output {
-    let output = ip(arguments);
-    assert!(
-        output.status.success(),
-        "`ip {}` failed ({}): stdout={} stderr={}",
-        arguments.join(" "),
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
 }
 
 fn rules(family: &str) -> Vec<Value> {
@@ -479,21 +358,6 @@ fn wait_for_stable_revision(runtime: &RuntimeChild, minimum: u64) -> u64 {
     }
 }
 
-fn journal_files(state: &Path) -> Vec<PathBuf> {
-    let directory = state.join("linux-routes");
-    match std::fs::read_dir(directory) {
-        Ok(entries) => entries
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => panic!("read route journals: {error}"),
-    }
-}
-
 fn wait_for_clean(table_id: u32, priority: u32, state: &Path) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -513,14 +377,7 @@ fn wait_for_clean(table_id: u32, priority: u32, state: &Path) {
 fn wait_for_failed_start(mut runtime: RuntimeChild) -> Output {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if runtime
-            .child
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_some()
-        {
+        if runtime.0.child_mut().try_wait().unwrap().is_some() {
             return runtime.wait_with_output();
         }
         assert!(

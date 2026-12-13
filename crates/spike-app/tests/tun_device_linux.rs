@@ -2,18 +2,19 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/spike_binary.rs"]
-mod test_binary;
+#[path = "support/tun.rs"]
+mod tun;
 
 use serde_json::Value;
 use spike_core::runtime::{TunDevice, TunDeviceConfig};
-use std::fs;
-use std::io::Read;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread;
 use std::time::Duration;
+use tun::{
+    RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot, ip_ok, link_exists,
+    spike_run_command,
+};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 
@@ -30,56 +31,36 @@ struct PersistentLink {
     owned: bool,
 }
 
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("spike-tun-runtime-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        fs::write(
-            path.join("Profile.conf"),
+        let root = SharedTempRoot::new("spike-tun-runtime");
+        root.write_file(
+            "Profile.conf",
             "[General]\nmixed-port = 0\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        Self(path)
+        );
+        Self(root)
     }
 }
 
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-struct RuntimeChild(Option<Child>);
+struct RuntimeChild(SharedRuntimeChild);
 
 impl RuntimeChild {
     fn spawn(root: &TempRoot, name: &str) -> Self {
-        let child = Command::new(test_binary::spike_binary())
-            .arg("--cache-dir")
-            .arg(root.0.join("cache"))
-            .arg("--state-dir")
-            .arg(root.0.join("state"))
-            .arg("--runtime-dir")
-            .arg(root.0.join("runtime"))
-            .args(["run", "--file"])
-            .arg(root.0.join("Profile.conf"))
-            .args([
-                "--tun",
-                "--tun-name",
-                name,
-                "--tun-mtu",
-                "1420",
-                "--tun-address",
-                "198.19.253.1/30",
-                "--tun-ipv6-address",
-                "fd00:6152:1::1/64",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Self(Some(child))
+        let mut command = spike_run_command(&root.0, &root.0.join("Profile.conf"));
+        command.args([
+            "--tun",
+            "--tun-name",
+            name,
+            "--tun-mtu",
+            "1420",
+            "--tun-address",
+            "198.19.253.1/30",
+            "--tun-ipv6-address",
+            "fd00:6152:1::1/64",
+        ]);
+        Self(SharedRuntimeChild::spawn(&mut command, None))
     }
 
     fn wait_for_link_state(&mut self, name: &str, expected: &LinkState) -> LinkState {
@@ -92,18 +73,7 @@ impl RuntimeChild {
                 }
                 last_state = Some(state);
             }
-            if let Some(status) = self.0.as_mut().unwrap().try_wait().unwrap() {
-                let mut stderr = String::new();
-                self.0
-                    .as_mut()
-                    .unwrap()
-                    .stderr
-                    .as_mut()
-                    .unwrap()
-                    .read_to_string(&mut stderr)
-                    .unwrap();
-                panic!("Spike exited before creating {name}: {status}: {stderr}");
-            }
+            self.0.assert_running(&format!("creating {name}"));
             thread::sleep(Duration::from_millis(10));
         }
         panic!(
@@ -111,25 +81,8 @@ impl RuntimeChild {
         );
     }
 
-    fn terminate_and_wait(mut self) -> Output {
-        let child = self.0.as_ref().unwrap();
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(
-            result,
-            0,
-            "send SIGTERM: {}",
-            std::io::Error::last_os_error()
-        );
-        self.0.take().unwrap().wait_with_output().unwrap()
-    }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn terminate_and_wait(self) -> Output {
+        self.0.terminate_and_wait()
     }
 }
 
@@ -160,30 +113,6 @@ impl Drop for PersistentLink {
                 .output();
         }
     }
-}
-
-fn ip(args: &[&str]) -> Output {
-    Command::new("ip")
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("run `ip {}`: {error}", args.join(" ")))
-}
-
-fn ip_ok(args: &[&str]) -> Output {
-    let output = ip(args);
-    assert!(
-        output.status.success(),
-        "`ip {}` failed ({}): stdout={} stderr={}",
-        args.join(" "),
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
-}
-
-fn link_exists(name: &str) -> bool {
-    ip(&["link", "show", "dev", name]).status.success()
 }
 
 fn wait_for_link_removal(name: &str) {

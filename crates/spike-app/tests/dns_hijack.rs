@@ -3,156 +3,92 @@
 //! The runtime is stopped and reloaded with POSIX signals.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+#[path = "support/tun.rs"]
+mod tun;
+
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Child, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
+use tun::{
+    RuntimeChild as SharedRuntimeChild, TempRoot, answer_count, dns_query, dns_query_a as query,
+    dns_tcp_exchange as tcp_exchange, first_ipv4_answer, spike_command, with_edns,
+};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempProfile(PathBuf);
+struct TempProfile {
+    _root: TempRoot,
+    path: PathBuf,
+}
 
 impl TempProfile {
     fn new(dns_port: u16) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-dns-hijack-{}-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = TempRoot::new("spike-dns-hijack");
         let large = (1..=80)
             .map(|last| format!("203.0.113.{last}"))
             .collect::<Vec<_>>()
             .join(", ");
-        std::fs::write(
-            &path,
-            format!(
-                "[General]\n\
-                 loglevel = info\n\
-                 mixed-port = 0\n\
-                 hijack-dns = 127.0.0.1:{dns_port}\n\
-                 [Host]\n\
-                 real.test = 192.0.2.7\n\
-                 large.test = {large}\n\
-                 [Rule]\n\
-                 FINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-        Self(path)
+        let path = root.write_profile(format!(
+            "[General]\n\
+             loglevel = info\n\
+             mixed-port = 0\n\
+             hijack-dns = 127.0.0.1:{dns_port}\n\
+             [Host]\n\
+             real.test = 192.0.2.7\n\
+             large.test = {large}\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
+        ));
+        Self { _root: root, path }
     }
 
     fn with_upstream(dns_port: u16, upstream: SocketAddr) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-dns-relay-{}-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        let root = TempRoot::new("spike-dns-relay");
+        let path = root.write_profile(format!(
+            "[General]\n\
+             loglevel = info\n\
+             mixed-port = 0\n\
+             hijack-dns = 127.0.0.1:{dns_port}\n\
+             dns-server = {upstream}\n\
+             read-etc-hosts = false\n\
+             [Rule]\n\
+             FINAL,DIRECT\n"
         ));
-        std::fs::write(
-            &path,
-            format!(
-                "[General]\n\
-                 loglevel = info\n\
-                 mixed-port = 0\n\
-                 hijack-dns = 127.0.0.1:{dns_port}\n\
-                 dns-server = {upstream}\n\
-                 read-etc-hosts = false\n\
-                 [Rule]\n\
-                 FINAL,DIRECT\n"
-            ),
-        )
-        .unwrap();
-        Self(path)
+        Self { _root: root, path }
     }
 
     fn replace_real_address(&self, address: Ipv4Addr) {
-        let profile = std::fs::read_to_string(&self.0).unwrap();
+        let profile = std::fs::read_to_string(&self.path).unwrap();
         let profile = profile.replace("real.test = 192.0.2.7", &format!("real.test = {address}"));
-        std::fs::write(&self.0, profile).unwrap();
+        std::fs::write(&self.path, profile).unwrap();
     }
 }
 
-impl Drop for TempProfile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-struct RuntimeChild {
-    child: Option<Child>,
-}
+struct RuntimeChild(SharedRuntimeChild);
 
 impl RuntimeChild {
     fn start(profile: &TempProfile, dns_address: SocketAddr) -> Self {
-        let child = spike_command()
+        let mut command = spike_command();
+        command
             .args(["run", "--file"])
-            .arg(&profile.0)
+            .arg(&profile.path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self { child: Some(child) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if TcpStream::connect(dns_address).is_ok() {
-                return runtime;
-            }
-            if let Some(status) = runtime.child.as_mut().unwrap().try_wait().unwrap() {
-                let output = runtime.child.take().unwrap().wait_with_output().unwrap();
-                panic!(
-                    "Spike exited before DNS startup: {status}: stdout={} stderr={}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            assert!(
-                Instant::now() < deadline,
-                "DNS hijack listener did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            .stderr(Stdio::piped());
+        let mut runtime = SharedRuntimeChild::spawn(&mut command, None);
+        runtime.wait_for_tcp(dns_address, "DNS startup", Duration::from_secs(10));
+        Self(runtime)
     }
 
-    fn terminate_and_wait(mut self) -> Output {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: the child PID belongs to this test and remains alive here.
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(result, 0, "send SIGTERM");
-        self.child.take().unwrap().wait_with_output().unwrap()
+    fn terminate_and_wait(self) -> Output {
+        self.0.terminate_and_wait()
     }
 
     fn reload(&mut self) {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: the child PID belongs to this test and remains alive here.
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
-        assert_eq!(result, 0, "send SIGHUP");
+        self.0.signal(libc::SIGHUP);
     }
 
     fn assert_running(&mut self) {
-        let status = self.child.as_mut().unwrap().try_wait().unwrap();
-        assert!(
-            status.is_none(),
-            "Spike exited during DNS reload: {status:?}"
-        );
-    }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.0.assert_running("DNS reload");
     }
 }
 
@@ -165,20 +101,8 @@ fn reserve_dns_port() -> u16 {
     port
 }
 
-fn query(name: &str) -> Vec<u8> {
-    query_type(name, 1)
-}
-
 fn query_type(name: &str, qtype: u16) -> Vec<u8> {
-    let mut query = vec![0x51, 0x92, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in name.split('.') {
-        query.push(label.len() as u8);
-        query.extend_from_slice(label.as_bytes());
-    }
-    query.push(0);
-    query.extend_from_slice(&qtype.to_be_bytes());
-    query.extend_from_slice(&1u16.to_be_bytes());
-    query
+    dns_query(name, 0x5192, qtype)
 }
 
 fn question_end(message: &[u8]) -> usize {
@@ -286,16 +210,6 @@ fn assert_dns_rcode(message: &[u8], rcode: u16) {
     assert_eq!(&message[6..12], &[0, 0, 0, authority, 0, 0]);
 }
 
-fn with_edns(mut query: Vec<u8>, payload_size: u16) -> Vec<u8> {
-    query[10..12].copy_from_slice(&1u16.to_be_bytes());
-    query.push(0);
-    query.extend_from_slice(&41u16.to_be_bytes());
-    query.extend_from_slice(&payload_size.to_be_bytes());
-    query.extend_from_slice(&0u32.to_be_bytes());
-    query.extend_from_slice(&0u16.to_be_bytes());
-    query
-}
-
 fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
     try_udp_exchange(address, query, Duration::from_secs(5)).unwrap()
 }
@@ -313,40 +227,6 @@ fn try_udp_exchange(
     assert_eq!(peer, address);
     response.truncate(read);
     Ok(response)
-}
-
-fn tcp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .write_all(&(query.len() as u16).to_be_bytes())
-        .unwrap();
-    stream.write_all(query).unwrap();
-    let mut length = [0u8; 2];
-    stream.read_exact(&mut length).unwrap();
-    let mut response = vec![0u8; u16::from_be_bytes(length) as usize];
-    stream.read_exact(&mut response).unwrap();
-    stream.shutdown(Shutdown::Both).unwrap();
-    response
-}
-
-fn answer_count(message: &[u8]) -> u16 {
-    u16::from_be_bytes([message[6], message[7]])
-}
-
-fn first_ipv4_answer(message: &[u8]) -> Ipv4Addr {
-    assert!(message.len() >= 16);
-    Ipv4Addr::new(
-        message[message.len() - 4],
-        message[message.len() - 3],
-        message[message.len() - 2],
-        message[message.len() - 1],
-    )
 }
 
 #[test]
@@ -533,16 +413,4 @@ fn udp_and_tcp_hijack_enforce_dns_guards_without_upstream_queries() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

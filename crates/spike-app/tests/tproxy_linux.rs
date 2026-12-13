@@ -2,8 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/spike_binary.rs"]
-mod test_binary;
+#[path = "support/tun.rs"]
+mod tun;
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -12,8 +12,12 @@ use std::net::{
 };
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+use tun::{
+    RemoveFile, RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot, reserve_port,
+    spike_binary, spike_run_command,
+};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 const PEER_ADDRESS_ENV: &str = "SPIKE_TPROXY_PEER_ADDRESS";
@@ -41,17 +45,11 @@ const TARGET_NETWORK_V6: &str = "2001:db8:198::/64";
 const TARGET_TCP_PORT: u16 = 19_080;
 const TARGET_UDP_PORT: u16 = 19_081;
 
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-tproxy-linux-{}-{}",
-            std::process::id(),
-            reserve_port()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(SharedTempRoot::new("spike-tproxy-linux"))
     }
 
     fn profile(&self) -> PathBuf {
@@ -66,8 +64,8 @@ impl TempRoot {
         } else {
             ""
         };
-        std::fs::write(
-            self.profile(),
+        self.0.write_file(
+            "Profile.conf",
             format!(
                 "[General]\n\
                  loglevel = info\n\
@@ -87,34 +85,19 @@ impl TempRoot {
                  AND,((MAC-ADDRESS,{gateway_client_mac}),(DEVICE-NAME,Gateway client)),GatewayPeer\n\
                  FINAL,Peer\n"
             ),
-        )
-        .unwrap();
+        );
     }
 
     fn cache(&self) -> PathBuf {
-        self.0.join("cache")
+        self.0.cache_dir()
     }
 
     fn state(&self) -> PathBuf {
-        self.0.join("state")
+        self.0.state_dir()
     }
 
     fn runtime(&self) -> PathBuf {
-        self.0.join("runtime")
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct RemoveFile(PathBuf);
-
-impl Drop for RemoveFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.0.runtime_dir()
     }
 }
 
@@ -156,10 +139,7 @@ impl Drop for SyntheticRoute {
     }
 }
 
-struct RuntimeChild {
-    child: Option<Child>,
-    base_url: String,
-}
+struct RuntimeChild(SharedRuntimeChild);
 
 impl RuntimeChild {
     fn spawn(
@@ -169,16 +149,8 @@ impl RuntimeChild {
         mode: &str,
         gateway_interface: &str,
     ) -> Self {
-        let mut command = Command::new(test_binary::spike_binary());
+        let mut command = spike_run_command(&root.0, &root.profile());
         command
-            .arg("--cache-dir")
-            .arg(root.cache())
-            .arg("--state-dir")
-            .arg(root.state())
-            .arg("--runtime-dir")
-            .arg(root.runtime())
-            .args(["run", "--file"])
-            .arg(root.profile())
             .args([
                 "--api-port",
                 &api_port.to_string(),
@@ -194,79 +166,25 @@ impl RuntimeChild {
                 "2001:db8:201::/64",
                 "--shutdown-deadline",
                 "2",
-            ]);
+            ])
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*");
         if mode == "managed" {
             command.args(["--tproxy-dns-redirect-port", &DNS_REDIRECT_PORT.to_string()]);
         }
-        let child = command
-            .env("NO_COLOR", "1")
-            .env("NO_PROXY", "*")
-            .env("no_proxy", "*")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child: Some(child),
-            base_url: format!("http://127.0.0.1:{api_port}"),
-        };
-        runtime.wait_for_ready(api_port);
-        runtime
-    }
-
-    fn wait_for_ready(&mut self, port: u16) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                let mut response = String::new();
-                if stream
-                    .write_all(
-                        b"GET /spike/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .is_ok()
-                    && stream.read_to_string(&mut response).is_ok()
-                    && response.starts_with("HTTP/1.1 200")
-                {
-                    return;
-                }
-            }
-            self.assert_running("runtime readiness");
-            assert!(
-                Instant::now() < deadline,
-                "Spike runtime did not become ready"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    fn assert_running(&mut self, operation: &str) {
-        if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-            let output = self.child.take().unwrap().wait_with_output().unwrap();
-            panic!(
-                "Spike exited during {operation}: {status}: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        let mut runtime =
+            SharedRuntimeChild::spawn(&mut command, Some(api_port)).with_graceful_drop();
+        runtime.wait_for_ready_http(api_port, Duration::from_secs(15));
+        Self(runtime)
     }
 
     fn reload(&self) -> Output {
-        Command::new(test_binary::spike_binary())
-            .args(["reload", "--url", &self.base_url])
-            .output()
-            .unwrap()
+        self.0.reload()
     }
 
     /// Received and sent bytes Spike counted on one interface.
     fn interface_bytes(&self, interface: &str) -> (u64, u64) {
-        let address = self.base_url.trim_start_matches("http://");
+        let address = self.0.base_url().trim_start_matches("http://");
         let mut stream = TcpStream::connect(address).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -294,8 +212,8 @@ impl RuntimeChild {
     }
 
     fn assert_gateway_mac_metadata(&self, expected_mac: &str) {
-        let output = Command::new(test_binary::spike_binary())
-            .args(["connections", "--url", &self.base_url])
+        let output = Command::new(spike_binary())
+            .args(["connections", "--url", self.0.base_url()])
             .output()
             .unwrap();
         assert_output_ok("fetch gateway connection metadata", &output);
@@ -313,51 +231,12 @@ impl RuntimeChild {
         assert!(matched, "missing gateway MAC metadata: {report}");
     }
 
-    fn signal(&self, signal: libc::c_int) {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: this PID belongs to the live child retained by this guard.
-        assert_eq!(
-            unsafe { libc::kill(child.id() as libc::pid_t, signal) },
-            0,
-            "send signal {signal}: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-
-    fn wait_with_output(mut self) -> Output {
-        self.child.take().unwrap().wait_with_output().unwrap()
-    }
-
     fn terminate(self) -> Output {
-        self.signal(libc::SIGTERM);
-        self.wait_with_output()
+        self.0.terminate_and_wait()
     }
 
     fn crash(self) -> Output {
-        self.signal(libc::SIGKILL);
-        self.wait_with_output()
-    }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        // SAFETY: this PID belongs to the child retained by this guard.
-        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        self.0.crash()
     }
 }
 
@@ -381,7 +260,7 @@ impl KernelPlan {
         dns_redirect_port: Option<u16>,
         gateway_interface: &str,
     ) -> Self {
-        let mut command = Command::new(test_binary::spike_binary());
+        let mut command = Command::new(spike_binary());
         command
             .arg("--cache-dir")
             .arg(root.cache())
@@ -592,14 +471,6 @@ impl Drop for ExternalPlanGuard {
             self.plan.cleanup_external();
         }
     }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn required_peer() -> Ipv4Addr {

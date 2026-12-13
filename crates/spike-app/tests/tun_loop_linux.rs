@@ -2,18 +2,22 @@
 
 #![cfg(target_os = "linux")]
 
-#[path = "support/spike_binary.rs"]
-mod test_binary;
+#[path = "support/tun.rs"]
+mod tun;
 
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tun::{
+    RemoveFile, RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot, reserve_port,
+    spike_binary, spike_run_command,
+};
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_PRIVILEGED_TESTS";
 const PEER_ADDRESS_ENV: &str = "SPIKE_LOOP_PEER_ADDRESS";
@@ -39,25 +43,11 @@ const GATEWAY_TCP_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x202, 0, 0
 const GATEWAY_DNS_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x202, 0, 0, 0, 0, 0x53);
 const REJECT_TARGET_V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0x201, 0, 0, 0, 0, 0x77);
 
-struct TempRoot(PathBuf);
-
-struct RemoveFile(PathBuf);
-
-impl Drop for RemoveFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-tun-loop-{}-{}",
-            std::process::id(),
-            reserve_port()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(SharedTempRoot::new("spike-tun-loop"))
     }
 
     fn profile(&self) -> PathBuf {
@@ -65,12 +55,12 @@ impl TempRoot {
     }
 
     fn state(&self) -> PathBuf {
-        self.0.join("state")
+        self.0.state_dir()
     }
 
     fn write_profile(&self, peer: Ipv4Addr, icmp_forwarding: bool) {
-        std::fs::write(
-            self.profile(),
+        self.0.write_file(
+            "Profile.conf",
             format!(
                 "[General]\n\
                  loglevel = info\n\
@@ -87,19 +77,12 @@ impl TempRoot {
                  DEST-PORT,{UDP_PORT},DIRECT\n\
                  FINAL,Remote\n"
             ),
-        )
-        .unwrap();
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        );
     }
 }
 
 struct RuntimeChild {
-    child: Option<Child>,
+    inner: SharedRuntimeChild,
     base_url: String,
     mixed_port: u16,
 }
@@ -114,15 +97,8 @@ impl RuntimeChild {
     ) -> Self {
         let mixed_port = reserve_port();
         let api_port = reserve_port();
-        let child = Command::new(test_binary::spike_binary())
-            .arg("--cache-dir")
-            .arg(root.0.join("cache"))
-            .arg("--state-dir")
-            .arg(root.state())
-            .arg("--runtime-dir")
-            .arg(root.0.join("runtime"))
-            .args(["run", "--file"])
-            .arg(root.profile())
+        let mut command = spike_run_command(&root.0, &root.profile());
+        command
             .args([
                 "--listen",
                 "127.0.0.1",
@@ -151,124 +127,34 @@ impl RuntimeChild {
                 "--shutdown-deadline",
                 "2",
             ])
-            .env("NO_COLOR", "1")
             .env("NO_PROXY", "*")
-            .env("no_proxy", "*")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut runtime = Self {
-            child: Some(child),
-            base_url: format!("http://127.0.0.1:{api_port}"),
+            .env("no_proxy", "*");
+        let mut inner =
+            SharedRuntimeChild::spawn(&mut command, Some(api_port)).with_graceful_drop();
+        inner.wait_for_api_timeout(api_port, Duration::from_secs(15));
+        let base_url = inner.base_url().to_string();
+        Self {
+            inner,
+            base_url,
             mixed_port,
-        };
-        runtime.wait_for_api(api_port);
-        runtime
-    }
-
-    fn wait_for_api(&mut self, port: u16) {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return;
-            }
-            self.assert_running("control API startup");
-            assert!(Instant::now() < deadline, "Spike control API did not start");
-            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
     fn assert_running(&mut self, operation: &str) {
-        if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-            let output = self.child.take().unwrap().wait_with_output().unwrap();
-            panic!(
-                "Spike exited during {operation}: {status}: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        self.inner.assert_running(operation);
     }
 
     fn control_json(&self, command: &[&str]) -> Value {
-        let mut arguments = command.to_vec();
-        arguments.extend_from_slice(&["--url", &self.base_url, "--json"]);
-        let output = Command::new(test_binary::spike_binary())
-            .args(arguments)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "control command failed ({}): stdout={} stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
+        self.inner.cli_json(command)
     }
 
     fn reload(&self) -> Output {
-        Command::new(test_binary::spike_binary())
-            .args(["reload", "--url", &self.base_url])
-            .output()
-            .unwrap()
+        self.inner.reload()
     }
 
-    fn terminate(mut self) -> Output {
-        let child = self.child.as_ref().unwrap();
-        // SAFETY: the PID belongs to the live child held by this guard.
-        assert_eq!(
-            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
-            0
-        );
-        self.child.take().unwrap().wait_with_output().unwrap()
+    fn terminate(self) -> Output {
+        self.inner.terminate_and_wait()
     }
-}
-
-impl Drop for RuntimeChild {
-    fn drop(&mut self) {
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        // SAFETY: the PID belongs to this child.
-        let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut force_kill = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => {
-                    force_kill = true;
-                    break;
-                }
-            }
-        }
-        if force_kill {
-            let _ = child.kill();
-        }
-        let output = self.child.take().unwrap().wait_with_output();
-        if std::thread::panicking()
-            && let Ok(output) = output
-        {
-            eprintln!(
-                "Spike failure logs: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    }
-}
-
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn required_path(variable: &str) -> PathBuf {
@@ -673,7 +559,7 @@ fn assert_peer_v6_uses_main_route(peer: Ipv6Addr, interface: &str) {
 }
 
 fn query_dns(runtime: &RuntimeChild) {
-    let output = Command::new(test_binary::spike_binary())
+    let output = Command::new(spike_binary())
         .args([
             "dns",
             "query",
