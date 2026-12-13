@@ -300,10 +300,11 @@ async fn h2_connect_udp_endurance() {
 async fn assert_socks5_udp_round_trip(socks_port: u16, echo_port: u16, payload: &[u8]) {
     let association = Socks5UdpAssociation::connect(socks_port, "h2 CONNECT-UDP").await;
     association
-        .round_trip_payload(
+        .round_trip_payload_expect_atyp(
             Socks5UdpTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             echo_port,
             payload,
+            Some(0x01),
             "h2 CONNECT-UDP",
         )
         .await;

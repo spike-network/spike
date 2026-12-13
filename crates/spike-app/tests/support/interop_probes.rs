@@ -824,7 +824,17 @@ pub async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 
 }
 
 pub fn socks5_udp_payload(packet: &[u8]) -> &[u8] {
+    socks5_udp_payload_with_atyp(packet, None)
+}
+
+pub fn socks5_udp_payload_with_atyp(packet: &[u8], expected_atyp: Option<u8>) -> &[u8] {
     assert!(packet.len() >= 4 && packet[..3] == [0x00, 0x00, 0x00]);
+    if let Some(expected) = expected_atyp {
+        assert_eq!(
+            packet[3], expected,
+            "unexpected SOCKS5 UDP response address type"
+        );
+    }
     let address_len = match packet[3] {
         0x01 => 4,
         0x03 => 1 + packet.get(4).copied().unwrap_or_default() as usize,
@@ -911,12 +921,24 @@ impl Socks5UdpAssociation {
         payload: &[u8],
         case: &str,
     ) {
+        self.round_trip_payload_expect_atyp(target, echo_port, payload, None, case)
+            .await;
+    }
+
+    pub async fn round_trip_payload_expect_atyp(
+        &self,
+        target: Socks5UdpTarget<'_>,
+        echo_port: u16,
+        payload: &[u8],
+        expected_atyp: Option<u8>,
+        case: &str,
+    ) {
         let packet = encode_socks5_udp_packet(target, echo_port, payload);
         let response =
             interop::udp_round_trip_with_loss_retry(&self.client, self.relay_addr(), &packet, case)
                 .await;
         assert_eq!(
-            socks5_udp_payload(&response),
+            socks5_udp_payload_with_atyp(&response, expected_atyp),
             payload,
             "{case}: UDP payload"
         );
