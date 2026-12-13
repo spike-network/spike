@@ -1,26 +1,16 @@
 //! The refresh model over HTTP: summaries, the connection change feed and the
 //! refresh stream, against a real runtime.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, spike_command};
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-
-struct ChildGuard {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
 
 /// Free loopback ports in the range reserved for tests.
 fn reserve_ports(count: usize) -> Vec<u16> {
@@ -42,14 +32,10 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-async fn wait_for_listener(port: u16) {
-    for _ in 0..200 {
-        if TcpStream::connect(loopback(port)).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("listener on port {port} did not become ready");
+async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    runtime
+        .wait_for_tcp_async(loopback(port), Duration::from_secs(5))
+        .await;
 }
 
 async fn control_json(port: u16, path: &str) -> Value {
@@ -139,14 +125,11 @@ async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
 async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     let ports = reserve_ports(3);
     let (http_port, api_port, origin_port) = (ports[0], ports[1], ports[2]);
-    let profile = std::env::temp_dir().join(format!("spike-refresh-model-{}.conf", http_port));
-    std::fs::write(
-        &profile,
-        "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n",
-    )
-    .unwrap();
+    let root = TempRoot::new("spike-refresh-model");
+    let profile = root.write_profile("[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n");
     let origin = TcpListener::bind(loopback(origin_port)).await.unwrap();
-    let child = spike_command()
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -161,12 +144,10 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _runtime = ChildGuard { child, profile };
-    wait_for_listener(http_port).await;
-    wait_for_listener(api_port).await;
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
+    wait_for_listener(&mut runtime, http_port).await;
+    wait_for_listener(&mut runtime, api_port).await;
     // Hold the accepted origin socket until the test releases it.
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let origin_task = tokio::spawn(async move {
@@ -282,16 +263,4 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
             .iter()
             .all(|event| !event["kind"].as_str().unwrap().ends_with(".changed"))
     );
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

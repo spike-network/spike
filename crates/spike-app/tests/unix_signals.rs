@@ -1,30 +1,32 @@
 #![cfg(unix)]
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard as SharedChildGuard, TempRoot, reserve_port, spike_command};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use std::time::{Duration, Instant};
 
 struct ChildGuard {
-    child: Child,
-    profile: PathBuf,
+    child: SharedChildGuard,
+    _root: TempRoot,
 }
 
 impl ChildGuard {
     fn read_logs(&mut self) -> String {
         let mut logs = String::new();
         self.child
+            .child_mut()
             .stdout
             .take()
             .unwrap()
             .read_to_string(&mut logs)
             .unwrap();
         self.child
+            .child_mut()
             .stderr
             .take()
             .unwrap()
@@ -34,38 +36,9 @@ impl ChildGuard {
     }
 }
 
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn temp_profile() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-unix-signals-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, "[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n").unwrap();
-    path
-}
-
 fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
-    let profile = temp_profile();
+    let root = TempRoot::new("spike-unix-signals");
+    let profile = root.write_profile("[General]\nloglevel = info\n[Rule]\nFINAL,DIRECT\n");
     let port = port.to_string();
     let mut command = spike_command();
     command
@@ -83,31 +56,18 @@ fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = command.spawn().unwrap();
-    ChildGuard { child, profile }
+    let child = SharedChildGuard::spawn(&mut command);
+    ChildGuard { child, _root: root }
 }
 
 fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = runtime.child.try_wait().unwrap() {
-            panic!("runtime exited before listening on {port}: {status}");
-        }
-        if TcpStream::connect_timeout(
-            &(Ipv4Addr::LOCALHOST, port).into(),
-            Duration::from_millis(50),
-        )
-        .is_ok()
-        {
-            thread::sleep(Duration::from_millis(100));
-            return;
-        }
-        assert!(Instant::now() < deadline, "listener {port} did not start");
-        thread::sleep(Duration::from_millis(20));
-    }
+    runtime
+        .child
+        .wait_for_tcp((Ipv4Addr::LOCALHOST, port), Duration::from_secs(5));
+    thread::sleep(Duration::from_millis(100));
 }
 
-fn send_signal(child: &Child, signal: &str) {
+fn send_signal(child: &SharedChildGuard, signal: &str) {
     let status = Command::new("kill")
         .arg(format!("-{signal}"))
         .arg(child.id().to_string())
@@ -116,7 +76,7 @@ fn send_signal(child: &Child, signal: &str) {
     assert!(status.success(), "failed to send SIG{signal}");
 }
 
-fn wait_for_exit(child: &mut Child) -> ExitStatus {
+fn wait_for_exit(child: &mut SharedChildGuard) -> ExitStatus {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -338,16 +298,4 @@ fn unix_signals_reload_or_shutdown_as_documented() {
     );
     drop(tunnel);
     drop(upstream);
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

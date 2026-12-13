@@ -2,35 +2,27 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/temp.rs"]
+mod temp;
+
 use serde_json::Value;
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
-
-fn temp_root() -> PathBuf {
-    let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("spike-capture-recover-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
+use temp::TempRoot;
 
 #[test]
 fn capture_recover_is_an_idempotent_noop_without_owned_state() {
-    let root = temp_root();
+    let root = TempRoot::new("spike-capture-recover");
     let output = Command::new(env!("CARGO_BIN_EXE_spike"))
         .args([
             "--cache-dir",
-            root.join("cache").to_str().unwrap(),
+            root.cache_dir().to_str().unwrap(),
             "--state-dir",
-            root.join("state").to_str().unwrap(),
+            root.state_dir().to_str().unwrap(),
             "--runtime-dir",
-            root.join("runtime").to_str().unwrap(),
+            root.runtime_dir().to_str().unwrap(),
             "capture-recover",
             "--file",
-            root.join("profile.conf").to_str().unwrap(),
+            root.profile_path().to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -45,5 +37,4 @@ fn capture_recover_is_an_idempotent_noop_without_owned_state() {
     assert_eq!(report["recovered"], false);
     assert_eq!(report["tun_routes"], "not_found");
     assert_eq!(report["tproxy"], "not_found");
-    std::fs::remove_dir_all(root).unwrap();
 }

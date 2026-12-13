@@ -1,43 +1,31 @@
 //! End-to-end contracts for remote section includes.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot as SharedTempRoot, reserve_port, spike_binary};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-remote-include-{label}-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(SharedTempRoot::new(&format!(
+            "spike-remote-include-{label}"
+        )))
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -118,15 +106,6 @@ impl Drop for IncludeServer {
     }
 }
 
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
     stream.set_nonblocking(false).unwrap();
     stream
@@ -163,7 +142,7 @@ fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
 }
 
 fn parse(profile: &Path, root: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spike"))
+    Command::new(spike_binary())
         .arg("parse")
         .arg("-f")
         .arg(profile)
@@ -182,31 +161,8 @@ fn parse(profile: &Path, root: &Path) -> Output {
         .unwrap()
 }
 
-fn reserve_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = runtime.0.try_wait().unwrap() {
-            panic!("runtime exited before remote listener started: {status}");
-        }
-        if TcpStream::connect_timeout(
-            &(Ipv4Addr::LOCALHOST, port).into(),
-            Duration::from_millis(50),
-        )
-        .is_ok()
-        {
-            return;
-        }
-        assert!(Instant::now() < deadline, "listener {port} did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, port), Duration::from_secs(5));
 }
 
 fn assert_success(output: &Output) {
@@ -382,7 +338,7 @@ fn runtime_uses_listener_settings_from_a_remote_general_include() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut runtime = ChildGuard(child);
+    let mut runtime = ChildGuard::from_child(child);
     wait_for_listener(&mut runtime, mixed_port);
 }
 
@@ -444,7 +400,7 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut spike = ChildGuard(child);
+        let mut spike = ChildGuard::from_child(child);
         wait_for_listener(&mut spike, mixed_port);
 
         for _ in 0..200 {
@@ -454,7 +410,7 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
             {
                 break;
             }
-            assert!(spike.0.try_wait().unwrap().is_none(), "Spike exited early");
+            assert!(spike.try_wait().unwrap().is_none(), "Spike exited early");
             std::thread::sleep(Duration::from_millis(25));
         }
         let resources = active_remote_cache(&cache);

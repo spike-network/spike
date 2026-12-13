@@ -1,21 +1,23 @@
 //! End-to-end contract for selectable text/JSON runtime logging.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, spike_command};
 use serde_json::Value;
 use spike_control_client::ControlApiClient;
 use spike_control_types::ControlReadiness;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use std::time::{Duration, Instant};
 
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
 const AUTH_SECRET: &str = "secret";
@@ -111,7 +113,8 @@ impl Drop for OriginServer {
 }
 
 struct LoggedRuntime {
-    child: Option<Child>,
+    child: Option<ChildGuard>,
+    _root: TempRoot,
     profile: PathBuf,
     mixed_address: SocketAddr,
     api_address: SocketAddr,
@@ -145,27 +148,18 @@ impl LoggedRuntime {
         rust_log: Option<&str>,
         first_address: Option<SocketAddr>,
     ) -> Self {
-        let profile = std::env::temp_dir().join(format!(
-            "spike-logging-cli-{}-{}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(
-            &profile,
-            format!(
+        let root = TempRoot::new("spike-logging-cli");
+        let profile = root
+            .write_profile(format!(
                 "[General]\nloglevel = {loglevel}\n\
                  [Proxy Group]\n{group} = select, DIRECT\n\
                  [Rule]\nFINAL,{group}\n"
-            ),
-        )
-        .unwrap();
-        let profile = profile.canonicalize().unwrap();
+            ))
+            .canonicalize()
+            .unwrap();
         let mut runtime = Self {
             child: None,
+            _root: root,
             profile: profile.clone(),
             mixed_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             api_address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -218,14 +212,11 @@ impl LoggedRuntime {
 
             drop(mixed_reservation);
             drop(api_reservation);
-            runtime.child = Some(
-                command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            );
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            runtime.child = Some(ChildGuard::spawn(&mut command));
             runtime.mixed_address = mixed_address;
             runtime.api_address = api_address;
             runtime.startup_attempts = attempt;
@@ -343,22 +334,7 @@ impl LoggedRuntime {
     }
 
     fn stop(&mut self) -> String {
-        let mut child = self.child.take().unwrap();
-        let _ = child.kill();
-        let output = child.wait_with_output().unwrap();
-        let mut logs = String::from_utf8(output.stdout).unwrap();
-        logs.push_str(&String::from_utf8(output.stderr).unwrap());
-        logs
-    }
-}
-
-impl Drop for LoggedRuntime {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = std::fs::remove_file(&self.profile);
+        self.child.take().unwrap().take_logs()
     }
 }
 
@@ -620,16 +596,4 @@ fn reload_updates_profile_logging_but_preserves_explicit_cli_override() {
             "{logs}"
         );
     }
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

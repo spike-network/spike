@@ -1,5 +1,9 @@
 //! End-to-end checks for compatibility-policy exit codes.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{spike_binary, stderr};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -10,17 +14,13 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn check(name: &str, extra_args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_spike"))
+    Command::new(spike_binary())
         .arg("check")
         .arg("-f")
         .arg(fixture(name))
         .args(extra_args)
         .output()
         .unwrap()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 #[test]

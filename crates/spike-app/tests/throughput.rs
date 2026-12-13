@@ -3,10 +3,13 @@
 //! Ignored by default; run manually before/after data-plane changes:
 //! `cargo test --test throughput -- --ignored --nocapture`
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{DirMode, ReadyMode, RunningSpike};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 const TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -35,71 +38,21 @@ impl Sink {
     }
 }
 
-fn start_spike(root: &std::path::Path, mixed_port: u16, api_port: u16) -> Child {
-    let profile = root.join("profile.conf");
-    std::fs::write(
-        &profile,
-        "[General]\nloglevel = error\nhttp-api = mock-secret@127.0.0.1:1\n\
-         [Rule]\nFINAL,DIRECT\n",
-    )
-    .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_spike"))
-        .args([
-            "run",
-            "--file",
-            profile.to_str().unwrap(),
-            "--listen",
-            "127.0.0.1",
-            "--mixed-port",
-            &mixed_port.to_string(),
-            "--api-port",
-            &api_port.to_string(),
-        ])
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
 #[test]
 #[ignore = "manual throughput measurement, run with --ignored --nocapture"]
 fn direct_relay_throughput() {
     let sink = Sink::start();
-    let root = std::env::temp_dir().join(format!(
-        "spike-throughput-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let runtime = RunningSpike::builder("spike-throughput")
+        .profile(
+            "[General]\nloglevel = error\nhttp-api = mock-secret@127.0.0.1:1\n\
+             [Rule]\nFINAL,DIRECT\n",
+        )
+        .dir_mode(DirMode::XdgEnv)
+        .env_remove("RUST_LOG")
+        .ready_mode(ReadyMode::ApiAndMixedTcp)
+        .start();
 
-    let ports: Vec<u16> = (0..2)
-        .map(|_| {
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        })
-        .collect();
-    let mut child = start_spike(&root, ports[0], ports[1]);
-
-    let mixed = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
-    let mut proxy = None;
-    for _ in 0..240 {
-        if let Ok(stream) = TcpStream::connect(mixed) {
-            proxy = Some(stream);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let mut proxy = proxy.expect("mixed listener did not come up");
+    let mut proxy = TcpStream::connect(runtime.mixed_addr().unwrap()).unwrap();
 
     proxy
         .write_all(
@@ -127,8 +80,4 @@ fn direct_relay_throughput() {
 
     let mib_per_sec = (sent as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
     println!("relay throughput: {mib_per_sec:.0} MiB/s ({sent} bytes in {elapsed:.2?})");
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&root);
 }

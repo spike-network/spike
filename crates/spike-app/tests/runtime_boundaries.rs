@@ -1,121 +1,67 @@
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, reserve_ports, spike_binary};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 static RUNTIME_BOUNDARIES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct ChildGuard {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(isolated_root(&self.profile));
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn isolated_root(profile: &Path) -> PathBuf {
-    profile.with_extension("dirs")
-}
 
 /// Keeps host caches such as downloaded GeoIP databases out of the runtime's
 /// resource inventory and keeps test state out of the user's directories.
-fn isolated_spike(profile: &Path) -> Command {
-    let root = isolated_root(profile);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+fn isolated_spike(root: &TempRoot) -> Command {
+    let mut command = Command::new(spike_binary());
     command
         .arg("--cache-dir")
-        .arg(root.join("cache"))
+        .arg(root.cache_dir())
         .arg("--state-dir")
-        .arg(root.join("state"))
+        .arg(root.state_dir())
         .arg("--runtime-dir")
-        .arg(root.join("runtime"));
+        .arg(root.runtime_dir());
     command
 }
 
-fn reserve_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<_> = (0..count)
-        .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect()
-}
-
-fn temp_profile() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-runtime-boundaries-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(
-        &path,
+fn temp_profile() -> (TempRoot, PathBuf) {
+    let root = TempRoot::new("spike-runtime-boundaries");
+    let path = root.write_profile(
         "[General]\nloglevel = info\n\
          [Proxy Group]\nG = select, DIRECT, REJECT\n\
          [Rule]\nFINAL,DIRECT\n",
-    )
-    .unwrap();
-    path
+    );
+    (root, path)
 }
 
-fn in_port_profile(listener_ports: &[u16], wifi_http: u16, wifi_socks: u16) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-in-port-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
+fn in_port_profile(listener_ports: &[u16], wifi_http: u16, wifi_socks: u16) -> (TempRoot, PathBuf) {
+    let root = TempRoot::new("spike-in-port");
     let rules = listener_ports
         .iter()
         .map(|port| format!("IN-PORT,{port},REJECT\n"))
         .collect::<String>();
-    std::fs::write(
-        &path,
-        format!(
-            "[General]\n\
-             loglevel = error\n\
-             allow-wifi-access = true\n\
-             wifi-access-http-port = {wifi_http}\n\
-             wifi-access-socks5-port = {wifi_socks}\n\
-             [Rule]\n\
-             {rules}\
-             FINAL,DIRECT\n"
-        ),
-    )
-    .unwrap();
-    path
+    let path = root.write_profile(format!(
+        "[General]\n\
+         loglevel = error\n\
+         allow-wifi-access = true\n\
+         wifi-access-http-port = {wifi_http}\n\
+         wifi-access-socks5-port = {wifi_socks}\n\
+         [Rule]\n\
+         {rules}\
+         FINAL,DIRECT\n"
+    ));
+    (root, path)
 }
 
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-async fn wait_for_listener(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(loopback(port)).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("listener on port {port} did not become ready");
+async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    runtime
+        .wait_for_tcp_async(loopback(port), Duration::from_secs(5))
+        .await;
 }
 
 async fn read_to_end_with_timeout(stream: &mut TcpStream) -> Vec<u8> {
@@ -255,7 +201,7 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct(
         unreachable!();
     };
     let (http_port, api_port, target_port) = (*http_port, *api_port, *target_port);
-    let profile = temp_profile();
+    let (root, profile) = temp_profile();
     let stalled_provider = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let provider_port = stalled_provider.local_addr().unwrap().port();
     std::fs::write(
@@ -267,7 +213,8 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct(
         ),
     )
     .unwrap();
-    let child = isolated_spike(&profile)
+    let mut command = isolated_spike(&root);
+    command
         .args([
             "run",
             "--file",
@@ -281,13 +228,11 @@ async fn remote_policy_path_fetch_does_not_block_startup_and_substitutes_direct(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _child = ChildGuard { child, profile };
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(&mut command);
 
-    wait_for_listener(http_port).await;
-    wait_for_listener(api_port).await;
+    wait_for_listener(&mut child, http_port).await;
+    wait_for_listener(&mut child, api_port).await;
 
     let groups = raw_control_request(
         api_port,
@@ -370,8 +315,9 @@ async fn in_port_matches_every_explicit_listener_kind() {
         wifi_http_port,
         wifi_socks_port,
     ];
-    let profile = in_port_profile(&listener_ports, wifi_http_port, wifi_socks_port);
-    let child = isolated_spike(&profile)
+    let (root, profile) = in_port_profile(&listener_ports, wifi_http_port, wifi_socks_port);
+    let mut command = isolated_spike(&root);
+    command
         .args([
             "run",
             "--file",
@@ -387,13 +333,11 @@ async fn in_port_matches_every_explicit_listener_kind() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _child = ChildGuard { child, profile };
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(&mut command);
 
     for port in listener_ports {
-        wait_for_listener(port).await;
+        wait_for_listener(&mut child, port).await;
     }
 
     assert_http_in_port_rejected(http_port, upstream_port).await;
@@ -523,7 +467,7 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         unreachable!();
     };
     let (http_port, socks_port, api_port) = (*http_port, *socks_port, *api_port);
-    let profile = temp_profile();
+    let (root, profile) = temp_profile();
     std::fs::write(
         &profile,
         format!(
@@ -540,7 +484,8 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         ),
     )
     .unwrap();
-    let child = isolated_spike(&profile)
+    let mut command = isolated_spike(&root);
+    command
         .args([
             "run",
             "--file",
@@ -556,11 +501,9 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _child = ChildGuard { child, profile };
-    wait_for_listener(api_port).await;
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(&mut command);
+    wait_for_listener(&mut child, api_port).await;
 
     let download =
         start_throughput_task(api_port, r#"{"direction":"download","policy":"DIRECT"}"#).await;
@@ -634,8 +577,9 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
         unreachable!();
     };
     let (http_port, socks_port, api_port) = (*http_port, *socks_port, *api_port);
-    let profile = temp_profile();
-    let child = isolated_spike(&profile)
+    let (root, profile) = temp_profile();
+    let mut command = isolated_spike(&root);
+    command
         .args([
             "run",
             "--file",
@@ -651,14 +595,12 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _child = ChildGuard { child, profile };
+        .stderr(Stdio::null());
+    let mut child = ChildGuard::spawn(&mut command);
 
-    wait_for_listener(http_port).await;
-    wait_for_listener(socks_port).await;
-    wait_for_listener(api_port).await;
+    wait_for_listener(&mut child, http_port).await;
+    wait_for_listener(&mut child, socks_port).await;
+    wait_for_listener(&mut child, api_port).await;
 
     // A fixed HTTP listener must not silently become an unauthenticated SOCKS endpoint.
     let mut http = TcpStream::connect(loopback(http_port)).await.unwrap();

@@ -1,25 +1,20 @@
 //! CLI contracts for read-only Linux capture-plan compilation.
 
+#[path = "support/temp.rs"]
+mod temp;
+
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use temp::TempRoot as SharedTempRoot;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new(label: &str, profile: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-capture-plan-{label}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(path.join("config")).unwrap();
-        fs::write(path.join("config/Profile.conf"), profile).unwrap();
-        Self(path)
+        let root = SharedTempRoot::new(&format!("spike-capture-plan-{label}"));
+        root.write_file("config/Profile.conf", profile);
+        Self(root)
     }
 
     fn profile(&self) -> PathBuf {
@@ -27,13 +22,7 @@ impl TempRoot {
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 

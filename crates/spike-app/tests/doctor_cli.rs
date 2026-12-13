@@ -1,50 +1,39 @@
 //! End-to-end contract for Linux runtime prerequisite diagnostics.
 
+#[path = "support/temp.rs"]
+mod temp;
+
 use serde_json::Value;
 use std::fs;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use temp::TempRoot as SharedTempRoot;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-doctor-{label}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(path.join("config")).unwrap();
-        Self(path)
+        let root = SharedTempRoot::new(&format!("spike-doctor-{label}"));
+        fs::create_dir_all(root.join("config")).unwrap();
+        Self(root)
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.path()
     }
 
     fn profile(&self) -> PathBuf {
-        let profile = self.0.join("config/Profile.conf");
-        fs::write(
-            &profile,
+        let profile = self.0.write_file(
+            "config/Profile.conf",
             "[General]\ndns-server = 127.0.0.1\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
         }
         profile
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

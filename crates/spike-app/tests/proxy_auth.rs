@@ -1,11 +1,13 @@
 //! End-to-end authentication coverage for every explicit listener kind.
 
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, reserve_ports, spike_command};
 use serde_json::Value;
-use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -14,78 +16,14 @@ const PASSWORD: &str = "s3cret";
 const BASIC_OK: &str = "YWxpY2U6czNjcmV0";
 const BASIC_WRONG: &str = "YWxpY2U6d3Jvbmc=";
 
-struct ChildGuard {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl ChildGuard {
-    fn stop_and_read_stderr(&mut self) -> String {
-        let _ = self.child.kill();
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.child.stderr.take() {
-            pipe.read_to_string(&mut stderr).unwrap();
-        }
-        let _ = self.child.wait();
-        stderr
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<_> = (0..count)
-        .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect()
-}
-
-fn profile(wifi_http_port: u16, wifi_socks_port: u16) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-proxy-auth-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::write(
-        &path,
-        format!(
-            "[General]\n\
-             loglevel = verbose\n\
-             allow-wifi-access = true\n\
-             wifi-access-http-port = {wifi_http_port}\n\
-             wifi-access-socks5-port = {wifi_socks_port}\n\
-             [Rule]\n\
-             FINAL,DIRECT\n"
-        ),
-    )
-    .unwrap();
-    path
-}
-
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-async fn wait_for_listener(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(loopback(port)).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("listener on port {port} did not become ready");
+async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    runtime
+        .wait_for_tcp_async(loopback(port), Duration::from_secs(3))
+        .await;
 }
 
 async fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
@@ -189,7 +127,16 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         *wifi_http_port,
         *wifi_socks_port,
     );
-    let profile = profile(wifi_http_port, wifi_socks_port);
+    let root = TempRoot::new("spike-proxy-auth");
+    let profile = root.write_profile(format!(
+        "[General]\n\
+         loglevel = verbose\n\
+         allow-wifi-access = true\n\
+         wifi-access-http-port = {wifi_http_port}\n\
+         wifi-access-socks5-port = {wifi_socks_port}\n\
+         [Rule]\n\
+         FINAL,DIRECT\n"
+    ));
 
     let effective = spike_command()
         .args([
@@ -219,7 +166,8 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         }
     });
 
-    let child = spike_command()
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -237,10 +185,8 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = ChildGuard { child, profile };
+        .stderr(Stdio::piped());
+    let mut child = ChildGuard::spawn(&mut command);
 
     for port in [
         http_port,
@@ -249,7 +195,7 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         wifi_http_port,
         wifi_socks_port,
     ] {
-        wait_for_listener(port).await;
+        wait_for_listener(&mut child, port).await;
     }
 
     assert!(
@@ -283,21 +229,9 @@ async fn shared_credentials_protect_http_socks_mixed_and_lan_listeners() {
         authenticated_socks_connect(port, upstream_port).await;
     }
 
-    let logs = child.stop_and_read_stderr();
+    let logs = child.take_logs();
     for credential in [USERNAME, PASSWORD, BASIC_OK] {
         assert!(!logs.contains(credential), "logs leaked `{credential}`");
     }
     upstream_task.abort();
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

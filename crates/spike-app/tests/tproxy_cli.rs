@@ -1,25 +1,20 @@
 //! Non-privileged CLI contracts for TPROXY planning and mode selection.
 
+#[path = "support/temp.rs"]
+mod temp;
+
 use serde_json::Value;
-use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use temp::TempRoot as SharedTempRoot;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new(label: &str, profile: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-tproxy-cli-{label}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(path.join("config")).unwrap();
-        fs::write(path.join("config/Profile.conf"), profile).unwrap();
-        Self(path)
+        let root = SharedTempRoot::new(&format!("spike-tproxy-cli-{label}"));
+        root.write_file("config/Profile.conf", profile);
+        Self(root)
     }
 
     fn profile(&self) -> PathBuf {
@@ -30,19 +25,13 @@ impl TempRoot {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
         command
             .arg("--cache-dir")
-            .arg(self.0.join("cache"))
+            .arg(self.0.cache_dir())
             .arg("--state-dir")
-            .arg(self.0.join("state"))
+            .arg(self.0.state_dir())
             .arg("--runtime-dir")
-            .arg(self.0.join("runtime"))
+            .arg(self.0.runtime_dir())
             .arg(subcommand);
         command
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -229,7 +218,7 @@ fn auto_ipv6_tproxy_plan_follows_kernel_ipv6_capability() {
         ]
         .into_iter()
         .any(|path| {
-            fs::read_to_string(path)
+            std::fs::read_to_string(path)
                 .ok()
                 .is_some_and(|v| v.trim() == "1")
         });

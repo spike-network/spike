@@ -1,63 +1,29 @@
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use runtime::{ChildGuard, TempRoot, reserve_ports, spike_command};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct ChildGuard {
-    child: Child,
-    profile: PathBuf,
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-fn reserve_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<_> = (0..count)
-        .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect()
-}
-
-fn temp_profile() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-runtime-limits-{}-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, "[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n").unwrap();
-    path
+fn temp_profile() -> (TempRoot, PathBuf) {
+    let root = TempRoot::new("spike-runtime-limits");
+    let profile = root.write_profile("[General]\nloglevel = error\n[Rule]\nFINAL,DIRECT\n");
+    (root, profile)
 }
 
 fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-async fn wait_for_listener(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(loopback(port)).await.is_ok() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("listener on port {port} did not become ready");
+async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
+    runtime
+        .wait_for_tcp_async(loopback(port), Duration::from_secs(3))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 async fn assert_closed(stream: &mut TcpStream) {
@@ -104,8 +70,9 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
         unreachable!();
     };
     let (http_port, api_port) = (*http_port, *api_port);
-    let profile = temp_profile();
-    let child = spike_command()
+    let (_root, profile) = temp_profile();
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -125,13 +92,11 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _runtime = ChildGuard { child, profile };
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
 
-    wait_for_listener(http_port).await;
-    wait_for_listener(api_port).await;
+    wait_for_listener(&mut runtime, http_port).await;
+    wait_for_listener(&mut runtime, api_port).await;
 
     let mut first_data = TcpStream::connect(loopback(http_port)).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -195,8 +160,9 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
         bytes
     });
 
-    let profile = temp_profile();
-    let child = spike_command()
+    let (_root, profile) = temp_profile();
+    let mut command = spike_command();
+    command
         .args([
             "run",
             "--file",
@@ -212,12 +178,10 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let _runtime = ChildGuard { child, profile };
-    wait_for_listener(http_port).await;
-    wait_for_listener(api_port).await;
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
+    wait_for_listener(&mut runtime, http_port).await;
+    wait_for_listener(&mut runtime, api_port).await;
 
     let mut tunnel = TcpStream::connect(loopback(http_port)).await.unwrap();
     tunnel
@@ -256,16 +220,4 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
     assert_eq!(metrics["connections"]["failed_total"], 0);
     assert_eq!(metrics["connections"]["idle_timeouts_total"], 1);
     assert!(origin_task.await.unwrap().is_empty());
-}
-
-/// Spike command with cache and state redirected to a private per-process
-/// directory, so tests never read or write the developer's real directories.
-fn spike_command() -> std::process::Command {
-    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("xdg-{}", std::process::id()));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_spike"));
-    command
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"));
-    command
 }

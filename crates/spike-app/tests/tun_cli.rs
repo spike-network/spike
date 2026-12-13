@@ -1,50 +1,38 @@
 //! Non-privileged CLI contracts for cross-platform TUN device options.
 
-use std::fs;
+#[path = "support/temp.rs"]
+mod temp;
+
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use temp::TempRoot as SharedTempRoot;
 
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot(PathBuf);
+struct TempRoot(SharedTempRoot);
 
 impl TempRoot {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-tun-cli-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(path.join("config")).unwrap();
-        fs::write(
-            path.join("config/Profile.conf"),
+        let root = SharedTempRoot::new("spike-tun-cli");
+        root.write_file(
+            "config/Profile.conf",
             "[General]\nmixed-port = 0\n[Rule]\nFINAL,DIRECT\n",
-        )
-        .unwrap();
-        Self(path)
+        );
+        Self(root)
     }
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
         command
             .arg("--cache-dir")
-            .arg(self.0.join("cache"))
+            .arg(self.0.cache_dir())
             .arg("--state-dir")
-            .arg(self.0.join("state"))
+            .arg(self.0.state_dir())
             .arg("--runtime-dir")
-            .arg(self.0.join("runtime"));
+            .arg(self.0.runtime_dir());
         command
     }
 
     fn profile(&self) -> PathBuf {
         self.0.join("config/Profile.conf")
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
