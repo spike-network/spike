@@ -15,10 +15,6 @@ use spike_core::profile::{
     ProxyDefinition,
 };
 
-#[cfg(test)]
-pub(crate) static NEXT_TEST_ROOT_ID: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 pub(super) struct StoreLabels {
     pub(super) unavailable: &'static str,
     pub(super) full: &'static str,

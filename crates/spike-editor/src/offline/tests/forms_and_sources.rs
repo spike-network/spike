@@ -2,15 +2,7 @@ use super::*;
 
 #[test]
 fn script_source_commands_bind_files_and_never_publish_the_plan() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-script-source-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-script-source");
     let path = directory.join("Example.conf");
     let script = directory.join("example.js");
     let raw = "Example = type=generic,script-path=example.js\n";
@@ -54,7 +46,6 @@ fn script_source_commands_bind_files_and_never_publish_the_plan() {
         std::fs::read_to_string(path).unwrap(),
         format!("[Script]\n{inline_raw}")
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -214,22 +205,7 @@ fn host_requests_share_runtime_semantics_and_guard_raw_lines() {
 
 #[test]
 fn expanded_host_errors_and_script_catalog_use_local_include_definitions() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-host-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-host-editor");
     let root = directory.join("Example.conf");
     std::fs::write(
         &root,
@@ -337,22 +313,7 @@ fn rule_requests_preserve_conditions_and_scope_validation() {
 
 #[test]
 fn file_section_view_preserves_include_order_and_requirements() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-section-view-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-section-view");
     let path = directory.join("Example.conf");
     std::fs::write(
         &path,
@@ -448,22 +409,7 @@ fn websocket_header_requests_preserve_order_and_distinguish_http_grammar() {
 
 #[test]
 fn client_certificate_names_expand_sources_without_returning_key_material() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-cert-names-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-cert-names");
     let path = directory.join("Example.conf");
     let keys = directory.join("Keys.dconf");
     std::fs::write(&path, "[Keystore]\nRoot = type=p12,base64=bW9jaw==\n#!include Keys.dconf\nChanged = type=p12,base64=bW9jaw==\nChanged = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n").unwrap();
@@ -500,22 +446,7 @@ fn client_certificate_names_expand_sources_without_returning_key_material() {
 
 #[test]
 fn file_errors_validate_references_in_local_detached_sections() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-editor");
     let path = directory.join("Example.conf");
     let nodes = directory.join("Nodes.dconf");
     std::fs::write(
@@ -605,22 +536,7 @@ fn file_errors_validate_references_in_local_detached_sections() {
 
 #[test]
 fn mitm_composite_views_preserve_first_section_and_conditional_entries() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-mitm-view-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-mitm-view");
     let path = directory.join("Example.conf");
     std::fs::write(
         &path,
@@ -691,9 +607,7 @@ fn keystore_requests_preserve_private_declarations_and_validate_references() {
     );
     assert!(request(&json!({"command":"validate_section_edit","section":"Keystore","original":source,"source":result["source"]}).to_string()).is_ok());
     assert!(request(&json!({"command":"validate_section_edit","section":"Keystore","original":source,"source":"[Keystore]\nMock = base64=bW9jaw==\n[MITM]\nca-keystore-name = other\n"}).to_string()).is_err());
-    let directory =
-        std::env::temp_dir().join(format!("spike-keystore-editor-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-keystore-editor");
     let path = directory.join("Mock.conf");
     std::fs::write(&path, source).unwrap();
     assert!(
@@ -734,7 +648,6 @@ fn keystore_requests_preserve_private_declarations_and_validate_references() {
             .count(),
         2
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -790,22 +703,7 @@ fn rewrite_form_requests_expose_fields_and_validate_serialization() {
 
 #[test]
 fn rewrite_composite_source_views_preserve_include_order_and_repeated_blocks() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-rewrite-view-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-rewrite-view");
     let root = directory.join("Example.conf");
     for section in spike_core::profile::REWRITE_EDITOR_SECTIONS {
         std::fs::write(
@@ -964,22 +862,7 @@ fn rewrite_requests_use_engine_grammar_and_guard_physical_declarations() {
 
 #[test]
 fn file_mitm_ca_material_resolves_local_keystore_without_inline_fallback() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ca-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ca-editor");
     let path = directory.join("Example.conf");
     std::fs::write(
         &path,
@@ -1162,22 +1045,7 @@ fn wireguard_form_requests_validate_runtime_parameters_and_keep_source_boundarie
 
 #[test]
 fn wireguard_named_source_view_selects_exact_detached_section() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-wireguard-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-wireguard-editor");
     let root = directory.join("profile.conf");
     let detached = directory.join("wireguard.conf");
     let fragment = "[WireGuard second]\nmtu = 1280\n";

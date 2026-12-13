@@ -372,20 +372,10 @@ mod tests {
 
     type RuleSignature = (String, Option<String>, Option<String>, Vec<String>);
 
-    struct Fixture(PathBuf);
+    struct Fixture(crate::TestDir);
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "spike-unlink-resources-{:x}",
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            Self(root.canonicalize().unwrap())
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            Self(crate::TestDir::canonical("spike-unlink-resources"))
         }
     }
     fn target(name: &str, arg: Option<&str>) -> LinkedProfileSection {
@@ -603,7 +593,7 @@ mod tests {
             1,
             Some(&nested.join("Original.conf")),
             &profile::ExpandOptions {
-                base_dir: fixture.0.clone(),
+                base_dir: fixture.0.to_path_buf(),
                 ..Default::default()
             },
         );
@@ -617,7 +607,7 @@ mod tests {
             1,
             Some(&path),
             &profile::ExpandOptions {
-                base_dir: fixture.0.clone(),
+                base_dir: fixture.0.to_path_buf(),
                 ..Default::default()
             },
         );

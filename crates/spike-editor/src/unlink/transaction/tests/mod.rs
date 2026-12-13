@@ -4,19 +4,14 @@ mod named_tunnel_copy;
 use super::*;
 
 struct Fixture {
-    root: PathBuf,
+    root: crate::TestDir,
     path: PathBuf,
     upstream: PathBuf,
     cache: PathBuf,
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-unlink-transaction-{:x}",
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = crate::TestDir::canonical("spike-unlink-transaction");
         let path = root.join("Linked.conf");
         let upstream = root.join("Original.conf");
         let cache = root.join("cache");
@@ -59,11 +54,6 @@ impl Fixture {
         spike_fs::identity::path_identity(&self.path)
             .unwrap()
             .unwrap()
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -579,8 +569,8 @@ async fn section_graph_preparation_preserves_unlink_editing_boundaries() {
     };
     let before = std::fs::read(&fixture.path).unwrap();
     for (cache, installed) in [
-        (&fixture.root, None),
-        (&fixture.cache, Some(fixture.root.as_path())),
+        (fixture.root.path(), None),
+        (fixture.cache.as_path(), Some(fixture.root.path())),
     ] {
         let error =
             prepare_cached_profile_section_graph(&fixture.path, cache, installed, &section, None)
@@ -887,7 +877,7 @@ async fn section_graph_preparation_relocates_rule_host_and_named_resources() {
         let report = profile::expand_profile_rules(
             profile,
             &profile::ExpandOptions {
-                base_dir: fixture.root.clone(),
+                base_dir: fixture.root.to_path_buf(),
                 ..Default::default()
             },
         );

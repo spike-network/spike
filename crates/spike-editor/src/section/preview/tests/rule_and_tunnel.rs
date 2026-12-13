@@ -415,10 +415,7 @@ async fn cached_nested_rule_resources_bind_the_complete_selected_namespace() {
 
 #[tokio::test]
 async fn cached_rule_resources_preserve_raw_text_and_bind_cache_changes() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-rule-resource-preview-{:016x}",
-        rand::random::<u64>()
-    ));
+    let directory = crate::TestDir::new("spike-rule-resource-preview");
     std::fs::create_dir_all(directory.join("cache/ruleset")).unwrap();
     std::fs::create_dir_all(directory.join("cache/include")).unwrap();
     let root = directory.join("Example.conf");
@@ -547,7 +544,6 @@ async fn cached_rule_resources_preserve_raw_text_and_bind_cache_changes() {
         .await
         .is_err()
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 use std::fs;
 

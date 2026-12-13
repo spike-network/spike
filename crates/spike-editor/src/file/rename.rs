@@ -841,27 +841,16 @@ pub fn validate_profile_rename_plan(
 mod tests {
     use super::*;
 
-    struct Fixture(PathBuf);
+    struct Fixture(crate::TestDir);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "spike-file-rename-{}-{}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(crate::TestDir::canonical("spike-file-rename"))
         }
         fn write(&self, name: &str, source: &str) -> PathBuf {
             let path = self.0.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, source).unwrap();
             path
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

@@ -258,21 +258,9 @@ mod tests {
         }
     }
 
-    struct Fixture(std::path::PathBuf);
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn fragments_require_validation_against_expanded_local_file() {
-        let fixture = Fixture(std::env::temp_dir().join(format!(
-            "spike-mtproto-editor-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        )));
-        std::fs::create_dir(&fixture.0).unwrap();
+        let fixture = crate::TestDir::new("spike-mtproto-editor");
         let fragment = "[MTProto]\nport = 1083\n";
         assert!(update_mtproto_editor_source(fragment, &[], &[], false).is_err());
         let updated =

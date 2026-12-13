@@ -1452,26 +1452,16 @@ fn apply_cached_rename(plan: &CachedProfileRenamePlan) -> BTreeMap<PathBuf, Opti
         .collect()
 }
 
-struct Fixture(PathBuf);
+struct Fixture(crate::TestDir);
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-cached-editor-{:032x}",
-            rand::random::<u128>()
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(crate::TestDir::new("spike-cached-editor"))
     }
     fn cache(&self, root: &Path, url: &str, text: &str) -> PathBuf {
         fs::create_dir_all(root.join("include")).unwrap();
         let path = remote_cache::cache_file(root, "include", url);
         fs::write(&path, text).unwrap();
         path
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

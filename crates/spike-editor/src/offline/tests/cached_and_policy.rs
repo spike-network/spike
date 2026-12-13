@@ -61,22 +61,7 @@ fn managed_linked_edit_requests_keep_target_local_and_reject_stale_metadata() {
 
 #[test]
 fn cached_section_validation_requests_apply_typed_checks_and_bind_dependencies() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-section-check-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-section-check");
     let path = directory.join("Example.conf");
     let local = directory.join("Fields.conf");
     let cache = directory.join("cache");
@@ -119,22 +104,7 @@ fn cached_section_validation_requests_apply_typed_checks_and_bind_dependencies()
 
 #[test]
 fn cached_document_edit_requests_preserve_guarded_dependencies_and_hide_errors() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-edit-guard-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-edit-guard");
     let path = directory.join("Example.conf");
     let cache = directory.join("cache");
     std::fs::write(&path, "[Rule]\nFINAL,Missing\n").unwrap();
@@ -157,22 +127,7 @@ fn cached_document_edit_requests_preserve_guarded_dependencies_and_hide_errors()
 
 #[test]
 fn cached_rename_requests_bind_plans_and_reject_stale_sources() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-cached-rename-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-cached-rename");
     let path = directory.join("Example.conf");
     let cache = directory.join("cache");
     let source = "[Proxy]\nOld = direct\n[Rule]\nFINAL,Old\n";
@@ -198,22 +153,7 @@ fn cached_rename_requests_bind_plans_and_reject_stale_sources() {
 
 #[test]
 fn cached_file_rename_requests_roundtrip_large_bound_plans_and_reject_tampering() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-cached-file-rename-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-cached-file-rename");
     let path = directory.join("Old.conf");
     let cache = directory.join("cache");
     let source = format!("{}[Rule]\nFINAL,DIRECT\n", "# keep\n".repeat(80_000));
@@ -252,22 +192,7 @@ fn cached_file_rename_requests_roundtrip_large_bound_plans_and_reject_tampering(
 
 #[test]
 fn cached_delete_requests_bind_plans_without_writes_and_reject_stale_sources() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-cached-delete-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-cached-delete");
     let path = directory.join("Example.conf");
     let cache = directory.join("cache");
     let source =
@@ -308,22 +233,7 @@ fn cached_delete_requests_bind_plans_without_writes_and_reject_stale_sources() {
 
 #[test]
 fn managed_linked_initialization_request_publishes_a_bound_cache_without_fetching() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-linked-cache-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-linked-cache");
     let original = directory.join("Original.conf");
     let candidate = directory.join("Linked.conf");
     let cache = directory.join("cache");
@@ -361,22 +271,7 @@ fn managed_linked_initialization_request_publishes_a_bound_cache_without_fetchin
 #[cfg(unix)]
 fn bound_managed_linked_requests_validate_identity_and_return_both_bindings() {
     use std::os::unix::fs::MetadataExt;
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-bound-managed-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-bound-managed");
     let original = directory.join("Original.conf");
     let child = directory.join("Child.conf");
     let candidate = directory.join("Linked.conf");
@@ -453,23 +348,7 @@ fn cached_linked_copy_preserves_conditional_synchronization_without_flattening()
 }
 
 fn verify_cached_linked_copy(managed: bool, conditional: bool) {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-linked-preparation-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-linked-preparation");
     let path = directory.join("Original.conf");
     let child = directory.join("Child.conf");
     let cache = directory.join("cache");
@@ -526,22 +405,7 @@ fn verify_cached_linked_copy(managed: bool, conditional: bool) {
 
 #[test]
 fn cached_document_validation_requests_guard_bindings_and_keep_failures_private() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-cached-validation-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-cached-validation");
     let path = directory.join("Profile.conf");
     let cache = directory.join("cache");
     std::fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
@@ -1662,22 +1526,7 @@ fn source_mutation_requests_add_duplicate_and_delete() {
 
 #[test]
 fn tailscale_identity_maintenance_requests_leave_empty_storage_untouched() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ffi-identities-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(directory.clone());
+    let directory = crate::TestDir::new("spike-ffi-identities");
     let old = directory.join("Old.conf");
     let new = directory.join("New.conf");
     let state = directory.join("state");

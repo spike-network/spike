@@ -12,22 +12,7 @@ use spike_core::profile::{
 #[test]
 fn rule_resource_error_ids_request_returns_only_opaque_diagnostics() {
     use serde_json::json;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-rule-errors-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory);
+    let fixture = crate::TestDir::new("spike-rule-errors");
     let root = fixture.0.join("Root.conf");
     std::fs::write(&root, "[Rule]\nRULE-SET,Missing,DIRECT\nFINAL,DIRECT\n").unwrap();
     let input = json!({"command": "rule_resource_error_ids", "path": root, "cache_dir": fixture.0.join("cache")});
@@ -62,22 +47,7 @@ fn named_section_deletion_is_source_only_and_keeps_other_blocks() {
 fn ordered_keystore_draft_requests_plan_read_and_compose_without_writes() {
     use super::request;
     use serde_json::json;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-keystore-steps-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory.canonicalize().unwrap());
+    let fixture = crate::TestDir::canonical("spike-keystore-steps-ffi");
     let path = fixture.0.join("Root.conf");
     let cache = fixture.0.join("cache");
     let source = "[Proxy]\r\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Key\r\nOther = ssh,other.example.test,22,username=mock-user,private-key=Key\r\n[Keystore]\r\nKey = type=openssh-private-key,base64=bW9jaw==\r\n[Rule]\r\nFINAL,DIRECT\r\n";
@@ -188,22 +158,7 @@ fn combined_node_keystore_requests_bind_preview_confirmation_and_restore() {
     use super::request;
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-combined-save-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory.canonicalize().unwrap());
+    let fixture = crate::TestDir::canonical("spike-combined-save-ffi");
     let path = fixture.0.join("Root.conf");
     let cache = fixture.0.join("cache");
     let source = "[Proxy]\nLocal = ssh,ssh.example.test,22,username=mock-user,private-key=Key\nOther = ssh,other.example.test,22,username=mock-user,private-key=Key\n[Keystore]\nKey = type=openssh-private-key,base64=bW9jaw==\n[Rule]\nFINAL,DIRECT\n";
@@ -293,22 +248,7 @@ fn cached_unlink_requests_bind_publication_and_reject_stale_dependencies() {
     use serde_json::json;
     use std::os::unix::fs::MetadataExt;
 
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-unlink-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory.canonicalize().unwrap());
+    let fixture = crate::TestDir::canonical("spike-unlink-ffi");
     let path = fixture.0.join("Linked.conf");
     let upstream = fixture.0.join("Original.conf");
     let cache = fixture.0.join("cache");
@@ -374,22 +314,7 @@ fn cached_unlink_requests_bind_publication_and_reject_stale_dependencies() {
 
 #[test]
 fn copy_preparation_selects_inline_or_graph_from_source_structure() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-copy-selection-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory.canonicalize().unwrap());
+    let fixture = crate::TestDir::canonical("spike-copy-selection");
     let path = fixture.0.join("Example.conf");
     let child = fixture.0.join("Child.dconf");
     let cache = fixture.0.join("cache");
@@ -482,23 +407,7 @@ fn copy_preparation_selects_inline_or_graph_from_source_structure() {
 
 #[test]
 fn independent_copy_requests_bind_the_original_node_and_reject_client_seed_text() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-copy-ffi-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let fixture = Cleanup(directory.canonicalize().unwrap());
+    let fixture = crate::TestDir::canonical("spike-copy-ffi");
     let path = fixture.0.join("Example.conf");
     let cache = fixture.0.join("cache");
     let source = "[WireGuard shared]\r\nmtu = 1280 # keep\r\n[Proxy]\r\nOriginal = wireguard, section-name=shared";
@@ -556,22 +465,8 @@ fn independent_copy_requests_bind_the_original_node_and_reject_client_seed_text(
 
 #[test]
 fn new_named_tunnel_drafts_allocate_without_writes_and_bind_all_sources() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-new-tunnel-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let directory = crate::TestDir::new("spike-new-tunnel");
     std::fs::create_dir_all(directory.join("modules")).unwrap();
-    let _cleanup = Cleanup(directory.clone());
     let path = directory.join("Example.conf");
     let cache = directory.join("cache");
     let modules = directory.join("modules");
@@ -652,27 +547,11 @@ fn new_named_tunnel_drafts_allocate_without_writes_and_bind_all_sources() {
     let local = super::request(&input("Tailscale", serde_json::json!([]))).unwrap();
     assert_eq!(local["sources"]["name"], "Tailscale");
     assert!(local["cached_sources"].is_null());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn named_tunnel_proxy_source_requests_bind_disk_and_reject_old_snapshots() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-    let directory = std::env::temp_dir().join(format!(
-        "spike-tunnel-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let cleanup = Cleanup(directory.canonicalize().unwrap());
+    let cleanup = crate::TestDir::canonical("spike-tunnel-ffi");
     let path = cleanup.0.join("Example.conf");
     let source = "[Tailscale test]\nauth-key = mock-secret\nmtu = 1280\n[Proxy]\nExample = Tailscale, section-name=test\n";
     std::fs::write(&path, source).unwrap();
@@ -863,15 +742,7 @@ fn proxy_header_editor_roundtrip_preserves_templates_and_rejects_injection() {
 
 #[test]
 fn profile_rename_requests_plan_without_writes_and_reject_forged_sources() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-rename-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-rename-ffi");
     let path = directory.join("Old.conf");
     std::fs::write(&path, "[Host]\nexample.test = 203.0.113.1\n").unwrap();
     let root = directory.join("Root.conf");
@@ -899,7 +770,6 @@ fn profile_rename_requests_plan_without_writes_and_reject_forged_sources() {
         )
         .is_err()
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -962,15 +832,7 @@ fn named_ruleset_requests_preserve_scope_and_reject_policy_injection() {
 
 #[test]
 fn named_ruleset_file_validation_expands_sources_and_rejects_cycles_without_fetching() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ruleset-editor-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-ruleset-editor");
     let root = directory.join("Example.conf");
     let child = directory.join("Members.list");
     std::fs::write(&root, "[Ruleset First]\n#!include Members.list\n[Ruleset Nested]\nDOMAIN,nested.example.test\n[Rule]\nFINAL,DIRECT\n").unwrap();
@@ -1022,20 +884,11 @@ fn named_ruleset_file_validation_expands_sources_and_rejects_cycles_without_fetc
     assert!(request(&validate).is_err());
     std::fs::remove_file(&child).unwrap();
     assert!(request(&validate).is_err());
-    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 #[test]
 fn profile_rename_confirmation_accepts_bounded_source_snapshots_above_one_megabyte() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-rename-large-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-rename-large");
     let path = directory.join("Old.conf");
     let source = format!("{}[Rule]\nFINAL,DIRECT\n", "# keep\n".repeat(80_000));
     std::fs::write(&path, source).unwrap();
@@ -1047,20 +900,11 @@ fn profile_rename_confirmation_accepts_bounded_source_snapshots_above_one_megaby
     assert_eq!(request(&confirmation).unwrap()["valid"], true);
     assert!(path.exists());
     assert!(!directory.join("New.conf").exists());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn profile_trash_requests_are_read_only_and_never_return_source_contents() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-trash-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-trash-ffi");
     let path = directory.join("Example.conf");
     std::fs::write(&path, "[MITM]\nca-passphrase = mock-secret\n").unwrap();
     let plan = request(&json!({"command":"plan_profile_trash","directory":directory,"path":path,"protected_paths":[]}).to_string()).unwrap();
@@ -1079,7 +923,6 @@ fn profile_trash_requests_are_read_only_and_never_return_source_contents() {
         )
         .is_err()
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1325,15 +1168,7 @@ fn mtproto_form_requests_keep_physical_sources_and_validate_values() {
 
 #[test]
 fn section_source_catalog_returns_physical_bindings_and_guarded_documents() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-source-catalog-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-source-catalog");
     let path = directory.join("Example.conf");
     let selected = directory.join("Scripts.dconf");
     std::fs::write(&path, "[Script]\n#!include Scripts.dconf\n").unwrap();
@@ -1351,20 +1186,11 @@ fn section_source_catalog_returns_physical_bindings_and_guarded_documents() {
     assert_eq!(result["sources"][1]["local_declarations"], 1);
     assert_eq!(result["has_remote_sources"], false);
     assert_eq!(result["documents"].as_array().unwrap().len(), 2);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn external_ruleset_requests_use_plain_members_and_guard_bound_plans() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-ruleset-resource-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-ruleset-resource-ffi");
     let path = directory.join("Example.conf");
     let resource = directory.join("Rules.list");
     let raw = "RULE-SET:Rules.list = server:system\n";
@@ -1420,19 +1246,11 @@ fn external_ruleset_requests_use_plain_members_and_guard_bound_plans() {
     );
     let restored = request(&json!({"command":"set_ruleset_resource_entry_enabled","source":disabled["source"],"line":2,"expected_raw_line":listed["entries"][0]["raw_line"],"enabled":true}).to_string()).unwrap();
     assert_eq!(restored["source"], original);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn local_cached_resource_command_preserves_ancestors_and_rejects_stale_bindings() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-local-cache-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let directory = crate::TestDir::new("spike-local-cache-ffi");
     let cache = directory.join("cache");
     std::fs::create_dir_all(cache.join("ruleset")).unwrap();
     let path = directory.join("Example.conf");
@@ -1463,20 +1281,11 @@ fn local_cached_resource_command_preserves_ancestors_and_rejects_stale_bindings(
         format!("DOMAIN-SET,{url}\n")
     );
     assert!(!cache.join("remote-cache.lock").exists());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn named_resource_source_commands_bind_physical_choices_without_writes() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-named-source-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-named-source-ffi");
     let path = directory.join("Example.conf");
     let raw = "RULE-SET,Named,DIRECT\n";
     let source = format!("[Rule]\n{raw}FINAL,DIRECT\n[Ruleset Named]\nDOMAIN,example.test\n");
@@ -1493,20 +1302,11 @@ fn named_resource_source_commands_bind_physical_choices_without_writes() {
         "expected_source_binding":selected["document"]["binding"],"content":source.replace("DOMAIN,example.test","DOMAIN,new.example.test")}).to_string()).unwrap();
     assert_eq!(plan["documents"].as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn domain_set_commands_bind_local_resources_and_keep_plans_private() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-domain-set-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = crate::TestDir::new("spike-domain-set-ffi");
     let path = directory.join("Example.conf");
     let resource = directory.join("Domains.list");
     for (section, raw) in [
@@ -1526,5 +1326,4 @@ fn domain_set_commands_bind_local_resources_and_keep_plans_private() {
         );
         assert!(request(&json!({"command":"edit_domain_set_entry","source":"example.test\n","mutation":{"operation":"add","value":"other.example.test","policy":"DIRECT"}}).to_string()).is_err());
     }
-    std::fs::remove_dir_all(directory).unwrap();
 }

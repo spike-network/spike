@@ -49,29 +49,18 @@ mod tests {
     }
 
     fn verify_graph_copy_requests(synchronized_proxy: bool) {
-        struct Cleanup(std::path::PathBuf, Option<u64>);
+        struct Cleanup(crate::TestDir, Option<u64>);
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 if let Some(id) = self.1 {
                     let _ = release(id);
                 }
-                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let directory = std::env::temp_dir().join(format!(
-            "spike-copy-ffi-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            crate::offline::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let mut fixture = Cleanup(directory.canonicalize().unwrap(), None);
+        let mut fixture = Cleanup(crate::TestDir::canonical("spike-copy-ffi"), None);
         let path = fixture.0.join("Original.conf");
         let upstream = fixture.0.join("Nodes.dconf");
-        let target = directory.join("Independent.conf");
+        let target = fixture.0.join("Independent.conf");
         let cache = fixture.0.join("cache");
         std::fs::create_dir(&cache).unwrap();
         let source = "[General]\n#!include Nodes.dconf #!IOS-ONLY\n[Proxy]\n#!include Nodes.dconf #!MACOS-ONLY\n[Rule]\nFINAL,One\n";

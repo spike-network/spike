@@ -283,14 +283,13 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
 
-    struct Fixture(std::path::PathBuf, Option<u64>);
+    struct Fixture(crate::TestDir, Option<u64>);
 
     impl Drop for Fixture {
         fn drop(&mut self) {
             if let Some(id) = self.1 {
                 let _ = release(id);
             }
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -301,16 +300,7 @@ mod tests {
     #[test]
     fn managed_graph_cleanup_import_is_rollback_only_after_source_changes() {
         use std::os::unix::fs::PermissionsExt;
-        let directory = std::env::temp_dir().join(format!(
-            "spike-cleanup-ffi-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
+        let mut fixture = Fixture(crate::TestDir::canonical("spike-cleanup-ffi"), None);
         let path = fixture.0.join("Original.conf");
         let cache = fixture.0.join("cache");
         std::fs::create_dir(&cache).unwrap();
@@ -391,20 +381,10 @@ mod tests {
     }
 
     fn verify_checkpoint_requests(synchronized: bool, checkpointed: bool, publishing: bool) {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-managed-graph-ffi-{}-{}-{synchronized}-{checkpointed}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            crate::offline::NEXT_TEST_ROOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
+        let mut fixture = Fixture(crate::TestDir::canonical("spike-managed-graph-ffi"), None);
         let path = fixture.0.join("Original.conf");
         let cache = fixture.0.join("cache");
-        let target = directory.join("Copy.conf");
+        let target = fixture.0.join("Copy.conf");
         std::fs::create_dir(&cache).unwrap();
         let recovery = fixture.0.join("recovery");
         std::fs::create_dir(&recovery).unwrap();

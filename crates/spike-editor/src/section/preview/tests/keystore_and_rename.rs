@@ -473,7 +473,7 @@ async fn cached_rename_result_rejects_identity_swaps_and_incomplete_transaction_
     let cache = fixture.0.join("cache");
     fs::write(&path, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let request = CachedProfileRenameRequest {
-        directory: fixture.0.clone(),
+        directory: fixture.0.to_path_buf(),
         path,
         name: "New".into(),
         protected_paths: vec![],
@@ -531,7 +531,7 @@ async fn cached_rename_result_binds_module_catalog_and_cache_generation() {
     catalog.install("Install", "https://modules.example.test/install",
         b"#!name=Install\n#!arguments=asset=Unused.js\n[Script]\nLocal = type=generic,script-path=%asset%\n").unwrap();
     let request = CachedProfileRenameRequest {
-        directory: fixture.0.clone(),
+        directory: fixture.0.to_path_buf(),
         path,
         name: "New".into(),
         protected_paths: vec![],
@@ -683,7 +683,7 @@ async fn cached_file_rename_preserves_catalog_arguments_and_readonly_modules() {
         )
         .unwrap();
     let request = CachedProfileRenameRequest {
-        directory: fixture.0.clone(),
+        directory: fixture.0.to_path_buf(),
         path: selected.clone(),
         name: "New".into(),
         protected_paths: vec![],
@@ -735,7 +735,7 @@ async fn cached_file_rename_rejects_readonly_remote_references_and_generation_ch
         "[Script]\nRemote = type=generic,script-path=Old.conf\n",
     );
     let request = CachedProfileRenameRequest {
-        directory: fixture.0.clone(),
+        directory: fixture.0.to_path_buf(),
         path: selected.clone(),
         name: "New".into(),
         protected_paths: vec![],

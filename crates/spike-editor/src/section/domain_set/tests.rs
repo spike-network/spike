@@ -1,10 +1,120 @@
 use super::*;
+use std::path::Path;
+
+fn temp_dir() -> crate::TestDir {
+    crate::TestDir::new("spike-domain-set-editor")
+}
+
+fn decl(
+    path: &Path,
+    source_path: &Path,
+    section: &str,
+    arg: Option<&str>,
+    line: usize,
+    raw: &str,
+) -> DomainSetReadRequest {
+    DomainSetReadRequest {
+        path: path.to_path_buf(),
+        source_path: source_path.to_path_buf(),
+        section: section.into(),
+        arg: arg.map(str::to_owned),
+        line,
+        expected_raw_line: raw.into(),
+        installed_dir: None,
+    }
+}
+
+fn rule_decl(path: &Path, line: usize, raw: &str) -> DomainSetReadRequest {
+    decl(path, path, "Rule", None, line, raw)
+}
+
+fn edit_req(
+    declaration: &DomainSetReadRequest,
+    doc: &RuleResourceDocument,
+    content: impl Into<String>,
+) -> DomainSetEditRequest {
+    DomainSetEditRequest {
+        declaration: declaration.clone(),
+        expected_resource_path: doc.path.clone(),
+        expected_binding: doc.binding.clone(),
+        content: content.into(),
+    }
+}
+
+fn nested_req(
+    declaration: &DomainSetReadRequest,
+    selections: &[RuleResourceSelection],
+    refresh: bool,
+) -> NestedRuleResourceReadRequest {
+    NestedRuleResourceReadRequest {
+        declaration: declaration.clone(),
+        selections: selections.to_vec(),
+        refresh,
+    }
+}
+
+fn nested_edit_req(
+    declaration: &DomainSetReadRequest,
+    selections: &[RuleResourceSelection],
+    refresh: bool,
+    doc: &RuleResourceDocument,
+    content: impl Into<String>,
+) -> NestedRuleResourceEditRequest {
+    NestedRuleResourceEditRequest {
+        navigation: nested_req(declaration, selections, refresh),
+        expected_resource_path: doc.path.clone(),
+        expected_binding: doc.binding.clone(),
+        content: content.into(),
+    }
+}
+
+fn select_line(doc: &RuleResourceDocument, line: usize, raw: &str) -> RuleResourceSelection {
+    RuleResourceSelection {
+        expected_path: doc.path.clone(),
+        expected_binding: doc.binding.clone(),
+        line,
+        expected_raw_line: raw.into(),
+        source_path: None,
+    }
+}
+
+fn select_entry(doc: &RuleResourceDocument, line: usize) -> RuleResourceSelection {
+    let raw = &doc
+        .entries
+        .iter()
+        .find(|entry| entry.line == line)
+        .unwrap()
+        .raw_line;
+    select_line(doc, line, raw)
+}
+
+fn select_source(doc: &RuleResourceDocument, source_path: &Path) -> RuleResourceSelection {
+    RuleResourceSelection {
+        expected_path: doc.path.clone(),
+        expected_binding: doc.binding.clone(),
+        line: 0,
+        expected_raw_line: String::new(),
+        source_path: Some(source_path.to_path_buf()),
+    }
+}
+
+fn view_req(section: &str, line: usize, raw: &str) -> RuleResourceViewRequest {
+    RuleResourceViewRequest {
+        section: section.into(),
+        arg: None,
+        source_id: None,
+        source_path: None,
+        line,
+        expected_raw_line: raw.into(),
+        selections: Vec::new(),
+    }
+}
 
 #[test]
 fn builtin_resources_show_runtime_members_and_cannot_be_saved() {
-    let temp = Fixture::new();
-    let root = temp.path().join("Example.conf");
-    std::fs::write(temp.path().join("lan"), "DOMAIN,file.example.test\n").unwrap();
+    let temp = temp_dir();
+    let root = temp.join("Example.conf");
+    std::fs::write(temp.join("lan"), "DOMAIN,file.example.test\n").unwrap();
     for (section, arg, header, raw) in [
         ("Rule", None, "[Rule]", "RULE-SET,lan,DIRECT\n"),
         (
@@ -18,15 +128,7 @@ fn builtin_resources_show_runtime_members_and_cannot_be_saved() {
     ] {
         let source = format!("{header}\n{raw}[Ruleset lan]\nDOMAIN,named.example.test\n");
         std::fs::write(&root, &source).unwrap();
-        let request = RuleResourceReadRequest {
-            path: root.clone(),
-            source_path: root.clone(),
-            section: section.into(),
-            arg: arg.map(str::to_owned),
-            line: 2,
-            expected_raw_line: raw.into(),
-            installed_dir: None,
-        };
+        let request = decl(&root, &root, section, arg, 2, raw);
         let document = read_rule_resource(request.clone()).unwrap();
         let (_, members) = profile::builtin_ruleset("LAN").unwrap();
         assert_eq!(document.path, PathBuf::from("builtin:LAN"));
@@ -36,13 +138,8 @@ fn builtin_resources_show_runtime_members_and_cannot_be_saved() {
         assert_eq!(document.content, format!("{}\n", members.join("\n")));
         assert!(document.entries.iter().all(|entry| entry.error.is_none()));
         assert!(
-            plan_rule_resource_edit(RuleResourceEditRequest {
-                declaration: request.clone(),
-                expected_resource_path: document.path,
-                expected_binding: document.binding.clone(),
-                content: "DOMAIN,new.example.test\n".into(),
-            })
-            .is_err()
+            plan_rule_resource_edit(edit_req(&request, &document, "DOMAIN,new.example.test\n"))
+                .is_err()
         );
         assert_eq!(std::fs::read_to_string(&root).unwrap(), source);
         std::fs::write(&root, format!("{source}# changed\n")).unwrap();
@@ -58,33 +155,12 @@ fn builtin_resources_show_runtime_members_and_cannot_be_saved() {
     assert!(profile::builtin_ruleset("unknown").is_none());
 }
 
-struct Fixture(PathBuf);
-impl Fixture {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-domain-set-editor-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn named_resource_source_plans_preserve_split_sections_and_bind_dependencies() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
-    let first_dir = fixture.path().join("first");
-    let second_dir = fixture.path().join("second");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
+    let first_dir = fixture.join("first");
+    let second_dir = fixture.join("second");
     std::fs::create_dir(&first_dir).unwrap();
     std::fs::create_dir(&second_dir).unwrap();
     let first = first_dir.join("Part.conf");
@@ -99,15 +175,7 @@ fn named_resource_source_plans_preserve_split_sections_and_bind_dependencies() {
     let added = first_dir.join("Added.list");
     std::fs::write(&sibling, "DOMAIN,sibling.example.test\n").unwrap();
     std::fs::write(&added, "DOMAIN,added.example.test\n").unwrap();
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,Shared,DIRECT\n".into(),
-        installed_dir: None,
-    };
+    let declaration = rule_decl(&root, 2, "RULE-SET,Shared,DIRECT\n");
     let merged = read_rule_resource(declaration.clone()).unwrap();
     assert!(merged.read_only);
     let mut request = RuleResourceSourceRequest {
@@ -159,47 +227,23 @@ fn named_resource_source_plans_preserve_split_sections_and_bind_dependencies() {
         candidate
     );
     assert_eq!(std::fs::read_to_string(&first).unwrap(), first_content);
-    let source_choice = RuleResourceSelection {
-        expected_path: merged.path.clone(),
-        expected_binding: merged.binding.clone(),
-        line: 0,
-        expected_raw_line: String::new(),
-        source_path: Some(second.clone()),
-    };
-    let mut chain = vec![source_choice];
-    let physical = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: chain.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let mut chain = vec![select_source(&merged, &second)];
+    let physical = read_nested_rule_resource(nested_req(&declaration, &chain, false))
+        .unwrap()
+        .document;
     let member = &physical.entries[0];
-    chain.push(RuleResourceSelection {
-        expected_path: physical.path,
-        expected_binding: physical.binding,
-        line: member.line,
-        expected_raw_line: member.raw_line.clone(),
-        source_path: None,
-    });
-    let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: chain.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    chain.push(select_line(&physical, member.line, &member.raw_line));
+    let child = read_nested_rule_resource(nested_req(&declaration, &chain, false))
+        .unwrap()
+        .document;
     assert_eq!(child.path, sibling.canonicalize().unwrap());
-    let child_plan = plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
-        navigation: NestedRuleResourceReadRequest {
-            declaration: declaration.clone(),
-            selections: chain,
-            refresh: false,
-        },
-        expected_resource_path: child.path,
-        expected_binding: child.binding,
-        content: "DOMAIN,changed.example.test\n".into(),
-    })
+    let child_plan = plan_nested_rule_resource_edit(nested_edit_req(
+        &declaration,
+        &chain,
+        false,
+        &child,
+        "DOMAIN,changed.example.test\n",
+    ))
     .unwrap();
     assert_eq!(
         child_plan
@@ -239,7 +283,7 @@ fn named_resource_source_plans_preserve_split_sections_and_bind_dependencies() {
             .is_err()
         );
     }
-    let unrelated = fixture.path().join("Other.conf");
+    let unrelated = fixture.join("Other.conf");
     std::fs::write(&unrelated, first_content).unwrap();
     let mut invalid = request.clone();
     invalid.source_path = Some(unrelated);
@@ -262,34 +306,16 @@ fn named_resource_source_plans_preserve_split_sections_and_bind_dependencies() {
 
 #[test]
 fn named_resource_source_choices_preserve_managed_ancestors() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
     std::fs::write(&root, "#!MANAGED-CONFIG https://config.example.test/profile\n[Rule]\nRULE-SET,First,DIRECT\nFINAL,DIRECT\n[Ruleset First]\nRULE-SET,Second\n[Ruleset Second]\nDOMAIN,example.test\n").unwrap();
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 3,
-        expected_raw_line: "RULE-SET,First,DIRECT\n".into(),
-        installed_dir: None,
-    };
+    let declaration = rule_decl(&root, 3, "RULE-SET,First,DIRECT\n");
     let first = read_rule_resource(declaration.clone()).unwrap();
     let member = &first.entries[0];
-    let selections = vec![RuleResourceSelection {
-        expected_path: first.path.clone(),
-        source_path: None,
-        expected_binding: first.binding.clone(),
-        line: member.line,
-        expected_raw_line: member.raw_line.clone(),
-    }];
-    let second = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: selections.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let selections = vec![select_line(&first, member.line, &member.raw_line)];
+    let second = read_nested_rule_resource(nested_req(&declaration, &selections, false))
+        .unwrap()
+        .document;
     let request = RuleResourceSourceRequest {
         declaration,
         selections,
@@ -312,9 +338,9 @@ fn named_resource_source_choices_preserve_managed_ancestors() {
 
 #[test]
 fn nested_resource_navigation_binds_ancestors_and_child_plans() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
-    let directory = fixture.path().join("lists");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
+    let directory = fixture.join("lists");
     std::fs::create_dir(&directory).unwrap();
     let outer = directory.join("Outer.list");
     let inner = directory.join("Inner.list");
@@ -331,59 +357,27 @@ fn nested_resource_navigation_binds_ancestors_and_child_plans() {
     .unwrap();
     std::fs::write(&inner, "DOMAIN-SET,Domains.list\nDOMAIN,example.test\n").unwrap();
     std::fs::write(&domains, ".example.test\r\n").unwrap();
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,lists/Outer.list,DIRECT\n".into(),
-        installed_dir: None,
-    };
+    let declaration = rule_decl(&root, 2, "RULE-SET,lists/Outer.list,DIRECT\n");
     let parent = read_rule_resource(declaration.clone()).unwrap();
-    let select = |document: &RuleResourceDocument, line| RuleResourceSelection {
-        source_path: None,
-        expected_path: document.path.clone(),
-        expected_binding: document.binding.clone(),
-        line,
-        expected_raw_line: document
-            .entries
-            .iter()
-            .find(|entry| entry.line == line)
-            .unwrap()
-            .raw_line
-            .clone(),
-    };
-    let selections = vec![select(&parent, 2)];
-    let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: selections.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let selections = vec![select_entry(&parent, 2)];
+    let child = read_nested_rule_resource(nested_req(&declaration, &selections, false))
+        .unwrap()
+        .document;
     assert_eq!(child.path, inner.canonicalize().unwrap());
     let mut deep = selections.clone();
-    deep.push(select(&child, 1));
-    let leaf = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: deep.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    deep.push(select_entry(&child, 1));
+    let leaf = read_nested_rule_resource(nested_req(&declaration, &deep, false))
+        .unwrap()
+        .document;
     assert_eq!(leaf.path, domains.canonicalize().unwrap());
     assert_eq!(leaf.resource_type, "DOMAIN-SET");
-    let plan = plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
-        navigation: NestedRuleResourceReadRequest {
-            declaration: declaration.clone(),
-            selections: deep.clone(),
-            refresh: false,
-        },
-        expected_resource_path: leaf.path.clone(),
-        expected_binding: leaf.binding.clone(),
-        content: ".new.example.test\r\n".into(),
-    })
+    let plan = plan_nested_rule_resource_edit(nested_edit_req(
+        &declaration,
+        &deep,
+        false,
+        &leaf,
+        ".new.example.test\r\n",
+    ))
     .unwrap();
     assert_eq!(
         plan.documents
@@ -402,42 +396,18 @@ fn nested_resource_navigation_binds_ancestors_and_child_plans() {
             .iter()
             .any(|document| document.path == inner.canonicalize().unwrap())
     );
-    let builtin = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: vec![select(&parent, 3)],
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let builtin =
+        read_nested_rule_resource(nested_req(&declaration, &[select_entry(&parent, 3)], false))
+            .unwrap()
+            .document;
     assert_eq!(builtin.path, PathBuf::from("builtin:LAN"));
     assert!(builtin.read_only);
     let mut stale = selections.clone();
     stale[0].expected_raw_line = "RULE-SET,Other.list\r\n".into();
-    assert!(
-        read_nested_rule_resource(NestedRuleResourceReadRequest {
-            declaration: declaration.clone(),
-            selections: stale,
-            refresh: true,
-        })
-        .is_err()
-    );
+    assert!(read_nested_rule_resource(nested_req(&declaration, &stale, true)).is_err());
     std::fs::write(&inner, "DOMAIN,external.example.test\n").unwrap();
-    assert!(
-        read_nested_rule_resource(NestedRuleResourceReadRequest {
-            declaration: declaration.clone(),
-            selections: selections.clone(),
-            refresh: false,
-        })
-        .is_err()
-    );
-    assert!(
-        read_nested_rule_resource(NestedRuleResourceReadRequest {
-            declaration,
-            selections,
-            refresh: true,
-        })
-        .is_ok()
-    );
+    assert!(read_nested_rule_resource(nested_req(&declaration, &selections, false)).is_err());
+    assert!(read_nested_rule_resource(nested_req(&declaration, &selections, true)).is_ok());
     assert_eq!(
         std::fs::read_to_string(domains).unwrap(),
         ".example.test\r\n"
@@ -446,57 +416,36 @@ fn nested_resource_navigation_binds_ancestors_and_child_plans() {
 
 #[test]
 fn named_resources_navigate_same_file_sections_and_scope_bound_plans() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
-    let domains = fixture.path().join("Domains.list");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
+    let domains = fixture.join("Domains.list");
     let source = "# retained\r\n[Rule]\r\nRULE-SET,First,DIRECT\r\nFINAL,DIRECT\r\n[Ruleset First]\r\nRULE-SET,Second\r\n[Ruleset Second]\r\nDOMAIN-SET,Domains.list\r\nDOMAIN,example.test #!MACOS-ONLY\r\n";
     std::fs::write(&root, source).unwrap();
     std::fs::write(&domains, ".example.test\n").unwrap();
     for name in ["First", "Second"] {
-        std::fs::write(fixture.path().join(name), "DOMAIN,file.example.test\n").unwrap();
+        std::fs::write(fixture.join(name), "DOMAIN,file.example.test\n").unwrap();
     }
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 3,
-        expected_raw_line: "RULE-SET,First,DIRECT\r\n".into(),
-        installed_dir: None,
-    };
+    let declaration = rule_decl(&root, 3, "RULE-SET,First,DIRECT\r\n");
     let parent = read_rule_resource(declaration.clone()).unwrap();
     assert_eq!(parent.ruleset_name.as_deref(), Some("First"));
     assert!(!parent.read_only);
     assert_eq!(parent.entries.len(), 1);
-    let selections = vec![RuleResourceSelection {
-        expected_path: parent.path.clone(),
-        source_path: None,
-        expected_binding: parent.binding.clone(),
-        line: 6,
-        expected_raw_line: "RULE-SET,Second\r\n".into(),
-    }];
-    let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: selections.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let selections = vec![select_line(&parent, 6, "RULE-SET,Second\r\n")];
+    let child = read_nested_rule_resource(nested_req(&declaration, &selections, false))
+        .unwrap()
+        .document;
     assert_eq!(child.ruleset_name.as_deref(), Some("Second"));
     assert_eq!(child.path, parent.path);
     assert!(!child.read_only);
     let candidate = source.replace("DOMAIN,example.test", "DOMAIN,new.example.test");
     let plan = |content: &str| {
-        plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
-            navigation: NestedRuleResourceReadRequest {
-                declaration: declaration.clone(),
-                selections: selections.clone(),
-                refresh: false,
-            },
-            expected_resource_path: child.path.clone(),
-            expected_binding: child.binding.clone(),
-            content: content.into(),
-        })
+        plan_nested_rule_resource_edit(nested_edit_req(
+            &declaration,
+            &selections,
+            false,
+            &child,
+            content,
+        ))
     };
     assert_eq!(
         plan(&candidate)
@@ -517,23 +466,15 @@ fn named_resources_navigate_same_file_sections_and_scope_bound_plans() {
 
 #[test]
 fn named_module_and_snapshot_resources_are_read_only_and_never_choose_files() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
-    let module = fixture.path().join("feature.sgmodule");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
+    let module = fixture.join("feature.sgmodule");
     let source =
         "[Rule]\nRULE-SET,Feature,DIRECT\nFINAL,DIRECT\n[Module]\nExample = feature.sgmodule\n";
     std::fs::write(&root, source).unwrap();
     std::fs::write(&module, "[Ruleset Feature]\nDOMAIN,module.example.test\n").unwrap();
-    std::fs::write(fixture.path().join("Feature"), "DOMAIN,file.example.test\n").unwrap();
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,Feature,DIRECT\n".into(),
-        installed_dir: None,
-    };
+    std::fs::write(fixture.join("Feature"), "DOMAIN,file.example.test\n").unwrap();
+    let declaration = rule_decl(&root, 2, "RULE-SET,Feature,DIRECT\n");
     let document = read_rule_resource(declaration.clone()).unwrap();
     assert!(document.read_only);
     assert_eq!(document.ruleset_name.as_deref(), Some("Feature"));
@@ -541,12 +482,11 @@ fn named_module_and_snapshot_resources_are_read_only_and_never_choose_files() {
     assert!(document.content.contains("module.example.test"));
     assert!(!document.content.contains("file.example.test"));
     assert!(
-        plan_rule_resource_edit(DomainSetEditRequest {
-            declaration,
-            expected_resource_path: document.path,
-            expected_binding: document.binding,
-            content: "[Ruleset Feature]\nDOMAIN,new.example.test\n".into()
-        })
+        plan_rule_resource_edit(edit_req(
+            &declaration,
+            &document,
+            "[Ruleset Feature]\nDOMAIN,new.example.test\n",
+        ))
         .is_err()
     );
     let parsed = profile::parse_str(
@@ -554,15 +494,7 @@ fn named_module_and_snapshot_resources_are_read_only_and_never_choose_files() {
         &Default::default(),
     )
     .unwrap();
-    let request = RuleResourceViewRequest {
-        section: "Rule".into(),
-        arg: None,
-        source_id: None,
-        source_path: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,First,DIRECT\n".into(),
-        selections: Vec::new(),
-    };
+    let request = view_req("Rule", 2, "RULE-SET,First,DIRECT\n");
     let (_, value) = rule_resource_view_reference(&parsed, &request).unwrap();
     let snapshot = read_only_named_resource_document(&parsed, &request, &value)
         .unwrap()
@@ -594,15 +526,7 @@ async fn snapshot_navigation_binds_named_remote_and_builtin_descendants() {
                 .ok_or_else(|| anyhow!("missing mock resource")),
         )
     };
-    let mut request = RuleResourceViewRequest {
-        section: "Rule".into(),
-        arg: None,
-        source_id: None,
-        source_path: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,First,DIRECT\n".into(),
-        selections: Vec::new(),
-    };
+    let mut request = view_req("Rule", 2, "RULE-SET,First,DIRECT\n");
     let select = |document: &RuleResourceDocument, index: usize| {
         let entries = if document.ruleset_name.is_some() {
             named_entries(&document.content, document.ruleset_name.as_deref().unwrap()).unwrap()
@@ -610,13 +534,7 @@ async fn snapshot_navigation_binds_named_remote_and_builtin_descendants() {
             resource_entries(&document.content, "RULE-SET").unwrap()
         };
         let entry = &entries[index];
-        RuleResourceSelection {
-            expected_path: document.path.clone(),
-            source_path: None,
-            expected_binding: document.binding.clone(),
-            line: entry.line,
-            expected_raw_line: entry.raw_line.clone(),
-        }
+        select_line(document, entry.line, &entry.raw_line)
     };
     let first = read_snapshot_rule_resource(&parsed, &request, read)
         .await
@@ -682,20 +600,12 @@ async fn snapshot_navigation_binds_named_remote_and_builtin_descendants() {
 
 #[test]
 fn nested_resources_preserve_namespace_and_ancestor_protection() {
-    let fixture = Fixture::new();
-    let root = fixture.path().join("Example.conf");
-    let outer = fixture.path().join("Outer.list");
+    let fixture = temp_dir();
+    let root = fixture.join("Example.conf");
+    let outer = fixture.join("Outer.list");
     std::fs::write(&root, "[Rule]\nRULE-SET,Outer.list,DIRECT\nFINAL,DIRECT\n[Ruleset Named]\nDOMAIN,named.example.test\n").unwrap();
-    std::fs::write(fixture.path().join("Named"), "DOMAIN,file.example.test\n").unwrap();
-    let declaration = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: root.clone(),
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: "RULE-SET,Outer.list,DIRECT\n".into(),
-        installed_dir: None,
-    };
+    std::fs::write(fixture.join("Named"), "DOMAIN,file.example.test\n").unwrap();
+    let declaration = rule_decl(&root, 2, "RULE-SET,Outer.list,DIRECT\n");
     for value in [
         "Outer.list",
         "Example.conf",
@@ -704,21 +614,15 @@ fn nested_resources_preserve_namespace_and_ancestor_protection() {
         std::fs::write(&outer, format!("RULE-SET,{value}\n")).unwrap();
         let parent = read_rule_resource(declaration.clone()).unwrap();
         assert!(
-            read_nested_rule_resource(NestedRuleResourceReadRequest {
-                declaration: declaration.clone(),
-                selections: vec![RuleResourceSelection {
-                    source_path: None,
-                    expected_path: parent.path,
-                    expected_binding: parent.binding,
-                    line: 1,
-                    expected_raw_line: format!("RULE-SET,{value}\n"),
-                }],
-                refresh: false
-            })
+            read_nested_rule_resource(nested_req(
+                &declaration,
+                &[select_line(&parent, 1, &format!("RULE-SET,{value}\n"))],
+                false,
+            ))
             .is_err()
         );
     }
-    let nested = fixture.path().join("Child.list");
+    let nested = fixture.join("Child.list");
     std::fs::write(&nested, "DOMAIN,example.test\n").unwrap();
     std::fs::write(
         &outer,
@@ -726,32 +630,19 @@ fn nested_resources_preserve_namespace_and_ancestor_protection() {
     )
     .unwrap();
     let parent = read_rule_resource(declaration.clone()).unwrap();
-    let selections = vec![RuleResourceSelection {
-        expected_path: parent.path,
-        source_path: None,
-        expected_binding: parent.binding,
-        line: 2,
-        expected_raw_line: "RULE-SET,Child.list\n".into(),
-    }];
-    let child = read_nested_rule_resource(NestedRuleResourceReadRequest {
-        declaration: declaration.clone(),
-        selections: selections.clone(),
-        refresh: false,
-    })
-    .unwrap()
-    .document;
+    let selections = vec![select_line(&parent, 2, "RULE-SET,Child.list\n")];
+    let child = read_nested_rule_resource(nested_req(&declaration, &selections, false))
+        .unwrap()
+        .document;
     assert!(child.read_only);
     assert!(
-        plan_nested_rule_resource_edit(NestedRuleResourceEditRequest {
-            navigation: NestedRuleResourceReadRequest {
-                declaration,
-                selections,
-                refresh: true
-            },
-            expected_resource_path: child.path,
-            expected_binding: child.binding,
-            content: "DOMAIN,new.example.test\n".into()
-        })
+        plan_nested_rule_resource_edit(nested_edit_req(
+            &declaration,
+            &selections,
+            true,
+            &child,
+            "DOMAIN,new.example.test\n",
+        ))
         .is_err()
     );
     assert_eq!(
@@ -763,10 +654,10 @@ fn nested_resources_preserve_namespace_and_ancestor_protection() {
 #[test]
 #[cfg(unix)]
 fn ruleset_aliases_reject_ambiguous_nested_dependency_paths() {
-    let temp = Fixture::new();
-    let actual = temp.path().join("actual");
-    let first = temp.path().join("first");
-    let second = temp.path().join("second");
+    let temp = temp_dir();
+    let actual = temp.join("actual");
+    let first = temp.join("first");
+    let second = temp.join("second");
     for directory in [&actual, &first, &second] {
         std::fs::create_dir(directory).unwrap();
     }
@@ -780,17 +671,9 @@ fn ruleset_aliases_reject_ambiguous_nested_dependency_paths() {
         std::os::unix::fs::symlink(&resource, directory.join("Main.list")).unwrap();
         std::fs::write(directory.join("Nested.list"), "DOMAIN,example.test\n").unwrap();
     }
-    let root = temp.path().join("Example.conf");
+    let root = temp.join("Example.conf");
     std::fs::write(&root, "[Rule]\n#!include first/Rules.conf\nFINAL,DIRECT\n").unwrap();
-    let request = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: selected,
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = decl(&root, &selected, "Rule", None, 2, raw);
     assert!(read_rule_resource(request.clone()).is_ok());
     std::fs::write(
         &root,
@@ -802,10 +685,10 @@ fn ruleset_aliases_reject_ambiguous_nested_dependency_paths() {
 
 #[test]
 fn ruleset_plans_bind_existing_and_new_nested_local_dependencies() {
-    let temp = Fixture::new();
-    let child = temp.path().join("child");
+    let temp = temp_dir();
+    let child = temp.join("child");
     std::fs::create_dir(&child).unwrap();
-    let root = temp.path().join("Example.conf");
+    let root = temp.join("Example.conf");
     let selected = child.join("Rules.conf");
     let resource = child.join("Main.list");
     let nested = child.join("Nested.list");
@@ -820,15 +703,7 @@ fn ruleset_plans_bind_existing_and_new_nested_local_dependencies() {
     .unwrap();
     std::fs::write(&nested, "DOMAIN,nested.example.test\n").unwrap();
     std::fs::write(&added, "DOMAIN,added.example.test\n").unwrap();
-    let request = DomainSetReadRequest {
-        path: root,
-        source_path: selected,
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = decl(&root, &selected, "Rule", None, 2, raw);
     let document = read_rule_resource(request.clone()).unwrap();
     assert_eq!(document.resource_type, "RULE-SET");
     assert_eq!(
@@ -836,12 +711,7 @@ fn ruleset_plans_bind_existing_and_new_nested_local_dependencies() {
         ["extended-matching"]
     );
     assert!(read_domain_set_resource(request.clone()).is_err());
-    let edit = |content: &str| DomainSetEditRequest {
-        declaration: request.clone(),
-        expected_resource_path: document.path.clone(),
-        expected_binding: document.binding.clone(),
-        content: content.into(),
-    };
+    let edit = |content: &str| edit_req(&request, &document, content);
     let plan =
         plan_rule_resource_edit(edit("RULE-SET,Nested.list\nRULE-SET,Added.list\n")).unwrap();
     assert_eq!(plan.documents.len(), 5);
@@ -866,9 +736,9 @@ fn ruleset_plans_bind_existing_and_new_nested_local_dependencies() {
 
 #[test]
 fn ruleset_resource_declarations_use_rule_named_and_host_bindings() {
-    let temp = Fixture::new();
-    let path = temp.path().join("Example.conf");
-    let resource = temp.path().join("Rules.list");
+    let temp = temp_dir();
+    let path = temp.join("Example.conf");
+    let resource = temp.join("Rules.list");
     std::fs::write(
         &resource,
         "DOMAIN,example.test\nIP-CIDR,192.0.2.0/24,no-resolve\n",
@@ -891,23 +761,11 @@ fn ruleset_resource_declarations_use_rule_named_and_host_bindings() {
     ] {
         let original = format!("{header}\n{raw}[Rule]\nFINAL,DIRECT\n");
         std::fs::write(&path, &original).unwrap();
-        let request = DomainSetReadRequest {
-            path: path.clone(),
-            source_path: path.clone(),
-            section: section.into(),
-            arg: arg.map(str::to_owned),
-            line: 2,
-            expected_raw_line: raw.into(),
-            installed_dir: None,
-        };
+        let request = decl(&path, &path, section, arg, 2, raw);
         let document = read_rule_resource(request.clone()).unwrap();
-        let plan = plan_rule_resource_edit(DomainSetEditRequest {
-            declaration: request.clone(),
-            expected_resource_path: document.path,
-            expected_binding: document.binding,
-            content: "DOMAIN,new.example.test\n".into(),
-        })
-        .unwrap();
+        let plan =
+            plan_rule_resource_edit(edit_req(&request, &document, "DOMAIN,new.example.test\n"))
+                .unwrap();
         assert_eq!(plan.documents[0].source, original);
         std::fs::write(
             &path,
@@ -933,10 +791,10 @@ fn ruleset_resource_declarations_use_rule_named_and_host_bindings() {
 
 #[test]
 fn host_resources_bind_mapping_actions_and_include_relative_paths() {
-    let temp = Fixture::new();
-    let child = temp.path().join("child");
+    let temp = temp_dir();
+    let child = temp.join("child");
     std::fs::create_dir(&child).unwrap();
-    let path = temp.path().join("Example.conf");
+    let path = temp.join("Example.conf");
     let selected = child.join("Hosts.conf");
     let resource = child.join("Domains.list");
     std::fs::write(
@@ -954,23 +812,10 @@ fn host_resources_bind_mapping_actions_and_include_relative_paths() {
         let raw = format!("  domain-set:Domains.list = {action} #!MACOS-ONLY\r\n");
         let original = format!("[Host]\r\n{raw}");
         std::fs::write(&selected, &original).unwrap();
-        let request = DomainSetReadRequest {
-            path: path.clone(),
-            source_path: selected.clone(),
-            section: "Host".into(),
-            arg: None,
-            line: 2,
-            expected_raw_line: raw,
-            installed_dir: None,
-        };
+        let request = decl(&path, &selected, "Host", None, 2, &raw);
         let document = read_domain_set_resource(request.clone()).unwrap();
         assert_eq!(document.path, resource.canonicalize().unwrap());
-        let edit = || DomainSetEditRequest {
-            declaration: request.clone(),
-            expected_resource_path: document.path.clone(),
-            expected_binding: document.binding.clone(),
-            content: "# retained\r\n.new.example.test\r\n".into(),
-        };
+        let edit = || edit_req(&request, &document, "# retained\r\n.new.example.test\r\n");
         let plan = plan_domain_set_resource_edit(edit()).unwrap();
         assert_eq!(plan.documents.len(), 3);
         assert!(plan.documents.iter().any(|file| {
@@ -993,19 +838,11 @@ fn host_resources_bind_mapping_actions_and_include_relative_paths() {
 
 #[test]
 fn host_declarations_keep_named_remote_and_managed_boundaries() {
-    let temp = Fixture::new();
-    let path = temp.path().join("Example.conf");
-    let resource = temp.path().join("Domains.list");
+    let temp = temp_dir();
+    let path = temp.join("Example.conf");
+    let resource = temp.join("Domains.list");
     std::fs::write(&resource, "example.test\n").unwrap();
-    let request = |raw: &str, line| DomainSetReadRequest {
-        path: path.clone(),
-        source_path: path.clone(),
-        section: "Host".into(),
-        arg: None,
-        line,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = |raw: &str, line| decl(&path, &path, "Host", None, line, raw);
     let raw = "DOMAIN-SET:Domains.list = server:system\n";
     std::fs::write(
         &path,
@@ -1030,13 +867,7 @@ fn host_declarations_keep_named_remote_and_managed_boundaries() {
     let document = read_domain_set_resource(managed.clone()).unwrap();
     assert!(document.read_only);
     assert!(
-        plan_domain_set_resource_edit(DomainSetEditRequest {
-            declaration: managed,
-            expected_resource_path: document.path,
-            expected_binding: document.binding,
-            content: "new.example.test\n".into(),
-        })
-        .is_err()
+        plan_domain_set_resource_edit(edit_req(&managed, &document, "new.example.test\n")).is_err()
     );
     std::fs::write(&path, format!("[Host]\n{raw}")).unwrap();
     std::fs::write(
@@ -1049,33 +880,20 @@ fn host_declarations_keep_named_remote_and_managed_boundaries() {
 
 #[test]
 fn binds_include_relative_resource_and_rejects_changed_context() {
-    let temp = Fixture::new();
-    let child = temp.path().join("child");
+    let temp = temp_dir();
+    let child = temp.join("child");
     std::fs::create_dir(&child).unwrap();
-    let path = temp.path().join("Example.conf");
+    let path = temp.join("Example.conf");
     let selected = child.join("Rules.conf");
     let resource = child.join("Domains.list");
     std::fs::write(&path, "[Rule]\n#!include child/Rules.conf\nFINAL,DIRECT\n").unwrap();
     let raw = "DOMAIN-SET,Domains.list,DIRECT\n";
     std::fs::write(&selected, format!("[Rule]\n{raw}")).unwrap();
     std::fs::write(&resource, "# comment\n.example.test\n").unwrap();
-    let request = DomainSetReadRequest {
-        path: path.clone(),
-        source_path: selected,
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = decl(&path, &selected, "Rule", None, 2, raw);
     let document = read_domain_set_resource(request.clone()).unwrap();
     assert_eq!(document.path, resource.canonicalize().unwrap());
-    let plan_request = || DomainSetEditRequest {
-        declaration: request.clone(),
-        expected_resource_path: document.path.clone(),
-        expected_binding: document.binding.clone(),
-        content: "# comment\n.new.example.test\n".into(),
-    };
+    let plan_request = || edit_req(&request, &document, "# comment\n.new.example.test\n");
     let plan = plan_domain_set_resource_edit(plan_request()).unwrap();
     assert_eq!(plan.documents.len(), 3);
     assert_eq!(
@@ -1094,9 +912,9 @@ fn binds_include_relative_resource_and_rejects_changed_context() {
 
 #[test]
 fn managed_named_and_remote_declarations_keep_their_boundaries() {
-    let temp = Fixture::new();
-    let path = temp.path().join("Example.conf");
-    let resource = temp.path().join("Domains.list");
+    let temp = temp_dir();
+    let path = temp.join("Example.conf");
+    let resource = temp.join("Domains.list");
     std::fs::write(&resource, "example.test\ninvalid,old\n").unwrap();
     let raw = "DOMAIN-SET,Domains.list\r\n";
     std::fs::write(
@@ -1104,26 +922,11 @@ fn managed_named_and_remote_declarations_keep_their_boundaries() {
         format!("[Ruleset First]\r\n{raw}[Rule]\r\nFINAL,DIRECT\r\n"),
     )
     .unwrap();
-    let request = DomainSetReadRequest {
-        path: path.clone(),
-        source_path: path.clone(),
-        section: "Ruleset".into(),
-        arg: Some("First".into()),
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = decl(&path, &path, "Ruleset", Some("First"), 2, raw);
     let document = read_domain_set_resource(request.clone()).unwrap();
-    let edit = |content| DomainSetEditRequest {
-        declaration: request.clone(),
-        expected_resource_path: document.path.clone(),
-        expected_binding: document.binding.clone(),
-        content,
-    };
-    assert!(
-        plan_domain_set_resource_edit(edit("changed.example.test\ninvalid,old\n".into())).is_ok()
-    );
-    assert!(plan_domain_set_resource_edit(edit("invalid,new\n".into())).is_err());
+    let edit = |content: &str| edit_req(&request, &document, content);
+    assert!(plan_domain_set_resource_edit(edit("changed.example.test\ninvalid,old\n")).is_ok());
+    assert!(plan_domain_set_resource_edit(edit("invalid,new\n")).is_err());
     std::fs::write(
         &path,
         format!("[Ruleset First]\r\n{raw}[Ruleset Domains.list]\r\nDOMAIN,shadow.example.test\r\n"),
@@ -1147,15 +950,7 @@ fn managed_named_and_remote_declarations_keep_their_boundaries() {
     managed.line = 3;
     let doc = read_domain_set_resource(managed.clone()).unwrap();
     assert!(doc.read_only);
-    assert!(
-        plan_domain_set_resource_edit(DomainSetEditRequest {
-            declaration: managed,
-            expected_resource_path: doc.path,
-            expected_binding: doc.binding,
-            content: "new.example.test\n".into()
-        })
-        .is_err()
-    );
+    assert!(plan_domain_set_resource_edit(edit_req(&managed, &doc, "new.example.test\n")).is_err());
     let remote = "DOMAIN-SET,https://sets.example.test/domains.list\n";
     std::fs::write(&path, format!("[Ruleset First]\n{remote}")).unwrap();
     let mut remote_request = request;
@@ -1172,9 +967,9 @@ fn managed_named_and_remote_declarations_keep_their_boundaries() {
 #[test]
 #[cfg(unix)]
 fn symlinked_declarations_keep_runtime_relative_path_resolution() {
-    let temp = Fixture::new();
-    let actual = temp.path().join("actual");
-    let alias = temp.path().join("alias");
+    let temp = temp_dir();
+    let actual = temp.join("actual");
+    let alias = temp.join("alias");
     std::fs::create_dir(&actual).unwrap();
     std::fs::create_dir(&alias).unwrap();
     let source = actual.join("Rules.conf");
@@ -1183,17 +978,9 @@ fn symlinked_declarations_keep_runtime_relative_path_resolution() {
     std::os::unix::fs::symlink(&source, alias.join("Rules.conf")).unwrap();
     std::fs::write(actual.join("Domains.list"), "wrong.example.test\n").unwrap();
     std::fs::write(alias.join("Domains.list"), "right.example.test\n").unwrap();
-    let root = temp.path().join("Example.conf");
+    let root = temp.join("Example.conf");
     std::fs::write(&root, "[Rule]\n#!include alias/Rules.conf\nFINAL,DIRECT\n").unwrap();
-    let request = DomainSetReadRequest {
-        path: root.clone(),
-        source_path: source,
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = decl(&root, &source, "Rule", None, 2, raw);
     let document = read_domain_set_resource(request.clone()).unwrap();
     assert_eq!(document.content, "right.example.test\n");
     std::fs::write(
@@ -1206,10 +993,10 @@ fn symlinked_declarations_keep_runtime_relative_path_resolution() {
 
 #[test]
 fn module_names_and_content_are_part_of_the_resource_binding() {
-    let temp = Fixture::new();
-    let path = temp.path().join("Example.conf");
-    let resource = temp.path().join("Domains.list");
-    let module = temp.path().join("feature.sgmodule");
+    let temp = temp_dir();
+    let path = temp.join("Example.conf");
+    let resource = temp.join("Domains.list");
+    let module = temp.join("feature.sgmodule");
     let raw = "DOMAIN-SET,Domains.list,DIRECT\n";
     std::fs::write(
         &path,
@@ -1218,22 +1005,9 @@ fn module_names_and_content_are_part_of_the_resource_binding() {
     .unwrap();
     std::fs::write(&resource, "example.test\n").unwrap();
     std::fs::write(&module, "[Ruleset Other]\nDOMAIN,other.example.test\n").unwrap();
-    let request = DomainSetReadRequest {
-        path: path.clone(),
-        source_path: path,
-        section: "Rule".into(),
-        arg: None,
-        line: 2,
-        expected_raw_line: raw.into(),
-        installed_dir: None,
-    };
+    let request = rule_decl(&path, 2, raw);
     let doc = read_domain_set_resource(request.clone()).unwrap();
-    let edit = || DomainSetEditRequest {
-        declaration: request.clone(),
-        expected_resource_path: doc.path.clone(),
-        expected_binding: doc.binding.clone(),
-        content: "new.example.test\n".into(),
-    };
+    let edit = || edit_req(&request, &doc, "new.example.test\n");
     assert_eq!(
         plan_domain_set_resource_edit(edit())
             .unwrap()

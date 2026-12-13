@@ -2,7 +2,10 @@ use super::*;
 use crate::runtime::editor_storage::fixtures::Fixture;
 use crate::tailscale::publication::{
     PreparedPublication, RuntimeActivatedRecord, RuntimeActivationDecisionRecord, creations, files,
-    tests::{self, discarded, prepared_fixture, released},
+    tests::{
+        self, PublicationHarness, discarded, journal_path, prepared_fixture, read_journal_records,
+        released,
+    },
 };
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt, symlink};
@@ -255,11 +258,7 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
         }
         assert_eq!(creation_inputs.len(), 2);
         let id = journal.id.clone();
-        let journal_path = fixture
-            .active
-            .state_dir
-            .join("tailscale/transactions-v1")
-            .join(format!("{id}.json"));
+        let journal_path = journal_path(&fixture, &id);
         let pending_path = fixture
             .active
             .state_dir
@@ -418,18 +417,13 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
         token
     );
     assert_eq!(held(&fixture), InUse);
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{}.json", journal.id().unwrap()));
-    let bytes = std::fs::read(&path).unwrap();
-    let mut records = serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>();
-    let header = records.next().unwrap().unwrap();
+    let path = journal_path(&fixture, journal.id().unwrap());
+    let (bytes, records) = read_journal_records(&path);
+    assert_eq!(records.len(), 3);
+    let header = &records[0];
     assert_eq!(header["version"], 2);
-    assert_eq!(records.next().unwrap().unwrap()["phase"], "files_sealed");
-    assert_eq!(records.next().unwrap().unwrap()["phase"], "publishing");
-    assert!(records.next().is_none());
+    assert_eq!(records[1]["phase"], "files_sealed");
+    assert_eq!(records[2]["phase"], "publishing");
     assert!(decode(&bytes, header["id"].as_str().unwrap()).is_ok());
     let mut unsupported = bytes.clone();
     unsupported.extend_from_slice(b"\n{}");
@@ -524,16 +518,8 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
     registered_journal
         .publish_copy_registration(&mut registration, &save, &files, &replacements)
         .unwrap();
-    let registered_path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{}.json", registered_journal.id().unwrap()));
-    let registered_bytes = std::fs::read(&registered_path).unwrap();
-    let registered_records = serde_json::Deserializer::from_slice(&registered_bytes)
-        .into_iter::<serde_json::Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let registered_path = journal_path(&fixture, registered_journal.id().unwrap());
+    let (registered_bytes, registered_records) = read_journal_records(&registered_path);
     assert_eq!(registered_records.len(), 4);
     assert_eq!(registered_records[3]["phase"], "identity_prepared");
     let mut unsupported = registered_bytes.clone();
@@ -592,11 +578,7 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
             )
             .is_err()
     );
-    let committed_bytes = std::fs::read(&registered_path).unwrap();
-    let committed_records = serde_json::Deserializer::from_slice(&committed_bytes)
-        .into_iter::<serde_json::Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let (committed_bytes, committed_records) = read_journal_records(&registered_path);
     assert_eq!(committed_records.len(), 5);
     assert_eq!(committed_records[4]["phase"], "runtime_commit_prepared");
     assert_eq!(committed_records[4]["intent"], intent);
@@ -649,11 +631,7 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
             .unwrap(),
         intent
     );
-    let exchanged_bytes = std::fs::read(&registered_path).unwrap();
-    let exchanged_records = serde_json::Deserializer::from_slice(&exchanged_bytes)
-        .into_iter::<serde_json::Value>()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+    let (exchanged_bytes, exchanged_records) = read_journal_records(&registered_path);
     assert_eq!(exchanged_records.len(), 6);
     assert_eq!(exchanged_records[5]["phase"], "selection_exchange_prepared");
     let mut unsupported = exchanged_bytes.clone();
@@ -732,11 +710,7 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
                 .is_ok()
         );
         assert!(registration.rollback().is_err());
-        let decided_bytes = std::fs::read(&registered_path).unwrap();
-        let records = serde_json::Deserializer::from_slice(&decided_bytes)
-            .into_iter::<serde_json::Value>()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let (decided_bytes, records) = read_journal_records(&registered_path);
         assert_eq!(records.len(), 7);
         assert_eq!(records[6]["phase"], "runtime_activation_decided");
         let decision: RuntimeActivationDecisionRecord =
@@ -816,11 +790,7 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
         );
         assert!(registered_journal.has_save_decision());
         assert!(registration.rollback().is_err());
-        let saved_bytes = std::fs::read(&registered_path).unwrap();
-        let records = serde_json::Deserializer::from_slice(&saved_bytes)
-            .into_iter::<serde_json::Value>()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+        let (saved_bytes, records) = read_journal_records(&registered_path);
         assert_eq!(records.len(), 7);
         assert_eq!(records[6]["phase"], "save_only_committed");
         assert!(
@@ -859,37 +829,18 @@ async fn copy_lifecycle(outcome: CopyOutcome) {
 #[tokio::test]
 async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_files() {
     use EditorTailscaleJournalState::*;
-    let fixture = Fixture::new();
-    let (mut storage, identity, mut staged, plan, owner, _) = prepared_fixture(&fixture).await;
-    let candidates = files::tests::stage_contents(&plan, false);
-    let restores = files::tests::stage_contents(&plan, true);
-    let candidate = files::SealedFiles::seal(&plan, &candidates).unwrap();
-    let restore = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
+    let mut h = PublicationHarness::new().await;
+    h.seal_files();
     let preview = "1".repeat(32);
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &preview,
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let base_length = journal.bytes.len();
-    let id = journal.id().unwrap().to_owned();
-    journal
-        .checkpoint_files(&preview, &plan, &candidate, &restore)
-        .unwrap();
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{id}.json"));
+    h.open_journal(&preview);
+    let base_length = h.journal.as_ref().unwrap().bytes.len();
+    h.checkpoint_files(&preview);
+    let path = h.journal_path();
     let full = std::fs::read(&path).unwrap();
-    let token = journal.begin_file_publication(&preview).unwrap();
+    let token = h.begin_file_publication(&preview);
     let transitioned = std::fs::read(&path).unwrap();
-    drop(journal);
-    assert_eq!(state(&fixture), OriginalSources);
+    h.journal = None;
+    assert_eq!(state(&h.fixture), OriginalSources);
     let checkpoint: serde_json::Value = serde_json::from_slice(&full[base_length..]).unwrap();
     for mutation in [
         "phase",
@@ -943,7 +894,7 @@ async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_fi
             bytes.extend(b"\n{}");
         }
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(state(&fixture), InvalidJournal, "accepted {mutation}");
+        assert_eq!(state(&h.fixture), InvalidJournal, "accepted {mutation}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     std::fs::write(&path, &full).unwrap();
@@ -982,46 +933,44 @@ async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_fi
         }
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(
-            state(&fixture),
+            state(&h.fixture),
             InvalidJournal,
             "accepted publication {mutation}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
     std::fs::write(&path, &transitioned).unwrap();
-    assert_eq!(state(&fixture), OriginalSources);
-    std::fs::write(&owner, &plan.documents[0].source).unwrap();
-    assert_eq!(state(&fixture), SourceChanged);
+    assert_eq!(state(&h.fixture), OriginalSources);
+    std::fs::write(&h.owner, &h.plan.documents[0].source).unwrap();
+    assert_eq!(state(&h.fixture), SourceChanged);
     // Persisted metadata is not a retained descriptor or publication permission.
     assert!(
-        candidates
+        h.candidates
             .iter()
-            .chain(&restores)
+            .chain(&h.restores)
             .all(|file| file.path.exists())
     );
-    std::fs::rename(&candidates[0].path, &owner).unwrap();
-    assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
-    let held_candidate = owner.with_extension("held-candidate");
-    std::fs::rename(&owner, &held_candidate).unwrap();
-    std::fs::write(&owner, &plan.documents[0].source).unwrap();
-    assert_eq!(state(&fixture), SourceChanged);
-    std::fs::rename(&held_candidate, &owner).unwrap();
-    assert_eq!(state(&fixture), CandidateSourcesUnconfirmed);
-    std::fs::rename(&restores[0].path, &owner).unwrap();
-    assert_eq!(state(&fixture), OriginalSources);
+    std::fs::rename(&h.candidates[0].path, &h.owner).unwrap();
+    assert_eq!(state(&h.fixture), CandidateSourcesUnconfirmed);
+    let held_candidate = h.owner.with_extension("held-candidate");
+    std::fs::rename(&h.owner, &held_candidate).unwrap();
+    std::fs::write(&h.owner, &h.plan.documents[0].source).unwrap();
+    assert_eq!(state(&h.fixture), SourceChanged);
+    std::fs::rename(&held_candidate, &h.owner).unwrap();
+    assert_eq!(state(&h.fixture), CandidateSourcesUnconfirmed);
+    std::fs::rename(&h.restores[0].path, &h.owner).unwrap();
+    assert_eq!(state(&h.fixture), OriginalSources);
     let observed_journal = std::fs::read(&path).unwrap();
-    let restored_bytes = std::fs::read(&owner).unwrap();
-    assert_eq!(restored_bytes, plan.documents[0].original.as_bytes());
+    let restored_bytes = std::fs::read(&h.owner).unwrap();
+    assert_eq!(restored_bytes, h.plan.documents[0].original.as_bytes());
     assert_eq!(observed_journal, transitioned);
     // Equal original bytes from an unrecorded file remain an external change.
-    let foreign = owner.with_extension("foreign");
+    let foreign = h.owner.with_extension("foreign");
     std::fs::write(&foreign, &restored_bytes).unwrap();
-    std::fs::rename(&foreign, &owner).unwrap();
-    assert_eq!(state(&fixture), SourceChanged);
+    std::fs::rename(&foreign, &h.owner).unwrap();
+    assert_eq!(state(&h.fixture), SourceChanged);
     assert_eq!(std::fs::read(&path).unwrap(), observed_journal);
-    staged.discard().unwrap();
-    drop(identity);
-    storage.cleanup().unwrap();
+    h.cleanup(true);
 }
 
 fn state(fixture: &Fixture) -> EditorTailscaleJournalState {
@@ -1089,11 +1038,7 @@ async fn abrupt_exit_at_any_point_of_a_save_leaves_a_recoverable_journal() {
             "{delay:?}"
         );
         assert_eq!(state(&fixture), inspection.state, "{delay:?}");
-        let journal = fixture
-            .active
-            .state_dir
-            .join("tailscale/transactions-v1")
-            .join(format!("{}.json", inspection.id));
+        let journal = journal_path(&fixture, &inspection.id);
         if std::fs::metadata(journal).unwrap().len() == 0 {
             // Exit between creating and populating the journal.
             assert!(inspection.can_discard_unpublished, "{delay:?}");
@@ -1120,110 +1065,67 @@ async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication
     const CHILD_PHASE: &str = "SPIKE_PUBLICATION_EXIT_TEST_PHASE";
     if let Some(root) = std::env::var_os(CHILD_ROOT) {
         let parent = std::path::PathBuf::from(root);
-        let fixture = std::mem::ManuallyDrop::new(Fixture {
+        let fixture = Fixture {
             active: crate::runtime::directories::RuntimeDirectories {
                 cache_dir: parent.join("active-cache"),
                 state_dir: parent.join("active-state"),
                 runtime_dir: parent.join("active-runtime"),
             },
             parent,
-        });
-        let (_storage, identity, staged, plan, owner, original) = prepared_fixture(&fixture).await;
+        };
+        let mut h_guard =
+            std::mem::ManuallyDrop::new(PublicationHarness::with_fixture(fixture).await);
+        let h = &mut *h_guard;
         let phase = std::env::var(CHILD_PHASE).unwrap();
         if phase == "sweep" {
-            std::fs::write(fixture.parent.join("sweep-ready"), b"").unwrap();
+            std::fs::write(h.fixture.parent.join("sweep-ready"), b"").unwrap();
         }
-        let mut journal = PreparedPublication::create(
-            &fixture.active.state_dir,
-            &staged,
-            identity.scope_digest(),
-            &"1".repeat(32),
-            &plan,
-        )
-        .unwrap();
-        journal.populate().unwrap();
+        let preview = "1".repeat(32);
+        h.open_journal(&preview);
         match phase.as_str() {
-            "candidate" => std::fs::write(&owner, &plan.documents[0].source).unwrap(),
+            "candidate" => std::fs::write(&h.owner, &h.plan.documents[0].source).unwrap(),
             "saved" | "sweep" => {
-                use crate::tailscale::publication::{
-                    files::SealedFiles, registration::Registration, tests::stage_contents,
-                };
-                let candidates = stage_contents(&plan, false);
-                let restores = stage_contents(&plan, true);
-                let files = SealedFiles::seal(&plan, &candidates).unwrap();
-                let restore_files = SealedFiles::seal_restore(&plan, &restores).unwrap();
-                journal
-                    .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
+                h.checkpoint_and_begin(&preview);
+                h.publish_candidates(true);
+                h.register_and_publish();
+                h.prepare_commit(7, b"mock-profile");
+                let config = tests::tailscale_config!(&h.text);
+                let candidate = h
+                    .registration
+                    .as_ref()
+                    .unwrap()
+                    .prepare_runtime_binding(&h.owner, &config, &h.fixture.active.state_dir)
+                    .unwrap()
+                    .bind(&h.owner, &config, &h.fixture.active.state_dir)
                     .unwrap();
-                journal.begin_file_publication(&"1".repeat(32)).unwrap();
-                std::fs::rename(&owner, fixture.parent.join("held-original.conf")).unwrap();
-                for file in &candidates {
-                    std::fs::rename(&file.path, &file.target).unwrap();
-                }
-                let mut registration = Registration::create(
-                    &fixture.active.state_dir,
-                    &hex::encode(identity.scope_digest()),
-                    journal.id().unwrap(),
-                )
-                .unwrap();
-                registration.populate(&staged).unwrap();
-                journal
-                    .publish_registration(&mut registration, &plan, &files)
-                    .unwrap();
-                journal
-                    .prepare_runtime_commit(
-                        &registration,
-                        &plan,
-                        &files,
-                        7,
-                        &hex::encode(Sha256::digest(b"mock-profile")),
-                    )
-                    .unwrap();
-                let config = crate::runtime::outbound::tailscale::config_from_profile(
-                    &crate::profile::parse_str(&original, &crate::profile::ParseOptions::default())
-                        .unwrap(),
-                    "mock-tailnet",
-                )
-                .unwrap();
-                let prepared = registration
-                    .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
-                    .unwrap();
-                let candidate = prepared
-                    .bind(&owner, &config, &fixture.active.state_dir)
-                    .unwrap();
-                let handoff = registration.prepare_previous_runtime_handoff().unwrap();
-                journal
-                    .exchange_registration_selection(
-                        &mut registration,
-                        &handoff,
-                        &plan,
-                        &files,
-                        &|| Ok(()),
-                    )
-                    .unwrap();
-                let active = fixture.parent.join("Active.conf");
+                h.exchange_selection();
+                let active = h.fixture.parent.join("Active.conf");
                 std::fs::write(&active, b"[Rule]\nFINAL,DIRECT\n").unwrap();
-                journal
+                let files = h.candidate_files.as_ref().unwrap();
+                let registration = h.registration.as_mut().unwrap();
+                h.journal
+                    .as_mut()
+                    .unwrap()
                     .commit_save_only(
-                        &mut registration,
-                        &handoff,
-                        &plan,
-                        &files,
+                        registration,
+                        h.handoff.as_ref().unwrap(),
+                        &h.plan,
+                        files,
                         (&active, 7),
                         &|| Ok(()),
                     )
                     .unwrap();
                 assert!(registration.rollback().is_err());
                 assert!(registration.discard().is_err());
-                candidate.state_directory(&fixture.active).unwrap();
-                assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
+                candidate.state_directory(&h.fixture.active).unwrap();
+                assert_eq!(held(&h.fixture), EditorTailscaleJournalState::InUse);
                 // Keep the committed registration and its leases alive at abrupt exit.
                 unsafe { libc::_exit(73) }
             }
             "prepared" => {}
             phase => panic!("Unexpected publication exit phase: {phase}"),
         }
-        assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
+        assert_eq!(held(&h.fixture), EditorTailscaleJournalState::InUse);
         // Leave the real journal and staged identity behind without running Drop.
         unsafe { libc::_exit(73) }
     }
@@ -1318,24 +1220,10 @@ async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication
 #[tokio::test]
 async fn unpublished_discard_resumes_a_durable_decision_before_or_after_identity_removal() {
     for removed in [false, true] {
-        let fixture = Fixture::new();
-        let (mut storage, identity, staged, plan, owner, original) =
-            prepared_fixture(&fixture).await;
-        let mut journal = PreparedPublication::create(
-            &fixture.active.state_dir,
-            &staged,
-            identity.scope_digest(),
-            &"1".repeat(32),
-            &plan,
-        )
-        .unwrap();
-        journal.populate().unwrap();
-        let id = journal.id().unwrap().to_owned();
-        let path = fixture
-            .active
-            .state_dir
-            .join("tailscale/transactions-v1")
-            .join(format!("{id}.json"));
+        let mut h = PublicationHarness::new().await;
+        let id = h.open_journal(&"1".repeat(32));
+        let path = h.journal_path();
+        let journal = h.journal.take().unwrap();
         let record = decode(&journal.bytes, &id).unwrap().record;
         let decision = DiscardUnpublishedRecord {
             phase: "discard_unpublished".into(),
@@ -1349,96 +1237,56 @@ async fn unpublished_discard_resumes_a_durable_decision_before_or_after_identity
         drop(journal);
         std::fs::write(&path, &bytes).unwrap();
         if removed {
-            std::fs::remove_file(
-                fixture
-                    .active
-                    .state_dir
-                    .join("tailscale/pending-v1")
-                    .join(format!("{}.state", staged.id().unwrap())),
-            )
-            .unwrap();
+            std::fs::remove_file(h.pending_path()).unwrap();
         }
         assert_eq!(
-            state(&fixture),
+            state(&h.fixture),
             EditorTailscaleJournalState::OriginalSources
         );
         assert!(
-            inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+            inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
                 .can_discard_unpublished
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert!(discarded(&fixture, &id));
+        assert!(discarded(&h.fixture, &id));
         assert!(!path.exists());
-        assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
-        drop(staged);
-        drop(identity);
-        storage.cleanup().unwrap();
+        assert_eq!(std::fs::read_to_string(&h.owner).unwrap(), h.text);
+        h.cleanup(false);
     }
 }
 
 #[tokio::test]
 async fn unpublished_sealed_node_cleanup_removes_candidate_and_restore_files() {
-    let fixture = Fixture::new();
-    let (mut storage, identity, staged, plan, owner, original) = prepared_fixture(&fixture).await;
-    let candidates = tests::stage_contents(&plan, false);
-    let restores = tests::stage_contents(&plan, true);
-    let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
-    let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    journal
-        .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
-        .unwrap();
-    let id = journal.id().unwrap().to_owned();
-    drop(journal);
-    assert!(released(&fixture)[0].can_discard_unpublished);
-    assert!(discarded(&fixture, &id));
-    for input in candidates.iter().chain(&restores) {
+    let mut h = PublicationHarness::new().await;
+    let preview = "1".repeat(32);
+    let id = h.open_journal(&preview);
+    h.checkpoint_files(&preview);
+    h.journal = None;
+    assert!(released(&h.fixture)[0].can_discard_unpublished);
+    assert!(discarded(&h.fixture, &id));
+    for input in h.candidates.iter().chain(&h.restores) {
         assert!(!input.path.exists());
     }
     assert!(
-        inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+        inspect_all(&h.fixture.active.state_dir, &CancellationToken::new())
             .unwrap()
             .is_empty()
     );
-    assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
-    drop(staged);
-    drop(identity);
-    storage.cleanup().unwrap();
+    assert_eq!(std::fs::read_to_string(&h.owner).unwrap(), h.text);
+    h.cleanup(false);
 }
 
 #[tokio::test]
 async fn abandoned_empty_journal_is_discardable_and_references_nothing() {
     use EditorTailscaleJournalState::{InUse, OriginalSources};
-    let fixture = Fixture::new();
-    let (mut storage, identity, staged, plan, owner, original) = prepared_fixture(&fixture).await;
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let id = journal.id().unwrap().to_owned();
-    drop(journal);
+    let mut h = PublicationHarness::new().await;
+    let id = h.open_journal(&"1".repeat(32));
+    h.journal = None;
     let empty = "0".repeat(32);
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{empty}.json"));
+    let path = journal_path(&h.fixture, &empty);
     std::fs::write(&path, b"").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let inspections = released(&fixture);
+    let inspections = released(&h.fixture);
     assert_eq!(inspections.len(), 2);
     for inspection in &inspections {
         assert_eq!(inspection.state, OriginalSources, "{}", inspection.id);
@@ -1449,7 +1297,7 @@ async fn abandoned_empty_journal_is_discardable_and_references_nothing() {
         unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    let inspections = inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap();
+    let inspections = inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap();
     assert!(
         inspections
             .iter()
@@ -1457,133 +1305,91 @@ async fn abandoned_empty_journal_is_discardable_and_references_nothing() {
     );
     drop(held);
     for id in [&empty, &id] {
-        assert!(discarded(&fixture, id));
+        assert!(discarded(&h.fixture, id));
     }
-    assert!(released(&fixture).is_empty());
-    assert_eq!(std::fs::read_to_string(owner).unwrap(), original);
-    drop(staged);
-    drop(identity);
-    storage.cleanup().unwrap();
+    assert!(released(&h.fixture).is_empty());
+    assert_eq!(std::fs::read_to_string(&h.owner).unwrap(), h.text);
+    h.cleanup(false);
 }
 
 #[tokio::test]
 async fn unpublished_discard_preserves_live_shared_changed_and_publishing_materials() {
-    let fixture = Fixture::new();
-    let (mut storage, identity, staged, plan, owner, original) = prepared_fixture(&fixture).await;
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let id = journal.id().unwrap().to_owned();
+    let mut h = PublicationHarness::new().await;
+    let preview = "1".repeat(32);
+    let id = h.open_journal(&preview);
     assert!(
-        !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+        !inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
             .can_discard_unpublished
     );
     assert!(
-        discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
+        discard_unpublished(&h.fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
     );
-    let candidates = tests::stage_contents(&plan, false);
-    let restores = tests::stage_contents(&plan, true);
-    let files = files::SealedFiles::seal(&plan, &candidates).unwrap();
-    let restore_files = files::SealedFiles::seal_restore(&plan, &restores).unwrap();
-    journal
-        .checkpoint_files(&"1".repeat(32), &plan, &files, &restore_files)
-        .unwrap();
-    journal.begin_file_publication(&"1".repeat(32)).unwrap();
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{id}.json"));
+    h.checkpoint_and_begin(&preview);
+    let path = h.journal_path();
     let checkpointed = std::fs::read(&path).unwrap();
-    drop(journal);
-    let inspection = released(&fixture).remove(0);
+    h.journal = None;
+    let inspection = released(&h.fixture).remove(0);
     assert_eq!(
         inspection.state,
         EditorTailscaleJournalState::OriginalSources
     );
     assert!(!inspection.can_discard_unpublished);
     assert!(
-        discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
+        discard_unpublished(&h.fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), checkpointed);
     std::fs::remove_file(&path).unwrap();
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let id = journal.id().unwrap().to_owned();
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{id}.json"));
-    let bytes = journal.bytes.clone();
-    drop(journal);
+    let id = h.open_journal(&preview);
+    let path = h.journal_path();
+    let bytes = h.journal.take().unwrap().bytes;
     let mut other = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
+        &h.fixture.active.state_dir,
+        &h.staged,
+        h.identity.scope_digest(),
         &"2".repeat(32),
-        &plan,
+        &h.plan,
     )
     .unwrap();
     other.populate().unwrap();
     assert!(
-        inspect_all(&fixture.active.state_dir, &CancellationToken::new())
+        inspect_all(&h.fixture.active.state_dir, &CancellationToken::new())
             .unwrap()
             .iter()
             .all(|inspection| !inspection.can_discard_unpublished)
     );
     assert!(
-        discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
+        discard_unpublished(&h.fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
     );
     other.discard().unwrap();
     assert!(
-        inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+        inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
             .can_discard_unpublished
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    assert!(discard_unpublished(&fixture.active.state_dir, &id, &cancelled).is_err());
-    std::fs::write(&owner, "# mock-external\n").unwrap();
+    assert!(discard_unpublished(&h.fixture.active.state_dir, &id, &cancelled).is_err());
+    std::fs::write(&h.owner, "# mock-external\n").unwrap();
     assert!(
-        !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+        !inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
             .can_discard_unpublished
     );
     assert!(
-        discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
+        discard_unpublished(&h.fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
     );
-    std::fs::write(&owner, &original).unwrap();
-    let pending = fixture
-        .active
-        .state_dir
-        .join("tailscale/pending-v1")
-        .join(format!("{}.state", staged.id().unwrap()));
+    std::fs::write(&h.owner, &h.text).unwrap();
+    let pending = h.pending_path();
     std::fs::write(&pending, b"mock-changed-state").unwrap();
     assert!(
-        !inspect_all(&fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
+        !inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).unwrap()[0]
             .can_discard_unpublished
     );
     assert!(
-        discard_unpublished(&fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
+        discard_unpublished(&h.fixture.active.state_dir, &id, &CancellationToken::new()).is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read(&pending).unwrap(), b"mock-changed-state");
-    drop(staged);
-    drop(identity);
-    storage.cleanup().unwrap();
+    h.cleanup(false);
 }
 
 #[tokio::test]
@@ -1667,24 +1473,11 @@ async fn restart_inspection_distinguishes_live_original_candidate_mixed_and_exte
 #[tokio::test]
 async fn restart_inspection_rejects_invalid_schema_and_preserves_all_journals() {
     use EditorTailscaleJournalState::*;
-    let fixture = Fixture::new();
-    let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let path = fixture
-        .active
-        .state_dir
-        .join("tailscale/transactions-v1")
-        .join(format!("{}.json", journal.id().unwrap()));
+    let mut h = PublicationHarness::new().await;
+    h.open_journal(&"1".repeat(32));
+    let path = h.journal_path();
     let original = std::fs::read(&path).unwrap();
-    drop(journal);
+    h.journal = None;
     let base: serde_json::Value = serde_json::from_slice(&original).unwrap();
     for mutation in [
         "version",
@@ -1710,7 +1503,8 @@ async fn restart_inspection_rejects_invalid_schema_and_preserves_all_journals() 
             "root" => record["profile_path"] = "relative.conf".into(),
             "alias-conflict" => {
                 let mut alias = record["sources"][0].clone();
-                alias["path"] = fixture
+                alias["path"] = h
+                    .fixture
                     .parent
                     .join("Alias.conf")
                     .to_string_lossy()
@@ -1723,50 +1517,35 @@ async fn restart_inspection_rejects_invalid_schema_and_preserves_all_journals() 
         }
         let bytes = serde_json::to_vec(&record).unwrap();
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(state(&fixture), InvalidJournal, "accepted {mutation}");
+        assert_eq!(state(&h.fixture), InvalidJournal, "accepted {mutation}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        staged.id().unwrap();
+        h.staged.id().unwrap();
     }
     std::fs::write(&path, b"{mock-truncated").unwrap();
-    assert_eq!(state(&fixture), InvalidJournal);
+    assert_eq!(state(&h.fixture), InvalidJournal);
     std::fs::write(&path, &original).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(state(&fixture), InvalidJournal);
-    staged.discard().unwrap();
-    drop(identity);
-    storage.cleanup().unwrap();
+    assert_eq!(state(&h.fixture), InvalidJournal);
+    h.cleanup(true);
 }
 
 #[tokio::test]
 async fn restart_inspection_rejects_identity_changes_and_unsafe_storage_without_mutation() {
     use EditorTailscaleJournalState::*;
-    let fixture = Fixture::new();
-    let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    journal.populate().unwrap();
-    let stage_path = fixture
-        .active
-        .state_dir
-        .join("tailscale/pending-v1")
-        .join(format!("{}.state", staged.id().unwrap()));
-    drop(journal);
+    let mut h = PublicationHarness::new().await;
+    h.open_journal(&"1".repeat(32));
+    let stage_path = h.pending_path();
+    h.journal = None;
     std::fs::write(&stage_path, b"mock-foreign-state").unwrap();
-    assert_eq!(state(&fixture), IdentityChanged);
+    assert_eq!(state(&h.fixture), IdentityChanged);
     assert_eq!(std::fs::read(&stage_path).unwrap(), b"mock-foreign-state");
     std::fs::write(&stage_path, b"mock-private-state").unwrap();
-    assert_eq!(state(&fixture), OriginalSources);
-    let directory = fixture.active.state_dir.join("tailscale/transactions-v1");
-    let held = fixture.parent.join("held-journals");
+    assert_eq!(state(&h.fixture), OriginalSources);
+    let directory = h.fixture.active.state_dir.join("tailscale/transactions-v1");
+    let held = h.fixture.parent.join("held-journals");
     std::fs::rename(&directory, &held).unwrap();
     symlink(&held, &directory).unwrap();
-    assert!(inspect_all(&fixture.active.state_dir, &CancellationToken::new()).is_err());
+    assert!(inspect_all(&h.fixture.active.state_dir, &CancellationToken::new()).is_err());
     assert!(
         std::fs::symlink_metadata(&directory)
             .unwrap()
@@ -1775,10 +1554,8 @@ async fn restart_inspection_rejects_identity_changes_and_unsafe_storage_without_
     );
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    assert!(inspect_all(&fixture.parent.join("missing"), &cancelled).is_err());
-    staged.discard().unwrap();
-    drop(identity);
-    storage.cleanup().unwrap();
+    assert!(inspect_all(&h.fixture.parent.join("missing"), &cancelled).is_err());
+    h.cleanup(true);
 }
 
 #[test]
@@ -1800,39 +1577,32 @@ fn restart_inspection_rejects_excess_or_unexpected_journal_entries() {
 
 #[tokio::test]
 async fn restart_inspection_keeps_new_and_failed_writes_in_use_until_owner_release() {
-    let fixture = Fixture::new();
-    let (mut storage, identity, mut staged, plan, _, _) = prepared_fixture(&fixture).await;
-    let mut journal = PreparedPublication::create(
-        &fixture.active.state_dir,
-        &staged,
-        identity.scope_digest(),
-        &"1".repeat(32),
-        &plan,
-    )
-    .unwrap();
-    assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
-    assert_eq!(journal.file.metadata().unwrap().len(), 0);
-    assert!(journal.id().is_err());
-    journal.file = journal
-        .anchors
-        .last()
-        .unwrap()
-        .dir
-        .open(&journal.name)
-        .unwrap();
-    released(&fixture);
-    assert!(journal.populate().is_err());
-    assert_eq!(held(&fixture), EditorTailscaleJournalState::InUse);
-    drop(journal);
+    let mut h = PublicationHarness::new().await;
+    h.create_unpopulated_journal(&"1".repeat(32));
+    assert_eq!(held(&h.fixture), EditorTailscaleJournalState::InUse);
+    {
+        let journal = h.journal.as_mut().unwrap();
+        assert_eq!(journal.file.metadata().unwrap().len(), 0);
+        assert!(journal.id().is_err());
+        journal.file = journal
+            .anchors
+            .last()
+            .unwrap()
+            .dir
+            .open(&journal.name)
+            .unwrap();
+    }
+    released(&h.fixture);
+    assert!(h.journal.as_mut().unwrap().populate().is_err());
+    assert_eq!(held(&h.fixture), EditorTailscaleJournalState::InUse);
+    h.journal = None;
     // Released before its first write, the journal recorded nothing.
     assert_eq!(
-        state(&fixture),
+        state(&h.fixture),
         EditorTailscaleJournalState::OriginalSources
     );
-    assert!(released(&fixture)[0].can_discard_unpublished);
-    staged.discard().unwrap();
-    drop(identity);
-    storage.cleanup().unwrap();
+    assert!(released(&h.fixture)[0].can_discard_unpublished);
+    h.cleanup(true);
 }
 
 #[test]

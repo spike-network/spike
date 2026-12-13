@@ -79,7 +79,7 @@ use std::sync::atomic::Ordering;
 use tokio_util::sync::CancellationToken;
 
 struct Fixture {
-    root: PathBuf,
+    root: crate::TestDir,
     directories: RuntimeDirectories,
     active: PathBuf,
     edited: PathBuf,
@@ -87,10 +87,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "spike-editor-test-inputs-{:032x}",
-            rand::random::<u128>()
-        ));
+        let root = crate::TestDir::new("spike-editor-test-inputs");
         crate::runtime::directories::ensure_private_directory(&root).unwrap();
         let directories = RuntimeDirectories {
             cache_dir: root.join("cache"),
@@ -149,33 +146,9 @@ impl Fixture {
             &stores,
             &self.directories,
             SnapshotLoadOptions {
-                gateway_config: None,
-                listener_security: Some(&security),
-                candidate_listener_security: None,
-                mtproto_port: None,
-                disable_skip_proxy: false,
-                transparent_hijack_port: None,
-                allow_stale_on_error: false,
-                force_provider_refresh: false,
-                policy_path_cache_only: true,
-                remote_cache_only: true,
-                remote_cache_writes: false,
                 editor_source_directories: None,
-                retain_profile_documents: true,
-                refresh_geoip: false,
-                cache_generation: None,
-                provider_refresh_progress: None,
-                require_complete_policy_paths: true,
-                activate_runtime_state: false,
-                activate_selection_state: false,
-                remote_policy: None,
-                reuse_geoip: None,
-                reuse_script_store: None,
                 bundled_geodata: Some(bundled),
-                installed_modules_dir: None,
-                module_source_overrides: None,
-                network: None,
-                runtime_metrics: metrics,
+                ..SnapshotLoadOptions::for_editor(&self.directories, &security, metrics)
             },
         )
         .await
@@ -255,12 +228,6 @@ impl Fixture {
                 embedded_host: true,
             },
         ))
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.root).unwrap();
     }
 }
 

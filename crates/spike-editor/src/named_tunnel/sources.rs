@@ -847,16 +847,10 @@ mod tests {
         assert!(verify_named_tunnel_proxy_edit_sources(&plan, Some(&identities)).is_err());
     }
 
-    struct Fixture(PathBuf);
+    struct Fixture(crate::TestDir);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "spike-tunnel-draft-{}-{}",
-                std::process::id(),
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path.canonicalize().unwrap())
+            Self(crate::TestDir::canonical("spike-tunnel-draft"))
         }
         fn write(&self, name: &str, source: &str) -> PathBuf {
             let path = self.0.join(name);
@@ -872,11 +866,6 @@ mod tests {
             );
             self.write("rules.conf", "[Rule]\nFINAL,DIRECT\n");
             (root, nodes, tunnel)
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
         }
     }
     fn definition() -> ProxyDefinition {
