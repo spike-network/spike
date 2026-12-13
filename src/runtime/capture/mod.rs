@@ -4,6 +4,8 @@
 pub(crate) mod gateway;
 #[path = "route/ip_rewrite.rs"]
 mod ip_rewrite;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_ip;
 pub(crate) mod linux_route;
 #[path = "tproxy/linux_tproxy.rs"]
 pub(crate) mod linux_tproxy;
@@ -17,6 +19,7 @@ pub(crate) mod peer_host;
 mod recovery;
 #[path = "route/route_manager.rs"]
 pub(crate) mod route_manager;
+pub(crate) mod state_journal;
 #[path = "tproxy/tproxy.rs"]
 pub(crate) mod tproxy;
 #[path = "tproxy/tproxy_udp.rs"]

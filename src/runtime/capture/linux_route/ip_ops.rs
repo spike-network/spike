@@ -1,5 +1,9 @@
 use super::*;
-use std::process::{Command, Output, Stdio};
+use crate::runtime::capture::linux_ip::{
+    bounded_output, list_route_table_json, numeric_value, parse_bounded_json, run_ip, table_value,
+};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 pub(super) struct IpRouteOps;
 
@@ -300,31 +304,9 @@ pub(super) fn display_object(object: &ManagedObject) -> String {
     }
 }
 
-pub(super) fn run_ip(arguments: &[String]) -> Result<Output> {
-    let output = invoke_ip(arguments)?;
-    ensure!(
-        output.status.success(),
-        "ip {} failed ({}): stdout={} stderr={}",
-        arguments.join(" "),
-        output.status,
-        bounded_output(&output.stdout),
-        bounded_output(&output.stderr)
-    );
-    Ok(output)
-}
-
-pub(super) fn invoke_ip(arguments: &[String]) -> Result<Output> {
-    Command::new("ip")
-        .env("LC_ALL", "C")
-        .args(arguments)
-        .output()
-        .with_context(|| format!("run ip {} (install iproute2)", arguments.join(" ")))
-}
-
 pub(super) fn run_ip_json(arguments: &[String]) -> Result<Vec<serde_json::Value>> {
     let output = run_ip(arguments)?;
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parse ip {} JSON", arguments.join(" ")))
+    parse_bounded_json(&output.stdout, &format!("ip {} JSON", arguments.join(" ")))
 }
 
 pub(super) fn run_ip_batch(
@@ -407,32 +389,6 @@ pub(super) fn quote_ip_batch_argument(argument: &str) -> Result<String> {
         "\"{}\"",
         argument.replace('\\', "\\\\").replace('"', "\\\"")
     ))
-}
-
-pub(super) fn list_route_table_json(arguments: &[String]) -> Result<Vec<serde_json::Value>> {
-    let output = invoke_ip(arguments)?;
-    if !output.status.success()
-        && output.status.code() == Some(2)
-        && bounded_output(&output.stderr).contains("FIB table does not exist")
-    {
-        return Ok(Vec::new());
-    }
-    ensure!(
-        output.status.success(),
-        "ip {} failed ({}): stdout={} stderr={}",
-        arguments.join(" "),
-        output.status,
-        bounded_output(&output.stdout),
-        bounded_output(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("parse ip {} JSON", arguments.join(" ")))
-}
-
-pub(super) fn bounded_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])
-        .trim()
-        .to_string()
 }
 
 #[derive(Debug)]
@@ -603,25 +559,4 @@ pub(super) fn rule_prefix(
         AddressFamily::Ipv6 => 128,
     });
     format!("{address}/{prefix}")
-}
-
-pub(super) fn numeric_value(value: Option<&serde_json::Value>) -> Option<u32> {
-    value.and_then(|value| match value {
-        serde_json::Value::Number(number) => {
-            number.as_u64().and_then(|value| value.try_into().ok())
-        }
-        serde_json::Value::String(value) => value.parse().ok(),
-        _ => None,
-    })
-}
-
-pub(super) fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
-    match value? {
-        serde_json::Value::Number(number) => number.as_u64()?.try_into().ok(),
-        serde_json::Value::String(value) if value == "main" => Some(MAIN_ROUTE_TABLE),
-        serde_json::Value::String(value) if value == "local" => Some(255),
-        serde_json::Value::String(value) if value == "default" => Some(253),
-        serde_json::Value::String(value) => value.parse().ok(),
-        _ => None,
-    }
 }

@@ -3,12 +3,26 @@
 
 use crate::profile::Profile;
 use crate::runtime::capture::gateway::GatewayPlan;
+#[cfg(target_os = "linux")]
+use crate::runtime::capture::linux_ip::{
+    ensure_command_success, list_route_table_json, numeric_value, parse_bounded_json, run_ip,
+    table_value,
+};
+#[cfg(target_os = "linux")]
+use crate::runtime::capture::state_journal::{
+    AddressFamily, acquire_state_lock as acquire_journal_lock, effective_uid,
+    network_namespace_inode,
+};
+use crate::runtime::capture::state_journal::{
+    linux_scoped_state_path, read_json_journal, remove_state_file, write_json_journal,
+};
 use crate::runtime::capture::tproxy::{
     TPROXY_MARK_MASK, TPROXY_ROUTE_PROTOCOL, TproxyConfig, TproxyMode, TproxyPlanReport,
     tproxy_owner_id,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
@@ -16,7 +30,6 @@ use std::process::{Command, Output, Stdio};
 
 const TPROXY_STATE_SCHEMA_VERSION: u32 = 3;
 const MAX_TPROXY_STATE_BYTES: usize = 64 * 1024;
-const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_DELETE_ATTEMPTS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,90 +429,27 @@ fn tproxy_state_path(
     namespace_inode: u64,
     effective_uid: u32,
 ) -> PathBuf {
-    let identity = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"spike-linux-tproxy-v1\0");
-    hasher.update(identity.to_string_lossy().as_bytes());
-    hasher.update(&namespace_inode.to_le_bytes());
-    hasher.update(&effective_uid.to_le_bytes());
-    state_root
-        .join("linux-tproxy")
-        .join(format!("{}.json", hasher.finalize().to_hex()))
+    linux_scoped_state_path(
+        profile,
+        state_root,
+        "linux-tproxy",
+        b"spike-linux-tproxy-v1\0",
+        namespace_inode,
+        effective_uid,
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let parent = state_path
-        .parent()
-        .context("TPROXY state path has no parent")?;
-    crate::runtime::directories::ensure_private_directory(parent)?;
-    let lock_path = state_path.with_extension("lock");
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    let file = options
-        .open(&lock_path)
-        .with_context(|| format!("open Linux TPROXY lock {}", lock_path.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("inspect Linux TPROXY lock {}", lock_path.display()))?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "Linux TPROXY lock {} is not a regular file",
-        lock_path.display()
-    );
-    ensure!(
-        metadata.uid() == effective_uid(),
-        "Linux TPROXY lock {} is not owned by the effective uid",
-        lock_path.display()
-    );
-    ensure!(
-        metadata.mode() & 0o077 == 0,
-        "Linux TPROXY lock {} is accessible by group or other users",
-        lock_path.display()
-    );
-    // SAFETY: flock only reads the valid file descriptor and does not outlive it.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            bail!(
-                "another Spike process owns Linux TPROXY state {}",
-                state_path.display()
-            );
-        }
-        return Err(error)
-            .with_context(|| format!("lock Linux TPROXY state {}", state_path.display()));
-    }
-    Ok(file)
+    acquire_journal_lock(state_path, effective_uid(), "Linux TPROXY")
 }
 
 fn read_journal(path: &Path) -> Result<Option<TproxyJournal>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    let Some(journal) =
+        read_json_journal::<TproxyJournal>(path, MAX_TPROXY_STATE_BYTES, "TPROXY state")?
+    else {
+        return Ok(None);
     };
-    ensure!(
-        metadata.file_type().is_file(),
-        "TPROXY state {} is not a regular file",
-        path.display()
-    );
-    ensure!(
-        metadata.len() as usize <= MAX_TPROXY_STATE_BYTES,
-        "TPROXY state {} exceeds {MAX_TPROXY_STATE_BYTES} bytes",
-        path.display()
-    );
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let journal: TproxyJournal =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
     ensure!(
         matches!(journal.schema_version, 1 | 2 | TPROXY_STATE_SCHEMA_VERSION),
         "TPROXY state {} has unsupported schema version {}",
@@ -510,79 +460,24 @@ fn read_journal(path: &Path) -> Result<Option<TproxyJournal>> {
 }
 
 fn write_journal(path: &Path, journal: &TproxyJournal) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(journal)?;
-    bytes.push(b'\n');
-    ensure!(
-        bytes.len() <= MAX_TPROXY_STATE_BYTES,
-        "TPROXY state exceeds {MAX_TPROXY_STATE_BYTES} bytes"
-    );
-    let parent = path.parent().context("TPROXY state path has no parent")?;
-    crate::runtime::directories::ensure_private_directory(parent)?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("TPROXY state filename is not valid UTF-8")?;
-    let temporary = parent.join(format!(
-        ".{filename}.tmp-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> Result<()> {
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        file.write_all(&bytes)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", temporary.display()))?;
-        std::fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-        sync_parent(parent);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    write_json_journal(path, journal, MAX_TPROXY_STATE_BYTES, true, "TPROXY state")
 }
 
-fn remove_state_file(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {
-            if let Some(parent) = path.parent() {
-                sync_parent(parent);
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
-    }
-}
-
-fn sync_parent(parent: &Path) {
-    if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
+#[cfg(target_os = "linux")]
+fn managed_families(resources: &ManagedTproxyResources) -> &'static [AddressFamily] {
+    if resources.ipv6_enabled {
+        &[AddressFamily::Ipv4, AddressFamily::Ipv6]
+    } else {
+        &[AddressFamily::Ipv4]
     }
 }
 
 #[cfg(target_os = "linux")]
-fn network_namespace_inode() -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::metadata("/proc/self/ns/net")
-        .context("inspect current Linux network namespace")?
-        .ino())
-}
-
-#[cfg(target_os = "linux")]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
+fn family_label(family: AddressFamily) -> &'static str {
+    match family {
+        AddressFamily::Ipv4 => "",
+        AddressFamily::Ipv6 => "IPv6 ",
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -616,51 +511,27 @@ impl TproxyOps for SystemTproxyOps {
             }
         }
 
-        for route in list_routes(resources.route_table)? {
-            ensure!(
-                currently_owned.is_some_and(|current| route.matches(current)),
-                "route table {} contains a non-Spike route; choose another --tproxy-route-table",
-                resources.route_table
-            );
-        }
-        if resources.ipv6_enabled {
-            for route in list_routes_v6(resources.route_table)? {
+        for &family in managed_families(resources) {
+            let prefix = family_label(family);
+            for route in list_routes(family, resources.route_table)? {
                 ensure!(
                     currently_owned.is_some_and(|current| route.matches(current)),
-                    "IPv6 route table {} contains a non-Spike route; choose another --tproxy-route-table",
+                    "{prefix}route table {} contains a non-Spike route; choose another --tproxy-route-table",
                     resources.route_table
                 );
             }
-        }
-
-        for rule in list_rules()? {
-            if rule.priority == resources.rule_priority {
-                ensure!(
-                    currently_owned.is_some_and(|current| rule.matches(current)),
-                    "policy rule priority {} is occupied; choose another --tproxy-rule-priority",
-                    rule.priority
-                );
-            } else if rule.priority < resources.rule_priority && rule.matches_mark(resources.mark) {
-                bail!(
-                    "policy rule priority {} already captures TPROXY mark {:#010x}; choose an earlier --tproxy-rule-priority or another --tproxy-mark",
-                    rule.priority,
-                    resources.mark
-                );
-            }
-        }
-        if resources.ipv6_enabled {
-            for rule in list_rules_v6()? {
+            for rule in list_rules(family)? {
                 if rule.priority == resources.rule_priority {
                     ensure!(
                         currently_owned.is_some_and(|current| rule.matches(current)),
-                        "IPv6 policy rule priority {} is occupied; choose another --tproxy-rule-priority",
+                        "{prefix}policy rule priority {} is occupied; choose another --tproxy-rule-priority",
                         rule.priority
                     );
                 } else if rule.priority < resources.rule_priority
                     && rule.matches_mark(resources.mark)
                 {
                     bail!(
-                        "IPv6 policy rule priority {} already captures TPROXY mark {:#010x}; choose an earlier --tproxy-rule-priority or another --tproxy-mark",
+                        "{prefix}policy rule priority {} already captures TPROXY mark {:#010x}; choose an earlier --tproxy-rule-priority or another --tproxy-mark",
                         rule.priority,
                         resources.mark
                     );
@@ -677,30 +548,29 @@ impl TproxyOps for SystemTproxyOps {
     }
 
     fn add_route(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if !list_routes(resources.route_table)?
-            .iter()
-            .any(|route| route.matches(resources))
-        {
-            run_ip(&route_arguments("add", resources)).context("add managed TPROXY local route")?;
-        }
-        if resources.ipv6_enabled
-            && !list_routes_v6(resources.route_table)?
+        for &family in managed_families(resources) {
+            let prefix = family_label(family);
+            if !list_routes(family, resources.route_table)?
                 .iter()
                 .any(|route| route.matches(resources))
-        {
-            run_ip(&route_arguments_v6("add", resources))
-                .context("add managed IPv6 TPROXY local route")?;
+            {
+                run_ip(&route_arguments(family, "add", resources))
+                    .with_context(|| format!("add managed {prefix}TPROXY local route"))?;
+            }
         }
         Ok(())
     }
 
     fn add_rule(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if !list_rules()?.iter().any(|rule| rule.matches(resources)) {
-            run_ip(&rule_arguments("add", resources)).context("add managed TPROXY mark rule")?;
-        }
-        if resources.ipv6_enabled && !list_rules_v6()?.iter().any(|rule| rule.matches(resources)) {
-            run_ip(&rule_arguments_v6("add", resources))
-                .context("add managed IPv6 TPROXY mark rule")?;
+        for &family in managed_families(resources) {
+            let prefix = family_label(family);
+            if !list_rules(family)?
+                .iter()
+                .any(|rule| rule.matches(resources))
+            {
+                run_ip(&rule_arguments(family, "add", resources))
+                    .with_context(|| format!("add managed {prefix}TPROXY mark rule"))?;
+            }
         }
         Ok(())
     }
@@ -746,58 +616,49 @@ impl TproxyOps for SystemTproxyOps {
     }
 
     fn delete_rule(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if resources.ipv6_enabled {
+        for &family in managed_families(resources).iter().rev() {
+            let prefix = family_label(family);
             for _ in 0..MAX_DELETE_ATTEMPTS {
-                if !list_rules_v6()?.iter().any(|rule| rule.matches(resources)) {
+                if !list_rules(family)?
+                    .iter()
+                    .any(|rule| rule.matches(resources))
+                {
                     break;
                 }
-                run_ip(&rule_arguments_v6("del", resources))
-                    .context("delete managed IPv6 TPROXY mark rule")?;
+                run_ip(&rule_arguments(family, "del", resources))
+                    .with_context(|| format!("delete managed {prefix}TPROXY mark rule"))?;
             }
             ensure!(
-                !list_rules_v6()?.iter().any(|rule| rule.matches(resources)),
-                "managed IPv6 TPROXY policy rule still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
+                !list_rules(family)?
+                    .iter()
+                    .any(|rule| rule.matches(resources)),
+                "managed {prefix}TPROXY policy rule still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
             );
         }
-        for _ in 0..MAX_DELETE_ATTEMPTS {
-            if !list_rules()?.iter().any(|rule| rule.matches(resources)) {
-                return Ok(());
-            }
-            run_ip(&rule_arguments("del", resources)).context("delete managed TPROXY mark rule")?;
-        }
-        bail!("managed TPROXY policy rule still exists after {MAX_DELETE_ATTEMPTS} delete attempts")
+        Ok(())
     }
 
     fn delete_route(&self, resources: &ManagedTproxyResources) -> Result<()> {
-        if resources.ipv6_enabled {
+        for &family in managed_families(resources).iter().rev() {
+            let prefix = family_label(family);
             for _ in 0..MAX_DELETE_ATTEMPTS {
-                if !list_routes_v6(resources.route_table)?
+                if !list_routes(family, resources.route_table)?
                     .iter()
                     .any(|route| route.matches(resources))
                 {
                     break;
                 }
-                run_ip(&route_arguments_v6("del", resources))
-                    .context("delete managed IPv6 TPROXY local route")?;
+                run_ip(&route_arguments(family, "del", resources))
+                    .with_context(|| format!("delete managed {prefix}TPROXY local route"))?;
             }
             ensure!(
-                !list_routes_v6(resources.route_table)?
+                !list_routes(family, resources.route_table)?
                     .iter()
                     .any(|route| route.matches(resources)),
-                "managed IPv6 TPROXY local route still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
+                "managed {prefix}TPROXY local route still exists after {MAX_DELETE_ATTEMPTS} delete attempts"
             );
         }
-        for _ in 0..MAX_DELETE_ATTEMPTS {
-            if !list_routes(resources.route_table)?
-                .iter()
-                .any(|route| route.matches(resources))
-            {
-                return Ok(());
-            }
-            run_ip(&route_arguments("del", resources))
-                .context("delete managed TPROXY local route")?;
-        }
-        bail!("managed TPROXY local route still exists after {MAX_DELETE_ATTEMPTS} delete attempts")
+        Ok(())
     }
 }
 
@@ -830,13 +691,17 @@ fn ensure_table_owner(resources: &ManagedTproxyResources) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn route_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
+fn route_arguments(
+    family: AddressFamily,
+    operation: &str,
+    resources: &ManagedTproxyResources,
+) -> Vec<String> {
     vec![
-        "-4".into(),
+        family.ip_flag().into(),
         "route".into(),
         operation.into(),
         "local".into(),
-        "0.0.0.0/0".into(),
+        family.default_prefix().into(),
         "dev".into(),
         "lo".into(),
         "table".into(),
@@ -847,17 +712,13 @@ fn route_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<S
 }
 
 #[cfg(target_os = "linux")]
-fn route_arguments_v6(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
-    let mut arguments = route_arguments(operation, resources);
-    arguments[0] = "-6".into();
-    arguments[4] = "::/0".into();
-    arguments
-}
-
-#[cfg(target_os = "linux")]
-fn rule_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
+fn rule_arguments(
+    family: AddressFamily,
+    operation: &str,
+    resources: &ManagedTproxyResources,
+) -> Vec<String> {
     vec![
-        "-4".into(),
+        family.ip_flag().into(),
         "rule".into(),
         operation.into(),
         "priority".into(),
@@ -869,13 +730,6 @@ fn rule_arguments(operation: &str, resources: &ManagedTproxyResources) -> Vec<St
         "protocol".into(),
         resources.protocol.to_string(),
     ]
-}
-
-#[cfg(target_os = "linux")]
-fn rule_arguments_v6(operation: &str, resources: &ManagedTproxyResources) -> Vec<String> {
-    let mut arguments = rule_arguments(operation, resources);
-    arguments[0] = "-6".into();
-    arguments
 }
 
 #[cfg(target_os = "linux")]
@@ -898,34 +752,16 @@ impl KernelRoute {
 }
 
 #[cfg(target_os = "linux")]
-fn list_routes(table: u32) -> Result<Vec<KernelRoute>> {
-    list_routes_for_family("-4", table)
-}
-
-#[cfg(target_os = "linux")]
-fn list_routes_v6(table: u32) -> Result<Vec<KernelRoute>> {
-    list_routes_for_family("-6", table)
-}
-
-#[cfg(target_os = "linux")]
-fn list_routes_for_family(family: &str, table: u32) -> Result<Vec<KernelRoute>> {
+fn list_routes(family: AddressFamily, table: u32) -> Result<Vec<KernelRoute>> {
     let arguments = vec![
         "-json".into(),
-        family.into(),
+        family.ip_flag().into(),
         "route".into(),
         "show".into(),
         "table".into(),
         table.to_string(),
     ];
-    let output = invoke_ip(&arguments)?;
-    if !output.status.success()
-        && output.status.code() == Some(2)
-        && bounded_output(&output.stderr).contains("FIB table does not exist")
-    {
-        return Ok(Vec::new());
-    }
-    ensure_command_success("ip", &arguments, &output)?;
-    let values: Vec<serde_json::Value> = parse_bounded_json(&output.stdout, "ip route JSON")?;
+    let values = list_route_table_json(&arguments)?;
     Ok(values
         .into_iter()
         .map(|value| KernelRoute {
@@ -934,8 +770,7 @@ fn list_routes_for_family(family: &str, table: u32) -> Result<Vec<KernelRoute>> 
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             destination: match value.get("dst").and_then(serde_json::Value::as_str) {
-                Some("default") | None if family == "-6" => "::/0".into(),
-                Some("default") | None => "0.0.0.0/0".into(),
+                Some("default") | None => family.default_prefix().into(),
                 Some(destination) => destination.into(),
             },
             interface: value
@@ -974,18 +809,13 @@ impl KernelRule {
 }
 
 #[cfg(target_os = "linux")]
-fn list_rules() -> Result<Vec<KernelRule>> {
-    list_rules_for_family("-4")
-}
-
-#[cfg(target_os = "linux")]
-fn list_rules_v6() -> Result<Vec<KernelRule>> {
-    list_rules_for_family("-6")
-}
-
-#[cfg(target_os = "linux")]
-fn list_rules_for_family(family: &str) -> Result<Vec<KernelRule>> {
-    let arguments = vec!["-json".into(), family.into(), "rule".into(), "show".into()];
+fn list_rules(family: AddressFamily) -> Result<Vec<KernelRule>> {
+    let arguments = vec![
+        "-json".into(),
+        family.ip_flag().into(),
+        "rule".into(),
+        "show".into(),
+    ];
     let output = run_ip(&arguments)?;
     let values: Vec<serde_json::Value> = parse_bounded_json(&output.stdout, "ip rule JSON")?;
     Ok(values
@@ -1042,22 +872,6 @@ fn nft_table_comment(family: &str, table: &str) -> Result<Option<String>> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_ip(arguments: &[String]) -> Result<Output> {
-    let output = invoke_ip(arguments)?;
-    ensure_command_success("ip", arguments, &output)?;
-    Ok(output)
-}
-
-#[cfg(target_os = "linux")]
-fn invoke_ip(arguments: &[String]) -> Result<Output> {
-    Command::new("ip")
-        .env("LC_ALL", "C")
-        .args(arguments)
-        .output()
-        .with_context(|| format!("run ip {} (install iproute2)", arguments.join(" ")))
-}
-
-#[cfg(target_os = "linux")]
 fn run_nft(arguments: &[String]) -> Result<Output> {
     let output = Command::new("nft")
         .env("LC_ALL", "C")
@@ -1097,74 +911,6 @@ fn run_nft_script(script: &str, check: bool) -> Result<Output> {
     };
     ensure_command_success("nft", &arguments, &output)?;
     Ok(output)
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_command_success(program: &str, arguments: &[String], output: &Output) -> Result<()> {
-    ensure!(
-        output.stdout.len() <= MAX_COMMAND_OUTPUT_BYTES
-            && output.stderr.len() <= MAX_COMMAND_OUTPUT_BYTES,
-        "{program} output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"
-    );
-    ensure!(
-        output.status.success(),
-        "{program} {} failed ({}): stdout={} stderr={}",
-        arguments.join(" "),
-        output.status,
-        bounded_output(&output.stdout),
-        bounded_output(&output.stderr)
-    );
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn parse_bounded_json<T: serde::de::DeserializeOwned>(bytes: &[u8], context: &str) -> Result<T> {
-    ensure!(
-        bytes.len() <= MAX_COMMAND_OUTPUT_BYTES,
-        "{context} exceeds {MAX_COMMAND_OUTPUT_BYTES} bytes"
-    );
-    serde_json::from_slice(bytes).with_context(|| format!("parse {context}"))
-}
-
-#[cfg(target_os = "linux")]
-fn bounded_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(4096)])
-        .trim()
-        .to_string()
-}
-
-#[cfg(target_os = "linux")]
-fn numeric_value(value: Option<&serde_json::Value>) -> Option<u32> {
-    value.and_then(|value| match value {
-        serde_json::Value::Number(number) => {
-            number.as_u64().and_then(|value| value.try_into().ok())
-        }
-        serde_json::Value::String(value) => parse_u32_auto(value),
-        _ => None,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn parse_u32_auto(value: &str) -> Option<u32> {
-    value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or_else(
-            || value.parse().ok(),
-            |hex| u32::from_str_radix(hex, 16).ok(),
-        )
-}
-
-#[cfg(target_os = "linux")]
-fn table_value(value: Option<&serde_json::Value>) -> Option<u32> {
-    match value? {
-        serde_json::Value::Number(number) => number.as_u64()?.try_into().ok(),
-        serde_json::Value::String(value) if value == "main" => Some(254),
-        serde_json::Value::String(value) if value == "local" => Some(255),
-        serde_json::Value::String(value) if value == "default" => Some(253),
-        serde_json::Value::String(value) => parse_u32_auto(value),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -5,49 +5,25 @@ use crate::profile::Profile;
 use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::capture::gateway::GatewayPlan;
 use crate::runtime::capture::linux_route::LinuxRouteConfig;
+use crate::runtime::capture::state_journal::{
+    AddressFamily, IpPrefix, acquire_state_lock as acquire_journal_lock, effective_uid,
+    ensure_valid_interface, read_private_json_journal, remove_state_file, write_json_journal,
+};
 use crate::runtime::capture::tun::TunDeviceConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::fmt;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::fs::File;
+use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::str::FromStr;
 use tracing::info;
 
 const ROUTE_STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_MANAGED_ROUTES: usize = 1024;
 const MAX_ROUTE_STATE_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum AddressFamily {
-    #[default]
-    Ipv4,
-    Ipv6,
-}
-
-impl AddressFamily {
-    fn route_flag(self) -> &'static str {
-        match self {
-            Self::Ipv4 => "-inet",
-            Self::Ipv6 => "-inet6",
-        }
-    }
-
-    fn netstat_name(self) -> &'static str {
-        match self {
-            Self::Ipv4 => "inet",
-            Self::Ipv6 => "inet6",
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -106,96 +82,6 @@ impl ManagedRoute {
             "route journal contains a non-canonical destination"
         );
         self.next_hop.validate(self.family)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct IpPrefix {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl IpPrefix {
-    const IPV4_LOW_HALF: Self = Self {
-        network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        prefix: 1,
-    };
-    const IPV4_HIGH_HALF: Self = Self {
-        network: IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)),
-        prefix: 1,
-    };
-    const IPV6_LOW_HALF: Self = Self {
-        network: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        prefix: 1,
-    };
-    const IPV6_HIGH_HALF: Self = Self {
-        network: IpAddr::V6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0)),
-        prefix: 1,
-    };
-
-    fn family(self) -> AddressFamily {
-        match self.network {
-            IpAddr::V4(_) => AddressFamily::Ipv4,
-            IpAddr::V6(_) => AddressFamily::Ipv6,
-        }
-    }
-
-    fn is_default(self) -> bool {
-        self.prefix == 0
-    }
-}
-
-impl FromStr for IpPrefix {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        let (address, prefix) = value
-            .trim()
-            .split_once('/')
-            .context("managed route must use IP CIDR notation")?;
-        let address = address
-            .parse::<IpAddr>()
-            .with_context(|| format!("managed route `{value}` is not an IP address"))?;
-        let prefix = prefix
-            .parse::<u8>()
-            .with_context(|| format!("managed route `{value}` has an invalid prefix"))?;
-        let max_prefix = if address.is_ipv4() { 32 } else { 128 };
-        ensure!(
-            prefix <= max_prefix,
-            "managed route prefix exceeds {max_prefix}"
-        );
-        let canonical = match address {
-            IpAddr::V4(address) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - prefix)
-                };
-                IpAddr::V4(Ipv4Addr::from(u32::from(address) & mask))
-            }
-            IpAddr::V6(address) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - prefix)
-                };
-                IpAddr::V6(Ipv6Addr::from(u128::from(address) & mask))
-            }
-        };
-        ensure!(
-            canonical == address,
-            "managed route `{value}` is not canonical"
-        );
-        Ok(Self {
-            network: canonical,
-            prefix,
-        })
-    }
-}
-
-impl fmt::Display for IpPrefix {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.network, self.prefix)
     }
 }
 
@@ -868,11 +754,7 @@ impl MacosRouteManager {
     }
 
     fn clear_journal(&self) -> Result<()> {
-        match std::fs::remove_file(&self.state_path) {
-            Ok(()) => sync_parent(&self.state_path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context("remove macOS route journal"),
-        }
+        remove_state_file(&self.state_path)
     }
 }
 
@@ -919,71 +801,19 @@ fn ensure_private_directory(path: &Path, uid: u32) -> Result<()> {
 }
 
 fn acquire_state_lock(state_path: &Path, uid: u32) -> Result<File> {
-    let lock_path = state_path.with_extension("lock");
-    let lock = open_private(&lock_path, true)?;
-    let metadata = lock.metadata().context("inspect macOS route lock")?;
-    ensure!(
-        metadata.uid() == uid && metadata.is_file(),
-        "macOS route lock has unsafe ownership or type"
-    );
-    let result = unsafe {
-        libc::flock(
-            std::os::fd::AsRawFd::as_raw_fd(&lock),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("lock macOS route state");
-    }
-    Ok(lock)
-}
-
-fn open_private(path: &Path, create: bool) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    if create {
-        options.create(true);
-    }
-    options
-        .open(path)
-        .with_context(|| format!("open `{}`", path.display()))
+    acquire_journal_lock(state_path, uid, "macOS route")
 }
 
 fn read_journal(path: &Path, uid: u32) -> Result<Option<RouteJournal>> {
-    let file = match open_private(path, false) {
-        Ok(file) => file,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let Some(journal) = read_private_json_journal::<RouteJournal>(
+        path,
+        uid,
+        MAX_ROUTE_STATE_BYTES,
+        "macOS route journal",
+    )?
+    else {
+        return Ok(None);
     };
-    let metadata = file.metadata().context("inspect macOS route journal")?;
-    ensure!(
-        metadata.uid() == uid && metadata.is_file(),
-        "macOS route journal has unsafe ownership or type"
-    );
-    ensure!(
-        metadata.len() <= MAX_ROUTE_STATE_BYTES as u64,
-        "macOS route journal exceeds the size limit"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((MAX_ROUTE_STATE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .context("read macOS route journal")?;
-    ensure!(
-        bytes.len() <= MAX_ROUTE_STATE_BYTES,
-        "macOS route journal exceeds the size limit"
-    );
-    let journal: RouteJournal =
-        serde_json::from_slice(&bytes).context("parse macOS route journal")?;
     ensure!(
         journal.schema_version == ROUTE_STATE_SCHEMA_VERSION,
         "unsupported macOS route journal schema"
@@ -1004,61 +834,13 @@ fn read_journal(path: &Path, uid: u32) -> Result<Option<RouteJournal>> {
 }
 
 fn write_journal(path: &Path, journal: &RouteJournal) -> Result<()> {
-    let bytes = serde_json::to_vec(journal).context("serialize macOS route journal")?;
-    ensure!(
-        bytes.len() <= MAX_ROUTE_STATE_BYTES,
-        "macOS route journal exceeds the size limit"
-    );
-    let parent = path.parent().context("macOS route journal has no parent")?;
-    let temp_path = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(OsStr::to_str).unwrap_or("routes"),
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    let mut file = options
-        .open(&temp_path)
-        .context("create temporary macOS route journal")?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)
-            .context("write macOS route journal")?;
-        file.sync_all().context("sync macOS route journal")?;
-        std::fs::rename(&temp_path, path).context("replace macOS route journal")?;
-        sync_parent(path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-    result
-}
-
-fn sync_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().context("state path has no parent")?)
-        .context("open macOS route state directory")?
-        .sync_all()
-        .context("sync macOS route state directory")
-}
-
-fn ensure_valid_interface(interface: &str, context: &str) -> Result<()> {
-    ensure!(
-        !interface.is_empty()
-            && interface.len() < libc::IFNAMSIZ
-            && !interface.starts_with('-')
-            && interface
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "{context} contains an invalid interface name"
-    );
-    Ok(())
-}
-
-fn effective_uid() -> u32 {
-    unsafe { libc::geteuid() }
+    write_json_journal(
+        path,
+        journal,
+        MAX_ROUTE_STATE_BYTES,
+        false,
+        "macOS route journal",
+    )
 }
 
 fn join_errors(errors: &[anyhow::Error]) -> String {

@@ -4,13 +4,18 @@
 use crate::profile::Profile;
 use crate::runtime::capture::CapturePlanReport;
 use crate::runtime::capture::gateway::GatewayPlan;
+use crate::runtime::capture::state_journal::{
+    AddressFamily, IpPrefix, ensure_valid_interface, linux_scoped_state_path, read_json_journal,
+    remove_state_file, write_json_journal,
+};
+#[cfg(target_os = "linux")]
+use crate::runtime::capture::state_journal::{
+    acquire_state_lock as acquire_journal_lock, effective_uid, network_namespace_inode,
+};
 use crate::runtime::capture::tun::TunDeviceConfig;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fmt;
-use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -52,19 +57,6 @@ impl LinuxRouteConfig {
         );
         Ok(())
     }
-}
-
-fn ensure_valid_interface(interface: &str, context: &str) -> Result<()> {
-    ensure!(
-        !interface.is_empty()
-            && interface.len() < 16
-            && !interface.starts_with('-')
-            && interface
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "{context} contains an invalid interface name"
-    );
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -279,30 +271,6 @@ fn sort_specific_routes(routes: &mut [(IpPrefix, u32)]) {
     });
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum AddressFamily {
-    #[default]
-    Ipv4,
-    Ipv6,
-}
-
-impl AddressFamily {
-    fn ip_flag(self) -> &'static str {
-        match self {
-            Self::Ipv4 => "-4",
-            Self::Ipv6 => "-6",
-        }
-    }
-
-    fn default_prefix(self) -> &'static str {
-        match self {
-            Self::Ipv4 => "0.0.0.0/0",
-            Self::Ipv6 => "::/0",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum ManagedObject {
@@ -370,15 +338,7 @@ impl ManagedObject {
                         && destination.parse::<IpPrefix>()?.to_string() == *destination,
                     "route journal contains a non-canonical destination"
                 );
-                ensure!(
-                    !interface.is_empty()
-                        && interface.len() < 16
-                        && !interface.starts_with('-')
-                        && interface.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                        }),
-                    "route journal contains an invalid interface name"
-                );
+                ensure_valid_interface(interface, "route journal")?;
             }
             Self::Rule {
                 family,
@@ -445,89 +405,6 @@ impl ManagedObject {
             }
         }
         Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct IpPrefix {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl IpPrefix {
-    const IPV4_DEFAULT: Self = Self {
-        network: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        prefix: 0,
-    };
-
-    const IPV6_DEFAULT: Self = Self {
-        network: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        prefix: 0,
-    };
-
-    fn family(self) -> AddressFamily {
-        match self.network {
-            IpAddr::V4(_) => AddressFamily::Ipv4,
-            IpAddr::V6(_) => AddressFamily::Ipv6,
-        }
-    }
-
-    fn prefix(self) -> u8 {
-        self.prefix
-    }
-}
-
-impl FromStr for IpPrefix {
-    type Err = anyhow::Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        let (address, prefix) = value
-            .trim()
-            .split_once('/')
-            .context("managed route must use IP CIDR notation")?;
-        let address = address
-            .parse::<IpAddr>()
-            .with_context(|| format!("managed route `{value}` is not an IP address"))?;
-        let prefix = prefix
-            .parse::<u8>()
-            .with_context(|| format!("managed route `{value}` has an invalid prefix"))?;
-        let max_prefix = if address.is_ipv4() { 32 } else { 128 };
-        ensure!(
-            prefix <= max_prefix,
-            "managed route prefix exceeds {max_prefix}"
-        );
-        let canonical = match address {
-            IpAddr::V4(address) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - prefix)
-                };
-                IpAddr::V4(Ipv4Addr::from(u32::from(address) & mask))
-            }
-            IpAddr::V6(address) => {
-                let mask = if prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - prefix)
-                };
-                IpAddr::V6(Ipv6Addr::from(u128::from(address) & mask))
-            }
-        };
-        ensure!(
-            canonical == address,
-            "managed route `{value}` is not canonical"
-        );
-        Ok(Self {
-            network: canonical,
-            prefix,
-        })
-    }
-}
-
-impl fmt::Display for IpPrefix {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.network, self.prefix)
     }
 }
 
@@ -872,90 +749,27 @@ fn route_state_path(
     namespace_inode: u64,
     effective_uid: u32,
 ) -> PathBuf {
-    let identity = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"spike-linux-route-v1\0");
-    hasher.update(identity.to_string_lossy().as_bytes());
-    hasher.update(&namespace_inode.to_le_bytes());
-    hasher.update(&effective_uid.to_le_bytes());
-    state_root
-        .join("linux-routes")
-        .join(format!("{}.json", hasher.finalize().to_hex()))
+    linux_scoped_state_path(
+        profile,
+        state_root,
+        "linux-routes",
+        b"spike-linux-route-v1\0",
+        namespace_inode,
+        effective_uid,
+    )
 }
 
 #[cfg(target_os = "linux")]
 fn acquire_state_lock(state_path: &Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let parent = state_path
-        .parent()
-        .context("route state path has no parent")?;
-    crate::runtime::directories::ensure_private_directory(parent)?;
-    let lock_path = state_path.with_extension("lock");
-    let mut options = std::fs::OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    let file = options
-        .open(&lock_path)
-        .with_context(|| format!("open Linux route lock {}", lock_path.display()))?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("inspect Linux route lock {}", lock_path.display()))?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "Linux route lock {} is not a regular file",
-        lock_path.display()
-    );
-    ensure!(
-        metadata.uid() == effective_uid(),
-        "Linux route lock {} is not owned by the effective uid",
-        lock_path.display()
-    );
-    ensure!(
-        metadata.mode() & 0o077 == 0,
-        "Linux route lock {} is accessible by group or other users",
-        lock_path.display()
-    );
-    // SAFETY: flock only reads the valid file descriptor and does not outlive it.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::WouldBlock {
-            bail!(
-                "another Spike process owns Linux route state {}",
-                state_path.display()
-            );
-        }
-        return Err(error)
-            .with_context(|| format!("lock Linux route state {}", state_path.display()));
-    }
-    Ok(file)
+    acquire_journal_lock(state_path, effective_uid(), "Linux route")
 }
 
 fn read_journal(path: &Path) -> Result<Option<RouteJournal>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", path.display())),
+    let Some(journal) =
+        read_json_journal::<RouteJournal>(path, MAX_ROUTE_STATE_BYTES, "route state")?
+    else {
+        return Ok(None);
     };
-    ensure!(
-        metadata.file_type().is_file(),
-        "route state {} is not a regular file",
-        path.display()
-    );
-    ensure!(
-        metadata.len() as usize <= MAX_ROUTE_STATE_BYTES,
-        "route state {} exceeds {MAX_ROUTE_STATE_BYTES} bytes",
-        path.display()
-    );
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let journal: RouteJournal =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
     ensure!(
         journal.schema_version == ROUTE_STATE_SCHEMA_VERSION,
         "route state {} has unsupported schema version {}",
@@ -970,79 +784,7 @@ fn read_journal(path: &Path) -> Result<Option<RouteJournal>> {
 }
 
 fn write_journal(path: &Path, journal: &RouteJournal) -> Result<()> {
-    let mut bytes = serde_json::to_vec_pretty(journal)?;
-    bytes.push(b'\n');
-    ensure!(
-        bytes.len() <= MAX_ROUTE_STATE_BYTES,
-        "route state exceeds {MAX_ROUTE_STATE_BYTES} bytes"
-    );
-    let parent = path.parent().context("route state path has no parent")?;
-    crate::runtime::directories::ensure_private_directory(parent)?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("route state filename is not valid UTF-8")?;
-    let temporary = parent.join(format!(
-        ".{filename}.tmp-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> Result<()> {
-        let mut file = options
-            .open(&temporary)
-            .with_context(|| format!("create {}", temporary.display()))?;
-        file.write_all(&bytes)
-            .with_context(|| format!("write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("sync {}", temporary.display()))?;
-        std::fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))?;
-        sync_parent(parent);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn remove_state_file(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {
-            if let Some(parent) = path.parent() {
-                sync_parent(parent);
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
-    }
-}
-
-fn sync_parent(parent: &Path) {
-    if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn network_namespace_inode() -> Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(std::fs::metadata("/proc/self/ns/net")
-        .context("inspect current Linux network namespace")?
-        .ino())
-}
-
-#[cfg(target_os = "linux")]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and does not mutate process state.
-    unsafe { libc::geteuid() }
+    write_json_journal(path, journal, MAX_ROUTE_STATE_BYTES, true, "route state")
 }
 
 #[cfg(target_os = "linux")]
