@@ -3,8 +3,8 @@ use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use spike_core::profile::{
     GENERAL_KEYS, GeneralPlatform, GeneralValueKind, ParseOptions, check_general_value,
-    general_profile_entries, local_profile_copy, lookup_general_key, new_profile_source, parse_str,
-    update_general_profile_entry_values, update_general_profile_values,
+    general_profile_entries, local_profile_copy, lookup_general_key, new_profile_source,
+    parse_physical_str, update_general_profile_entry_values, update_general_profile_values,
     validate_profile_source_edit,
 };
 
@@ -259,25 +259,13 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
             Ok(json!({"types": types, "flags": []}))
         }
         Request::RewriteSourceConfiguration { source } => {
-            let profile = parse_str(
-                &source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )?;
+            let profile = parse_physical_str(&source)?;
             Ok(
                 json!({"enabled": spike_core::runtime::GeneralSettings::from_profile(&profile).http_rewrite_enabled}),
             )
         }
         Request::MitmSourceConfiguration { source } => {
-            let profile = parse_str(
-                &source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )?;
+            let profile = parse_physical_str(&source)?;
             let settings = spike_core::profile::MitmProfileSettings::from_profile(&profile);
             let hosts = |value: Option<&str>| -> Vec<String> {
                 value
@@ -585,14 +573,8 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
             Ok(json!({ "value": value }))
         }
         Request::GeneralServicePreview { source } => {
-            let profile = parse_str(
-                &source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| anyhow!("Service settings could not be previewed"))?;
+            let profile = parse_physical_str(&source)
+                .map_err(|_| anyhow!("Service settings could not be previewed"))?;
             Ok(serde_json::to_value(crate::preview_general_services(
                 &profile,
             ))?)
@@ -618,13 +600,7 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
         }
         Request::ValidateGeneralValues { values, source } => {
             if let Some(source) = source {
-                let profile = parse_str(
-                    &source,
-                    &ParseOptions {
-                        expand_includes: false,
-                        ..Default::default()
-                    },
-                )?;
+                let profile = parse_physical_str(&source)?;
                 for key in values.keys() {
                     let entries: Vec<_> = profile.sections.iter().filter(|section| section.name == "General")
                         .flat_map(|section| &section.entries).filter(|entry| matches!(entry,
@@ -718,13 +694,7 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
                 return Ok(SectionDispatch::Done(json!({ "valid": true })));
             }
             let outside_section = |source: &str| -> Result<Value> {
-                let profile = parse_str(
-                    source,
-                    &ParseOptions {
-                        expand_includes: false,
-                        ..Default::default()
-                    },
-                )?;
+                let profile = parse_physical_str(source)?;
                 let lines: Vec<_> = source.split_inclusive('\n').collect();
                 let mut result = String::new();
                 let first = profile

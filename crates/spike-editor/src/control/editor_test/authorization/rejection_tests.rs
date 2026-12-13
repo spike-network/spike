@@ -3,14 +3,9 @@ use anyhow::Context;
 
 #[test]
 fn production_build_reports_only_unsafe_listener_rejections() {
-    let profile = crate::profile::parse_str(
-        "[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n",
-        &crate::profile::ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let profile =
+        crate::profile::parse_physical_str("[General]\nmixed-port = 6152\n[Rule]\nFINAL,DIRECT\n")
+            .unwrap();
     let plan = crate::runtime::listen::ListenPlan::from_profile_and_cli(
         &profile, "0.0.0.0", None, None, None, None,
     );

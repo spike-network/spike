@@ -378,13 +378,7 @@ fn project_readonly_tunnel_origin(
     } else {
         String::from_utf8(spike_profile_files::read::read_file(&canonical)?)?
     };
-    let parsed = crate::profile::parse_str(
-        &text,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )?;
+    let parsed = crate::profile::parse_physical_str(&text)?;
     let source = crate::profile::profile_section_view_source(
         &parsed,
         &sources.section,

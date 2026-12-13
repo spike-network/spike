@@ -4,14 +4,7 @@ use crate::profile::{self, Entry, ParseOptions, ProfileEntryValueChange, Profile
 use anyhow::{Result, anyhow, ensure};
 
 fn parse_source(source: &str) -> Result<profile::Profile> {
-    profile::parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Invalid Tailscale source syntax"))
+    profile::parse_physical_str(source).map_err(|_| anyhow!("Invalid Tailscale source syntax"))
 }
 
 fn validate_fields(profile: &profile::Profile, name: &str) -> Result<()> {

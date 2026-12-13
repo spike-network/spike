@@ -394,14 +394,8 @@ async fn prepare_cached_profile_sections_graph_kind(
         .find(|source| source.path == cached.root)
         .ok_or_else(|| anyhow!("Original configuration source is missing"))?
         .original;
-    let physical = profile::parse_str(
-        root_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Cannot inspect the linked configuration"))?;
+    let physical = profile::parse_physical_str(root_source)
+        .map_err(|_| anyhow!("Cannot inspect the linked configuration"))?;
     ensure!(
         managed_conversion
             || !physical
@@ -1083,14 +1077,8 @@ pub async fn plan_cached_managed_linked_copy(
         .find(|document| document.path == *root)
         .ok_or_else(|| anyhow!("Original configuration source is missing"))?
         .original;
-    let physical = profile::parse_str(
-        original_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let physical = profile::parse_physical_str(original_source)
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
     let managed = profile::ManagedConfig::from_profile(&physical)
         .ok()
         .flatten()
@@ -1230,14 +1218,8 @@ pub async fn prepare_cached_linked_copy(
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("Original filename cannot be represented"))?;
     let original = String::from_utf8(spike_profile_files::read::read_file(&root)?)?;
-    let physical = profile::parse_str(
-        &original,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let physical = profile::parse_physical_str(&original)
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
     let detached = physical
         .sections
         .iter()

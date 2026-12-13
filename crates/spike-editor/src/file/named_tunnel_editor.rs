@@ -99,14 +99,8 @@ pub(crate) fn plan_copied_named_tunnel_graph_edit_with_modules(
         .source
         .strip_prefix(&root.original)
         .ok_or_else(|| anyhow!("Copy destination precondition does not match its source"))?;
-    let copied = profile::parse_str(
-        copied,
-        &profile::ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Copied tunnel section is invalid"))?;
+    let copied = profile::parse_physical_str(copied)
+        .map_err(|_| anyhow!("Copied tunnel section is invalid"))?;
     let mut edit = plan_named_tunnel_proxy_edit_with_creation(
         draft,
         Some(root),

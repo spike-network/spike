@@ -810,14 +810,8 @@ impl CachedNamedTunnelCopyGraphSources {
                 .map(|document| (&document.path, &document.origin, &document.source)),
         )
         .map(|(path, origin, source)| {
-            let physical = profile::parse_str(
-                source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| anyhow!("Copied tunnel editor source is invalid"))?;
+            let physical = profile::parse_physical_str(source)
+                .map_err(|_| anyhow!("Copied tunnel editor source is invalid"))?;
             let local_declarations = physical
                 .sections_named(&self.section.name)
                 .filter(|block| block.arg.as_deref() == Some(&self.new_name))
@@ -1321,14 +1315,8 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
         .find(|source| source.path == cached.root)
         .ok_or_else(|| anyhow!("Copied tunnel root source is unavailable"))?
         .original;
-    let physical = profile::parse_str(
-        root_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Copied tunnel root source is invalid"))?;
+    let physical = profile::parse_physical_str(root_source)
+        .map_err(|_| anyhow!("Copied tunnel root source is invalid"))?;
     ensure!(
         !physical
             .meta
@@ -1373,14 +1361,8 @@ pub async fn prepare_cached_named_tunnel_copy_graph_sources(
                 &declaration.arguments,
             )
             .map_err(|_| anyhow!("Copy module arguments are unavailable"))?;
-            let physical = profile::parse_str(
-                &expanded,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| anyhow!("Copy module source is invalid"))?;
+            let physical = profile::parse_physical_str(&expanded)
+                .map_err(|_| anyhow!("Copy module source is invalid"))?;
             let loaded = profile::parse_module_source_with_arguments(
                 &text,
                 &declaration.source.path,

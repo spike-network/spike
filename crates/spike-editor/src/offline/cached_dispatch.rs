@@ -11,7 +11,7 @@ use spike_core::profile::{
     add_proxy_profile_entry, delete_group_profile_entry, delete_proxy_profile_entry,
     duplicate_group_profile_entry, duplicate_proxy_profile_entry, group_network_conditions,
     group_profile_entries, lookup_group_type, parse_group_body, parse_group_definition,
-    parse_proxy_definition, parse_str, proxy_parameter_choices, proxy_profile_entries,
+    parse_physical_str, parse_proxy_definition, proxy_parameter_choices, proxy_profile_entries,
     rename_policy_profile_entries, replace_group_network_conditions, serialize_group_definition,
     serialize_proxy_definition, update_group_profile_entry, update_proxy_profile_entry,
 };
@@ -658,13 +658,7 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
             let managed = str_err(spike_core::profile::profile_source_metadata(&source))?
                 .iter()
                 .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
-            let profile = match parse_str(
-                &source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            ) {
+            let profile = match parse_physical_str(&source) {
                 Ok(profile) => profile,
                 Err(error) => {
                     let line = error.line();
@@ -752,13 +746,7 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
             )
         }
         Request::GroupEntries { source } => {
-            let profile = parse_str(
-                &source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )?;
+            let profile = parse_physical_str(&source)?;
             Ok(json!({
                 "entries": str_err(group_profile_entries(&source))?,
                 "policies": profile.all_policy_names(),

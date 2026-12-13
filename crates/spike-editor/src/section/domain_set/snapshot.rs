@@ -352,13 +352,7 @@ pub(super) fn named_resource_document(
             .find(|source| source.path == canonical)
             && let Some(snapshot) = documents.iter().find(|document| document.path == canonical)
         {
-            let parsed = profile::parse_str(
-                &snapshot.original,
-                &profile::ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )?;
+            let parsed = profile::parse_physical_str(&snapshot.original)?;
             if let Ok(physical) =
                 profile::profile_section_view_source(&parsed, "Ruleset", Some(name), None)
             {

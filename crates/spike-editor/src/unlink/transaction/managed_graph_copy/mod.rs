@@ -116,14 +116,8 @@ pub async fn prepare_cached_managed_profile_graph(
         .find(|document| document.path == cached.root)
         .ok_or_else(|| anyhow!("Original configuration source is missing"))?
         .original;
-    let physical = profile::parse_str(
-        original,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let physical = profile::parse_physical_str(original)
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
     let managed = profile::ManagedConfig::from_profile(&physical)
         .ok()
         .flatten()
@@ -325,14 +319,8 @@ async fn prepare_graph_seed_for_phase<'a>(
     if !plan.has_synchronized_sections {
         return Ok(None);
     }
-    let physical = profile::parse_str(
-        &plan.seed.graph.root.original,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let physical = profile::parse_physical_str(&plan.seed.graph.root.original)
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
     let managed = profile::ManagedConfig::from_profile(&physical)
         .map_err(|_| anyhow!("Original managed configuration is invalid"))?
         .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
@@ -581,14 +569,8 @@ pub async fn verify_cached_managed_profile_graph_existing_cache(
         "Managed cache generation changed"
     );
     if plan.has_synchronized_sections {
-        let physical = profile::parse_str(
-            &origin.graph.root.original,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| anyhow!("Original configuration is invalid"))?;
+        let physical = profile::parse_physical_str(&origin.graph.root.original)
+            .map_err(|_| anyhow!("Original configuration is invalid"))?;
         let managed = profile::ManagedConfig::from_profile(&physical)
             .map_err(|_| anyhow!("Original managed configuration is invalid"))?
             .ok_or_else(|| anyhow!("Original configuration is not managed"))?;
@@ -842,14 +824,8 @@ async fn check_candidate(
             "Managed graph paths conflict"
         );
     }
-    let physical = profile::parse_str(
-        &plan.seed.graph.root.original,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Original configuration is invalid"))?;
+    let physical = profile::parse_physical_str(&plan.seed.graph.root.original)
+        .map_err(|_| anyhow!("Original configuration is invalid"))?;
     let managed = profile::ManagedConfig::from_profile(&physical)
         .ok()
         .flatten()

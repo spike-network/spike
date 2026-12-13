@@ -2,7 +2,7 @@
 //! Resolution and graph validation belong to the transaction planner. This
 //! layer only identifies structured fields and changes one verified occurrence.
 
-use crate::profile::{self, Entry, ParseOptions};
+use crate::profile::{self, Entry};
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,13 +33,6 @@ pub struct FileProfileReference {
 struct LineShape {
     value: Value,
     references: Vec<FileProfileReference>,
-}
-
-fn options() -> ParseOptions {
-    ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    }
 }
 
 fn shape(section: &str, entry: &Entry) -> Result<LineShape> {
@@ -198,7 +191,7 @@ pub fn file_profile_references(source: &str) -> Result<Vec<FileProfileReference>
         source.len() <= MAX_DOCUMENT_BYTES,
         "Configuration source exceeds the size limit"
     );
-    let profile = profile::parse_str(source, &options())
+    let profile = profile::parse_physical_str(source)
         .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
     let mut references = Vec::new();
     for section in &profile.sections {
@@ -217,7 +210,7 @@ pub(crate) fn rename_configuration_shape(source: &str) -> Result<Value> {
         source.len() <= MAX_DOCUMENT_BYTES,
         "Configuration source exceeds the size limit"
     );
-    let parsed = profile::parse_str(source, &options())
+    let parsed = profile::parse_physical_str(source)
         .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
     let mut sections = Vec::new();
     for section in &parsed.sections {
@@ -304,7 +297,7 @@ pub fn update_file_profile_reference(
             && !crate::runtime::provider::remote_cache::looks_like_url(replacement),
         "File reference cannot introduce directives or remote sources"
     );
-    let original = profile::parse_str(source, &options())
+    let original = profile::parse_physical_str(source)
         .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
     ensure!(
         !original
@@ -362,7 +355,7 @@ pub fn update_file_profile_reference(
     });
     for candidate in candidates {
         let single = format!("[{}]\n{candidate}", section.raw_name);
-        let Ok(parsed) = profile::parse_str(&single, &options()) else {
+        let Ok(parsed) = profile::parse_physical_str(&single) else {
             continue;
         };
         let entries: Vec<_> = parsed

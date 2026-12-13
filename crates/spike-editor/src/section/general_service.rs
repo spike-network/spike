@@ -1,8 +1,6 @@
 //! Source-only service feedback for configuration editors; never starts a listener.
 
-use crate::profile::{
-    Entry, ParseOptions, Profile, check_general_value, lookup_general_key, parse_str,
-};
+use crate::profile::{Entry, Profile, check_general_value, lookup_general_key, parse_physical_str};
 use crate::runtime::general::{ControllerAccess, GeneralSettings, parse_bool};
 use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 use serde::{Deserialize, Serialize};
@@ -73,14 +71,7 @@ pub fn preview_general_proxy_remote_access_with_overrides_for_editor(
     source: &str,
     overrides: &GeneralProxyListenerOverrides,
 ) -> Result<GeneralProxyRemoteAccess, String> {
-    let profile = parse_str(
-        source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let mut preview = GeneralProxyRemoteAccess {
         state: None,
         editable: false,
@@ -213,14 +204,7 @@ pub fn set_general_proxy_remote_access_with_overrides_for_editor(
     let candidate = crate::profile::update_general_profile_values(source, &changes)?;
     // Distinct endpoints must not collapse into one socket and lose a binding.
     let layout = |source: &str| -> Result<Vec<(std::net::SocketAddr, &'static str)>, String> {
-        let profile = parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| error.to_string())?;
+        let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
         let plan = ListenPlan::from_profile_and_startup(&profile, &overrides.listener_overrides());
         Ok(plan.data_addrs())
     };
@@ -268,12 +252,8 @@ pub fn migrate_general_proxy_listeners_with_overrides_for_editor(
     if candidate == source {
         return Ok(candidate);
     }
-    let options = ParseOptions {
-        expand_includes: false,
-        ..Default::default()
-    };
-    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-    let updated = parse_str(&candidate, &options).map_err(|error| error.to_string())?;
+    let original = parse_physical_str(source).map_err(|error| error.to_string())?;
+    let updated = parse_physical_str(&candidate).map_err(|error| error.to_string())?;
     let overrides = overrides.listener_overrides();
     let before = ListenPlan::from_profile_and_startup(&original, &overrides);
     let after = ListenPlan::from_profile_and_startup(&updated, &overrides);
@@ -861,16 +841,7 @@ mod tests {
     }
 
     fn preview(source: &str) -> GeneralServicePreview {
-        preview_general_services(
-            &parse_str(
-                source,
-                &ParseOptions {
-                    expand_includes: false,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
-        )
+        preview_general_services(&parse_physical_str(source).unwrap())
     }
 
     #[test]

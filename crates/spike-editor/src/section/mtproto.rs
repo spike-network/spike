@@ -126,14 +126,8 @@ pub fn update_mtproto_editor_source(
         .map_err(|_| anyhow!("Invalid or stale MTProto declaration edit"))?;
     let updated = profile::update_mtproto_profile_values(&updated, changes)
         .map_err(|_| anyhow!("Invalid or stale MTProto field edit"))?;
-    let profile = profile::parse_str(
-        &updated,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Invalid MTProto source syntax"))?;
+    let profile = profile::parse_physical_str(&updated)
+        .map_err(|_| anyhow!("Invalid MTProto source syntax"))?;
     if fragment {
         validate_fields(&profile)?;
     } else {

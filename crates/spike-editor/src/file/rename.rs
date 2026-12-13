@@ -274,14 +274,8 @@ fn rewrite_document(
 }
 
 fn without_argument_metadata(source: &str) -> Result<String> {
-    let parsed = profile::parse_str(
-        source,
-        &profile::ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Could not verify expanded module fields"))?;
+    let parsed = profile::parse_physical_str(source)
+        .map_err(|_| anyhow!("Could not verify expanded module fields"))?;
     let lines: BTreeSet<_> = parsed
         .meta
         .iter()

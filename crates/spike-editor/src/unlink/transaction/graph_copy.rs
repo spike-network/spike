@@ -75,13 +75,9 @@ pub async fn prepare_cached_linked_graph_copy(
             .file_name()
             .ok_or_else(|| anyhow!("Graph copy name is unavailable"))?,
     );
-    let physical = profile::parse_str(
-        &String::from_utf8(spike_profile_files::read::read_file(&cached.root)?)?,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
+    let physical = profile::parse_physical_str(&String::from_utf8(
+        spike_profile_files::read::read_file(&cached.root)?,
+    )?)
     .map_err(|_| anyhow!("Cannot inspect the original configuration"))?;
     if !synchronized.is_empty() {
         let validation = preview::validate_cached_document(

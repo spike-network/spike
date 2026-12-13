@@ -132,14 +132,8 @@ pub async fn prepare_cached_managed_linked_cache<'a>(
         candidate.identity == Some(candidate_identity),
         "Managed conversion candidate identity changed"
     );
-    let parsed = profile::parse_file(
-        &plan.root_fingerprint.path,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow!("Managed original is invalid"))?;
+    let parsed = profile::parse_file(&plan.root_fingerprint.path, &ParseOptions::physical())
+        .map_err(|_| anyhow!("Managed original is invalid"))?;
     let managed = profile::ManagedConfig::from_profile(&parsed)
         .ok()
         .flatten()

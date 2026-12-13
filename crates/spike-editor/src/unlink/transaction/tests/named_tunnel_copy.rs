@@ -750,14 +750,7 @@ async fn named_tunnel_copy_graph_preserves_module_layers() {
         );
         let declaration_draft =
             |document: &profile::PlannedLinkedSectionDocument, key: &str, value: &str| {
-                let physical = profile::parse_str(
-                    &document.source,
-                    &ParseOptions {
-                        expand_includes: false,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
+                let physical = profile::parse_physical_str(&document.source).unwrap();
                 let line = physical
                     .sections
                     .iter()

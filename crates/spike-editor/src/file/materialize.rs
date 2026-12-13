@@ -69,14 +69,8 @@ pub(crate) fn resolve_section_graph_references(
         let source = sources
             .get(&path)
             .ok_or_else(|| anyhow!("Section graph source is unavailable"))?;
-        let physical = profile::parse_str(
-            source,
-            &ParseOptions {
-                expand_includes: false,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| anyhow!("Section graph source is invalid"))?;
+        let physical = profile::parse_physical_str(source)
+            .map_err(|_| anyhow!("Section graph source is invalid"))?;
         let parent = path.to_string_lossy();
         let remote_parent = crate::runtime::provider::remote_cache::looks_like_url(&parent)
             .then_some(parent.as_ref());

@@ -1,5 +1,5 @@
 use super::core::*;
-use crate::profile::{ParseOptions, Profile};
+use crate::profile::Profile;
 use crate::runtime::provider::{cache_generation::CacheRead, remote_cache};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -545,14 +545,8 @@ fn verify_linked_document_sources(
 }
 
 fn resolve_managed_upstream_url(original_source: &str) -> Result<String> {
-    let profile = crate::profile::parse_str(
-        original_source,
-        &ParseOptions {
-            expand_includes: false,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| anyhow::anyhow!("Original configuration is invalid"))?;
+    let profile = crate::profile::parse_physical_str(original_source)
+        .map_err(|_| anyhow::anyhow!("Original configuration is invalid"))?;
     let managed = crate::profile::ManagedConfig::from_profile(&profile)
         .ok()
         .flatten()
