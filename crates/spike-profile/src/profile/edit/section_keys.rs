@@ -163,13 +163,6 @@ pub(in crate::profile) fn check_mitm_editor_value(key: &str, value: &str) -> Res
     Ok(())
 }
 
-pub(in crate::profile) fn check_wireguard_editor_target(
-    source: &str,
-    name: &str,
-) -> Result<(), String> {
-    check_named_editor_target(source, "WireGuard", name, false)
-}
-
 pub(in crate::profile) fn check_named_editor_target(
     source: &str,
     section: &str,

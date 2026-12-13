@@ -1,9 +1,10 @@
 //! Physical throughput-test configuration edits without starting a test.
 
-use crate::profile::section_keys::TESTING_EDITOR_KEYS;
-use crate::profile::{
-    Entry, ParseOptions, Profile, ProfileEntryValueChange, ProfileValueChange, TestingConfig,
+use crate::profile::general_editor::{
+    update_dual_form_section_source, validate_section_editor_file,
 };
+use crate::profile::section_keys::TESTING_EDITOR_KEYS;
+use crate::profile::{Entry, Profile, ProfileEntryValueChange, ProfileValueChange, TestingConfig};
 use serde::Serialize;
 use std::path::Path;
 
@@ -86,9 +87,7 @@ fn validate_complete(profile: &Profile) -> Result<(), String> {
 }
 
 pub fn validate_testing_editor_file(path: &Path) -> Result<(), String> {
-    let profile = crate::profile::parse_file(path, &ParseOptions::default())
-        .map_err(|_| "Invalid Testing profile sources".to_owned())?;
-    validate_testing_editor_profile(&profile)
+    validate_section_editor_file(path, "Testing", validate_testing_editor_profile)
 }
 
 pub fn validate_testing_editor_profile(profile: &crate::profile::Profile) -> Result<(), String> {
@@ -101,28 +100,23 @@ pub fn update_testing_editor_source(
     declarations: &[ProfileEntryValueChange],
     fragment: bool,
 ) -> Result<String, String> {
-    let entries = crate::profile::testing_profile_entries(source)
-        .map_err(|_| "Invalid Testing source declarations".to_owned())?;
-    if changes.iter().any(|change| {
-        declarations.iter().any(|declaration| {
-            entries.iter().any(|entry| {
-                entry.line == declaration.line && entry.key.eq_ignore_ascii_case(&change.key)
-            })
-        })
-    }) {
-        return Err("Testing field cannot be edited in both forms at once".into());
-    }
-    let updated = crate::profile::update_testing_profile_entry_values(source, declarations)
-        .map_err(|_| "Invalid or stale Testing declaration edit".to_owned())?;
-    let updated = crate::profile::update_testing_profile_values(&updated, changes)
-        .map_err(|_| "Invalid or stale Testing field edit".to_owned())?;
-    let profile = parse_source(&updated)?;
-    if fragment {
-        validate_fields(&profile)?;
-    } else {
-        validate_complete(&profile)?;
-    }
-    Ok(updated)
+    update_dual_form_section_source(
+        "Testing",
+        source,
+        changes,
+        declarations,
+        crate::profile::testing_profile_entries,
+        crate::profile::update_testing_profile_entry_values,
+        crate::profile::update_testing_profile_values,
+        |updated| {
+            let profile = parse_source(updated)?;
+            if fragment {
+                validate_fields(&profile)
+            } else {
+                validate_complete(&profile)
+            }
+        },
+    )
 }
 
 #[cfg(test)]

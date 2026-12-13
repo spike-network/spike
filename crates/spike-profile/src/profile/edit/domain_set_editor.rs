@@ -128,20 +128,17 @@ pub fn serialize_domain_set_definition(
 }
 
 pub fn edit_domain_set_entry(source: &str, mutation: DomainSetMutation) -> Result<String, String> {
+    use crate::profile::line_ops::{detect_newline, split_line_ending, swap_physical_lines};
     let entries = domain_set_entries(source)?;
     let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = detect_newline(source);
     let checked_line = |line: usize, expected: &str| -> Result<usize, String> {
         entries
             .iter()
             .position(|entry| entry.line == line && entry.raw_line == expected)
             .ok_or_else(|| "domain set entry changed; reopen the editor".into())
     };
-    match mutation {
+    let result = match mutation {
         DomainSetMutation::Add {
             value,
             before_line,
@@ -163,6 +160,7 @@ pub fn edit_domain_set_entry(source: &str, mutation: DomainSetMutation) -> Resul
                 last.push_str(newline);
             }
             lines.insert(index, format!("{value}{newline}"));
+            lines.concat()
         }
         DomainSetMutation::Update {
             line,
@@ -172,18 +170,13 @@ pub fn edit_domain_set_entry(source: &str, mutation: DomainSetMutation) -> Resul
             checked_line(line, &expected_raw_line)?;
             rule_type(&value)?;
             let old = &lines[line - 1];
-            let ending = if old.ends_with("\r\n") {
-                "\r\n"
-            } else if old.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
+            let (_, ending) = split_line_ending(old);
             let indentation: String = old
                 .chars()
                 .take_while(|c| matches!(c, ' ' | '\t'))
                 .collect();
             lines[line - 1] = format!("{indentation}{value}{ending}");
+            lines.concat()
         }
         DomainSetMutation::Delete {
             line,
@@ -191,6 +184,7 @@ pub fn edit_domain_set_entry(source: &str, mutation: DomainSetMutation) -> Resul
         } => {
             checked_line(line, &expected_raw_line)?;
             lines.remove(line - 1);
+            lines.concat()
         }
         DomainSetMutation::Move {
             line,
@@ -205,26 +199,9 @@ pub fn edit_domain_set_entry(source: &str, mutation: DomainSetMutation) -> Resul
                 .checked_add_signed(direction as isize)
                 .filter(|other| *other < entries.len())
                 .ok_or("domain set move is out of bounds")?;
-            let first = line - 1;
-            let second = entries[other].line - 1;
-            // Line endings belong to their physical positions, including EOF.
-            let body = |text: &str| text.trim_end_matches(['\r', '\n']).to_string();
-            let ending = |text: &str| {
-                if text.ends_with("\r\n") {
-                    "\r\n"
-                } else if text.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                }
-            };
-            let a = format!("{}{}", body(&lines[second]), ending(&lines[first]));
-            let b = format!("{}{}", body(&lines[first]), ending(&lines[second]));
-            lines[first] = a;
-            lines[second] = b;
+            swap_physical_lines(source, line, entries[other].line)
         }
-    }
-    let result = lines.concat();
+    };
     domain_set_entries(&result)?;
     Ok(result)
 }

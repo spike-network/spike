@@ -1,6 +1,7 @@
 //! Offline, annotation-preserving policy group editing for native clients.
 
-use crate::profile::{Entry, ParseOptions, parse_group_body, parse_physical_str, parse_str};
+use crate::profile::base::{NamedPolicySpec, PROXY_POLICY_SPEC};
+use crate::profile::parse_group_body;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,15 @@ pub fn replace_group_network_conditions(
     Ok(result)
 }
 
+const GROUP_POLICY_SPEC: NamedPolicySpec<GroupDefinition> = NamedPolicySpec {
+    section: "Proxy Group",
+    label: "group",
+    validate_mutations: true,
+    underlying_proxy_delete_error: "cannot delete group: a proxy uses it as underlying-proxy",
+    parse: parse_group_definition,
+    serialize: serialize_group_definition,
+};
+
 /// Remove only the selected proxy declaration, rejecting newly invalid local references.
 /// Includes and external resources are never opened by this offline editor.
 pub fn delete_proxy_profile_entry(
@@ -82,47 +92,7 @@ pub fn delete_proxy_profile_entry(
     line: usize,
     expected_raw_line: &str,
 ) -> Result<String, String> {
-    let selected = crate::profile::proxy_profile_entries(source)?
-        .into_iter()
-        .find(|entry| entry.line == line)
-        .ok_or("proxy declaration moved or was removed; reopen the editor")?;
-    if selected.raw_line != expected_raw_line {
-        return Err("proxy declaration changed outside the editor; reopen the editor".into());
-    }
-    let offset: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum();
-    let mut result = source.to_string();
-    result.replace_range(offset..offset + selected.raw_line.len(), "");
-    crate::profile::proxy_profile_entries(&result)?;
-    let options = ParseOptions::physical();
-    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-    let mut candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
-    if !candidate
-        .all_policy_names()
-        .iter()
-        .any(|name| name == &selected.name)
-    {
-        result =
-            crate::profile::ponte_editor::remove_policy_references(&result, &selected.name, None)?
-                .0;
-        candidate = parse_str(&result, &options).map_err(|error| error.to_string())?;
-        for entry in crate::profile::proxy_profile_entries(&result)? {
-            if let Some(definition) = entry.definition
-                && definition.parameters.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("underlying-proxy") && value == &selected.name
-                })
-            {
-                return Err(
-                    "cannot delete proxy: another proxy uses it as underlying-proxy".into(),
-                );
-            }
-        }
-    }
-    crate::profile::base::validate_local_edit(&original, &candidate)?;
-    Ok(result)
+    PROXY_POLICY_SPEC.delete(source, line, expected_raw_line)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -146,39 +116,19 @@ pub fn parse_group_definition(body: &str) -> Result<GroupDefinition, String> {
 }
 
 pub fn group_profile_entries(source: &str) -> Result<Vec<GroupProfileEntry>, String> {
-    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
-    let mut result = Vec::new();
-    for section in profile.sections_named("Proxy Group") {
-        for entry in &section.entries {
-            if let Entry::Named {
-                name,
-                body,
-                requirement,
-                line,
-                ..
-            } = entry
-            {
-                let (definition, error) = match parse_group_definition(body) {
-                    Ok(definition) => (Some(definition), None),
-                    Err(error) => (None, Some(error)),
-                };
-                result.push(GroupProfileEntry {
-                    line: *line,
-                    name: name.clone(),
-                    body: body.clone(),
-                    raw_line: lines
-                        .get(line - 1)
-                        .ok_or("group source line is missing")?
-                        .to_string(),
-                    requirement: requirement.clone(),
-                    definition,
-                    error,
-                });
-            }
-        }
-    }
-    Ok(result)
+    Ok(GROUP_POLICY_SPEC
+        .entries(source)?
+        .into_iter()
+        .map(|entry| GroupProfileEntry {
+            line: entry.line,
+            name: entry.name,
+            body: entry.body,
+            raw_line: entry.raw_line,
+            requirement: entry.requirement,
+            definition: entry.definition,
+            error: entry.error,
+        })
+        .collect())
 }
 
 pub fn serialize_group_definition(definition: &GroupDefinition) -> Result<String, String> {
@@ -229,65 +179,7 @@ pub fn update_group_profile_entry(
     expected_raw_line: &str,
     definition: &GroupDefinition,
 ) -> Result<String, String> {
-    let result = replace_group_profile_entry(source, line, expected_raw_line, definition)?;
-    if result != source {
-        validate_group_edit(source, &result)?;
-    }
-    Ok(result)
-}
-
-fn replace_group_profile_entry(
-    source: &str,
-    line: usize,
-    expected_raw_line: &str,
-    definition: &GroupDefinition,
-) -> Result<String, String> {
-    let entries = group_profile_entries(source)?;
-    let selected = entries
-        .iter()
-        .find(|entry| entry.line == line)
-        .ok_or("group declaration moved or was removed; reopen the editor")?;
-    if selected.raw_line != expected_raw_line {
-        return Err("group declaration changed outside the editor; reopen the editor".into());
-    }
-    if selected.definition.as_ref() == Some(definition) {
-        return Ok(source.to_string());
-    }
-    let body = serialize_group_definition(definition)?;
-    let offset: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum();
-    for (start, _) in selected.raw_line.match_indices(&selected.body) {
-        let mut candidate = source.to_string();
-        candidate.replace_range(offset + start..offset + start + selected.body.len(), &body);
-        let Ok(updated) = group_profile_entries(&candidate) else {
-            continue;
-        };
-        if updated.len() == entries.len()
-            && updated.iter().zip(&entries).all(|(new, old)| {
-                if old.line == line {
-                    new.line == old.line
-                        && new.name == old.name
-                        && new.requirement == old.requirement
-                        && new.definition.as_ref() == Some(definition)
-                } else {
-                    new == old
-                }
-            })
-        {
-            return Ok(candidate);
-        }
-    }
-    Err("group source cannot be edited without changing its annotations".into())
-}
-
-fn validate_group_edit(source: &str, candidate: &str) -> Result<(), String> {
-    let options = ParseOptions::physical();
-    let original = parse_str(source, &options).map_err(|error| error.to_string())?;
-    let profile = parse_str(candidate, &options).map_err(|error| error.to_string())?;
-    crate::profile::base::validate_local_edit(&original, &profile)
+    GROUP_POLICY_SPEC.update(source, line, expected_raw_line, definition)
 }
 
 pub fn add_group_profile_entry(
@@ -295,35 +187,7 @@ pub fn add_group_profile_entry(
     name: &str,
     definition: &GroupDefinition,
 ) -> Result<String, String> {
-    crate::profile::base::validate_new_policy_name(source, name)?;
-    let body = serialize_group_definition(definition)?;
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let declaration = format!("{name} = {body}{newline}");
-    let rows = group_profile_entries(&format!("[Proxy Group]{newline}{declaration}"))?;
-    if rows.len() != 1
-        || rows[0].name != name
-        || rows[0].requirement.is_some()
-        || rows[0].definition.as_ref() != Some(definition)
-    {
-        return Err(
-            "group name or fields cannot be represented without changing their meaning".into(),
-        );
-    }
-    let result =
-        crate::profile::base::insert_profile_declaration(source, "Proxy Group", &declaration)?;
-    let rows = group_profile_entries(&result)?;
-    if !rows
-        .iter()
-        .any(|row| row.name == name && row.definition.as_ref() == Some(definition))
-    {
-        return Err("group insertion did not produce the expected declaration".into());
-    }
-    validate_group_edit(source, &result)?;
-    Ok(result)
+    GROUP_POLICY_SPEC.add(source, name, definition)
 }
 
 pub fn duplicate_group_profile_entry(
@@ -333,67 +197,7 @@ pub fn duplicate_group_profile_entry(
     name: &str,
     definition: &GroupDefinition,
 ) -> Result<String, String> {
-    crate::profile::base::validate_new_policy_name(source, name)?;
-    let selected = checked_group_entry(source, line, expected_raw_line)?;
-    let newline = if selected.raw_line.ends_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let header = format!("[Proxy Group]{newline}");
-    for mut copy in crate::profile::base::renamed_declaration_candidates(
-        &selected.raw_line,
-        &selected.name,
-        &selected.body,
-        selected.requirement.as_deref(),
-        name,
-    ) {
-        if !copy.ends_with('\n') {
-            copy.push_str(newline);
-        }
-        let document = format!("{header}{copy}");
-        let Ok(rows) = group_profile_entries(&document) else {
-            continue;
-        };
-        if rows.len() != 1
-            || rows[0].name != name
-            || rows[0].body != selected.body
-            || rows[0].requirement != selected.requirement
-        {
-            continue;
-        }
-        let updated = replace_group_profile_entry(&document, 2, &rows[0].raw_line, definition)?;
-        let declaration = updated
-            .strip_prefix(&header)
-            .ok_or("duplicate header changed")?;
-        let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
-        let prefix = if source[..offset].ends_with('\n') {
-            ""
-        } else {
-            newline
-        };
-        let mut result = source.to_string();
-        result.insert_str(offset, &format!("{prefix}{declaration}"));
-        group_profile_entries(&result)?;
-        validate_group_edit(source, &result)?;
-        return Ok(result);
-    }
-    Err("group source cannot be duplicated without changing its annotations".into())
-}
-
-fn checked_group_entry(
-    source: &str,
-    line: usize,
-    expected_raw_line: &str,
-) -> Result<GroupProfileEntry, String> {
-    let selected = group_profile_entries(source)?
-        .into_iter()
-        .find(|row| row.line == line)
-        .ok_or("group declaration moved or was removed; reopen the editor")?;
-    if selected.raw_line != expected_raw_line {
-        return Err("group declaration changed outside the editor; reopen the editor".into());
-    }
-    Ok(selected)
+    GROUP_POLICY_SPEC.duplicate(source, line, expected_raw_line, name, definition)
 }
 
 pub fn delete_group_profile_entry(
@@ -401,35 +205,7 @@ pub fn delete_group_profile_entry(
     line: usize,
     expected_raw_line: &str,
 ) -> Result<String, String> {
-    let selected = checked_group_entry(source, line, expected_raw_line)?;
-    let offset: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum();
-    let mut result = source.to_string();
-    result.replace_range(offset..offset + selected.raw_line.len(), "");
-    let profile = parse_physical_str(&result).map_err(|error| error.to_string())?;
-    if !profile
-        .all_policy_names()
-        .iter()
-        .any(|name| name == &selected.name)
-    {
-        result =
-            crate::profile::ponte_editor::remove_policy_references(&result, &selected.name, None)?
-                .0;
-        for entry in crate::profile::proxy_profile_entries(&result)? {
-            if let Some(definition) = entry.definition
-                && definition.parameters.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("underlying-proxy") && value == &selected.name
-                })
-            {
-                return Err("cannot delete group: a proxy uses it as underlying-proxy".into());
-            }
-        }
-    }
-    validate_group_edit(source, &result)?;
-    Ok(result)
+    GROUP_POLICY_SPEC.delete(source, line, expected_raw_line)
 }
 
 #[cfg(test)]

@@ -1,7 +1,11 @@
 //! Source-only DHCP settings. This editor does not implement a DHCP service.
 
+use crate::profile::general_editor::{
+    update_dhcp_profile_entry_values, update_dhcp_profile_values, update_dual_form_section_source,
+    validate_section_editor_file,
+};
 use crate::profile::section_keys::DHCP_EDITOR_KEYS;
-use crate::profile::{ParseOptions, ProfileEntryValueChange, ProfileValueChange};
+use crate::profile::{ProfileEntryValueChange, ProfileValueChange};
 use serde::Serialize;
 use std::path::Path;
 
@@ -71,9 +75,7 @@ fn validate_entries(source: &str) -> Result<(), String> {
 }
 
 pub fn validate_dhcp_editor_file(path: &Path) -> Result<(), String> {
-    let profile = crate::profile::parse_file(path, &ParseOptions::default())
-        .map_err(|_| "Invalid DHCP profile sources")?;
-    validate_dhcp_editor_profile(&profile)
+    validate_section_editor_file(path, "DHCP", validate_dhcp_editor_profile)
 }
 
 pub fn validate_dhcp_editor_profile(profile: &crate::profile::Profile) -> Result<(), String> {
@@ -86,24 +88,16 @@ pub fn update_dhcp_editor_source(
     changes: &[ProfileValueChange],
     declarations: &[ProfileEntryValueChange],
 ) -> Result<String, String> {
-    let entries = crate::profile::dhcp_profile_entries(source)
-        .map_err(|_| "Invalid DHCP source declarations")?;
-    if changes.iter().any(|change| {
-        declarations.iter().any(|declaration| {
-            entries.iter().any(|entry| {
-                entry.line == declaration.line && entry.key.eq_ignore_ascii_case(&change.key)
-            })
-        })
-    }) {
-        return Err("DHCP field cannot be edited in both forms at once".into());
-    }
-    let updated =
-        crate::profile::general_editor::update_dhcp_profile_entry_values(source, declarations)
-            .map_err(|_| "Invalid or stale DHCP declaration edit")?;
-    let updated = crate::profile::general_editor::update_dhcp_profile_values(&updated, changes)
-        .map_err(|_| "Invalid or stale DHCP field edit")?;
-    validate_entries(&updated)?;
-    Ok(updated)
+    update_dual_form_section_source(
+        "DHCP",
+        source,
+        changes,
+        declarations,
+        crate::profile::dhcp_profile_entries,
+        update_dhcp_profile_entry_values,
+        update_dhcp_profile_values,
+        validate_entries,
+    )
 }
 
 #[cfg(test)]

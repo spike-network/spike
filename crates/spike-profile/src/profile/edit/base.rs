@@ -1,8 +1,11 @@
 //! Lossless structural proxy editing shared by native clients.
 
+use crate::profile::line_ops::{
+    delete_physical_line, detect_newline, line_offset, replace_body_preserving_annotations,
+};
 use crate::profile::{
-    BUILTIN_POLICIES, Entry, ParseOptions, ProxyDefinition, ProxyLayout, lookup_proxy_type,
-    parse_physical_str, parse_proxy_body, parse_str,
+    BUILTIN_POLICIES, Entry, ProxyDefinition, ProxyLayout, lookup_proxy_type, parse_physical_str,
+    parse_proxy_body,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -36,46 +39,331 @@ pub struct ProxyProfileEntry {
     pub error: Option<String>,
 }
 
-/// Read only declarations in this source. Includes are retained, never opened.
-pub fn proxy_profile_entries(source: &str) -> Result<Vec<ProxyProfileEntry>, String> {
-    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
-    let mut entries = Vec::new();
-    for section in profile
-        .sections
-        .iter()
-        .filter(|section| section.name == "Proxy")
-    {
-        for entry in &section.entries {
-            if let Entry::Named {
-                name,
-                body,
-                requirement,
-                line,
-                ..
-            } = entry
-            {
-                let parsed = parse_proxy_definition(body);
-                let (definition, error) = match parsed {
-                    Ok(definition) => (Some(definition), None),
-                    Err(error) => (None, Some(error)),
-                };
-                entries.push(ProxyProfileEntry {
-                    line: *line,
-                    name: name.clone(),
-                    body: body.clone(),
-                    raw_line: lines
-                        .get(line - 1)
-                        .ok_or("proxy source line is missing")?
-                        .to_string(),
-                    requirement: requirement.clone(),
-                    definition,
-                    error,
-                });
+pub(in crate::profile) struct NamedPolicySpec<D> {
+    pub section: &'static str,
+    pub label: &'static str,
+    pub validate_mutations: bool,
+    pub underlying_proxy_delete_error: &'static str,
+    pub parse: fn(&str) -> Result<D, String>,
+    pub serialize: fn(&D) -> Result<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::profile) struct NamedPolicyEntry<D> {
+    pub line: usize,
+    pub name: String,
+    pub body: String,
+    pub raw_line: String,
+    pub requirement: Option<String>,
+    pub definition: Option<D>,
+    pub error: Option<String>,
+}
+
+impl<D: PartialEq> NamedPolicySpec<D> {
+    pub(in crate::profile) fn entries(
+        &self,
+        source: &str,
+    ) -> Result<Vec<NamedPolicyEntry<D>>, String> {
+        let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
+        let lines: Vec<_> = source.split_inclusive('\n').collect();
+        let mut entries = Vec::new();
+        for section in profile.sections_named(self.section) {
+            for entry in &section.entries {
+                if let Entry::Named {
+                    name,
+                    body,
+                    requirement,
+                    line,
+                    ..
+                } = entry
+                {
+                    let (definition, error) = match (self.parse)(body) {
+                        Ok(definition) => (Some(definition), None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    entries.push(NamedPolicyEntry {
+                        line: *line,
+                        name: name.clone(),
+                        body: body.clone(),
+                        raw_line: lines
+                            .get(line - 1)
+                            .ok_or_else(|| format!("{} source line is missing", self.label))?
+                            .to_string(),
+                        requirement: requirement.clone(),
+                        definition,
+                        error,
+                    });
+                }
             }
         }
+        Ok(entries)
     }
-    Ok(entries)
+
+    fn checked_entry(
+        &self,
+        source: &str,
+        line: usize,
+        expected_raw_line: &str,
+    ) -> Result<NamedPolicyEntry<D>, String> {
+        let selected = self
+            .entries(source)?
+            .into_iter()
+            .find(|entry| entry.line == line)
+            .ok_or_else(|| {
+                format!(
+                    "{} declaration moved or was removed; reopen the editor",
+                    self.label
+                )
+            })?;
+        if selected.raw_line != expected_raw_line {
+            return Err(format!(
+                "{} declaration changed outside the editor; reopen the editor",
+                self.label
+            ));
+        }
+        Ok(selected)
+    }
+
+    fn replace(
+        &self,
+        source: &str,
+        line: usize,
+        expected_raw_line: &str,
+        definition: &D,
+    ) -> Result<String, String> {
+        let entries = self.entries(source)?;
+        let selected = entries
+            .iter()
+            .find(|entry| entry.line == line)
+            .ok_or_else(|| {
+                format!(
+                    "{} declaration moved or was removed; reopen the editor",
+                    self.label
+                )
+            })?;
+        if selected.raw_line != expected_raw_line {
+            return Err(format!(
+                "{} declaration changed outside the editor; reopen the editor",
+                self.label
+            ));
+        }
+        if selected.definition.as_ref() == Some(definition) {
+            return Ok(source.to_string());
+        }
+        let body = (self.serialize)(definition)?;
+        // A short body may also occur in the name or an annotation. Reparse each
+        // candidate to prove that only the selected definition changed meaning.
+        replace_body_preserving_annotations(
+            source,
+            line,
+            &selected.raw_line,
+            &selected.body,
+            &body,
+            |candidate| {
+                let Ok(updated) = self.entries(candidate) else {
+                    return Ok(false);
+                };
+                Ok(updated.len() == entries.len()
+                    && updated.iter().zip(&entries).all(|(new, old)| {
+                        if old.line == line {
+                            new.line == old.line
+                                && new.name == old.name
+                                && new.requirement == old.requirement
+                                && new.definition.as_ref() == Some(definition)
+                        } else {
+                            new == old
+                        }
+                    }))
+            },
+            &format!(
+                "{} source cannot be edited without changing its annotations",
+                self.label
+            ),
+        )
+    }
+
+    pub(in crate::profile) fn update(
+        &self,
+        source: &str,
+        line: usize,
+        expected_raw_line: &str,
+        definition: &D,
+    ) -> Result<String, String> {
+        let result = self.replace(source, line, expected_raw_line, definition)?;
+        if self.validate_mutations && result != source {
+            validate_physical_local_edit(source, &result)?;
+        }
+        Ok(result)
+    }
+
+    pub(in crate::profile) fn add(
+        &self,
+        source: &str,
+        name: &str,
+        definition: &D,
+    ) -> Result<String, String> {
+        validate_new_policy_name(source, name)?;
+        let body = (self.serialize)(definition)?;
+        let newline = detect_newline(source);
+        let declaration = format!("{name} = {body}{newline}");
+        let parsed = self.entries(&format!("[{}]{newline}{declaration}", self.section))?;
+        if parsed.len() != 1
+            || parsed[0].name != name
+            || parsed[0].requirement.is_some()
+            || parsed[0].definition.as_ref() != Some(definition)
+        {
+            return Err(format!(
+                "{} name or fields cannot be represented without changing their meaning",
+                self.label
+            ));
+        }
+        let result = insert_profile_declaration(source, self.section, &declaration)?;
+        // Reparse the whole candidate before exposing it to the file transaction.
+        let added = self.entries(&result)?;
+        if !added
+            .iter()
+            .any(|entry| entry.name == name && entry.definition.as_ref() == Some(definition))
+        {
+            return Err(format!(
+                "{} insertion did not produce the expected declaration",
+                self.label
+            ));
+        }
+        if self.validate_mutations {
+            validate_physical_local_edit(source, &result)?;
+        }
+        Ok(result)
+    }
+
+    pub(in crate::profile) fn duplicate(
+        &self,
+        source: &str,
+        line: usize,
+        expected_raw_line: &str,
+        name: &str,
+        definition: &D,
+    ) -> Result<String, String> {
+        validate_new_policy_name(source, name)?;
+        let selected = self.checked_entry(source, line, expected_raw_line)?;
+        let newline = if selected.raw_line.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let header = format!("[{}]{newline}", self.section);
+        for mut copy in renamed_declaration_candidates(
+            &selected.raw_line,
+            &selected.name,
+            &selected.body,
+            selected.requirement.as_deref(),
+            name,
+        ) {
+            if !copy.ends_with('\n') {
+                copy.push_str(newline);
+            }
+            let document = format!("{header}{copy}");
+            let Ok(rows) = self.entries(&document) else {
+                continue;
+            };
+            if rows.len() != 1
+                || rows[0].name != name
+                || rows[0].body != selected.body
+                || rows[0].requirement != selected.requirement
+            {
+                continue;
+            }
+            let updated = self.replace(&document, 2, &rows[0].raw_line, definition)?;
+            let declaration = updated
+                .strip_prefix(&header)
+                .ok_or("duplicate header changed")?;
+            let offset = line_offset(source, line + 1);
+            let prefix = if source[..offset].ends_with('\n') {
+                ""
+            } else {
+                newline
+            };
+            let mut result = source.to_string();
+            result.insert_str(offset, &format!("{prefix}{declaration}"));
+            self.entries(&result)?;
+            if self.validate_mutations {
+                validate_physical_local_edit(source, &result)?;
+            }
+            return Ok(result);
+        }
+        Err(format!(
+            "{} source cannot be duplicated without changing its annotations",
+            self.label
+        ))
+    }
+
+    pub(in crate::profile) fn delete(
+        &self,
+        source: &str,
+        line: usize,
+        expected_raw_line: &str,
+    ) -> Result<String, String> {
+        let selected = self.checked_entry(source, line, expected_raw_line)?;
+        let mut result = delete_physical_line(source, line, &selected.raw_line);
+        let original = parse_physical_str(source).map_err(|error| error.to_string())?;
+        let mut candidate = parse_physical_str(&result).map_err(|error| error.to_string())?;
+        if !candidate
+            .all_policy_names()
+            .iter()
+            .any(|name| name == &selected.name)
+        {
+            result = crate::profile::ponte_editor::remove_policy_references(
+                &result,
+                &selected.name,
+                None,
+            )?
+            .0;
+            candidate = parse_physical_str(&result).map_err(|error| error.to_string())?;
+            for entry in proxy_profile_entries(&result)? {
+                if let Some(definition) = entry.definition
+                    && definition.parameters.iter().any(|(key, value)| {
+                        key.eq_ignore_ascii_case("underlying-proxy") && value == &selected.name
+                    })
+                {
+                    return Err(self.underlying_proxy_delete_error.into());
+                }
+            }
+        }
+        validate_local_edit(&original, &candidate)?;
+        Ok(result)
+    }
+}
+
+fn validate_physical_local_edit(source: &str, candidate: &str) -> Result<(), String> {
+    let original = parse_physical_str(source).map_err(|error| error.to_string())?;
+    let profile = parse_physical_str(candidate).map_err(|error| error.to_string())?;
+    validate_local_edit(&original, &profile)
+}
+
+pub(in crate::profile) const PROXY_POLICY_SPEC: NamedPolicySpec<ProxyDefinition> =
+    NamedPolicySpec {
+        section: "Proxy",
+        label: "proxy",
+        validate_mutations: false,
+        underlying_proxy_delete_error: "cannot delete proxy: another proxy uses it as underlying-proxy",
+        parse: parse_proxy_definition,
+        serialize: serialize_proxy_definition,
+    };
+
+/// Read only declarations in this source. Includes are retained, never opened.
+pub fn proxy_profile_entries(source: &str) -> Result<Vec<ProxyProfileEntry>, String> {
+    Ok(PROXY_POLICY_SPEC
+        .entries(source)?
+        .into_iter()
+        .map(|entry| ProxyProfileEntry {
+            line: entry.line,
+            name: entry.name,
+            body: entry.body,
+            raw_line: entry.raw_line,
+            requirement: entry.requirement,
+            definition: entry.definition,
+            error: entry.error,
+        })
+        .collect())
 }
 
 /// Replace one declaration while preserving its name, annotations and line ending.
@@ -86,47 +374,7 @@ pub fn update_proxy_profile_entry(
     expected_raw_line: &str,
     definition: &ProxyDefinition,
 ) -> Result<String, String> {
-    let entries = proxy_profile_entries(source)?;
-    let selected = entries
-        .iter()
-        .find(|entry| entry.line == line)
-        .ok_or("proxy declaration moved or was removed; reopen the editor")?;
-    if selected.raw_line != expected_raw_line {
-        return Err("proxy declaration changed outside the editor; reopen the editor".into());
-    }
-    if selected.definition.as_ref() == Some(definition) {
-        return Ok(source.to_string());
-    }
-    let body = serialize_proxy_definition(definition)?;
-    let offset: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum();
-    // A short body may also occur in the name or an annotation. Reparse each
-    // candidate to prove that only the selected definition changed meaning.
-    for (start, _) in selected.raw_line.match_indices(&selected.body) {
-        let mut candidate = source.to_string();
-        candidate.replace_range(offset + start..offset + start + selected.body.len(), &body);
-        let Ok(updated) = proxy_profile_entries(&candidate) else {
-            continue;
-        };
-        if updated.len() == entries.len()
-            && updated.iter().zip(&entries).all(|(new, old)| {
-                if old.line == line {
-                    new.line == old.line
-                        && new.name == old.name
-                        && new.requirement == old.requirement
-                        && new.definition.as_ref() == Some(definition)
-                } else {
-                    new == old
-                }
-            })
-        {
-            return Ok(candidate);
-        }
-    }
-    Err("proxy source cannot be edited without changing its annotations".into())
+    PROXY_POLICY_SPEC.update(source, line, expected_raw_line, definition)
 }
 
 pub(in crate::profile) fn validate_new_policy_name(source: &str, name: &str) -> Result<(), String> {
@@ -166,34 +414,7 @@ pub fn add_proxy_profile_entry(
     name: &str,
     definition: &ProxyDefinition,
 ) -> Result<String, String> {
-    validate_new_policy_name(source, name)?;
-    let body = serialize_proxy_definition(definition)?;
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let declaration = format!("{name} = {body}{newline}");
-    let parsed = proxy_profile_entries(&format!("[Proxy]{newline}{declaration}"))?;
-    if parsed.len() != 1
-        || parsed[0].name != name
-        || parsed[0].requirement.is_some()
-        || parsed[0].definition.as_ref() != Some(definition)
-    {
-        return Err(
-            "proxy name or fields cannot be represented without changing their meaning".into(),
-        );
-    }
-    let result = insert_profile_declaration(source, "Proxy", &declaration)?;
-    // Reparse the whole candidate before exposing it to the file transaction.
-    let added = proxy_profile_entries(&result)?;
-    if !added
-        .iter()
-        .any(|entry| entry.name == name && entry.definition.as_ref() == Some(definition))
-    {
-        return Err("proxy insertion did not produce the expected declaration".into());
-    }
-    Ok(result)
+    PROXY_POLICY_SPEC.add(source, name, definition)
 }
 
 pub(in crate::profile) fn insert_profile_declaration(
@@ -210,11 +431,7 @@ pub(in crate::profile) fn insert_named_profile_declaration(
     arg: Option<&str>,
     declaration: &str,
 ) -> Result<String, String> {
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = detect_newline(source);
     let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
     let mut result = source.to_string();
     if let Some(index) = profile
@@ -222,14 +439,12 @@ pub(in crate::profile) fn insert_named_profile_declaration(
         .iter()
         .position(|section| section.name == section_name && section.arg.as_deref() == arg)
     {
-        let line_offset =
-            |line: usize| -> usize { source.split_inclusive('\n').take(line).map(str::len).sum() };
         let mut offset = profile
             .sections
             .get(index + 1)
-            .map_or(source.len(), |section| line_offset(section.line - 1));
+            .map_or(source.len(), |section| line_offset(source, section.line));
         // Keep blank lines separating this section from the next one below the new declaration.
-        let body_start = line_offset(profile.sections[index].line);
+        let body_start = line_offset(source, profile.sections[index].line + 1);
         while offset > body_start && source[..offset].ends_with('\n') {
             let start = source[..offset - 1].rfind('\n').map_or(0, |end| end + 1);
             if start < body_start || !source[start..offset].trim().is_empty() {
@@ -246,11 +461,7 @@ pub(in crate::profile) fn insert_named_profile_declaration(
     } else if arg.is_some() && !profile.sections.is_empty() {
         // Keep separators inside the new section, so scoped edits can verify
         // that every byte outside it (including the preamble) is unchanged.
-        let offset: usize = source
-            .split_inclusive('\n')
-            .take(profile.sections[0].line - 1)
-            .map(str::len)
-            .sum();
+        let offset = line_offset(source, profile.sections[0].line);
         let header = format!("{section_name} {}", arg.unwrap_or_default());
         result.insert_str(
             offset,
@@ -282,57 +493,7 @@ pub fn duplicate_proxy_profile_entry(
     name: &str,
     definition: &ProxyDefinition,
 ) -> Result<String, String> {
-    validate_new_policy_name(source, name)?;
-    let selected = proxy_profile_entries(source)?
-        .into_iter()
-        .find(|entry| entry.line == line)
-        .ok_or("proxy declaration moved or was removed; reopen the editor")?;
-    if selected.raw_line != expected_raw_line {
-        return Err("proxy declaration changed outside the editor; reopen the editor".into());
-    }
-    let newline = if selected.raw_line.ends_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let header = format!("[Proxy]{newline}");
-    for mut copy in renamed_declaration_candidates(
-        &selected.raw_line,
-        &selected.name,
-        &selected.body,
-        selected.requirement.as_deref(),
-        name,
-    ) {
-        if !copy.ends_with('\n') {
-            copy.push_str(newline);
-        }
-        let document = format!("{header}{copy}");
-        let Ok(rows) = proxy_profile_entries(&document) else {
-            continue;
-        };
-        if rows.len() != 1
-            || rows[0].name != name
-            || rows[0].body != selected.body
-            || rows[0].requirement != selected.requirement
-        {
-            continue;
-        }
-        let updated = update_proxy_profile_entry(&document, 2, &rows[0].raw_line, definition)?;
-        let declaration = updated
-            .strip_prefix(&header)
-            .ok_or("duplicate header changed")?;
-        let offset: usize = source.split_inclusive('\n').take(line).map(str::len).sum();
-        let prefix = if source[..offset].ends_with('\n') {
-            ""
-        } else {
-            newline
-        };
-        let mut result = source.to_string();
-        result.insert_str(offset, &format!("{prefix}{declaration}"));
-        proxy_profile_entries(&result)?;
-        return Ok(result);
-    }
-    Err("proxy source cannot be duplicated without changing its annotations".into())
+    PROXY_POLICY_SPEC.duplicate(source, line, expected_raw_line, name, definition)
 }
 
 pub(in crate::profile) fn renamed_declaration_candidates<'a>(
@@ -468,12 +629,11 @@ pub(in crate::profile) fn validate_source_edit(
     {
         return Err("managed profiles are read-only; create a local copy first".into());
     }
-    let options = ParseOptions::physical();
-    let mut candidate = parse_str(source, &options).map_err(|error| error.to_string())?;
+    let mut candidate = parse_physical_str(source).map_err(|error| error.to_string())?;
     // A malformed original has no reliable semantic baseline; a repair must
     // pass validation against an empty document rather than retain old errors.
-    let mut original = parse_str(original, &options)
-        .or_else(|_| parse_str("", &options))
+    let mut original = parse_physical_str(original)
+        .or_else(|_| parse_physical_str(""))
         .map_err(|error| error.to_string())?;
     if local_testing_sources {
         for profile in [&mut original, &mut candidate] {

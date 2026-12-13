@@ -387,13 +387,10 @@ fn selected<'a>(
         .ok_or_else(|| "ruleset source changed; reload before editing".into())
 }
 
-fn offset(source: &str, line: usize) -> usize {
-    source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum()
-}
+use crate::profile::line_ops::{
+    check_document_size, delete_physical_line, detect_newline, insert_line_before,
+    replace_body_preserving_annotations, split_line_ending, swap_physical_lines,
+};
 
 /// Replace the declaration of `entry`, keeping its comment and annotations.
 fn replace_member(
@@ -404,28 +401,29 @@ fn replace_member(
     definition: &RulesetDefinition,
 ) -> Result<String, String> {
     let body = serialize_ruleset_definition(definition)?;
-    let start = offset(source, entry.line);
-    for (position, _) in entry.raw_line.match_indices(&entry.body) {
-        let mut candidate = source.to_string();
-        candidate.replace_range(start + position..start + position + entry.body.len(), &body);
-        let updated = ruleset_profile_entries(&candidate, name)?;
-        if updated.len() == entries.len()
-            && updated.iter().zip(entries).all(|(new, old)| {
-                if old.line == entry.line {
-                    new.line == old.line
-                        && new.section_line == old.section_line
-                        && new.requirement == old.requirement
-                        && new.comment == old.comment
-                        && new.definition.as_ref() == Some(definition)
-                } else {
-                    new == old
-                }
-            })
-        {
-            return Ok(candidate);
-        }
-    }
-    Err("ruleset edit would alter annotations".into())
+    replace_body_preserving_annotations(
+        source,
+        entry.line,
+        &entry.raw_line,
+        &entry.body,
+        &body,
+        |candidate| {
+            let updated = ruleset_profile_entries(candidate, name)?;
+            Ok(updated.len() == entries.len()
+                && updated.iter().zip(entries).all(|(new, old)| {
+                    if old.line == entry.line {
+                        new.line == old.line
+                            && new.section_line == old.section_line
+                            && new.requirement == old.requirement
+                            && new.comment == old.comment
+                            && new.definition.as_ref() == Some(definition)
+                    } else {
+                        new == old
+                    }
+                }))
+        },
+        "ruleset edit would alter annotations",
+    )
 }
 
 /// Set or remove (`""`) the inline comment of the member on `line`, keeping
@@ -439,11 +437,10 @@ fn replace_member_comment(
     let before = ruleset_profile_entries(source, name)?;
     let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_string).collect();
     let raw = lines.get(line - 1).ok_or("ruleset line is missing")?;
-    let content = raw.trim_end_matches(['\r', '\n']);
+    let (content, ending) = split_line_ending(raw);
     lines[line - 1] = format!(
-        "{}{}",
+        "{}{ending}",
         crate::profile::base::replace_inline_comment(content, comment)?,
-        &raw[content.len()..]
     );
     let result = lines.concat();
     let after = ruleset_profile_entries(&result, name)?;
@@ -486,16 +483,11 @@ pub fn edit_ruleset_profile_entry(
                 &serialize_ruleset_definition(definition)?,
                 comment.as_deref(),
             )?;
-            let newline = if source.contains("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
-            let declaration = format!("{body}{newline}");
+            let declaration = format!("{body}{}", detect_newline(source));
             match (before_line, expected_raw_line) {
                 (Some(line), Some(raw)) => {
                     let entry = selected(&entries, *line, raw)?;
-                    result.insert_str(offset(source, entry.line), &declaration);
+                    result = insert_line_before(source, entry.line, &declaration);
                 }
                 (None, None) => {
                     result = crate::profile::base::insert_named_profile_declaration(
@@ -533,8 +525,7 @@ pub fn edit_ruleset_profile_entry(
             expected_raw_line,
         } => {
             let entry = selected(&entries, *line, expected_raw_line)?;
-            let start = offset(source, *line);
-            result.replace_range(start..start + entry.raw_line.len(), "");
+            result = delete_physical_line(source, *line, &entry.raw_line);
         }
         RulesetProfileMutation::Move {
             line,
@@ -560,24 +551,10 @@ pub fn edit_ruleset_profile_entry(
             {
                 return Err("ruleset members cannot be moved across includes".into());
             }
-            let mut lines: Vec<_> = source.split_inclusive('\n').map(str::to_string).collect();
-            let content = |raw: &str| raw.trim_end_matches(['\r', '\n']).to_string();
-            lines[entry.line - 1] = format!(
-                "{}{}",
-                content(&target.raw_line),
-                &entry.raw_line[content(&entry.raw_line).len()..]
-            );
-            lines[target.line - 1] = format!(
-                "{}{}",
-                content(&entry.raw_line),
-                &target.raw_line[content(&target.raw_line).len()..]
-            );
-            result = lines.concat();
+            result = swap_physical_lines(source, entry.line, target.line);
         }
     }
-    if result.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
-        return Err("edited profile exceeds the document size limit".into());
-    }
+    check_document_size(&result)?;
     ruleset_profile_entries(&result, name)?;
     crate::profile::validate_profile_source_edit(source, &result)?;
     Ok(result)

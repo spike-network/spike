@@ -32,6 +32,8 @@ mod ip_rewrite;
 mod keystore_editor;
 #[path = "policy_edit/keystore_rename.rs"]
 mod keystore_rename;
+#[path = "edit/line_ops.rs"]
+mod line_ops;
 #[path = "linked/linked_editor.rs"]
 mod linked_editor;
 #[path = "linked/linked_graph.rs"]

@@ -1,8 +1,10 @@
 //! Physical-line key/value edits for native forms, without expanding other files.
 
+use crate::profile::line_ops::{check_document_size, detect_newline, split_line_ending};
 use crate::profile::{Entry, check_general_value, lookup_general_key, parse_physical_str};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileKeyValueEntry {
@@ -145,18 +147,163 @@ impl<'a> EditableSection<'a> {
     }
 }
 
-pub fn update_general_profile_entry_values(
-    source: &str,
-    changes: &[GeneralEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::General)
+macro_rules! kv_section_api {
+    (
+        $entries_vis:vis $entries:ident,
+        $update_vis:vis $update_vals:ident,
+        $update_entry_vis:vis $update_entries:ident => $section:expr
+    ) => {
+        $entries_vis fn $entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+            key_value_entries(source, $section)
+        }
+        $update_vis fn $update_vals(
+            source: &str,
+            changes: &[ProfileValueChange],
+        ) -> Result<String, String> {
+            update_values(source, changes, $section)
+        }
+        $update_entry_vis fn $update_entries(
+            source: &str,
+            changes: &[ProfileEntryValueChange],
+        ) -> Result<String, String> {
+            update_entry_values(source, changes, $section)
+        }
+    };
+    (
+        named $entries:ident,
+        $update_vals:ident,
+        $update_entries:ident => $variant:ident,
+        $section_name:literal,
+        $allow_includes:expr
+    ) => {
+        pub fn $entries(source: &str, name: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
+            crate::profile::section_keys::check_named_editor_target(
+                source,
+                $section_name,
+                name,
+                $allow_includes,
+            )?;
+            key_value_entries(source, EditableSection::$variant(name))
+        }
+        pub fn $update_vals(
+            source: &str,
+            name: &str,
+            changes: &[ProfileValueChange],
+        ) -> Result<String, String> {
+            crate::profile::section_keys::check_named_editor_target(
+                source,
+                $section_name,
+                name,
+                $allow_includes,
+            )?;
+            update_values(source, changes, EditableSection::$variant(name))
+        }
+        pub fn $update_entries(
+            source: &str,
+            name: &str,
+            changes: &[ProfileEntryValueChange],
+        ) -> Result<String, String> {
+            crate::profile::section_keys::check_named_editor_target(
+                source,
+                $section_name,
+                name,
+                $allow_includes,
+            )?;
+            update_entry_values(source, changes, EditableSection::$variant(name))
+        }
+    };
 }
 
-pub fn update_mitm_profile_entry_values(
+kv_section_api!(
+    pub general_profile_entries,
+    pub update_general_profile_values,
+    pub update_general_profile_entry_values => EditableSection::General
+);
+kv_section_api!(
+    pub mitm_profile_entries,
+    pub update_mitm_profile_values,
+    pub update_mitm_profile_entry_values => EditableSection::Mitm
+);
+kv_section_api!(
+    pub mtproto_profile_entries,
+    pub update_mtproto_profile_values,
+    pub update_mtproto_profile_entry_values => EditableSection::Mtproto
+);
+kv_section_api!(
+    pub testing_profile_entries,
+    pub update_testing_profile_values,
+    pub update_testing_profile_entry_values => EditableSection::Testing
+);
+kv_section_api!(
+    pub dhcp_profile_entries,
+    pub update_dhcp_profile_values,
+    pub update_dhcp_profile_entry_values => EditableSection::Dhcp
+);
+kv_section_api!(
+    pub snell_server_profile_entries,
+    pub(in crate::profile) update_snell_server_profile_values,
+    pub(in crate::profile) update_snell_server_profile_entry_values => EditableSection::SnellServer
+);
+kv_section_api!(
+    pub ponte_profile_entries,
+    pub(in crate::profile) update_ponte_profile_values,
+    pub(in crate::profile) update_ponte_profile_entry_values => EditableSection::Ponte
+);
+kv_section_api!(
+    named wireguard_profile_entries,
+    update_wireguard_profile_values,
+    update_wireguard_profile_entry_values => WireGuard, "WireGuard", false
+);
+kv_section_api!(
+    named wireguard_fragment_entries,
+    update_wireguard_fragment_values,
+    update_wireguard_fragment_entry_values => WireGuard, "WireGuard", true
+);
+kv_section_api!(
+    named tailscale_profile_entries,
+    update_tailscale_profile_values,
+    update_tailscale_profile_entry_values => Tailscale, "Tailscale", true
+);
+
+pub(in crate::profile) fn validate_section_editor_file(
+    path: &Path,
+    label: &str,
+    validate: impl FnOnce(&crate::profile::Profile) -> Result<(), String>,
+) -> Result<(), String> {
+    let profile = crate::profile::parse_file(path, &crate::profile::ParseOptions::default())
+        .map_err(|_| format!("Invalid {label} profile sources"))?;
+    validate(&profile)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::profile) fn update_dual_form_section_source(
+    label: &str,
     source: &str,
-    changes: &[ProfileEntryValueChange],
+    changes: &[ProfileValueChange],
+    declarations: &[ProfileEntryValueChange],
+    entries_fn: fn(&str) -> Result<Vec<ProfileKeyValueEntry>, String>,
+    update_entries_fn: fn(&str, &[ProfileEntryValueChange]) -> Result<String, String>,
+    update_values_fn: fn(&str, &[ProfileValueChange]) -> Result<String, String>,
+    validate: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::Mitm)
+    let entries = entries_fn(source).map_err(|_| format!("Invalid {label} source declarations"))?;
+    if changes.iter().any(|change| {
+        declarations.iter().any(|declaration| {
+            entries.iter().any(|entry| {
+                entry.line == declaration.line && entry.key.eq_ignore_ascii_case(&change.key)
+            })
+        })
+    }) {
+        return Err(format!(
+            "{label} field cannot be edited in both forms at once"
+        ));
+    }
+    let updated = update_entries_fn(source, declarations)
+        .map_err(|_| format!("Invalid or stale {label} declaration edit"))?;
+    let updated = update_values_fn(&updated, changes)
+        .map_err(|_| format!("Invalid or stale {label} field edit"))?;
+    validate(&updated)?;
+    Ok(updated)
 }
 
 fn update_entry_values(
@@ -200,182 +347,6 @@ fn update_entry_values(
     Ok(result)
 }
 
-pub fn general_profile_entries(source: &str) -> Result<Vec<GeneralProfileEntry>, String> {
-    key_value_entries(source, EditableSection::General)
-}
-
-pub fn mitm_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::Mitm)
-}
-
-pub fn mtproto_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::Mtproto)
-}
-
-pub fn testing_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::Testing)
-}
-
-pub fn dhcp_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::Dhcp)
-}
-
-pub fn snell_server_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::SnellServer)
-}
-
-pub fn ponte_profile_entries(source: &str) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    key_value_entries(source, EditableSection::Ponte)
-}
-
-pub(in crate::profile) fn update_ponte_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::Ponte)
-}
-
-pub(in crate::profile) fn update_ponte_profile_entry_values(
-    source: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::Ponte)
-}
-
-pub(in crate::profile) fn update_snell_server_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::SnellServer)
-}
-
-pub(in crate::profile) fn update_snell_server_profile_entry_values(
-    source: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::SnellServer)
-}
-
-pub fn update_dhcp_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::Dhcp)
-}
-
-pub fn update_dhcp_profile_entry_values(
-    source: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::Dhcp)
-}
-
-pub fn update_testing_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::Testing)
-}
-
-pub fn update_testing_profile_entry_values(
-    source: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::Testing)
-}
-
-pub fn update_mtproto_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::Mtproto)
-}
-
-pub fn update_mtproto_profile_entry_values(
-    source: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    update_entry_values(source, changes, EditableSection::Mtproto)
-}
-
-pub fn wireguard_profile_entries(
-    source: &str,
-    name: &str,
-) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    crate::profile::section_keys::check_wireguard_editor_target(source, name)?;
-    key_value_entries(source, EditableSection::WireGuard(name))
-}
-
-pub fn wireguard_fragment_entries(
-    source: &str,
-    name: &str,
-) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "WireGuard", name, true)?;
-    key_value_entries(source, EditableSection::WireGuard(name))
-}
-
-pub fn update_wireguard_fragment_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "WireGuard", name, true)?;
-    update_values(source, changes, EditableSection::WireGuard(name))
-}
-
-pub fn update_wireguard_fragment_entry_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "WireGuard", name, true)?;
-    update_entry_values(source, changes, EditableSection::WireGuard(name))
-}
-
-pub fn tailscale_profile_entries(
-    source: &str,
-    name: &str,
-) -> Result<Vec<ProfileKeyValueEntry>, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "Tailscale", name, true)?;
-    key_value_entries(source, EditableSection::Tailscale(name))
-}
-
-pub fn update_tailscale_profile_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "Tailscale", name, true)?;
-    update_values(source, changes, EditableSection::Tailscale(name))
-}
-
-pub fn update_tailscale_profile_entry_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_named_editor_target(source, "Tailscale", name, true)?;
-    update_entry_values(source, changes, EditableSection::Tailscale(name))
-}
-
-pub fn update_wireguard_profile_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_wireguard_editor_target(source, name)?;
-    update_values(source, changes, EditableSection::WireGuard(name))
-}
-
-pub fn update_wireguard_profile_entry_values(
-    source: &str,
-    name: &str,
-    changes: &[ProfileEntryValueChange],
-) -> Result<String, String> {
-    crate::profile::section_keys::check_wireguard_editor_target(source, name)?;
-    update_entry_values(source, changes, EditableSection::WireGuard(name))
-}
-
 fn key_value_entries(
     source: &str,
     target: EditableSection<'_>,
@@ -414,13 +385,6 @@ fn key_value_entries(
         }
     }
     Ok(entries)
-}
-
-pub fn update_general_profile_values(
-    source: &str,
-    changes: &[GeneralValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::General)
 }
 
 /// Normalize independent, unconditional numeric legacy listeners in an editor draft.
@@ -533,13 +497,6 @@ pub fn migrate_general_proxy_listeners(source: &str) -> Result<String, String> {
     }
 }
 
-pub fn update_mitm_profile_values(
-    source: &str,
-    changes: &[ProfileValueChange],
-) -> Result<String, String> {
-    update_values(source, changes, EditableSection::Mitm)
-}
-
 fn update_values(
     source: &str,
     changes: &[ProfileValueChange],
@@ -611,11 +568,7 @@ fn update_values(
         }
     }
     let mut result = lines.concat();
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = detect_newline(source);
     for addition in additions {
         result = crate::profile::base::insert_named_profile_declaration(
             &result,
@@ -624,9 +577,7 @@ fn update_values(
             &format!("{addition}{newline}"),
         )?;
     }
-    if result.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
-        return Err("edited profile exceeds the document size limit".into());
-    }
+    check_document_size(&result)?;
     // Verify every requested logical value: comments or directives in a value
     // must not silently change how the new declaration is interpreted.
     let updated_entries = key_value_entries(&result, section)?;
@@ -714,18 +665,13 @@ fn replace_value(
 }
 
 pub(in crate::profile) fn retained_comment(raw: &str) -> String {
-    let content = raw.trim_end_matches(['\r', '\n']);
+    let (content, ending) = split_line_ending(raw);
     let Some(comment) = crate::profile::strip_inline_comment(content).1 else {
         return String::new();
     };
     let start = comment.as_ptr() as usize - content.as_ptr() as usize;
     let indent = content.len() - content.trim_start().len();
-    format!(
-        "{}{}{}",
-        &content[..indent],
-        &content[start..],
-        &raw[content.len()..]
-    )
+    format!("{}{}{ending}", &content[..indent], &content[start..])
 }
 
 #[cfg(test)]

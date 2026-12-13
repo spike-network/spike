@@ -117,6 +117,7 @@ pub fn edit_ruleset_resource_entry(
     source: &str,
     mutation: RulesetProfileMutation,
 ) -> Result<String, String> {
+    use crate::profile::line_ops::{detect_newline, split_line_ending, swap_physical_lines};
     let entries = ruleset_resource_entries(source)?;
     let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_owned).collect();
     let checked = |line: usize, raw: &str| {
@@ -133,21 +134,8 @@ pub fn edit_ruleset_resource_entry(
             .any(|entry| entry.line == line && entry.raw_line == raw)
             || checked(line, raw).is_ok()
     };
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let ending = |text: &str| {
-        if text.ends_with("\r\n") {
-            "\r\n"
-        } else if text.ends_with('\n') {
-            "\n"
-        } else {
-            ""
-        }
-    };
-    match mutation {
+    let newline = detect_newline(source);
+    let result = match mutation {
         RulesetProfileMutation::Add {
             definition,
             before_line,
@@ -179,6 +167,7 @@ pub fn edit_ruleset_resource_entry(
                 last.push_str(newline);
             }
             lines.insert(index, format!("{body}{newline}"));
+            lines.concat()
         }
         RulesetProfileMutation::Update {
             line,
@@ -193,7 +182,7 @@ pub fn edit_ruleset_resource_entry(
                 return Ok(source.to_owned());
             }
             let old = &lines[line - 1];
-            let content = old.trim_end_matches(['\r', '\n']);
+            let (content, ending) = split_line_ending(old);
             let member = content.trim_start_matches([' ', '\t']);
             let indentation = &content[..content.len() - member.len()];
             let code = strip_inline_comment(member).0;
@@ -210,7 +199,7 @@ pub fn edit_ruleset_resource_entry(
             let expected = comment.map_or(entry.comment.clone(), |comment| {
                 Some(comment.trim().to_owned()).filter(|comment| !comment.is_empty())
             });
-            updated.push_str(ending(old));
+            updated.push_str(ending);
             lines[line - 1] = updated;
             let result = lines.concat();
             if !ruleset_resource_entries(&result)?.iter().any(|entry| {
@@ -230,6 +219,7 @@ pub fn edit_ruleset_resource_entry(
                 return Err("ruleset source changed; reload before editing".into());
             }
             lines.remove(line - 1);
+            lines.concat()
         }
         RulesetProfileMutation::Move {
             line,
@@ -244,23 +234,9 @@ pub fn edit_ruleset_resource_entry(
                 .checked_add_signed(direction as isize)
                 .filter(|index| *index < entries.len())
                 .ok_or("ruleset member is at the boundary")?;
-            let a = line - 1;
-            let b = entries[other].line - 1;
-            let first = format!(
-                "{}{}",
-                lines[b].trim_end_matches(['\r', '\n']),
-                ending(&lines[a])
-            );
-            let second = format!(
-                "{}{}",
-                lines[a].trim_end_matches(['\r', '\n']),
-                ending(&lines[b])
-            );
-            lines[a] = first;
-            lines[b] = second;
+            swap_physical_lines(source, line, entries[other].line)
         }
-    }
-    let result = lines.concat();
+    };
     ruleset_resource_entries(&result)?;
     Ok(result)
 }

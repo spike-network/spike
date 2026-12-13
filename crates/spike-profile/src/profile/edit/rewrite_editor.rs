@@ -287,13 +287,10 @@ fn selected<'a>(
         .ok_or_else(|| "rewrite changed outside the editor; reopen the editor".into())
 }
 
-fn offset(source: &str, line: usize) -> usize {
-    source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum()
-}
+use crate::profile::line_ops::{
+    check_document_size, delete_physical_line, detect_newline, insert_line_before,
+    replace_body_preserving_annotations, split_line_ending, swap_physical_lines,
+};
 
 pub fn edit_rewrite_profile_entry(
     source: &str,
@@ -313,11 +310,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
 ) -> Result<String, String> {
     crate::profile::validate_profile_source_edit(source, source)?;
     let entries = ordered_profile_entries(source, section)?;
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = detect_newline(source);
     let result = match mutation {
         RewriteProfileMutation::Update {
             line,
@@ -334,32 +327,30 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
             } else {
                 check_body(section, body)?;
                 // Match only the declaration slice that preserves every annotation.
-                let mut replacement = None;
-                for (start, _) in expected_raw_line.match_indices(&entry.body) {
-                    let mut candidate = source.to_string();
-                    let start = offset(source, *line) + start;
-                    candidate.replace_range(start..start + entry.body.len(), body);
-                    let Ok(updated) = ordered_profile_entries(&candidate, section) else {
-                        continue;
-                    };
-                    if updated.len() == entries.len()
-                        && updated.iter().zip(&entries).all(|(new, old)| {
-                            if old.line == *line {
-                                new.line == old.line
-                                    && new.section_line == old.section_line
-                                    && new.requirement == old.requirement
-                                    && new.body == *body
-                            } else {
-                                new == old
-                            }
-                        })
-                    {
-                        replacement = Some(candidate);
-                        break;
-                    }
-                }
-                let replaced = replacement
-                    .ok_or("rewrite cannot be changed without altering its annotations")?;
+                let replaced = replace_body_preserving_annotations(
+                    source,
+                    *line,
+                    expected_raw_line,
+                    &entry.body,
+                    body,
+                    |candidate| {
+                        let Ok(updated) = ordered_profile_entries(candidate, section) else {
+                            return Ok(false);
+                        };
+                        Ok(updated.len() == entries.len()
+                            && updated.iter().zip(&entries).all(|(new, old)| {
+                                if old.line == *line {
+                                    new.line == old.line
+                                        && new.section_line == old.section_line
+                                        && new.requirement == old.requirement
+                                        && new.body == *body
+                                } else {
+                                    new == old
+                                }
+                            }))
+                    },
+                    "rewrite cannot be changed without altering its annotations",
+                )?;
                 apply_comment(&replaced, section, *line, comment.as_deref())?
             }
         }
@@ -377,9 +368,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
             match (before_line, expected_raw_line) {
                 (Some(line), Some(raw)) => {
                     selected(&entries, *line, raw)?;
-                    let mut result = source.to_string();
-                    result.insert_str(offset(source, *line), &declaration);
-                    result
+                    insert_line_before(source, *line, &declaration)
                 }
                 (None, None) => {
                     crate::profile::base::insert_profile_declaration(source, section, &declaration)?
@@ -405,10 +394,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
                 .chain(&disabled)
                 .find(|entry| entry.line == *line && entry.raw_line == *expected_raw_line)
                 .ok_or("rewrite changed outside the editor; reopen the editor")?;
-            let start = offset(source, *line);
-            let mut result = source.to_string();
-            result.replace_range(start..start + entry.raw_line.len(), "");
-            result
+            delete_physical_line(source, *line, &entry.raw_line)
         }
         RewriteProfileMutation::Duplicate {
             line,
@@ -436,10 +422,8 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
             } else {
                 entry.raw_line.clone()
             };
-            let mut result = source.to_string();
-            let raw = format!("{}{newline}", raw.trim_end_matches(['\r', '\n']));
-            result.insert_str(offset(source, *line), &raw);
-            result
+            let raw = format!("{}{newline}", split_line_ending(&raw).0);
+            insert_line_before(source, *line, &raw)
         }
         RewriteProfileMutation::Move {
             line,
@@ -479,19 +463,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
                     "ordered declarations cannot be moved across include boundaries".into(),
                 );
             }
-            let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
-            let content = |raw: &str| raw.trim_end_matches(['\r', '\n']).to_string();
-            lines[entry.line - 1] = format!(
-                "{}{}",
-                content(&target.raw_line),
-                &entry.raw_line[content(&entry.raw_line).len()..]
-            );
-            lines[target.line - 1] = format!(
-                "{}{}",
-                content(&entry.raw_line),
-                &target.raw_line[content(&target.raw_line).len()..]
-            );
-            lines.concat()
+            swap_physical_lines(source, entry.line, target.line)
         }
         RewriteProfileMutation::SetEnabled {
             line,
@@ -552,9 +524,7 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
             result
         }
     };
-    if result.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
-        return Err("edited profile exceeds the document size limit".into());
-    }
+    check_document_size(&result)?;
     ordered_profile_entries(&result, section)?;
     Ok(result)
 }

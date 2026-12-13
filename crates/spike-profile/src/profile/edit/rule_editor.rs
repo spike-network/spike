@@ -246,10 +246,13 @@ fn selected<'a>(
         .ok_or_else(|| "rule changed outside the editor; reopen the editor".into())
 }
 
+use crate::profile::line_ops::{
+    check_document_size, delete_physical_line, detect_newline, insert_line_before, line_offset,
+    replace_body_preserving_annotations, swap_physical_lines,
+};
+
 fn checked(source: String) -> Result<String, String> {
-    if source.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
-        return Err("edited profile exceeds the document size limit".into());
-    }
+    check_document_size(&source)?;
     rule_profile_entries(&source)?;
     Ok(source)
 }
@@ -267,33 +270,31 @@ pub fn update_rule_profile_entry(
         return Ok(source.into());
     }
     let body = serialize_rule_definition(definition)?;
-    let offset: usize = source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum();
-    for (start, _) in raw.match_indices(&entry.body) {
-        let mut result = source.to_string();
-        result.replace_range(offset + start..offset + start + entry.body.len(), &body);
-        let Ok(updated) = rule_profile_entries(&result) else {
-            continue;
-        };
-        if updated.len() == entries.len()
-            && updated.iter().zip(&entries).all(|(new, old)| {
-                if old.line == line {
-                    new.line == old.line
-                        && new.section_line == old.section_line
-                        && new.requirement == old.requirement
-                        && new.definition.as_ref() == Some(definition)
-                } else {
-                    new == old
-                }
-            })
-        {
-            return checked(result);
-        }
-    }
-    Err("rule cannot be changed without altering its annotations".into())
+    let result = replace_body_preserving_annotations(
+        source,
+        line,
+        raw,
+        &entry.body,
+        &body,
+        |candidate| {
+            let Ok(updated) = rule_profile_entries(candidate) else {
+                return Ok(false);
+            };
+            Ok(updated.len() == entries.len()
+                && updated.iter().zip(&entries).all(|(new, old)| {
+                    if old.line == line {
+                        new.line == old.line
+                            && new.section_line == old.section_line
+                            && new.requirement == old.requirement
+                            && new.definition.as_ref() == Some(definition)
+                    } else {
+                        new == old
+                    }
+                }))
+        },
+        "rule cannot be changed without altering its annotations",
+    )?;
+    checked(result)
 }
 
 pub fn add_rule_profile_entry(
@@ -318,21 +319,9 @@ pub fn add_rule_profile_entry(
                 .is_some_and(|definition| definition.rule_type.eq_ignore_ascii_case("FINAL"))
         })
     };
-    let newline = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let declaration = format!("{body}{newline}");
+    let declaration = format!("{body}{}", detect_newline(source));
     let result = if let Some(entry) = entry {
-        let offset: usize = source
-            .split_inclusive('\n')
-            .take(entry.line - 1)
-            .map(str::len)
-            .sum();
-        let mut result = source.to_string();
-        result.insert_str(offset, &declaration);
-        result
+        insert_line_before(source, entry.line, &declaration)
     } else {
         crate::profile::base::insert_profile_declaration(source, "Rule", &declaration)?
     };
@@ -349,10 +338,7 @@ pub fn delete_rule_profile_entry(source: &str, line: usize, raw: &str) -> Result
             .find(|note| note.line == line && note.raw_line == raw)
             .ok_or("rule changed outside the editor; reopen the editor")?;
     }
-    let offset = line_offset(source, line);
-    let mut result = source.to_string();
-    result.replace_range(offset..offset + raw.len(), "");
-    checked(result)
+    checked(delete_physical_line(source, line, raw))
 }
 
 /// Comments a rule out with `#`, or restores a rule disabled that way.
@@ -420,14 +406,6 @@ pub fn set_rule_profile_entry_enabled(
     checked(result)
 }
 
-fn line_offset(source: &str, line: usize) -> usize {
-    source
-        .split_inclusive('\n')
-        .take(line - 1)
-        .map(str::len)
-        .sum()
-}
-
 pub fn move_rule_profile_entry(
     source: &str,
     line: usize,
@@ -451,19 +429,7 @@ pub fn move_rule_profile_entry(
         .get(target_index)
         .filter(|target| target.section_line == entry.section_line)
         .ok_or("rules cannot be moved across section boundaries")?;
-    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
-    let content = |raw: &str| raw.trim_end_matches(['\r', '\n']).to_string();
-    lines[entry.line - 1] = format!(
-        "{}{}",
-        content(&target.raw_line),
-        &entry.raw_line[content(&entry.raw_line).len()..]
-    );
-    lines[target.line - 1] = format!(
-        "{}{}",
-        content(&entry.raw_line),
-        &target.raw_line[content(&target.raw_line).len()..]
-    );
-    checked(lines.concat())
+    checked(swap_physical_lines(source, entry.line, target.line))
 }
 
 #[cfg(test)]

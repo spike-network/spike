@@ -1,7 +1,11 @@
 //! Source-only relay policy settings; no device discovery or mesh service.
 
+use crate::profile::general_editor::{
+    update_dual_form_section_source, update_ponte_profile_entry_values,
+    update_ponte_profile_values, validate_section_editor_file,
+};
 use crate::profile::section_keys::PONTE_EDITOR_KEYS;
-use crate::profile::{ParseOptions, ProfileEntryValueChange, ProfileValueChange};
+use crate::profile::{ProfileEntryValueChange, ProfileValueChange};
 use serde::Serialize;
 use std::path::Path;
 
@@ -47,10 +51,8 @@ pub(in crate::profile) fn references_policy(
 ) -> bool {
     profile.sections_named("Ponte").any(|section| {
         section.entries.iter().any(|entry| {
-            let (key, value) = match entry {
-                crate::profile::Entry::Named { name, body, .. } => (name, body),
-                crate::profile::Entry::KeyValue { key, value, .. } => (key, value),
-                _ => return false,
+            let Some((key, value)) = entry.kv_or_named() else {
+                return false;
             };
             // Malformed fields retain their existing syntax error; only valid
             // fields can gain a missing-policy error after this edit.
@@ -77,9 +79,7 @@ fn validate_source(source: &str) -> Result<(), String> {
 }
 
 pub fn validate_ponte_editor_file(path: &Path) -> Result<(), String> {
-    let profile = crate::profile::parse_file(path, &ParseOptions::default())
-        .map_err(|_| "Invalid Ponte profile sources")?;
-    validate_ponte_editor_profile(&profile)
+    validate_section_editor_file(path, "Ponte", validate_ponte_editor_profile)
 }
 
 pub fn validate_ponte_editor_profile(profile: &crate::profile::Profile) -> Result<(), String> {
@@ -109,24 +109,16 @@ pub fn update_ponte_editor_source(
     changes: &[ProfileValueChange],
     declarations: &[ProfileEntryValueChange],
 ) -> Result<String, String> {
-    let entries = crate::profile::ponte_profile_entries(source)
-        .map_err(|_| "Invalid Ponte source declarations")?;
-    if changes.iter().any(|change| {
-        declarations.iter().any(|declaration| {
-            entries.iter().any(|entry| {
-                entry.line == declaration.line && entry.key.eq_ignore_ascii_case(&change.key)
-            })
-        })
-    }) {
-        return Err("Ponte field cannot be edited in both forms at once".into());
-    }
-    let updated =
-        crate::profile::general_editor::update_ponte_profile_entry_values(source, declarations)
-            .map_err(|_| "Invalid or stale Ponte declaration edit")?;
-    let updated = crate::profile::general_editor::update_ponte_profile_values(&updated, changes)
-        .map_err(|_| "Invalid or stale Ponte field edit")?;
-    validate_source(&updated)?;
-    Ok(updated)
+    update_dual_form_section_source(
+        "Ponte",
+        source,
+        changes,
+        declarations,
+        crate::profile::ponte_profile_entries,
+        update_ponte_profile_entry_values,
+        update_ponte_profile_values,
+        validate_source,
+    )
 }
 
 pub(in crate::profile) fn remove_policy_references(

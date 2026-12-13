@@ -1,7 +1,11 @@
 //! Source-only server settings; no inbound Snell service is started by this editor.
 
+use crate::profile::general_editor::{
+    update_dual_form_section_source, update_snell_server_profile_entry_values,
+    update_snell_server_profile_values, validate_section_editor_file,
+};
 use crate::profile::section_keys::SNELL_SERVER_EDITOR_KEYS;
-use crate::profile::{ParseOptions, ProfileEntryValueChange, ProfileValueChange};
+use crate::profile::{ProfileEntryValueChange, ProfileValueChange};
 use serde::Serialize;
 use std::{net::IpAddr, path::Path};
 
@@ -82,9 +86,7 @@ fn validate_entries(source: &str, complete: bool) -> Result<(), String> {
 }
 
 pub fn validate_snell_server_editor_file(path: &Path) -> Result<(), String> {
-    let profile = crate::profile::parse_file(path, &ParseOptions::default())
-        .map_err(|_| "Invalid Snell Server profile sources")?;
-    validate_snell_server_editor_profile(&profile)
+    validate_section_editor_file(path, "Snell Server", validate_snell_server_editor_profile)
 }
 
 pub fn validate_snell_server_editor_profile(
@@ -101,27 +103,16 @@ pub fn update_snell_server_editor_source(
     changes: &[ProfileValueChange],
     declarations: &[ProfileEntryValueChange],
 ) -> Result<String, String> {
-    let entries = crate::profile::snell_server_profile_entries(source)
-        .map_err(|_| "Invalid Snell Server source declarations")?;
-    if changes.iter().any(|change| {
-        declarations.iter().any(|declaration| {
-            entries.iter().any(|entry| {
-                entry.line == declaration.line && entry.key.eq_ignore_ascii_case(&change.key)
-            })
-        })
-    }) {
-        return Err("Snell Server field cannot be edited in both forms at once".into());
-    }
-    let updated = crate::profile::general_editor::update_snell_server_profile_entry_values(
+    update_dual_form_section_source(
+        "Snell Server",
         source,
+        changes,
         declarations,
+        crate::profile::snell_server_profile_entries,
+        update_snell_server_profile_entry_values,
+        update_snell_server_profile_values,
+        |updated| validate_entries(updated, false),
     )
-    .map_err(|_| "Invalid or stale Snell Server declaration edit")?;
-    let updated =
-        crate::profile::general_editor::update_snell_server_profile_values(&updated, changes)
-            .map_err(|_| "Invalid or stale Snell Server field edit")?;
-    validate_entries(&updated, false)?;
-    Ok(updated)
 }
 
 #[cfg(test)]
