@@ -119,6 +119,12 @@ pub(super) fn creations_json(
         .collect()
 }
 
+pub(super) fn str_err<T, E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static>(
+    result: std::result::Result<T, E>,
+) -> Result<T> {
+    result.map_err(anyhow::Error::msg)
+}
+
 pub fn named_tunnel_copy_sources(
     id: u64,
 ) -> Result<std::sync::Arc<crate::unlink::transaction::CachedNamedTunnelCopyGraphSources>> {
@@ -176,1204 +182,817 @@ fn group_editor_parameters(name: &str, parameters: &[&'static str]) -> Vec<&'sta
         .collect()
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    ResolveEditorKeystoreDraftSelections {
+macro_rules! define_requests {
+    (@step [$($done:tt)*] []) => {
+        #[derive(Deserialize)]
+        #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+        enum Request {
+            $($done)*
+        }
+    };
+    (@step [$($done:tt)*] [@group () { $( $(#[$m:meta])* $v:ident { $($f:tt)* } ),* $(,)? } $($rest:tt)*]) => {
+        define_requests!(@step [
+            $($done)*
+            $( $(#[$m])* $v { $($f)* }, )*
+        ] [$($rest)*]);
+    };
+    (@step [$($done:tt)*] [@group ($($shared:tt)+) { $($variants:tt)* } $($rest:tt)*]) => {
+        define_requests!(@emit [$($done)*] ($($shared)+) [$($variants)*] [$($rest)*]);
+    };
+    (@emit [$($done:tt)*] ($($shared:tt)+) [] [$($rest:tt)*]) => {
+        define_requests!(@step [$($done)*] [$($rest)*]);
+    };
+    (@emit [$($done:tt)*] ($($shared:tt)+) [
+        $(#[$m1:meta])* $v1:ident { $($f1:tt)* },
+        $(#[$m2:meta])* $v2:ident { $($f2:tt)* },
+        $(#[$m3:meta])* $v3:ident { $($f3:tt)* },
+        $(#[$m4:meta])* $v4:ident { $($f4:tt)* }
+        $(, $($more:tt)*)?
+    ] [$($rest:tt)*]) => {
+        define_requests!(@emit [
+            $($done)*
+            $(#[$m1])* $v1 { $($shared)+ $($f1)* },
+            $(#[$m2])* $v2 { $($shared)+ $($f2)* },
+            $(#[$m3])* $v3 { $($shared)+ $($f3)* },
+            $(#[$m4])* $v4 { $($shared)+ $($f4)* },
+        ] ($($shared)+) [$($($more)*)?] [$($rest)*]);
+    };
+    (@emit [$($done:tt)*] ($($shared:tt)+) [
+        $(#[$m:meta])* $v:ident { $($f:tt)* }
+        $(, $($more:tt)*)?
+    ] [$($rest:tt)*]) => {
+        define_requests!(@emit [
+            $($done)*
+            $(#[$m])* $v { $($shared)+ $($f)* },
+        ] ($($shared)+) [$($($more)*)?] [$($rest)*]);
+    };
+    ($($groups:tt)*) => {
+        define_requests!(@step [] [$($groups)*]);
+    };
+}
+
+define_requests! {
+    @group (
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
-        since_step: usize,
-        values: Vec<Option<String>>,
-    },
-    ReadEditorKeystoreDraft {
+    ) {
+        ResolveEditorKeystoreDraftSelections {
+            expected_binding: String,
+            keystore: Box<crate::section::preview::EditorKeystoreDraft>,
+            since_step: usize,
+            values: Vec<Option<String>>,
+        },
+        ReadEditorKeystoreDraft {
+            expected_binding: String,
+            keystore: Box<crate::section::preview::EditorKeystoreDraft>,
+        },
+        PlanEditorKeystoreDraftRename {
+            expected_binding: String,
+            source_path: std::path::PathBuf,
+            line: usize,
+            expected_raw_line: String,
+            name: String,
+            keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
+        },
+        PreviewEditorKeystoreDraft {
+            expected_binding: Option<String>,
+            keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
+        },
+        PlanEditorProxyKeystoreEdit {
+            expected_binding: String,
+            node: Box<crate::section::preview::EditorProxySaveDraft>,
+            keystore: Box<crate::section::preview::EditorKeystoreDraft>,
+            #[serde(default)]
+            acknowledge_shared_references: bool,
+        },
+        PrepareCachedNamedTunnelCopyGraph {
+            section: spike_core::profile::LinkedProfileSection,
+            new_name: String,
+            expected_binding: Option<String>,
+        },
+        PrepareCachedProfileGraphCopy {
+            target: std::path::PathBuf,
+            expected_binding: Option<String>,
+            #[serde(default)]
+            sections: Vec<spike_core::profile::LinkedProfileSection>,
+        },
+        CachedNamedTunnelProxyContext {
+            definition: ProxyDefinition,
+            expected_binding: Option<String>,
+        },
+        CachedNamedSectionNames {
+            section: String,
+            expected_binding: Option<String>,
+        },
+        RuleResourceErrorIds {},
+        ValidateCachedDocument { expected_binding: Option<String> },
+        PrepareCachedLinkedCopy {
+            sections: Vec<spike_core::profile::LinkedProfileSection>,
+            expected_binding: String,
+        },
+        ValidateCachedDocumentEdit {
+            edited_paths: Vec<std::path::PathBuf>,
+            expected_guard: Option<String>,
+            allowed_error_ids: Option<Vec<String>>,
+        },
+        ValidateCachedSection {
+            section: String,
+            arg: Option<String>,
+            expected_binding: Option<String>,
+        },
+        CachedSectionView {
+            section: String,
+            arg: Option<String>,
+            expected_binding: Option<String>,
+        },
+        CachedSourceDocument {
+            section: String,
+            arg: Option<String>,
+            source_id: String,
+            expected_binding: String,
+        },
+        CachedRuleResource {
+            expected_binding: String,
+            declaration: crate::RuleResourceViewRequest,
+        },
+        ValidateCachedRuleResourceChanges {
+            environment_binding: String,
+            documents: Vec<spike_core::profile::PolicyFileEdit>,
+            ruleset_name: Option<String>,
+        },
+    }
+    @group (
         path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
-    },
-    PlanEditorKeystoreDraftRename {
+        section: spike_core::profile::LinkedProfileSection,
+        expected_binding: Option<String>,
+    ) {
+        PlanCachedProfileUnlink {},
+        PrepareCachedProfileSectionGraph {},
+        PrepareCachedProfileSectionUnlink {},
+    }
+    @group (
         path: std::path::PathBuf,
+        proxy_path: std::path::PathBuf,
         cache_dir: std::path::PathBuf,
         installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        source_path: std::path::PathBuf,
+        definition: ProxyDefinition,
+    ) {
+        PrepareCopiedNamedTunnelProxyGraph {},
+        PrepareNamedTunnelProxyCopy {},
+        PrepareCopiedNamedTunnelProxy {},
+        PrepareNewNamedTunnelProxy {},
+        CachedNamedTunnelProxySources { expected_binding: Option<String> },
+    }
+    @group (
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+    ) {
+        CachedLocalRuleResource {
+            expected_binding: Option<String>,
+            namespace_binding: Option<String>,
+            resource: crate::LocalRuleResourceSnapshotRequest,
+        },
+        CachedEditableRuleResource {
+            expected_binding: Option<String>,
+            request: crate::NestedRuleResourceReadRequest,
+        },
+        CachedRuleResourceSources {
+            expected_binding: String,
+            request: crate::RuleResourceSourceRequest,
+        },
+        PlanCachedRuleResourceEdit {
+            expected_binding: String,
+            request: crate::NestedRuleResourceEditRequest,
+        },
+        PlanCachedProfileRename {
+            #[serde(flatten)]
+            request: crate::section::preview::CachedProfileRenameRequest,
+        },
+        ValidateCachedProfileRenamePlan {
+            plan: crate::section::preview::CachedProfileRenamePlan,
+            protected_paths: Vec<std::path::PathBuf>,
+        },
+        ValidateCachedProfileRenameResult {
+            plan: crate::section::preview::CachedProfileRenamePlan,
+            identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
+        },
+        PlanCachedFileEntryRename {
+            #[serde(flatten)]
+            request: crate::section::preview::CachedEntryRenameRequest,
+        },
+        PlanCachedFilePolicyDelete {
+            #[serde(flatten)]
+            request: crate::section::preview::CachedEntryDeleteRequest,
+        },
+    }
+    @group (
+        state_dir: std::path::PathBuf,
+        cache_dir: std::path::PathBuf,
+        installed_dir: Option<std::path::PathBuf>,
+    ) {
+        InspectUnusedTailscaleIdentities { profiles: Vec<std::path::PathBuf> },
+        ReclaimUnusedTailscaleIdentities {
+            profiles: Vec<std::path::PathBuf>,
+            plan: String,
+        },
+        LinkRenamedTailscaleIdentities {
+            from: std::path::PathBuf,
+            to: std::path::PathBuf,
+        },
+        UnlinkRenamedTailscaleIdentities {
+            kept: std::path::PathBuf,
+            dropped: std::path::PathBuf,
+        },
+    }
+    @group (
+        id: u64,
+        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
+        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
+    ) {
+        VerifyCachedNamedTunnelCopySave {
+            #[serde(default)]
+            cache_handoff: bool,
+        },
+        VerifyCachedProfileSectionGraph {
+            #[serde(default)]
+            cache_handoff: bool,
+        },
+        VerifyCachedProfileGraphCopy {},
+        VerifyCachedManagedProfileGraph {},
+    }
+    @group (
+        source: String,
+        changes: Vec<spike_core::profile::ProfileValueChange>,
+        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
+    ) {
+        UpdatePonteSource {},
+        UpdateSnellServerSource {},
+        UpdateDhcpSource {},
+        UpdateTestingSource {
+            #[serde(default)]
+            fragment: bool,
+        },
+        UpdateTailscaleSource {
+            name: String,
+            #[serde(default)]
+            fragment: bool,
+        },
+        UpdateMtprotoSource {
+            #[serde(default)]
+            fragment: bool,
+        },
+        UpdateWireguardSource {
+            name: String,
+            #[serde(default)]
+            blocks: Vec<spike_core::runtime::WireGuardBlockChange>,
+            #[serde(default)]
+            fragment: bool,
+        },
+    }
+    @group (
+        source: String,
         line: usize,
         expected_raw_line: String,
-        name: String,
-        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
-    },
-    PreviewEditorKeystoreDraft {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: Option<String>,
-        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
-    },
-    PlanEditorProxyKeystoreEdit {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        node: Box<crate::section::preview::EditorProxySaveDraft>,
-        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
-        #[serde(default)]
-        acknowledge_shared_references: bool,
-    },
-    VerifyEditorProxyKeystoreEdit {
-        plan: Box<crate::section::preview::EditorProxyKeystoreEditPlan>,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        #[serde(default)]
-        runtime_reloaded: bool,
-    },
-    PlanCachedProfileUnlink {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: spike_core::profile::LinkedProfileSection,
-        expected_binding: Option<String>,
-    },
-    PrepareCachedProfileSectionGraph {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: spike_core::profile::LinkedProfileSection,
-        expected_binding: Option<String>,
-    },
-    PrepareCachedNamedTunnelCopyGraph {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: spike_core::profile::LinkedProfileSection,
-        new_name: String,
-        expected_binding: Option<String>,
-    },
-    PrepareCopiedNamedTunnelProxyGraph {
-        path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: spike_core::profile::ProxyDefinition,
-    },
-    PrepareNamedTunnelProxyCopy {
-        path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: spike_core::profile::ProxyDefinition,
-    },
-    RebindNamedTunnelCopyAfterRollback {
-        id: u64,
-        proxy_path: std::path::PathBuf,
-        definition: spike_core::profile::ProxyDefinition,
-        restored: Vec<crate::profile_source_edit::PublishedProfileSource>,
-        #[serde(default)]
-        cache_handoff: bool,
-    },
-    PrepareCachedNamedTunnelCopySave {
-        id: u64,
-        draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
-        keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
-        #[serde(default)]
-        acknowledge_shared_keystore: bool,
-    },
-    PreviewCachedNamedTunnelCopyKeystore {
-        id: u64,
-        draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
-        keystore: Box<crate::section::preview::EditorKeystoreDraft>,
-    },
-    VerifyCachedNamedTunnelCopySave {
-        id: u64,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        #[serde(default)]
-        cache_handoff: bool,
-    },
-    ReleaseCachedNamedTunnelCopy {
-        id: u64,
-    },
-    PrepareCachedProfileSectionUnlink {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: spike_core::profile::LinkedProfileSection,
-        expected_binding: Option<String>,
-    },
-    VerifyCachedProfileSectionGraph {
-        id: u64,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        #[serde(default)]
-        cache_handoff: bool,
-    },
-    ReleaseCachedProfileSectionGraph {
-        id: u64,
-    },
-    PrepareCachedProfileGraphCopy {
-        path: std::path::PathBuf,
-        target: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: Option<String>,
-        #[serde(default)]
-        sections: Vec<spike_core::profile::LinkedProfileSection>,
-    },
-    VerifyCachedProfileGraphCopy {
-        id: u64,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-    },
-    ReleaseCachedProfileGraphCopy {
-        id: u64,
-    },
-    PrepareCachedManagedProfileGraph {
-        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
-        target: std::path::PathBuf,
-    },
-    CommitCachedManagedProfileGraph {
-        id: u64,
-        published: Vec<crate::profile_source_edit::PublishedProfileSource>,
-        checkpoint: Option<std::path::PathBuf>,
-    },
-    #[cfg(any(unix, windows))]
-    SaveCachedManagedProfileGraphCheckpoint {
-        id: u64,
-        path: std::path::PathBuf,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        #[serde(default)]
-        creating: bool,
-        #[serde(default)]
-        publishing: bool,
-        #[serde(default)]
-        restoring: bool,
-    },
-    #[cfg(any(unix, windows))]
-    RestoreCachedManagedProfileGraphCheckpoint {
-        path: std::path::PathBuf,
-        kind: managed_graph::CheckpointKind,
-    },
-    #[cfg(any(unix, windows))]
-    BeginCachedManagedProfileGraphCheckpointRollback {
-        path: std::path::PathBuf,
-        kind: managed_graph::CheckpointKind,
-        restoring: std::path::PathBuf,
-    },
-    VerifyCachedManagedProfileGraph {
-        id: u64,
-        published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-        restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
-    },
-    #[cfg(any(unix, windows))]
-    VerifyCachedManagedProfileGraphRollback {
-        id: u64,
-    },
-    ReleaseCachedManagedProfileGraph {
-        id: u64,
-    },
-    VerifyCachedProfileUnlink {
-        plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
-        published_identity: Option<[u64; 2]>,
-    },
-    VerifyCachedProfileUnlinkPublication {
-        plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
-        published_identity: [u64; 2],
-    },
-    PrepareCopiedNamedTunnelProxy {
-        path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: ProxyDefinition,
-    },
-    PlanBoundCopiedNamedTunnelProxyEdit {
-        original_name: String,
-        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-    },
-    PrepareNewNamedTunnelProxy {
-        path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: ProxyDefinition,
-    },
-    RebindCachedNamedTunnelProxySourcesAfterRollback {
-        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
-        restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
-        proxy_path: std::path::PathBuf,
-        definition: ProxyDefinition,
-        expected_binding: String,
-        #[serde(default)]
-        runtime_reloaded: bool,
-    },
-    CachedNamedTunnelProxySources {
-        path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: ProxyDefinition,
-        expected_binding: Option<String>,
-    },
-    PlanCachedNamedTunnelProxyEdit {
-        cache_dir: std::path::PathBuf,
-        expected_namespace_binding: String,
-        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-    },
-    PlanCachedCopiedNamedTunnelProxyEdit {
-        cache_dir: std::path::PathBuf,
-        expected_namespace_binding: String,
-        original_name: String,
-        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-    },
-    VerifyCachedNamedTunnelProxyEdit {
-        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
-        published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
-    },
-    CachedNamedTunnelProxyContext {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        definition: ProxyDefinition,
-        expected_binding: Option<String>,
-    },
-    VerifyCachedNamedTunnelProxyEditPublication {
-        envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
-        published: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
-    },
-    NamedTunnelProxySources {
-        profile_path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        definition: ProxyDefinition,
-        installed_dir: Option<std::path::PathBuf>,
-    },
-    PlanBoundNamedTunnelProxyEdit {
-        #[serde(flatten)]
-        request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
-    },
-    VerifyNamedTunnelProxyEditSources {
-        plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
-        published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
-    },
-    RebindNamedTunnelProxySourcesAfterRollback {
-        profile_path: std::path::PathBuf,
-        proxy_path: std::path::PathBuf,
-        definition: ProxyDefinition,
-        installed_dir: Option<std::path::PathBuf>,
-        plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
-        restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
-        expected_binding: String,
-    },
-    PlanNamedTunnelProxyEdit {
-        #[serde(flatten)]
-        request: crate::named_tunnel::editor::NamedTunnelProxyDraft,
-    },
-    CachedNamedSectionNames {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: String,
-        expected_binding: Option<String>,
-    },
-    TestingSchema {},
-    DhcpSchema {},
-    SnellServerSchema {},
-    PonteSchema {},
-    SsidSettingSchema {},
-    SsidSettingEntries {
-        source: String,
-    },
-    ParseSsidSetting {
-        body: String,
-    },
-    SerializeSsidSetting {
-        definition: spike_core::profile::SsidSettingDefinition,
-    },
-    SsidSettingFormValues {
-        definition: spike_core::profile::SsidSettingDefinition,
-    },
-    UpdateSsidSettingForm {
-        definition: spike_core::profile::SsidSettingDefinition,
-        changes: Vec<spike_core::profile::SsidSettingFormChange>,
-    },
-    EditSsidSettingEntry {
-        source: String,
-        mutation: spike_core::profile::RewriteProfileMutation,
-    },
-    PonteEntries {
-        source: String,
-    },
-    UpdatePonteSource {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-    },
-    ValidatePonteFile {
-        path: String,
-    },
-    SnellServerEntries {
-        source: String,
-    },
-    UpdateSnellServerSource {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-    },
-    ValidateSnellServerFile {
-        path: String,
-    },
-    DhcpEntries {
-        source: String,
-    },
-    UpdateDhcpSource {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-    },
-    ValidateDhcpFile {
-        path: String,
-    },
-    TestingEntries {
-        source: String,
-    },
-    UpdateTestingSource {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-        #[serde(default)]
-        fragment: bool,
-    },
-    ValidateTestingFile {
-        path: String,
-    },
-    TailscaleSchema {},
-    TailscaleEntries {
-        source: String,
-        name: String,
-    },
-    UpdateTailscaleSource {
-        source: String,
-        name: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-        #[serde(default)]
-        fragment: bool,
-    },
-    ValidateTailscaleFile {
-        path: String,
-        name: String,
-    },
-    MtprotoSchema {},
-    MtprotoEntries {
-        source: String,
-    },
-    UpdateMtprotoSource {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-        #[serde(default)]
-        fragment: bool,
-    },
-    ValidateMtprotoFile {
-        path: String,
-    },
-    WireguardSchema {},
-    WireguardEntries {
-        source: String,
-        name: String,
-        #[serde(default)]
-        fragment: bool,
-    },
-    WireguardBlocks {
-        source: String,
-        name: String,
-        #[serde(default)]
-        fragment: bool,
-    },
-    ParseWireguardPeers {
-        value: String,
-    },
-    SerializeWireguardPeers {
-        peers: Vec<spike_core::runtime::WireGuardPeerEditorDefinition>,
-    },
-    UpdateWireguardSource {
-        source: String,
-        name: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-        declarations: Vec<spike_core::profile::ProfileEntryValueChange>,
-        #[serde(default)]
-        blocks: Vec<spike_core::runtime::WireGuardBlockChange>,
-        #[serde(default)]
-        fragment: bool,
-    },
-    ValidateWireguardFile {
-        path: String,
-        name: String,
-    },
-    ImportKeystoreFile {
-        path: String,
-        kind: String,
-        password: Option<String>,
-    },
-    KeystoreFormValues {
-        definition: spike_core::profile::KeystoreDefinition,
-    },
-    UpdateKeystoreFields {
-        definition: spike_core::profile::KeystoreDefinition,
-        changes: std::collections::BTreeMap<String, Option<String>>,
-    },
-    KeystoreEntries {
-        source: String,
-    },
-    ParseKeystoreDefinition {
-        body: String,
-    },
-    SerializeKeystoreDefinition {
-        definition: spike_core::profile::KeystoreDefinition,
-    },
-    EditKeystoreEntry {
-        source: String,
-        mutation: spike_core::profile::KeystoreProfileMutation,
-    },
-    RewriteFormSchema {
-        section: String,
-    },
-    NewRewriteForm {
-        section: String,
-    },
-    ParseRewriteForm {
-        section: String,
-        body: String,
-    },
-    SerializeRewriteForm {
-        section: String,
-        definition: spike_core::runtime::RewriteFormDefinition,
-    },
-    RewriteSourceConfiguration {
-        source: String,
-    },
-    RewriteEntries {
-        source: String,
-        section: String,
-        #[serde(default)]
-        include_disabled: bool,
-    },
-    ValidateRewriteBody {
-        section: String,
-        body: String,
-    },
-    EditRewriteEntry {
-        source: String,
-        section: String,
-        mutation: spike_core::profile::RewriteProfileMutation,
-    },
-    ScriptEditorEnvironment {
-        mock_type: String,
-        declaration: Option<String>,
-    },
-    ReadScriptSource {
+    ) {
+        SetRulesetResourceEntryEnabled { enabled: bool },
+        UpdateScriptEntry {
+            name: String,
+            definition: spike_core::runtime::ScriptEditorDefinition,
+        },
+        DeleteScriptEntry {},
+        MoveScriptEntry { direction: i32 },
+        UpdateHostEntry { definition: spike_core::profile::HostDefinition },
+        DeleteHostEntry {},
+        MoveHostEntry { direction: i32 },
+        UpdateRuleEntry { definition: spike_core::profile::RuleDefinition },
+        DeleteRuleEntry {},
+        MoveRuleEntry { direction: i32 },
+        SetRuleEntryEnabled { enabled: bool },
+        PreviewPolicyRename { name: String },
+        RenamePolicy {
+            name: String,
+            #[serde(default)]
+            allow_external_references: bool,
+        },
+        DuplicateGroupEntry { name: String, definition: GroupDefinition },
+        DeleteGroupEntry {},
+        UpdateGroupEntry { definition: GroupDefinition },
+        UpdateProxyEntry { definition: ProxyDefinition },
+        DuplicateProxyEntry { name: String, definition: ProxyDefinition },
+        DeleteProxyEntry {},
+    }
+    @group (
         path: std::path::PathBuf,
         source_path: std::path::PathBuf,
         line: usize,
         expected_raw_line: String,
-    },
-    DomainSetEntries {
-        source: String,
-    },
-    DomainSetSchema {},
-    SerializeDomainSet {
-        definition: spike_core::profile::RulesetDefinition,
-    },
-    EditDomainSetEntry {
-        source: String,
-        mutation: spike_core::profile::DomainSetMutation,
-    },
-    ReadDomainSetResource {
-        #[serde(flatten)]
-        request: crate::DomainSetReadRequest,
-    },
-    PlanDomainSetResourceEdit {
-        #[serde(flatten)]
-        request: crate::DomainSetEditRequest,
-    },
-    RulesetResourceEntries {
-        source: String,
-    },
-    EditRulesetResourceEntry {
-        source: String,
-        mutation: spike_core::profile::RulesetProfileMutation,
-    },
-    RulesetResourceDisabledEntries {
-        source: String,
-    },
-    SetRulesetResourceEntryEnabled {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        enabled: bool,
-    },
-    ReadRuleResource {
-        #[serde(flatten)]
-        request: crate::RuleResourceReadRequest,
-    },
-    PlanRuleResourceEdit {
-        #[serde(flatten)]
-        request: crate::RuleResourceEditRequest,
-    },
-    ReadNestedRuleResource {
-        #[serde(flatten)]
-        request: crate::NestedRuleResourceReadRequest,
-    },
-    PlanNestedRuleResourceEdit {
-        #[serde(flatten)]
-        request: crate::NestedRuleResourceEditRequest,
-    },
-    ReadRuleResourceSources {
-        #[serde(flatten)]
-        request: crate::RuleResourceSourceRequest,
-    },
-    PlanRuleResourceSourceEdit {
-        #[serde(flatten)]
-        request: crate::RuleResourceSourceEditRequest,
-    },
-    PlanScriptSourceEdit {
-        path: std::path::PathBuf,
-        source_path: std::path::PathBuf,
-        line: usize,
-        expected_raw_line: String,
-        expected_sha256: String,
-        expected_script_path: std::path::PathBuf,
-        content: String,
-    },
-    ValidateScriptSourceSyntax {
-        content: String,
-    },
-    PlanScriptSourceCopy {
-        #[serde(flatten)]
-        request: spike_core::runtime::ScriptSourceCopyRequest,
-    },
-    MitmSourceConfiguration {
-        source: String,
-    },
-    FileMitmCaMaterial {
-        path: std::path::PathBuf,
-    },
-    GenerateMitmCa {},
-    InspectMitmCa {
-        material: spike_core::runtime::MitmCaMaterial,
-    },
-    MitmSchema {},
-    MitmEntries {
-        source: String,
-    },
-    UpdateMitmValues {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileValueChange>,
-    },
-    UpdateMitmEntryValues {
-        source: String,
-        changes: Vec<spike_core::profile::ProfileEntryValueChange>,
-    },
-    ModuleSourceInfo {
-        source: String,
-    },
-    ScriptEntries {
-        source: String,
-        section: Option<String>,
-    },
-    ScriptSchema {},
-    SerializeScript {
-        definition: spike_core::runtime::ScriptEditorDefinition,
-    },
-    UpdateScriptEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-        definition: spike_core::runtime::ScriptEditorDefinition,
-    },
-    AddScriptEntry {
-        source: String,
-        name: String,
-        definition: spike_core::runtime::ScriptEditorDefinition,
-        section: String,
-        before_line: Option<usize>,
-        expected_raw_line: Option<String>,
-    },
-    DeleteScriptEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-    },
-    MoveScriptEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        direction: i32,
-    },
-    HostEntries {
-        source: String,
-    },
-    SerializeHost {
-        definition: spike_core::profile::HostDefinition,
-    },
-    UpdateHostEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        definition: spike_core::profile::HostDefinition,
-    },
-    AddHostEntry {
-        source: String,
-        definition: spike_core::profile::HostDefinition,
-        before_line: Option<usize>,
-        expected_raw_line: Option<String>,
-    },
-    DeleteHostEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-    },
-    MoveHostEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        direction: i32,
-    },
-    RuleEntries {
-        source: String,
-    },
-    RuleSchema {},
-    RulesetSchema {},
-    RulesetEntries {
-        source: String,
-        name: String,
-    },
-    SerializeRuleset {
-        definition: spike_core::profile::RulesetDefinition,
-    },
-    EditRulesetEntry {
-        source: String,
-        name: String,
-        mutation: spike_core::profile::RulesetProfileMutation,
-    },
-    ValidateRulesetFile {
-        path: std::path::PathBuf,
-        name: String,
-        installed_dir: Option<std::path::PathBuf>,
-    },
-    RuleModifiers {
-        body: String,
-    },
-    SerializeRule {
-        definition: spike_core::profile::RuleDefinition,
-    },
-    UpdateRuleEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        definition: spike_core::profile::RuleDefinition,
-    },
-    AddRuleEntry {
-        source: String,
-        definition: spike_core::profile::RuleDefinition,
-        before_line: Option<usize>,
-        expected_raw_line: Option<String>,
-        #[serde(default)]
-        comment: Option<String>,
-    },
-    DeleteRuleEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-    },
-    MoveRuleEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        direction: i32,
-    },
-    RuleNotes {
-        source: String,
-    },
-    SetRuleEntryEnabled {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        enabled: bool,
-    },
-    GeneralEntries {
-        source: String,
-    },
-    MigrateGeneralProxyListeners {
+    ) {
+        ReadScriptSource {},
+        PlanScriptSourceEdit {
+            expected_sha256: String,
+            expected_script_path: std::path::PathBuf,
+            content: String,
+        },
+        PlanFilePolicyRename { name: String },
+        PlanFileKeystoreRename { name: String },
+    }
+    @group (
         source: String,
         mixed_port_override: Option<u16>,
         startup_overrides: Option<crate::GeneralProxyListenerOverrides>,
-    },
-    UpdateGeneralValues {
-        source: String,
-        changes: Vec<GeneralValueChange>,
-    },
-    GeneralSchema {},
-    GeneralServicePreview {
-        source: String,
-    },
-    GeneralProxyRemoteAccess {
-        source: String,
-        mixed_port_override: Option<u16>,
-        startup_overrides: Option<crate::GeneralProxyListenerOverrides>,
-    },
-    SetGeneralProxyRemoteAccess {
-        source: String,
-        mixed_port_override: Option<u16>,
-        startup_overrides: Option<crate::GeneralProxyListenerOverrides>,
-        enabled: bool,
-    },
-    ParseControllerAccess {
-        value: String,
-    },
-    ProxyListenEntries {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        value: String,
-    },
-    SerializeProxyListenEntries {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        baseline: String,
-        addresses: Vec<String>,
-    },
-    ProxyListenerFields {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        value: String,
-    },
-    SerializeProxyListenerFields {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        baseline: String,
-        listeners: Vec<spike_core::profile::ProxyListenerFields>,
-    },
-    ProxyListenerRemoteAccess {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        value: String,
-    },
-    SetProxyListenerRemoteAccess {
-        protocol: spike_core::profile::ProxyListenProtocol,
-        baseline: String,
-        enabled: bool,
-    },
-    SerializeControllerAccess {
-        host: String,
-        port: String,
-        password: String,
-    },
-    UpdateGeneralEntryValues {
-        source: String,
-        changes: Vec<GeneralEntryValueChange>,
-    },
-    ValidateGeneralValues {
-        values: std::collections::BTreeMap<String, String>,
-        source: Option<String>,
-    },
-    NewDocument {},
-    LocalDocumentCopy {
-        source: String,
-    },
-    LinkedDocumentSections {
-        source: String,
-    },
-    LinkedDocumentCopy {
-        source: String,
-        reference: String,
-        sections: Vec<spike_core::profile::LinkedProfileSection>,
-        editable_sections: Option<Vec<spike_core::profile::LinkedProfileSection>>,
-    },
-    LinkedDocumentEditPlan {
-        source: String,
-        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
-    },
-    LinkedManagedDocumentCopy {
-        source: String,
-        sections: Vec<spike_core::profile::LinkedProfileSection>,
-        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
-    },
-    ValidateDocumentEdit {
-        original: String,
-        source: String,
-    },
-    DocumentInfo {
-        source: String,
-    },
-    FileErrors {
-        path: std::path::PathBuf,
-    },
-    RuleResourceErrorIds {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-    },
-    FileEditorNamespaceInfo {
-        path: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-    },
-    ValidateCachedDocument {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: Option<String>,
-    },
-    PrepareCachedLinkedCopy {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        sections: Vec<spike_core::profile::LinkedProfileSection>,
-        expected_binding: String,
-    },
-    PrepareCachedManagedLinkedCopy {
-        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
-    },
-    InitializeBoundManagedLinkedDocument {
-        request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
-        candidate_path: std::path::PathBuf,
-        candidate_identity: [u64; 2],
-    },
-    ValidateCachedDocumentEdit {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        edited_paths: Vec<std::path::PathBuf>,
-        expected_guard: Option<String>,
-        allowed_error_ids: Option<Vec<String>>,
-    },
-    ValidateCachedSection {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: String,
-        arg: Option<String>,
-        expected_binding: Option<String>,
-    },
-    InitializeManagedLinkedDocument {
-        original_path: std::path::PathBuf,
-        original_source: String,
-        candidate_path: std::path::PathBuf,
-        sections: Vec<spike_core::profile::LinkedProfileSection>,
-        editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-    },
-    FilePolicyNames {
-        path: std::path::PathBuf,
-    },
-    FileClientCertificateNames {
-        path: std::path::PathBuf,
-    },
-    FileSshPrivateKeyNames {
-        path: std::path::PathBuf,
-    },
-    FileWireguardPrivateKeyNames {
-        path: std::path::PathBuf,
-    },
-    FileDnsScriptNames {
-        path: std::path::PathBuf,
-    },
-    FileSectionSource {
-        path: std::path::PathBuf,
-        section: String,
-        arg: Option<String>,
-    },
-    FileSectionSources {
-        path: std::path::PathBuf,
-        section: String,
-        arg: Option<String>,
-    },
-    CachedSectionView {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: String,
-        arg: Option<String>,
-        expected_binding: Option<String>,
-    },
-    CachedSourceDocument {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        section: String,
-        arg: Option<String>,
-        source_id: String,
-        expected_binding: String,
-    },
-    CachedRuleResource {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        declaration: crate::RuleResourceViewRequest,
-    },
-    CachedLocalRuleResource {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: Option<String>,
-        namespace_binding: Option<String>,
-        resource: crate::LocalRuleResourceSnapshotRequest,
-    },
-    CachedEditableRuleResource {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: Option<String>,
-        request: crate::NestedRuleResourceReadRequest,
-    },
-    CachedRuleResourceSources {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        request: crate::RuleResourceSourceRequest,
-    },
-    PlanCachedRuleResourceEdit {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        expected_binding: String,
-        request: crate::NestedRuleResourceEditRequest,
-    },
-    ValidateCachedRuleResourceChanges {
-        path: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        environment_binding: String,
-        documents: Vec<spike_core::profile::PolicyFileEdit>,
-        ruleset_name: Option<String>,
-    },
-    PlanProfileImport {
-        path: std::path::PathBuf,
-    },
-    PlanProfileTrash {
-        directory: std::path::PathBuf,
-        path: std::path::PathBuf,
-        protected_paths: Vec<std::path::PathBuf>,
-    },
-    ValidateProfileTrashPlan {
-        plan: crate::file::management::ProfileTrashPlan,
-        protected_paths: Vec<std::path::PathBuf>,
-    },
-    PlanProfileRename {
-        directory: std::path::PathBuf,
-        path: std::path::PathBuf,
-        name: String,
-        protected_paths: Vec<std::path::PathBuf>,
-    },
-    ValidateProfileRenamePlan {
-        plan: crate::file::rename::ProfileRenamePlan,
-        protected_paths: Vec<std::path::PathBuf>,
-    },
-    PlanCachedProfileRename {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        #[serde(flatten)]
-        request: crate::section::preview::CachedProfileRenameRequest,
-    },
-    ValidateCachedProfileRenamePlan {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        plan: crate::section::preview::CachedProfileRenamePlan,
-        protected_paths: Vec<std::path::PathBuf>,
-    },
-    ValidateCachedProfileRenameResult {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        plan: crate::section::preview::CachedProfileRenamePlan,
-        identities: std::collections::BTreeMap<std::path::PathBuf, Option<[u64; 2]>>,
-    },
-    InspectUnusedTailscaleIdentities {
-        state_dir: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        profiles: Vec<std::path::PathBuf>,
-    },
-    ReclaimUnusedTailscaleIdentities {
-        state_dir: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        profiles: Vec<std::path::PathBuf>,
-        plan: String,
-    },
-    LinkRenamedTailscaleIdentities {
-        state_dir: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        from: std::path::PathBuf,
-        to: std::path::PathBuf,
-    },
-    UnlinkRenamedTailscaleIdentities {
-        state_dir: std::path::PathBuf,
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        kept: std::path::PathBuf,
-        dropped: std::path::PathBuf,
-    },
-    PlanFilePolicyRename {
-        path: std::path::PathBuf,
-        source_path: std::path::PathBuf,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-    },
-    PlanCachedFileEntryRename {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        #[serde(flatten)]
-        request: crate::section::preview::CachedEntryRenameRequest,
-    },
-    PlanCachedFilePolicyDelete {
-        cache_dir: std::path::PathBuf,
-        installed_dir: Option<std::path::PathBuf>,
-        #[serde(flatten)]
-        request: crate::section::preview::CachedEntryDeleteRequest,
-    },
-    PlanFilePolicyDelete {
-        path: String,
-        source_path: String,
-        line: usize,
-        expected_raw_line: String,
-    },
-    PlanFileKeystoreRename {
-        path: std::path::PathBuf,
-        source_path: std::path::PathBuf,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-    },
-    ValidateSectionEdit {
-        original: String,
-        source: String,
-        section: String,
-        arg: Option<String>,
-    },
-    DeleteNamedSection {
-        source: String,
-        section: String,
-        name: String,
-    },
-    PreviewPolicyRename {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-    },
-    RenamePolicy {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-        #[serde(default)]
-        allow_external_references: bool,
-    },
-    AddGroupEntry {
-        source: String,
-        name: String,
-        definition: GroupDefinition,
-    },
-    DuplicateGroupEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-        definition: GroupDefinition,
-    },
-    DeleteGroupEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-    },
-    GroupSchema {},
-    ParseGroup {
-        body: String,
-    },
-    SerializeGroup {
-        definition: GroupDefinition,
-    },
-    GroupMemberSelection {
-        definition: GroupDefinition,
-    },
-    GroupNetworkConditions {
-        definition: GroupDefinition,
-    },
-    ReplaceGroupNetworkConditions {
-        definition: GroupDefinition,
-        conditions: Vec<(String, String)>,
-    },
-    GroupEntries {
-        source: String,
-    },
-    UpdateGroupEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        definition: GroupDefinition,
-    },
-    ProxySchema {},
-    ImportShareLinks {
-        text: String,
-    },
-    ShareableProxyLine {
-        path: std::path::PathBuf,
-        name: String,
-    },
-    MixedSectionEntries {
-        path: std::path::PathBuf,
-        section: String,
-    },
-    PlanMixedSectionEdit {
-        path: std::path::PathBuf,
-        section: String,
-        mutation: spike_core::profile::MixedSectionMutation,
-    },
-    ProxyEditorPresentation {
-        definition: ProxyDefinition,
-    },
-    ParseProxyHeaders {
-        value: String,
-    },
-    SerializeProxyHeaders {
-        headers: Vec<[String; 2]>,
-    },
-    ParseWebsocketHeaders {
-        value: String,
-    },
-    SerializeWebsocketHeaders {
-        headers: Vec<[String; 2]>,
-    },
-    ParseProxy {
-        body: String,
-    },
-    SerializeProxy {
-        definition: ProxyDefinition,
-    },
-    ProxyEntries {
-        source: String,
-    },
-    UpdateProxyEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        definition: ProxyDefinition,
-    },
-    AddProxyEntry {
-        source: String,
-        name: String,
-        definition: ProxyDefinition,
-    },
-    DuplicateProxyEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-        name: String,
-        definition: ProxyDefinition,
-    },
-    DeleteProxyEntry {
-        source: String,
-        line: usize,
-        expected_raw_line: String,
-    },
+    ) {
+        MigrateGeneralProxyListeners {},
+        GeneralProxyRemoteAccess {},
+        SetGeneralProxyRemoteAccess { enabled: bool },
+    }
+    @group (protocol: spike_core::profile::ProxyListenProtocol,) {
+        ProxyListenEntries { value: String },
+        SerializeProxyListenEntries { baseline: String, addresses: Vec<String> },
+        ProxyListenerFields { value: String },
+        SerializeProxyListenerFields {
+            baseline: String,
+            listeners: Vec<spike_core::profile::ProxyListenerFields>,
+        },
+        ProxyListenerRemoteAccess { value: String },
+        SetProxyListenerRemoteAccess { baseline: String, enabled: bool },
+    }
+    @group (id: u64,) {
+        ReleaseCachedNamedTunnelCopy {},
+        ReleaseCachedProfileSectionGraph {},
+        ReleaseCachedProfileGraphCopy {},
+        #[cfg(any(unix, windows))]
+        VerifyCachedManagedProfileGraphRollback {},
+        ReleaseCachedManagedProfileGraph {},
+    }
+    @group (source: String,) {
+        SsidSettingEntries {},
+        PonteEntries {},
+        SnellServerEntries {},
+        DhcpEntries {},
+        TestingEntries {},
+        MtprotoEntries {},
+        KeystoreEntries {},
+        RewriteSourceConfiguration {},
+        DomainSetEntries {},
+        RulesetResourceEntries {},
+        RulesetResourceDisabledEntries {},
+        MitmSourceConfiguration {},
+        MitmEntries {},
+        ModuleSourceInfo {},
+        HostEntries {},
+        RuleEntries {},
+        RuleNotes {},
+        GeneralEntries {},
+        GeneralServicePreview {},
+        LocalDocumentCopy {},
+        LinkedDocumentSections {},
+        DocumentInfo {},
+        GroupEntries {},
+        ProxyEntries {},
+    }
+    @group (path: std::path::PathBuf,) {
+        FileMitmCaMaterial {},
+        FileErrors {},
+        FilePolicyNames {},
+        FileClientCertificateNames {},
+        FileSshPrivateKeyNames {},
+        FileWireguardPrivateKeyNames {},
+        FileDnsScriptNames {},
+        PlanProfileImport {},
+    }
+    @group () {
+        VerifyEditorProxyKeystoreEdit {
+            plan: Box<crate::section::preview::EditorProxyKeystoreEditPlan>,
+            published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
+            restored: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
+            #[serde(default)]
+            runtime_reloaded: bool,
+        },
+        RebindNamedTunnelCopyAfterRollback {
+            id: u64,
+            proxy_path: std::path::PathBuf,
+            definition: ProxyDefinition,
+            restored: Vec<crate::profile_source_edit::PublishedProfileSource>,
+            #[serde(default)]
+            cache_handoff: bool,
+        },
+        PrepareCachedNamedTunnelCopySave {
+            id: u64,
+            draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
+            keystore: Option<Box<crate::section::preview::EditorKeystoreDraft>>,
+            #[serde(default)]
+            acknowledge_shared_keystore: bool,
+        },
+        PreviewCachedNamedTunnelCopyKeystore {
+            id: u64,
+            draft: Box<crate::named_tunnel::sources::BoundNamedTunnelProxyDraft>,
+            keystore: Box<crate::section::preview::EditorKeystoreDraft>,
+        },
+        PrepareCachedManagedProfileGraph {
+            request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
+            target: std::path::PathBuf,
+        },
+        CommitCachedManagedProfileGraph {
+            id: u64,
+            published: Vec<crate::profile_source_edit::PublishedProfileSource>,
+            checkpoint: Option<std::path::PathBuf>,
+        },
+        #[cfg(any(unix, windows))]
+        SaveCachedManagedProfileGraphCheckpoint {
+            id: u64,
+            path: std::path::PathBuf,
+            published: Option<Vec<crate::profile_source_edit::PublishedProfileSource>>,
+            #[serde(default)]
+            creating: bool,
+            #[serde(default)]
+            publishing: bool,
+            #[serde(default)]
+            restoring: bool,
+        },
+        #[cfg(any(unix, windows))]
+        RestoreCachedManagedProfileGraphCheckpoint {
+            path: std::path::PathBuf,
+            kind: managed_graph::CheckpointKind,
+        },
+        #[cfg(any(unix, windows))]
+        BeginCachedManagedProfileGraphCheckpointRollback {
+            path: std::path::PathBuf,
+            kind: managed_graph::CheckpointKind,
+            restoring: std::path::PathBuf,
+        },
+        VerifyCachedProfileUnlink {
+            plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
+            published_identity: Option<[u64; 2]>,
+        },
+        VerifyCachedProfileUnlinkPublication {
+            plan: crate::unlink::transaction::CachedProfileUnlinkPlan,
+            published_identity: [u64; 2],
+        },
+        PlanBoundCopiedNamedTunnelProxyEdit {
+            original_name: String,
+            request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        },
+        RebindCachedNamedTunnelProxySourcesAfterRollback {
+            envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+            restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
+            proxy_path: std::path::PathBuf,
+            definition: ProxyDefinition,
+            expected_binding: String,
+            #[serde(default)]
+            runtime_reloaded: bool,
+        },
+        PlanCachedNamedTunnelProxyEdit {
+            cache_dir: std::path::PathBuf,
+            expected_namespace_binding: String,
+            request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        },
+        PlanCachedCopiedNamedTunnelProxyEdit {
+            cache_dir: std::path::PathBuf,
+            expected_namespace_binding: String,
+            original_name: String,
+            request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        },
+        VerifyCachedNamedTunnelProxyEdit {
+            envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+            published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
+        },
+        VerifyCachedNamedTunnelProxyEditPublication {
+            envelope: crate::section::preview::CachedNamedTunnelProxyEditPlan,
+            published: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
+        },
+        NamedTunnelProxySources {
+            profile_path: std::path::PathBuf,
+            proxy_path: std::path::PathBuf,
+            definition: ProxyDefinition,
+            installed_dir: Option<std::path::PathBuf>,
+        },
+        PlanBoundNamedTunnelProxyEdit {
+            #[serde(flatten)]
+            request: crate::named_tunnel::sources::BoundNamedTunnelProxyDraft,
+        },
+        VerifyNamedTunnelProxyEditSources {
+            plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
+            published: Option<Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>>,
+        },
+        RebindNamedTunnelProxySourcesAfterRollback {
+            profile_path: std::path::PathBuf,
+            proxy_path: std::path::PathBuf,
+            definition: ProxyDefinition,
+            installed_dir: Option<std::path::PathBuf>,
+            plan: crate::named_tunnel::sources::BoundNamedTunnelProxyEditPlan,
+            restored: Vec<crate::named_tunnel::sources::PublishedNamedTunnelSource>,
+            expected_binding: String,
+        },
+        PlanNamedTunnelProxyEdit {
+            #[serde(flatten)]
+            request: crate::named_tunnel::editor::NamedTunnelProxyDraft,
+        },
+        TestingSchema {},
+        DhcpSchema {},
+        SnellServerSchema {},
+        PonteSchema {},
+        SsidSettingSchema {},
+        ParseSsidSetting { body: String },
+        SerializeSsidSetting { definition: spike_core::profile::SsidSettingDefinition },
+        SsidSettingFormValues { definition: spike_core::profile::SsidSettingDefinition },
+        UpdateSsidSettingForm {
+            definition: spike_core::profile::SsidSettingDefinition,
+            changes: Vec<spike_core::profile::SsidSettingFormChange>,
+        },
+        EditSsidSettingEntry {
+            source: String,
+            mutation: spike_core::profile::RewriteProfileMutation,
+        },
+        ValidatePonteFile { path: String },
+        ValidateSnellServerFile { path: String },
+        ValidateDhcpFile { path: String },
+        ValidateTestingFile { path: String },
+        TailscaleSchema {},
+        TailscaleEntries { source: String, name: String },
+        ValidateTailscaleFile { path: String, name: String },
+        MtprotoSchema {},
+        ValidateMtprotoFile { path: String },
+        WireguardSchema {},
+        WireguardEntries {
+            source: String,
+            name: String,
+            #[serde(default)]
+            fragment: bool,
+        },
+        WireguardBlocks {
+            source: String,
+            name: String,
+            #[serde(default)]
+            fragment: bool,
+        },
+        ParseWireguardPeers { value: String },
+        SerializeWireguardPeers { peers: Vec<spike_core::runtime::WireGuardPeerEditorDefinition> },
+        ValidateWireguardFile { path: String, name: String },
+        ImportKeystoreFile {
+            path: String,
+            kind: String,
+            password: Option<String>,
+        },
+        KeystoreFormValues { definition: spike_core::profile::KeystoreDefinition },
+        UpdateKeystoreFields {
+            definition: spike_core::profile::KeystoreDefinition,
+            changes: std::collections::BTreeMap<String, Option<String>>,
+        },
+        ParseKeystoreDefinition { body: String },
+        SerializeKeystoreDefinition { definition: spike_core::profile::KeystoreDefinition },
+        EditKeystoreEntry {
+            source: String,
+            mutation: spike_core::profile::KeystoreProfileMutation,
+        },
+        RewriteFormSchema { section: String },
+        NewRewriteForm { section: String },
+        ParseRewriteForm { section: String, body: String },
+        SerializeRewriteForm {
+            section: String,
+            definition: spike_core::runtime::RewriteFormDefinition,
+        },
+        RewriteEntries {
+            source: String,
+            section: String,
+            #[serde(default)]
+            include_disabled: bool,
+        },
+        ValidateRewriteBody { section: String, body: String },
+        EditRewriteEntry {
+            source: String,
+            section: String,
+            mutation: spike_core::profile::RewriteProfileMutation,
+        },
+        ScriptEditorEnvironment {
+            mock_type: String,
+            declaration: Option<String>,
+        },
+        DomainSetSchema {},
+        SerializeDomainSet { definition: spike_core::profile::RulesetDefinition },
+        EditDomainSetEntry {
+            source: String,
+            mutation: spike_core::profile::DomainSetMutation,
+        },
+        ReadDomainSetResource {
+            #[serde(flatten)]
+            request: crate::DomainSetReadRequest,
+        },
+        PlanDomainSetResourceEdit {
+            #[serde(flatten)]
+            request: crate::DomainSetEditRequest,
+        },
+        EditRulesetResourceEntry {
+            source: String,
+            mutation: spike_core::profile::RulesetProfileMutation,
+        },
+        ReadRuleResource {
+            #[serde(flatten)]
+            request: crate::RuleResourceReadRequest,
+        },
+        PlanRuleResourceEdit {
+            #[serde(flatten)]
+            request: crate::RuleResourceEditRequest,
+        },
+        ReadNestedRuleResource {
+            #[serde(flatten)]
+            request: crate::NestedRuleResourceReadRequest,
+        },
+        PlanNestedRuleResourceEdit {
+            #[serde(flatten)]
+            request: crate::NestedRuleResourceEditRequest,
+        },
+        ReadRuleResourceSources {
+            #[serde(flatten)]
+            request: crate::RuleResourceSourceRequest,
+        },
+        PlanRuleResourceSourceEdit {
+            #[serde(flatten)]
+            request: crate::RuleResourceSourceEditRequest,
+        },
+        ValidateScriptSourceSyntax { content: String },
+        PlanScriptSourceCopy {
+            #[serde(flatten)]
+            request: spike_core::runtime::ScriptSourceCopyRequest,
+        },
+        GenerateMitmCa {},
+        InspectMitmCa { material: spike_core::runtime::MitmCaMaterial },
+        MitmSchema {},
+        UpdateMitmValues {
+            source: String,
+            changes: Vec<spike_core::profile::ProfileValueChange>,
+        },
+        UpdateMitmEntryValues {
+            source: String,
+            changes: Vec<spike_core::profile::ProfileEntryValueChange>,
+        },
+        ScriptEntries { source: String, section: Option<String> },
+        ScriptSchema {},
+        SerializeScript { definition: spike_core::runtime::ScriptEditorDefinition },
+        AddScriptEntry {
+            source: String,
+            name: String,
+            definition: spike_core::runtime::ScriptEditorDefinition,
+            section: String,
+            before_line: Option<usize>,
+            expected_raw_line: Option<String>,
+        },
+        SerializeHost { definition: spike_core::profile::HostDefinition },
+        AddHostEntry {
+            source: String,
+            definition: spike_core::profile::HostDefinition,
+            before_line: Option<usize>,
+            expected_raw_line: Option<String>,
+        },
+        RuleSchema {},
+        RulesetSchema {},
+        RulesetEntries { source: String, name: String },
+        SerializeRuleset { definition: spike_core::profile::RulesetDefinition },
+        EditRulesetEntry {
+            source: String,
+            name: String,
+            mutation: spike_core::profile::RulesetProfileMutation,
+        },
+        ValidateRulesetFile {
+            path: std::path::PathBuf,
+            name: String,
+            installed_dir: Option<std::path::PathBuf>,
+        },
+        RuleModifiers { body: String },
+        SerializeRule { definition: spike_core::profile::RuleDefinition },
+        AddRuleEntry {
+            source: String,
+            definition: spike_core::profile::RuleDefinition,
+            before_line: Option<usize>,
+            expected_raw_line: Option<String>,
+            #[serde(default)]
+            comment: Option<String>,
+        },
+        UpdateGeneralValues {
+            source: String,
+            changes: Vec<GeneralValueChange>,
+        },
+        GeneralSchema {},
+        ParseControllerAccess { value: String },
+        SerializeControllerAccess { host: String, port: String, password: String },
+        UpdateGeneralEntryValues {
+            source: String,
+            changes: Vec<GeneralEntryValueChange>,
+        },
+        ValidateGeneralValues {
+            values: std::collections::BTreeMap<String, String>,
+            source: Option<String>,
+        },
+        NewDocument {},
+        LinkedDocumentCopy {
+            source: String,
+            reference: String,
+            sections: Vec<spike_core::profile::LinkedProfileSection>,
+            editable_sections: Option<Vec<spike_core::profile::LinkedProfileSection>>,
+        },
+        LinkedDocumentEditPlan {
+            source: String,
+            editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
+        },
+        LinkedManagedDocumentCopy {
+            source: String,
+            sections: Vec<spike_core::profile::LinkedProfileSection>,
+            editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
+        },
+        ValidateDocumentEdit { original: String, source: String },
+        FileEditorNamespaceInfo {
+            path: std::path::PathBuf,
+            installed_dir: Option<std::path::PathBuf>,
+        },
+        PrepareCachedManagedLinkedCopy {
+            request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
+        },
+        InitializeBoundManagedLinkedDocument {
+            request: crate::unlink::transaction::CachedManagedLinkedCopyRequest,
+            candidate_path: std::path::PathBuf,
+            candidate_identity: [u64; 2],
+        },
+        InitializeManagedLinkedDocument {
+            original_path: std::path::PathBuf,
+            original_source: String,
+            candidate_path: std::path::PathBuf,
+            sections: Vec<spike_core::profile::LinkedProfileSection>,
+            editable_sections: Vec<spike_core::profile::LinkedProfileSection>,
+            cache_dir: std::path::PathBuf,
+            installed_dir: Option<std::path::PathBuf>,
+        },
+        FileSectionSource {
+            path: std::path::PathBuf,
+            section: String,
+            arg: Option<String>,
+        },
+        FileSectionSources {
+            path: std::path::PathBuf,
+            section: String,
+            arg: Option<String>,
+        },
+        PlanProfileTrash {
+            directory: std::path::PathBuf,
+            path: std::path::PathBuf,
+            protected_paths: Vec<std::path::PathBuf>,
+        },
+        ValidateProfileTrashPlan {
+            plan: crate::file::management::ProfileTrashPlan,
+            protected_paths: Vec<std::path::PathBuf>,
+        },
+        PlanProfileRename {
+            directory: std::path::PathBuf,
+            path: std::path::PathBuf,
+            name: String,
+            protected_paths: Vec<std::path::PathBuf>,
+        },
+        ValidateProfileRenamePlan {
+            plan: crate::file::rename::ProfileRenamePlan,
+            protected_paths: Vec<std::path::PathBuf>,
+        },
+        PlanFilePolicyDelete {
+            path: String,
+            source_path: String,
+            line: usize,
+            expected_raw_line: String,
+        },
+        ValidateSectionEdit {
+            original: String,
+            source: String,
+            section: String,
+            arg: Option<String>,
+        },
+        DeleteNamedSection { source: String, section: String, name: String },
+        AddGroupEntry { source: String, name: String, definition: GroupDefinition },
+        GroupSchema {},
+        ParseGroup { body: String },
+        SerializeGroup { definition: GroupDefinition },
+        GroupMemberSelection { definition: GroupDefinition },
+        GroupNetworkConditions { definition: GroupDefinition },
+        ReplaceGroupNetworkConditions {
+            definition: GroupDefinition,
+            conditions: Vec<(String, String)>,
+        },
+        ProxySchema {},
+        ImportShareLinks { text: String },
+        ShareableProxyLine { path: std::path::PathBuf, name: String },
+        MixedSectionEntries { path: std::path::PathBuf, section: String },
+        PlanMixedSectionEdit {
+            path: std::path::PathBuf,
+            section: String,
+            mutation: spike_core::profile::MixedSectionMutation,
+        },
+        ProxyEditorPresentation { definition: ProxyDefinition },
+        ParseProxyHeaders { value: String },
+        SerializeProxyHeaders { headers: Vec<[String; 2]> },
+        ParseWebsocketHeaders { value: String },
+        SerializeWebsocketHeaders { headers: Vec<[String; 2]> },
+        ParseProxy { body: String },
+        SerializeProxy { definition: ProxyDefinition },
+        AddProxyEntry { source: String, name: String, definition: ProxyDefinition },
+    }
 }
 
 fn cached_editor_request<F: std::future::Future<Output = Result<Value>>>(
