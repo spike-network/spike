@@ -6,15 +6,21 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use anyhow::{Context, Result, ensure};
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
+use interop_probes::{
+    Socks5UdpAssociation, Socks5UdpTarget, SpikeProcess, encode_socks5_udp_packet, open_connect,
+    read_http_head, read_http_head_with_timeout,
+};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 
 const HEADSCALE_PORT: u16 = 8080;
 const DERP_PORT: u16 = 3340;
@@ -200,12 +206,6 @@ impl ExtractedBinaries {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-    http_port: u16,
-    socks_port: u16,
-}
-
 impl SpikeProcess {
     async fn start(
         profile: &Path,
@@ -213,95 +213,25 @@ impl SpikeProcess {
         binaries: &ExtractedBinaries,
         insecure_derp: bool,
     ) -> Self {
-        let http_port = reserve_tcp_port();
-        let mut socks_port = reserve_tcp_port();
-        while socks_port == http_port {
-            socks_port = reserve_tcp_port();
-        }
-        let stdout_log = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&files.spike_log)
-            .unwrap();
-        let stderr_log = stdout_log.try_clone().unwrap();
-        let mut command = Command::new(interop::spike_binary());
-        command
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--state-dir",
-                files.spike_state.to_str().unwrap(),
-                "--runtime-dir",
-                files.spike_runtime.to_str().unwrap(),
-                "--no-profile-watch",
-            ])
+        let mut builder = Self::builder(profile.to_path_buf())
+            .keep_profile()
+            .http()
+            .socks()
+            .arg("--state-dir")
+            .arg(&files.spike_state)
+            .arg("--runtime-dir")
+            .arg(&files.spike_runtime)
             .env("SPIKE_TAILSCALE", &binaries.tailscale)
             .env("SPIKE_TAILSCALED", &binaries.tailscaled)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_log))
-            .stderr(Stdio::from(stderr_log));
-        if insecure_derp {
-            command.env("SPIKE_INTEROP_TAILSCALE_INSECURE_DERP", "1");
-        }
-        let child = command.spawn().unwrap();
-        let mut process = Self {
-            child,
-            http_port,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    fn id(&self) -> u32 {
-        self.child.id()
-    }
-
-    async fn terminate(&mut self) {
-        send_signal(self.id(), libc::SIGTERM);
-        for _ in 0..200 {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike did not stop after SIGTERM");
-    }
-
-    async fn wait_until_ready(&mut self) {
-        for address in [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port)),
-        ] {
+            .combined_log(files.spike_log.clone(), true)
             // Startup waits for registration, which takes longer on emulated
             // runners.
-            for _ in 0..1_200 {
-                if TcpStream::connect(address).await.is_ok() {
-                    break;
-                }
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    panic!("Spike exited before Tailscale interop startup: {status}");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(
-                TcpStream::connect(address).await.is_ok(),
-                "Spike listener on {address} did not become ready"
-            );
+            .ready_timeout(Duration::from_secs(30))
+            .startup_label("Spike Tailscale interop");
+        if insecure_derp {
+            builder = builder.env("SPIKE_INTEROP_TAILSCALE_INSECURE_DERP", "1");
         }
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        builder.spawn().await
     }
 }
 
@@ -1065,21 +995,13 @@ async fn tcp_round_trip(spike_port: u16, target: &str, case: &str) -> Result<()>
 }
 
 async fn assert_proxy_failure(spike_port: u16, target: &str) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!(
-                "CONNECT {target}:{TCP_ECHO_PORT} HTTP/1.1\r\nHost: {target}:{TCP_ECHO_PORT}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = tokio::time::timeout(Duration::from_secs(25), read_http_head(&mut stream))
-        .await
-        .unwrap();
+    let mut stream = open_connect(spike_port, target, TCP_ECHO_PORT).await;
+    let head = read_http_head_with_timeout(
+        &mut stream,
+        Duration::from_secs(25),
+        "Tailscale proxy failure",
+    )
+    .await;
     assert!(
         head.starts_with(b"HTTP/1.1 502") || head.starts_with(b"HTTP/1.0 502"),
         "{}",
@@ -1088,33 +1010,26 @@ async fn assert_proxy_failure(spike_port: u16, target: &str) {
 }
 
 async fn assert_udp_round_trip(socks_port: u16, target: &str, target_port: u16) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
-        .await
-        .unwrap();
-    control.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
-    let mut greeting = [0_u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, 0x00]);
-    control
-        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let relay_port = read_socks5_reply_port(&mut control).await;
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let association = Socks5UdpAssociation::connect(socks_port, "Tailscale UDP").await;
     let payload = b"tailscale-udp-round-trip";
-    let mut packet = vec![0, 0, 0, 0x01];
-    packet.extend_from_slice(&target.parse::<Ipv4Addr>().unwrap().octets());
-    packet.extend_from_slice(&target_port.to_be_bytes());
-    packet.extend_from_slice(payload);
+    let packet = encode_socks5_udp_packet(
+        Socks5UdpTarget::Ip(IpAddr::V4(target.parse::<Ipv4Addr>().unwrap())),
+        target_port,
+        payload,
+    );
     let mut response = [0_u8; 512];
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let length = loop {
-        socket
-            .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
+        association
+            .client
+            .send_to(&packet, association.relay_addr())
             .await
             .unwrap();
-        match tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut response))
-            .await
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            association.client.recv_from(&mut response),
+        )
+        .await
         {
             Ok(Ok((length, _))) => break length,
             Ok(Err(error)) => panic!("Tailscale UDP receive failed: {error}"),
@@ -1124,41 +1039,7 @@ async fn assert_udp_round_trip(socks_port: u16, target: &str, target_port: u16) 
     };
     assert!(length >= payload.len());
     assert_eq!(&response[length - payload.len()..length], payload);
-    drop(control);
-}
-
-async fn read_socks5_reply_port(control: &mut TcpStream) -> u16 {
-    let mut header = [0_u8; 4];
-    control.read_exact(&mut header).await.unwrap();
-    assert_eq!(&header[..2], &[0x05, 0x00]);
-    match header[3] {
-        0x01 => {
-            let mut address = [0_u8; 4];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        0x04 => {
-            let mut address = [0_u8; 16];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        0x03 => {
-            let length = control.read_u8().await.unwrap();
-            let mut address = vec![0_u8; usize::from(length)];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        value => panic!("unexpected SOCKS5 address type {value}"),
-    }
-    control.read_u16().await.unwrap()
-}
-
-async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
-    let mut head = Vec::new();
-    let mut byte = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        stream.read_exact(&mut byte).await.unwrap();
-        head.push(byte[0]);
-        assert!(head.len() < 16 * 1024);
-    }
-    head
+    drop(association);
 }
 
 fn docker_output<I, S>(arguments: I) -> Result<Output>
@@ -1181,12 +1062,4 @@ fn ensure_success(operation: &str, output: &Output) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
-}
-
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }

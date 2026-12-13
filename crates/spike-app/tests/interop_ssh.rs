@@ -2,14 +2,20 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use base64::Engine as _;
 use futures_util::future::join_all;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use interop_probes::{
+    SpikeProcess, assert_origin_keepalive_round_trip, open_connect, open_tcp_tunnel,
+    read_http_head_allow_eof,
+};
 use russh::keys::ssh_key::LineEnding;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -90,63 +96,15 @@ impl Drop for TcpBridge {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    http_port: u16,
-}
-
 impl SpikeProcess {
     async fn start(proxy_lines: &str, keystore: Option<&str>) -> Self {
-        let http_port = reserve_tcp_port();
         let profile = write_profile(proxy_lines, keystore);
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--tcp-idle-timeout",
-                &interop::tcp_idle_timeout_seconds(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+        Self::builder(profile)
+            .http()
+            .tcp_idle_timeout()
+            .startup_label("Spike SSH interop")
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port));
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited before SSH interop listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike listener on {} did not become ready", self.http_port);
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
+            .await
     }
 }
 
@@ -574,31 +532,8 @@ fn restart_ssh_daemon(service: &DockerService) {
     );
 }
 
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = read_http_head(&mut stream, case).await;
-    assert!(
-        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&head)
-    );
+    let mut stream = open_origin_tunnel(spike_port, case).await;
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n")
         .await
@@ -616,17 +551,8 @@ async fn assert_tcp_round_trip(spike_port: u16, case: &str) {
 }
 
 async fn assert_proxy_failure(spike_port: u16, case: &str) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = read_http_head(&mut stream, case).await;
+    let mut stream = open_connect(spike_port, ORIGIN_HOST, 80).await;
+    let head = read_http_head_allow_eof(&mut stream, Duration::from_secs(10), case).await;
     assert!(
         !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
         "{case}: unexpectedly established a tunnel"
@@ -635,22 +561,7 @@ async fn assert_proxy_failure(spike_port: u16, case: &str) {
 
 async fn assert_active_channel_survives_idle_timeout(spike_port: u16) {
     let case = "SSH active channel across idle timeout";
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = read_http_head(&mut stream, case).await;
-    assert!(
-        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&head)
-    );
+    let mut stream = open_origin_tunnel(spike_port, case).await;
 
     tokio::time::sleep(Duration::from_millis(2_500)).await;
     stream
@@ -670,52 +581,7 @@ async fn assert_active_channel_survives_idle_timeout(spike_port: u16) {
 }
 
 async fn open_origin_tunnel(spike_port: u16, case: &str) -> TcpStream {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!("CONNECT {ORIGIN_HOST}:80 HTTP/1.1\r\nHost: {ORIGIN_HOST}:80\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = read_http_head(&mut stream, case).await;
-    assert!(
-        head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&head)
-    );
-    stream
-}
-
-async fn assert_origin_keepalive_round_trip(stream: &mut TcpStream, case: &str) {
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin.test\r\nConnection: keep-alive\r\n\r\n")
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut chunk = [0_u8; 4096];
-            let read = stream.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "{case}: origin closed before response body");
-            response.extend_from_slice(&chunk[..read]);
-            if response
-                .windows(b"spike-interop\n".len())
-                .any(|window| window == b"spike-interop\n")
-            {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{case}: origin response timed out"));
-    assert!(
-        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
-        "{case}: {}",
-        String::from_utf8_lossy(&response)
-    );
+    open_tcp_tunnel(spike_port, ORIGIN_HOST, 80, case).await
 }
 
 fn ssh_idle_seconds() -> u64 {
@@ -729,24 +595,4 @@ fn ssh_idle_seconds() -> u64 {
                 .unwrap_or_else(|| panic!("SPIKE_INTEROP_SSH_IDLE_SECONDS must be positive"))
         })
         .unwrap_or(1)
-}
-
-async fn read_http_head(stream: &mut TcpStream, case: &str) -> Vec<u8> {
-    let mut head = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut byte = [0_u8; 1];
-            let read = stream.read(&mut byte).await.unwrap();
-            if read == 0 {
-                return;
-            }
-            head.push(byte[0]);
-            if head.ends_with(b"\r\n\r\n") {
-                return;
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{case}: timed out reading proxy response"));
-    head
 }

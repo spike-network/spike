@@ -6,16 +6,20 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use anyhow::{Context, Result, ensure};
-use std::net::{Ipv4Addr, SocketAddr};
+use interop_probes::{
+    Socks5UdpAssociation, Socks5UdpTarget, SpikeProcess, TcpEcho, UdpEcho, assert_echo_round_trip,
+    open_connect, read_http_head_allow_eof, reserve_tcp_port,
+};
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::task::JoinHandle;
+use tokio::net::TcpListener;
 
 struct TestFiles {
     root: PathBuf,
@@ -202,143 +206,37 @@ impl ExtractedGost {
 struct EchoServers {
     tcp_port: u16,
     udp_port: u16,
-    tasks: Vec<JoinHandle<()>>,
+    _tcp: TcpEcho,
+    _udp: UdpEcho,
 }
 
 impl EchoServers {
     async fn start() -> Self {
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let tcp_port = tcp.local_addr().unwrap().port();
-        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let udp_port = udp.local_addr().unwrap().port();
-        let tcp_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = tcp.accept().await {
-                tokio::spawn(async move {
-                    let mut buffer = [0_u8; 4096];
-                    while let Ok(length) = stream.read(&mut buffer).await {
-                        if length == 0 || stream.write_all(&buffer[..length]).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        let udp_task = tokio::spawn(async move {
-            let mut buffer = [0_u8; 65_535];
-            while let Ok((length, peer)) = udp.recv_from(&mut buffer).await {
-                if udp.send_to(&buffer[..length], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let tcp = TcpEcho::start().await;
+        let udp = UdpEcho::start_loopback().await;
         Self {
-            tcp_port,
-            udp_port,
-            tasks: vec![tcp_task, udp_task],
+            tcp_port: tcp.port,
+            udp_port: udp.port,
+            _tcp: tcp,
+            _udp: udp,
         }
     }
-}
-
-impl Drop for EchoServers {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
-struct SpikeProcess {
-    child: Child,
-    http_port: u16,
-    socks_port: u16,
 }
 
 impl SpikeProcess {
     async fn start(profile: &Path, files: &TestFiles) -> Self {
-        let http_port = reserve_tcp_port();
-        let mut socks_port = reserve_tcp_port();
-        while socks_port == http_port {
-            socks_port = reserve_tcp_port();
-        }
-        let stdout = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&files.spike_log)
-            .unwrap();
-        let stderr = stdout.try_clone().unwrap();
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--state-dir",
-                files.state_directory.to_str().unwrap(),
-                "--runtime-dir",
-                files.runtime_directory.to_str().unwrap(),
-                "--no-profile-watch",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
+        Self::builder(profile.to_path_buf())
+            .keep_profile()
+            .http()
+            .socks()
+            .arg("--state-dir")
+            .arg(&files.state_directory)
+            .arg("--runtime-dir")
+            .arg(&files.runtime_directory)
+            .combined_log(files.spike_log.clone(), true)
+            .startup_label("Spike External interop")
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            http_port,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    fn id(&self) -> u32 {
-        self.child.id()
-    }
-
-    async fn wait_until_ready(&mut self) {
-        for address in [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port)),
-        ] {
-            for _ in 0..200 {
-                if TcpStream::connect(address).await.is_ok() {
-                    break;
-                }
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    panic!("Spike exited before External interop startup: {status}");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(
-                TcpStream::connect(address).await.is_ok(),
-                "Spike listener on {address} did not become ready"
-            );
-        }
-    }
-
-    async fn terminate(&mut self) {
-        send_signal(self.id(), libc::SIGTERM);
-        for _ in 0..200 {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike did not stop after SIGTERM");
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+            .await
     }
 }
 
@@ -513,51 +411,29 @@ async fn external_port_conflict_fails_without_leaks() {
 }
 
 async fn assert_tcp_round_trip(spike_port: u16, target_port: u16, payload: &[u8]) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!(
-                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
-        .await
-        .expect("External HTTP CONNECT response timed out");
+    let mut stream = open_connect(spike_port, "127.0.0.1", target_port).await;
+    let head = read_http_head_allow_eof(
+        &mut stream,
+        Duration::from_secs(10),
+        "External HTTP CONNECT",
+    )
+    .await;
     assert!(
         head.starts_with(b"HTTP/1.1 200") || head.starts_with(b"HTTP/1.0 200"),
         "{}",
         String::from_utf8_lossy(&head)
     );
-    stream.write_all(payload).await.unwrap();
-    let mut response = vec![0_u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut response))
-        .await
-        .expect("External TCP relay timed out")
-        .unwrap();
-    assert_eq!(response, payload);
+    assert_echo_round_trip(&mut stream, payload, "External TCP relay").await;
 }
 
 async fn assert_tcp_proxy_failure(spike_port: u16, target_port: u16) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(
-            format!(
-                "CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let head = tokio::time::timeout(Duration::from_secs(10), read_http_head(&mut stream))
-        .await
-        .expect("External port-conflict response timed out");
+    let mut stream = open_connect(spike_port, "127.0.0.1", target_port).await;
+    let head = read_http_head_allow_eof(
+        &mut stream,
+        Duration::from_secs(10),
+        "External port-conflict",
+    )
+    .await;
     assert!(
         head.starts_with(b"HTTP/1.1 502") || head.starts_with(b"HTTP/1.0 502"),
         "{}",
@@ -566,75 +442,15 @@ async fn assert_tcp_proxy_failure(spike_port: u16, target_port: u16) {
 }
 
 async fn assert_udp_round_trip(socks_port: u16, target_port: u16) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
-        .await
-        .unwrap();
-    control.write_all(&[5, 1, 0]).await.unwrap();
-    let mut greeting = [0_u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [5, 0]);
-    control
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let relay_port = read_socks5_reply_port(&mut control).await;
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let payload = b"external-udp-round-trip";
-    let mut packet = vec![0, 0, 0, 1];
-    packet.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-    packet.extend_from_slice(&target_port.to_be_bytes());
-    packet.extend_from_slice(payload);
-    socket
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-        .await
-        .unwrap();
-    let mut response = [0_u8; 512];
-    let (length, _) =
-        tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut response))
-            .await
-            .expect("External UDP relay timed out")
-            .unwrap();
-    assert!(length >= payload.len());
-    assert_eq!(&response[length - payload.len()..length], payload);
-}
-
-async fn read_socks5_reply_port(control: &mut TcpStream) -> u16 {
-    let mut header = [0_u8; 4];
-    control.read_exact(&mut header).await.unwrap();
-    assert_eq!(&header[..2], &[5, 0]);
-    match header[3] {
-        1 => {
-            let mut address = [0_u8; 4];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        4 => {
-            let mut address = [0_u8; 16];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        3 => {
-            let length = control.read_u8().await.unwrap();
-            let mut address = vec![0_u8; usize::from(length)];
-            control.read_exact(&mut address).await.unwrap();
-        }
-        value => panic!("unexpected SOCKS5 address type {value}"),
-    }
-    control.read_u16().await.unwrap()
-}
-
-async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
-    let mut head = Vec::new();
-    loop {
-        let mut byte = [0_u8; 1];
-        let length = stream.read(&mut byte).await.unwrap();
-        if length == 0 {
-            return head;
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            return head;
-        }
-        assert!(head.len() <= 16 * 1024, "HTTP response head is too large");
-    }
+    let association = Socks5UdpAssociation::connect(socks_port, "External UDP relay").await;
+    association
+        .round_trip_payload(
+            Socks5UdpTarget::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            target_port,
+            b"external-udp-round-trip",
+            "External UDP relay",
+        )
+        .await;
 }
 
 async fn wait_for_reference_child(parent: u32, reference_binary: &Path) -> u32 {
@@ -777,12 +593,4 @@ fn ensure_success(operation: &str, output: &Output) -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
-}
-
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }

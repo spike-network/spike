@@ -2,11 +2,13 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
+use interop_probes::SpikeProcess;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -201,43 +203,18 @@ impl Drop for TestFiles {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-}
-
 impl SpikeProcess {
     async fn start(files: &TestFiles, dns_address: SocketAddr) -> Self {
-        let child = Command::new(interop::spike_binary())
-            .args(["run", "--file"])
-            .arg(&files.profile)
+        Self::builder(files.profile.clone())
+            .keep_profile()
             .arg("--state-dir")
             .arg(&files.state_directory)
             .arg("--runtime-dir")
             .arg(&files.runtime_directory)
-            .arg("--no-profile-watch")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .wait_for_addr(dns_address)
+            .startup_label("Spike dedicated-DNS")
             .spawn()
-            .unwrap();
-        let mut process = Self { child };
-        for _ in 0..200 {
-            if tokio::net::TcpStream::connect(dns_address).await.is_ok() {
-                return process;
-            }
-            if let Some(status) = process.child.try_wait().unwrap() {
-                panic!("Spike exited before dedicated-DNS listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike dedicated-DNS listener did not start");
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+            .await
     }
 }
 

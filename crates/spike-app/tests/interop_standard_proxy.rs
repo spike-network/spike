@@ -2,19 +2,22 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use base64::Engine as _;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
-use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose,
+use interop_probes::{
+    MtlsFixture, Socks5UdpAssociation, SpikeProcess, TcpEcho, UdpEcho,
+    assert_echo_round_trip as assert_inbound_echo, authenticate_socks5, connect_response,
+    connect_response_with_credentials, http_status_code as status_code, read_http_head,
+    reserve_tcp_port, unique_temp_path,
 };
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 
 const USERNAME: &str = "spike";
 const PASSWORD: &str = "interop-password";
@@ -60,88 +63,22 @@ impl ProxyKind {
     }
 }
 
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    port: u16,
-    socks_port: u16,
-}
-
-struct InboundSpike {
-    child: Child,
-    profile: PathBuf,
-    http_port: u16,
-    socks_port: u16,
-    mixed_port: u16,
-}
+struct InboundSpike;
 
 impl InboundSpike {
-    async fn start() -> Self {
+    async fn start() -> SpikeProcess {
         let profile = write_direct_profile();
-        let http_port = reserve_tcp_port();
-        let socks_port = reserve_tcp_port();
-        let mixed_port = reserve_tcp_port();
         let proxy_auth = format!("{USERNAME}:{PASSWORD}");
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--mixed-port",
-                &mixed_port.to_string(),
-                "--proxy-auth",
-                &proxy_auth,
-                "--tcp-idle-timeout",
-                &interop::tcp_idle_timeout_seconds(),
-                "--no-profile-watch",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+        SpikeProcess::builder(profile)
+            .http()
+            .socks()
+            .mixed()
+            .arg("--proxy-auth")
+            .arg(proxy_auth)
+            .tcp_idle_timeout()
+            .startup_label("Spike inbound")
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-            socks_port,
-            mixed_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        for port in [self.http_port, self.socks_port, self.mixed_port] {
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            for _ in 0..200 {
-                if TcpStream::connect(address).await.is_ok() {
-                    break;
-                }
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    panic!("Spike exited before inbound listener startup: {status}");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(
-                TcpStream::connect(address).await.is_ok(),
-                "Spike inbound listener on {address} did not become ready"
-            );
-        }
-    }
-}
-
-impl Drop for InboundSpike {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
+            .await
     }
 }
 
@@ -166,49 +103,12 @@ impl SpikeProcess {
     }
 
     async fn start_profile(profile: PathBuf) -> Self {
-        let port = reserve_tcp_port();
-        let socks_port = reserve_tcp_port();
-        let child = Command::new(interop::spike_binary())
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--tcp-idle-timeout",
-                &interop::tcp_idle_timeout_seconds(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+        Self::builder(profile)
+            .http()
+            .socks()
+            .tcp_idle_timeout()
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            port,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        for _ in 0..200 {
-            if TcpStream::connect(address).await.is_ok() {
-                return;
-            }
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("Spike exited before listener startup: {status}");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("Spike listener on {} did not become ready", self.port);
+            .await
     }
 }
 
@@ -218,7 +118,7 @@ async fn system_resolver_fallback_endurance() {
     let echo = TcpEcho::start().await;
     let process = SpikeProcess::start_profile(write_system_resolver_profile()).await;
     let mut live = open_system_resolver_tunnel(
-        process.port,
+        process.http_port,
         echo.port,
         "system resolver live tunnel before workload",
     )
@@ -230,7 +130,7 @@ async fn system_resolver_fallback_endurance() {
         let iteration = schedule.iteration();
         let mut operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
-            let spike_port = process.port;
+            let spike_port = process.http_port;
             let echo_port = echo.port;
             operations.spawn(async move {
                 open_system_resolver_tunnel(
@@ -488,7 +388,7 @@ async fn standard_proxy_chain_endurance() {
     let process =
         SpikeProcess::start_profile(write_chain_profile(foundation_port, socks_host_port)).await;
 
-    let (mut live, head) = connect_response(process.port, "origin.test", 80).await;
+    let (mut live, head) = connect_response(process.http_port, "origin.test", 80).await;
     assert_status(&head, 200, ProxyKind::Https, "three-hop idle tunnel");
     tokio::time::sleep(Duration::from_secs(interop::soak_idle_seconds())).await;
     assert_http_response(&mut live, ProxyKind::Https, "three-hop idle tunnel").await;
@@ -501,7 +401,7 @@ async fn standard_proxy_chain_endurance() {
         let iteration = schedule.iteration();
         let mut operations = tokio::task::JoinSet::new();
         for operation in 0..concurrency {
-            let port = process.port;
+            let port = process.http_port;
             operations.spawn(async move {
                 assert_tcp_round_trip(
                     port,
@@ -545,7 +445,7 @@ async fn standard_proxy_chain_endurance() {
                 "reference restart changed its published port"
             );
             assert_tcp_round_trip_eventually(
-                process.port,
+                process.http_port,
                 ProxyKind::Https,
                 "three-hop restart recovery",
             )
@@ -593,148 +493,6 @@ async fn assert_tcp_round_trip_eventually(spike_port: u16, kind: ProxyKind, case
             "{kind:?} {case} did not recover"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-struct MtlsFixture {
-    directory: PathBuf,
-    ca_certificate: PathBuf,
-    server_certificate: PathBuf,
-    server_key: PathBuf,
-    client_pkcs12: String,
-}
-
-impl MtlsFixture {
-    fn generate() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-interop-mtls-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
-
-        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-        ];
-        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
-
-        let server_key_pair = KeyPair::generate().unwrap();
-        let mut server_params =
-            CertificateParams::new(vec!["mtls-proxy.example.test".into()]).unwrap();
-        server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let server_certificate = server_params.signed_by(&server_key_pair, &ca).unwrap();
-
-        let client_key_pair = KeyPair::generate().unwrap();
-        let mut client_params =
-            CertificateParams::new(vec!["spike-client.example.test".into()]).unwrap();
-        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        let client_certificate = client_params.signed_by(&client_key_pair, &ca).unwrap();
-
-        let ca_certificate_path = directory.join("ca.pem");
-        let server_certificate_path = directory.join("server.pem");
-        let server_key_path = directory.join("server-key.pem");
-        std::fs::write(&ca_certificate_path, ca.pem()).unwrap();
-        std::fs::write(&server_certificate_path, server_certificate.pem()).unwrap();
-        std::fs::write(&server_key_path, server_key_pair.serialize_pem()).unwrap();
-
-        let private_key =
-            p12_keystore::PrivateKey::from_der(&client_key_pair.serialize_der()).unwrap();
-        let client_certificate =
-            p12_keystore::Certificate::from_der(client_certificate.der()).unwrap();
-        let ca_certificate = p12_keystore::Certificate::from_der(ca.der()).unwrap();
-        let keychain = p12_keystore::PrivateKeyChain::new(
-            "spike-client",
-            private_key,
-            [client_certificate, ca_certificate],
-        );
-        let mut keystore = p12_keystore::KeyStore::new();
-        keystore.add_entry(
-            "spike-client",
-            p12_keystore::KeyStoreEntry::PrivateKeyChain(keychain),
-        );
-        let client_pkcs12 = base64::engine::general_purpose::STANDARD
-            .encode(keystore.writer(PKCS12_PASSWORD).write().unwrap());
-
-        Self {
-            directory,
-            ca_certificate: ca_certificate_path,
-            server_certificate: server_certificate_path,
-            server_key: server_key_path,
-            client_pkcs12,
-        }
-    }
-}
-
-impl Drop for MtlsFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
-    }
-}
-
-struct UdpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-struct TcpEcho {
-    port: u16,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl TcpEcho {
-    async fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut clients = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    accepted = listener.accept() => {
-                        let Ok((mut stream, _)) = accepted else {
-                            break;
-                        };
-                        clients.spawn(async move {
-                            let mut buffer = [0u8; 16 * 1024];
-                            loop {
-                                let read = stream.read(&mut buffer).await?;
-                                if read == 0 {
-                                    break;
-                                }
-                                stream.write_all(&buffer[..read]).await?;
-                            }
-                            std::io::Result::Ok(())
-                        });
-                    }
-                    Some(result) = clients.join_next(), if !clients.is_empty() => {
-                        result.unwrap().unwrap();
-                    }
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for TcpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -792,36 +550,16 @@ impl Drop for HttpOrigin {
     }
 }
 
-impl UdpEcho {
-    async fn start() -> Self {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, interop::host_udp_bind_port()))
-            .await
-            .unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let task = tokio::spawn(async move {
-            let mut buffer = vec![0u8; 65_535];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-                if socket.send_to(&buffer[..length], peer).await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self { port, task }
-    }
-}
-
-impl Drop for UdpEcho {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker; run only in the dedicated standard-proxy interop job"]
 async fn http_and_socks5_reference_servers_interoperate() {
     let network = DockerNetwork::start("standard-proxy", true).unwrap();
     let udp_echo = UdpEcho::start().await;
-    let mtls = MtlsFixture::generate();
+    let mtls = MtlsFixture::generate(
+        "spike-interop-mtls",
+        "mtls-proxy.example.test",
+        PKCS12_PASSWORD,
+    );
     let nginx_config = interop::manifest_dir().join("testdata/interop/nginx-dual-stack.conf");
     let origin = DockerService::start(
         DockerServiceSpec::new(
@@ -895,24 +633,40 @@ async fn http_and_socks5_reference_servers_interoperate() {
         };
         let spike = SpikeProcess::start(kind, &proxy_host, proxy_port, PASSWORD, true, None).await;
         for (label, target) in &targets {
-            assert_tcp_round_trip(spike.port, target, 80, kind, label).await;
+            assert_tcp_round_trip(spike.http_port, target, 80, kind, label).await;
         }
         if kind.supports_udp() {
             assert_udp_round_trip(spike.socks_port, udp_echo.port, kind.profile_type()).await;
         }
-        assert_connect_status(spike.port, "origin.test", 1, 502, kind, "closed target").await;
+        assert_connect_status(
+            spike.http_port,
+            "origin.test",
+            1,
+            502,
+            kind,
+            "closed target",
+        )
+        .await;
         drop(spike);
 
         let wrong_auth =
             SpikeProcess::start(kind, &proxy_host, proxy_port, WRONG_PASSWORD, true, None).await;
-        assert_connect_status(wrong_auth.port, "origin.test", 80, 502, kind, "wrong auth").await;
+        assert_connect_status(
+            wrong_auth.http_port,
+            "origin.test",
+            80,
+            502,
+            kind,
+            "wrong auth",
+        )
+        .await;
         drop(wrong_auth);
 
         if kind.uses_tls() {
             let verified =
                 SpikeProcess::start(kind, &proxy_host, proxy_port, PASSWORD, false, None).await;
             assert_connect_status(
-                verified.port,
+                verified.http_port,
                 "origin.test",
                 80,
                 502,
@@ -935,7 +689,7 @@ async fn http_and_socks5_reference_servers_interoperate() {
     )
     .await;
     assert_tcp_round_trip(
-        with_certificate.port,
+        with_certificate.http_port,
         "origin.test",
         80,
         ProxyKind::Https,
@@ -954,7 +708,7 @@ async fn http_and_socks5_reference_servers_interoperate() {
     )
     .await;
     assert_connect_status(
-        without_certificate.port,
+        without_certificate.http_port,
         "origin.test",
         80,
         502,
@@ -986,14 +740,6 @@ fn expect_family(address: IpAddr, family: IpFamily) -> String {
     address.to_string()
 }
 
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn write_profile(
     kind: ProxyKind,
     server: &str,
@@ -1002,15 +748,7 @@ fn write_profile(
     skip_cert_verify: bool,
     client_pkcs12: Option<&str>,
 ) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-standard-{}-{}-{}.conf",
-        kind.profile_type(),
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path(&format!("standard-{}", kind.profile_type()), "conf");
     let tls_options = if kind.uses_tls() {
         let client_cert = if client_pkcs12.is_some() {
             ", client-cert=Interop Client"
@@ -1050,14 +788,7 @@ fn write_profile(
 }
 
 fn write_chain_profile(foundation_port: u16, socks_host_port: u16) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-standard-chain-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path("standard-chain", "conf");
     std::fs::write(
         &path,
         format!(
@@ -1078,14 +809,7 @@ fn write_chain_profile(foundation_port: u16, socks_host_port: u16) -> PathBuf {
 }
 
 fn write_direct_profile() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-direct-udp-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path("direct-udp", "conf");
     std::fs::write(
         &path,
         format!(
@@ -1102,14 +826,7 @@ fn write_direct_profile() -> PathBuf {
 }
 
 fn write_system_resolver_profile() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-system-resolver-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = unique_temp_path("system-resolver", "conf");
     std::fs::write(
         &path,
         "[General]\n\
@@ -1174,54 +891,6 @@ async fn assert_connect_status(
     assert_status(&head, expected, kind, case);
 }
 
-async fn connect_response(spike_port: u16, target: &str, target_port: u16) -> (TcpStream, Vec<u8>) {
-    connect_response_with_credentials(spike_port, target, target_port, None).await
-}
-
-async fn connect_response_with_credentials(
-    spike_port: u16,
-    target: &str,
-    target_port: u16,
-    credentials: Option<(&str, &str)>,
-) -> (TcpStream, Vec<u8>) {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, spike_port));
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    let authority = if target.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{target}]:{target_port}")
-    } else {
-        format!("{target}:{target_port}")
-    };
-    let authorization = credentials.map_or_else(String::new, |(username, password)| {
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
-        format!("Proxy-Authorization: Basic {encoded}\r\n")
-    });
-    stream
-        .write_all(
-            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-
-    let mut head = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut chunk = [0u8; 1024];
-            let read = stream.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "Spike closed before an HTTP response");
-            head.extend_from_slice(&chunk[..read]);
-            if head.windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-            assert!(head.len() <= 16 * 1024, "Spike response head is too large");
-        }
-    })
-    .await
-    .expect("Spike CONNECT response timed out");
-    (stream, head)
-}
-
 async fn assert_udp_round_trip(spike_port: u16, echo_port: u16, case: &str) {
     assert_udp_round_trip_with_credentials(spike_port, echo_port, case, None).await;
 }
@@ -1232,39 +901,11 @@ async fn assert_udp_round_trip_with_credentials(
     case: &str,
     credentials: Option<(&str, &str)>,
 ) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    authenticate_socks5(&mut control, credentials, case).await;
-
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let client_port = client.local_addr().unwrap().port();
-    let mut associate = vec![0x05, 0x03, 0x00, 0x01, 127, 0, 0, 1];
-    associate.extend_from_slice(&client_port.to_be_bytes());
-    control.write_all(&associate).await.unwrap();
-    let relay_port = read_socks5_reply_port(&mut control, case).await;
-
-    let payload = format!("spike-udp-{case}").into_bytes();
-    let mut packet = vec![0x00, 0x00, 0x00, 0x03, HOST_ECHO_NAME.len() as u8];
-    packet.extend_from_slice(HOST_ECHO_NAME.as_bytes());
-    packet.extend_from_slice(&echo_port.to_be_bytes());
-    packet.extend_from_slice(&payload);
-    client
-        .send_to(&packet, (Ipv4Addr::LOCALHOST, relay_port))
-        .await
-        .unwrap();
-
-    let mut response = vec![0u8; 65_535];
-    let length = tokio::time::timeout(Duration::from_secs(10), client.recv(&mut response))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: UDP response timed out"))
-        .unwrap();
-    response.truncate(length);
-    assert_eq!(
-        socks5_udp_payload(&response),
-        payload,
-        "{case}: UDP payload"
-    );
+    let association =
+        Socks5UdpAssociation::connect_with_credentials(spike_port, credentials, case).await;
+    association
+        .round_trip_host(HOST_ECHO_NAME, echo_port, case)
+        .await;
 }
 
 async fn open_authenticated_http_connect(spike_port: u16, echo_port: u16, case: &str) -> TcpStream {
@@ -1282,19 +923,6 @@ async fn open_authenticated_http_connect(spike_port: u16, echo_port: u16, case: 
 async fn assert_authenticated_http_echo(spike_port: u16, echo_port: u16, case: &str) {
     let mut stream = open_authenticated_http_connect(spike_port, echo_port, case).await;
     assert_inbound_echo(&mut stream, case.as_bytes(), case).await;
-}
-
-async fn assert_inbound_echo(stream: &mut TcpStream, payload: &[u8], case: &str) {
-    stream
-        .write_all(payload)
-        .await
-        .unwrap_or_else(|error| panic!("{case}: write failed: {error}"));
-    let mut echoed = vec![0u8; payload.len()];
-    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut echoed))
-        .await
-        .unwrap_or_else(|_| panic!("{case}: echo timed out"))
-        .unwrap_or_else(|error| panic!("{case}: echo read failed: {error}"));
-    assert_eq!(echoed, payload, "{case}");
 }
 
 async fn assert_absolute_http_round_trip(spike_port: u16, origin_port: u16, case: &str) {
@@ -1341,28 +969,6 @@ async fn assert_socks5_tcp_round_trip(spike_port: u16, echo_port: u16, case: &st
     assert_inbound_echo(&mut stream, case.as_bytes(), case).await;
 }
 
-async fn authenticate_socks5(
-    control: &mut TcpStream,
-    credentials: Option<(&str, &str)>,
-    case: &str,
-) {
-    let method = if credentials.is_some() { 0x02 } else { 0x00 };
-    control.write_all(&[0x05, 0x01, method]).await.unwrap();
-    let mut greeting = [0u8; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [0x05, method], "{case}: SOCKS5 greeting");
-    if let Some((username, password)) = credentials {
-        let mut authentication = vec![0x01, username.len() as u8];
-        authentication.extend_from_slice(username.as_bytes());
-        authentication.push(password.len() as u8);
-        authentication.extend_from_slice(password.as_bytes());
-        control.write_all(&authentication).await.unwrap();
-        let mut response = [0u8; 2];
-        control.read_exact(&mut response).await.unwrap();
-        assert_eq!(response, [0x01, 0x00], "{case}: SOCKS5 authentication");
-    }
-}
-
 async fn assert_socks5_auth_rejected(spike_port: u16, case: &str) {
     let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
         .await
@@ -1400,64 +1006,8 @@ async fn read_socks5_reply(control: &mut TcpStream, case: &str) {
     control.read_exact(&mut address_and_port).await.unwrap();
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
-    let mut head = Vec::new();
-    loop {
-        assert!(head.len() <= 16 * 1024, "HTTP request head is too large");
-        let mut byte = [0u8; 1];
-        tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut byte))
-            .await
-            .expect("HTTP request head timed out")
-            .unwrap();
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            return head;
-        }
-    }
-}
-
-async fn read_socks5_reply_port(control: &mut TcpStream, case: &str) -> u16 {
-    let mut head = [0u8; 4];
-    control.read_exact(&mut head).await.unwrap();
-    assert_eq!(head[..3], [0x05, 0x00, 0x00], "{case}: UDP ASSOCIATE");
-    match head[3] {
-        0x01 => {
-            let mut address_and_port = [0u8; 6];
-            control.read_exact(&mut address_and_port).await.unwrap();
-            u16::from_be_bytes([address_and_port[4], address_and_port[5]])
-        }
-        0x04 => {
-            let mut address_and_port = [0u8; 18];
-            control.read_exact(&mut address_and_port).await.unwrap();
-            u16::from_be_bytes([address_and_port[16], address_and_port[17]])
-        }
-        address_type => panic!("{case}: unexpected UDP ASSOCIATE address type {address_type}"),
-    }
-}
-
-fn socks5_udp_payload(packet: &[u8]) -> Vec<u8> {
-    assert!(packet.len() >= 4 && packet[..3] == [0x00, 0x00, 0x00]);
-    let address_length = match packet[3] {
-        0x01 => 4,
-        0x03 => 1 + packet.get(4).copied().unwrap_or_default() as usize,
-        0x04 => 16,
-        address_type => panic!("unexpected SOCKS5 UDP address type {address_type}"),
-    };
-    let payload_offset = 4 + address_length + 2;
-    assert!(packet.len() >= payload_offset);
-    packet[payload_offset..].to_vec()
-}
-
 fn assert_status(head: &[u8], expected: u16, kind: ProxyKind, case: &str) {
     let status = status_code(head);
     let head = String::from_utf8_lossy(head);
     assert_eq!(status, Some(expected), "{kind:?} {case}: {head}");
-}
-
-fn status_code(head: &[u8]) -> Option<u16> {
-    let head = String::from_utf8_lossy(head);
-    head.lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|status| status.parse::<u16>().ok())
 }

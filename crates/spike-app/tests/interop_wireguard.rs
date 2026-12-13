@@ -2,20 +2,26 @@
 
 #[path = "support/interop.rs"]
 mod interop;
+#[path = "support/interop_probes.rs"]
+mod interop_probes;
 
 use base64::Engine as _;
 use boringtun::x25519;
 use interop::{DockerNetwork, DockerService, DockerServiceSpec, IpFamily, PublishedPort};
+use interop_probes::{
+    Socks5UdpAssociation, Socks5UdpTarget, SpikeProcess, encode_socks5_udp_packet, interop_log_dir,
+    open_connect, read_http_head_allow_eof, unique_name,
+};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 
 const TUNNEL_SERVER: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 const TUNNEL_CLIENT: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
@@ -226,13 +232,6 @@ impl Drop for TestFiles {
 
 const SS_PORT_PLACEHOLDER: &str = "__SS_PORT__";
 
-struct SpikeProcess {
-    child: Child,
-    profile: PathBuf,
-    http_port: u16,
-    socks_port: u16,
-}
-
 impl SpikeProcess {
     async fn start(profile: PathBuf, ss_port: Option<u16>) -> Self {
         if let Some(ss_port) = ss_port {
@@ -243,71 +242,17 @@ impl SpikeProcess {
             )
             .unwrap();
         }
-        let http_port = reserve_tcp_port();
-        let mut socks_port = reserve_tcp_port();
-        while socks_port == http_port {
-            socks_port = reserve_tcp_port();
-        }
-        let log_directory = std::env::var_os("SPIKE_INTEROP_LOG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| interop::manifest_dir().join("target/interop-logs/wireguard"));
-        std::fs::create_dir_all(&log_directory).unwrap();
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_directory.join(format!("spike-{http_port}-{socks_port}.log")))
-            .unwrap();
-        let stderr = log.try_clone().unwrap();
-        let child = Command::new(interop::spike_binary())
+        let log_path =
+            interop_log_dir(Some("wireguard")).join(format!("{}.log", unique_name("spike", "")));
+        Self::builder(profile)
+            .http()
+            .socks()
+            .args(["--log-level", "verbose"])
             .env("SPIKE_INTEROP_WIREGUARD_REFRESH_MS", "200")
-            .args([
-                "run",
-                "--file",
-                profile.to_str().unwrap(),
-                "--no-profile-watch",
-                "--listen",
-                "127.0.0.1",
-                "--http-port",
-                &http_port.to_string(),
-                "--socks-port",
-                &socks_port.to_string(),
-                "--log-level",
-                "verbose",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(stderr))
+            .combined_log(log_path, true)
+            .startup_label("Spike WireGuard interop")
             .spawn()
-            .unwrap();
-        let mut process = Self {
-            child,
-            profile,
-            http_port,
-            socks_port,
-        };
-        process.wait_until_ready().await;
-        process
-    }
-
-    async fn wait_until_ready(&mut self) {
-        for address in [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.http_port)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, self.socks_port)),
-        ] {
-            for _ in 0..200 {
-                if TcpStream::connect(address).await.is_ok() {
-                    break;
-                }
-                if let Some(status) = self.child.try_wait().unwrap() {
-                    panic!("Spike exited before WireGuard interop startup: {status}");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(
-                TcpStream::connect(address).await.is_ok(),
-                "Spike listener on {address} did not become ready"
-            );
-        }
+            .await
     }
 }
 
@@ -439,14 +384,6 @@ impl EndpointRelay {
 impl Drop for EndpointRelay {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-impl Drop for SpikeProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.profile);
     }
 }
 
@@ -1089,14 +1026,8 @@ async fn assert_http_round_trip(spike_port: u16, target: &str) {
 }
 
 async fn assert_http_round_trip_labeled(path: &'static str, spike_port: u16, target: &str) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(format!("CONNECT {target}:80 HTTP/1.1\r\nHost: {target}:80\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let head = read_http_head(&mut stream).await;
+    let mut stream = open_connect(spike_port, target, 80).await;
+    let head = read_http_head_allow_eof(&mut stream, Duration::from_secs(10), path).await;
     assert!(
         head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
         "{path}: {}",
@@ -1109,7 +1040,7 @@ async fn assert_http_round_trip_labeled(path: &'static str, spike_port: u16, tar
         )
         .await
         .unwrap();
-    let mut response = read_http_head(&mut stream).await;
+    let mut response = read_http_head_allow_eof(&mut stream, Duration::from_secs(10), path).await;
     let content_length = response
         .split(|byte| *byte == b'\n')
         .find_map(|line| {
@@ -1143,69 +1074,33 @@ async fn assert_http_round_trip_labeled(path: &'static str, spike_port: u16, tar
 }
 
 async fn assert_proxy_failure(spike_port: u16, target: &str) {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, spike_port))
-        .await
-        .unwrap();
-    stream
-        .write_all(format!("CONNECT {target}:80 HTTP/1.1\r\nHost: {target}:80\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let head = tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream))
-        .await
-        .expect("wrong WireGuard key did not fail within the dial timeout");
+    let mut stream = open_connect(spike_port, target, 80).await;
+    let head =
+        read_http_head_allow_eof(&mut stream, Duration::from_secs(15), "wrong WireGuard key").await;
     assert!(
         !head.starts_with(b"HTTP/1.1 200 Connection Established\r\n"),
         "wrong WireGuard key unexpectedly established a tunnel"
     );
 }
 
-async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
-    let mut head = Vec::new();
-    loop {
-        let mut byte = [0; 1];
-        let read = stream.read(&mut byte).await.unwrap();
-        if read == 0 {
-            return head;
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            return head;
-        }
-    }
-}
-
 async fn assert_socks_udp_dns(socks_port: u16, target: Ipv4Addr, answer: Ipv4Addr) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
-        .await
-        .unwrap();
-    control.write_all(&[5, 1, 0]).await.unwrap();
-    let mut greeting = [0; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [5, 0]);
-    control
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let mut response = [0; 10];
-    control.read_exact(&mut response).await.unwrap();
-    assert_eq!(&response[..4], &[5, 0, 0, 1]);
-    let relay = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        u16::from_be_bytes([response[8], response[9]]),
-    );
+    let association = Socks5UdpAssociation::connect(socks_port, "WireGuard UDP DNS").await;
     let query = dns_query(0x5152, ORIGIN_NAME);
-    let mut packet = vec![0, 0, 0, 1];
-    packet.extend_from_slice(&target.octets());
-    packet.extend_from_slice(&DNS_PORT.to_be_bytes());
-    packet.extend_from_slice(&query);
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    socket.send_to(&packet, relay).await.unwrap();
+    let packet =
+        encode_socks5_udp_packet(Socks5UdpTarget::Ip(IpAddr::V4(target)), DNS_PORT, &query);
+    association
+        .client
+        .send_to(&packet, association.relay_addr())
+        .await
+        .unwrap();
     let mut received = [0; 4096];
-    let (length, _) =
-        tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut received))
-            .await
-            .unwrap()
-            .unwrap();
+    let (length, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        association.client.recv_from(&mut received),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(length >= 10 + query.len());
     assert_eq!(&received[length - 4..length], &answer.octets());
 }
@@ -1266,51 +1161,27 @@ async fn assert_socks_udp_round_trip_ip_labeled(
     target_port: u16,
     payload: &[u8],
 ) {
-    let mut control = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
+    let association = Socks5UdpAssociation::connect(socks_port, path).await;
+    let packet = encode_socks5_udp_packet(Socks5UdpTarget::Ip(target), target_port, payload);
+    let header_len = packet.len() - payload.len();
+    association
+        .client
+        .send_to(&packet, association.relay_addr())
         .await
         .unwrap();
-    control.write_all(&[5, 1, 0]).await.unwrap();
-    let mut greeting = [0; 2];
-    control.read_exact(&mut greeting).await.unwrap();
-    assert_eq!(greeting, [5, 0]);
-    control
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .unwrap();
-    let mut response = [0; 10];
-    control.read_exact(&mut response).await.unwrap();
-    assert_eq!(&response[..4], &[5, 0, 0, 1]);
-    let relay = SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        u16::from_be_bytes([response[8], response[9]]),
-    );
-    let mut packet = vec![0, 0, 0];
-    match target {
-        IpAddr::V4(address) => {
-            packet.push(1);
-            packet.extend_from_slice(&address.octets());
-        }
-        IpAddr::V6(address) => {
-            packet.push(4);
-            packet.extend_from_slice(&address.octets());
-        }
-    }
-    packet.extend_from_slice(&target_port.to_be_bytes());
-    let header_len = packet.len();
-    packet.extend_from_slice(payload);
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    socket.send_to(&packet, relay).await.unwrap();
     let mut received = vec![0; packet.len() + 64];
-    let (length, _) =
-        tokio::time::timeout(Duration::from_secs(10), socket.recv_from(&mut received))
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{path} UDP response timed out via SOCKS {socks_port} to {target}:{target_port} for {} bytes",
-                    payload.len()
-                )
-            })
-            .unwrap();
+    let (length, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        association.client.recv_from(&mut received),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{path} UDP response timed out via SOCKS {socks_port} to {target}:{target_port} for {} bytes",
+            payload.len()
+        )
+    })
+    .unwrap();
     assert_eq!(&received[..3], &[0, 0, 0]);
     match target {
         IpAddr::V4(address) => {
@@ -1370,12 +1241,4 @@ fn empty_dns_response(query: &[u8]) -> Vec<u8> {
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
     response[6..8].fill(0);
     response
-}
-
-fn reserve_tcp_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
