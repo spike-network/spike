@@ -10,19 +10,16 @@ use crate::profile::ParsedProxy;
 use crate::runtime::RuntimeDirectories;
 use crate::runtime::directories::ensure_private_directory;
 use anyhow::{Context, Result, bail, ensure};
-use spike_transport::AnyStream;
+use spike_transport::{AnyStream, GuardedStream};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::Instant;
@@ -283,10 +280,10 @@ impl ExternalProcess {
             match tokio::time::timeout(deadline - now, TcpStream::connect(self.local_address)).await
             {
                 Ok(Ok(stream)) => {
-                    return Ok(AnyStream::new(OwnedExternalStream {
-                        stream: spike_transport::TcpTrafficContext::capture().meter(stream),
-                        _process: Arc::clone(self),
-                    }));
+                    return Ok(AnyStream::new(GuardedStream::new(
+                        spike_transport::TcpTrafficContext::capture().meter(stream),
+                        Arc::clone(self),
+                    )));
                 }
                 Ok(Err(error))
                     if error.kind() == io::ErrorKind::ConnectionRefused
@@ -340,42 +337,6 @@ impl Drop for ExternalProcess {
             return;
         };
         drop(child);
-    }
-}
-
-struct OwnedExternalStream {
-    stream: spike_transport::MeteredStream<TcpStream>,
-    _process: Arc<ExternalProcess>,
-}
-
-impl AsyncRead for OwnedExternalStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(context, buffer)
-    }
-}
-
-impl AsyncWrite for OwnedExternalStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 

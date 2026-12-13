@@ -8,14 +8,14 @@
 //! A UDP request (CMD 2) carries one `LENGTH(2) PAYLOAD` frame per datagram in
 //! each direction, all for the destination named in the header.
 
-use crate::runtime::transport::tls::TlsClientIdentity;
+use crate::runtime::outbound::ws::WsConfig;
+use crate::runtime::transport::tls::TlsConfig;
 use anyhow::{Context, Result, bail};
 use bytes::{Buf, BufMut, BytesMut};
 use sha1::{Digest, Sha1};
 use spike_transport::AnyStream;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, ready};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -33,18 +33,9 @@ pub struct VlessConfig {
     pub port: u16,
     pub id: [u8; 16],
     pub tls: bool,
-    pub sni: Option<String>,
-    pub skip_cert_verify: bool,
-    pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    pub alpn: Vec<String>,
-    pub client_identity: Option<Arc<TlsClientIdentity>>,
-    pub server_cert_verify_name: Option<String>,
-    /// ClientHello template for ordinary TLS; REALITY carries its own.
-    pub client_fingerprint: spike_transport::ClientFingerprint,
-    pub ws: bool,
-    pub ws_path: Option<String>,
-    pub ws_headers: Option<String>,
-    pub ws_http_upgrade: bool,
+    /// Ordinary TLS parameters; REALITY carries its own ClientHello template.
+    pub tls_config: TlsConfig,
+    pub ws: WsConfig,
 }
 
 /// A UUID, or a short client id that the server maps the same way: the
@@ -118,35 +109,20 @@ pub(crate) async fn wrap_transport(
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             &config.server,
-            crate::runtime::transport::tls::TlsSettings {
-                sni: config.sni.as_deref(),
-                skip_cert_verify: config.skip_cert_verify,
-                fingerprint: config.server_cert_fingerprint_sha256,
-                alpn: &config.alpn,
-                verify_name: config.server_cert_verify_name.as_deref(),
-                client_identity: config.client_identity.as_deref(),
-                client_fingerprint: config.client_fingerprint,
-                client_random: None,
-            },
+            config.tls_config.as_settings(None),
         )
         .await
         .context("vless TLS")?;
     }
-    if config.ws {
-        let path = config.ws_path.as_deref().unwrap_or("/");
-        let headers = crate::runtime::outbound::ws::parse_ws_headers(config.ws_headers.as_deref())?;
-        let (host, _) =
-            crate::runtime::transport::tls::resolve_sni(&config.server, config.sni.as_deref());
-        stream = crate::runtime::outbound::ws::upgrade_transport(
-            stream,
-            host,
-            config.port,
-            path,
-            &headers,
-            config.ws_http_upgrade,
-        )
-        .await
-        .context("vless websocket upgrade")?;
+    if let Some(ws) = config.ws.as_settings() {
+        let (host, _) = crate::runtime::transport::tls::resolve_sni(
+            &config.server,
+            config.tls_config.sni.as_deref(),
+        );
+        stream = ws
+            .upgrade(stream, host, config.port)
+            .await
+            .context("vless websocket upgrade")?;
     }
     Ok(stream)
 }

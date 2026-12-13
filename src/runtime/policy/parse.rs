@@ -350,6 +350,33 @@ fn parse_port_hopping(
         .transpose()
 }
 
+fn parse_tls_config(
+    p: &crate::profile::ParsedProxy,
+    skip_verify_keys: &[&str],
+    client_identity: Option<Arc<TlsClientIdentity>>,
+    client_fingerprint: crate::runtime::outbound::ClientFingerprint,
+) -> Result<crate::runtime::transport::tls::TlsConfig> {
+    Ok(crate::runtime::transport::tls::TlsConfig {
+        sni: param_str(p, "sni"),
+        skip_cert_verify: param_bool(p, skip_verify_keys),
+        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
+        alpn: tls_alpn(p),
+        client_identity,
+        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        client_fingerprint,
+    })
+}
+
+fn parse_ws_config(p: &crate::profile::ParsedProxy) -> crate::runtime::outbound::ws::WsConfig {
+    let enabled = param_bool(p, &["ws"]);
+    crate::runtime::outbound::ws::WsConfig {
+        enabled,
+        path: param_str(p, "ws-path"),
+        headers: param_str(p, "ws-headers"),
+        http_upgrade: enabled && param_bool(p, &["ws-http-upgrade"]),
+    }
+}
+
 fn parse_http_outbound(
     p: &crate::profile::ParsedProxy,
     tls: bool,
@@ -362,13 +389,12 @@ fn parse_http_outbound(
         username: param_str(p, "username").or_else(|| p.positional.first().cloned()),
         password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
         tls,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, tls)?,
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            tls_client_fingerprint(p, tls)?,
+        )?,
         always_use_connect: param_bool(p, &["always-use-connect"]),
         headers: param_str(p, "headers"),
     })
@@ -386,13 +412,12 @@ fn parse_socks5_outbound(
         username: param_str(p, "username").or_else(|| p.positional.first().cloned()),
         password: param_str(p, "password").or_else(|| p.positional.get(1).cloned()),
         tls,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-common-name-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, tls)?,
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-common-name-verify"],
+            client_identity,
+            tls_client_fingerprint(p, tls)?,
+        )?,
         udp_relay: param_bool(p, &["udp-relay"]),
     })
 }
@@ -459,23 +484,18 @@ fn parse_trojan_outbound(
 ) -> Result<Outbound> {
     let password =
         param_str(p, "password").ok_or_else(|| anyhow::anyhow!("trojan missing password"))?;
-    let ws = param_bool(p, &["ws"]);
     let (server, port) = parse_server_port(p)?;
     Ok(Outbound::Trojan {
         server,
         port,
         password,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, true)?,
-        ws,
-        ws_path: param_str(p, "ws-path"),
-        ws_headers: param_str(p, "ws-headers"),
-        ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            tls_client_fingerprint(p, true)?,
+        )?,
+        ws: parse_ws_config(p),
     })
 }
 
@@ -631,13 +651,12 @@ fn parse_anytls_outbound(
         password,
         cdn,
         udp_relay: param_bool_strict(p, "udp-relay")?.unwrap_or(true),
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, true)?,
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            tls_client_fingerprint(p, true)?,
+        )?,
         reuse: param_bool_or(p, &["reuse"], true),
     })
 }
@@ -659,12 +678,12 @@ fn parse_hysteria2_outbound(
         server,
         port,
         password,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            crate::runtime::outbound::ClientFingerprint::None,
+        )?,
         port_hopping,
         salamander,
         gecko,
@@ -706,13 +725,12 @@ fn parse_h2_connect_outbound(
         port,
         username,
         password,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, !h3)?,
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            tls_client_fingerprint(p, !h3)?,
+        )?,
         headers: param_str(p, "headers"),
         max_streams: crate::runtime::outbound::h2_connect::parse_max_streams(
             param_str(p, "max-streams").as_deref(),
@@ -789,12 +807,12 @@ fn parse_masque_outbound(
         port,
         username: param_str(p, "username"),
         password: param_str(p, "password"),
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            crate::runtime::outbound::ClientFingerprint::None,
+        )?,
         port_hopping,
     })
 }
@@ -809,9 +827,7 @@ fn parse_vmess_outbound(
     let security = crate::runtime::outbound::vmess::VmessSecurity::parse(
         param_str(p, "encrypt-method").as_deref().unwrap_or("auto"),
     );
-    let sni = param_str(p, "sni");
-    let ws = param_bool(p, &["ws"]);
-    let tls = sni.is_some() || param_bool(p, &["tls"]);
+    let tls = param_str(p, "sni").is_some() || param_bool(p, &["tls"]);
     let (server, port) = parse_server_port(p)?;
     Ok(Outbound::Vmess {
         server,
@@ -819,18 +835,14 @@ fn parse_vmess_outbound(
         uuid,
         security,
         tls,
-        sni,
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn: tls_alpn(p),
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-        client_fingerprint: tls_client_fingerprint(p, tls)?,
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            tls_client_fingerprint(p, tls)?,
+        )?,
         aead,
-        ws,
-        ws_path: param_str(p, "ws-path"),
-        ws_headers: param_str(p, "ws-headers"),
-        ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
+        ws: parse_ws_config(p),
     })
 }
 
@@ -897,17 +909,13 @@ fn parse_vless_outbound(
             port,
             id: crate::runtime::outbound::vless::parse_user_id(&user)?,
             tls: uses_tls,
-            sni: param_str(p, "sni"),
-            skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-            server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-            alpn: tls_alpn(p),
-            client_identity,
-            server_cert_verify_name: param_str(p, "server-cert-verify-name"),
-            client_fingerprint,
-            ws,
-            ws_path: param_str(p, "ws-path"),
-            ws_headers: param_str(p, "ws-headers"),
-            ws_http_upgrade: ws && param_bool(p, &["ws-http-upgrade"]),
+            tls_config: parse_tls_config(
+                p,
+                &["skip-cert-verify", "skip-server-cert-verify"],
+                client_identity,
+                client_fingerprint,
+            )?,
+            ws: parse_ws_config(p),
         },
     )))
 }
@@ -944,7 +952,6 @@ fn parse_tuic_outbound(
                 None,
             )
         };
-    let alpn = tls_alpn(p);
     let port_hopping = parse_port_hopping(p)?;
     let (server, port) = parse_server_port(p)?;
     Ok(Outbound::Tuic {
@@ -953,12 +960,12 @@ fn parse_tuic_outbound(
         token,
         uuid,
         password,
-        sni: param_str(p, "sni"),
-        skip_cert_verify: param_bool(p, &["skip-cert-verify", "skip-server-cert-verify"]),
-        server_cert_fingerprint_sha256: tls_fingerprint(p)?,
-        alpn,
-        client_identity,
-        server_cert_verify_name: param_str(p, "server-cert-verify-name"),
+        tls_config: parse_tls_config(
+            p,
+            &["skip-cert-verify", "skip-server-cert-verify"],
+            client_identity,
+            crate::runtime::outbound::ClientFingerprint::None,
+        )?,
         port_hopping,
     })
 }

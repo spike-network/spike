@@ -21,6 +21,26 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// accepts TCP but never answers fails visibly instead of stalling the dial.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Owned WebSocket / HTTPUpgrade carrier settings stored inline on proxy configurations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct WsConfig {
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub headers: Option<String>,
+    pub http_upgrade: bool,
+}
+
+impl WsConfig {
+    pub fn as_settings(&self) -> Option<WsSettings<'_>> {
+        WsSettings::when(
+            self.enabled,
+            self.path.as_deref(),
+            self.headers.as_deref(),
+            self.http_upgrade,
+        )
+    }
+}
+
 /// A proxy's `ws=true` carrier settings, borrowed from its profile
 /// definition.
 #[derive(Clone, Copy, Debug)]

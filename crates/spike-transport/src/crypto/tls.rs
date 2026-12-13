@@ -132,6 +132,41 @@ pub async fn wrap_tls_stream_proxy_configured(
     .await
 }
 
+/// Owned inline TLS policy parameters stored on proxy configurations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TlsConfig {
+    /// ClientHello server name; `None` uses the server hostname.
+    pub sni: Option<String>,
+    pub skip_cert_verify: bool,
+    /// SHA-256 pin of the server certificate.
+    pub server_cert_fingerprint_sha256: Option<[u8; 32]>,
+    pub alpn: Vec<String>,
+    pub client_identity: Option<Arc<TlsClientIdentity>>,
+    /// Validate the server certificate against this name instead of the SNI.
+    pub server_cert_verify_name: Option<String>,
+    /// ClientHello template (`client-fingerprint`); the default is native.
+    pub client_fingerprint: ClientFingerprint,
+}
+
+impl TlsConfig {
+    /// Borrow these owned settings for a TLS handshake.
+    pub fn as_settings<'a>(
+        &'a self,
+        client_random: Option<&'a crate::ClientRandomRule>,
+    ) -> TlsSettings<'a> {
+        TlsSettings {
+            sni: self.sni.as_deref(),
+            skip_cert_verify: self.skip_cert_verify,
+            fingerprint: self.server_cert_fingerprint_sha256,
+            alpn: &self.alpn,
+            verify_name: self.server_cert_verify_name.as_deref(),
+            client_identity: self.client_identity.as_deref(),
+            client_fingerprint: self.client_fingerprint,
+            client_random,
+        }
+    }
+}
+
 /// The common TLS policy parameters of a proxy, borrowed from its profile
 /// definition.
 #[derive(Clone, Copy, Debug, Default)]

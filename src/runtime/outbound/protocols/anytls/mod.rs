@@ -1,7 +1,7 @@
 //! AnyTLS client wrappers and the core-owned session pool.
 
 use crate::runtime::transport::tls::{
-    TlsClientIdentity, TlsSettings, wrap_tls_stream_proxy_configured_with_identity,
+    TlsConfig, TlsSettings, wrap_tls_stream_proxy_configured_with_identity,
 };
 use anyhow::{Context, Result};
 use spike_anytls::{AnyTlsOpenError, Session, StreamReservation};
@@ -116,6 +116,142 @@ where
     tls(stream, false).await.context("AnyTLS inner TLS")
 }
 
+#[derive(Clone, Copy)]
+enum OpenKind<'a> {
+    Tcp { host: &'a str, port: u16 },
+    Uot,
+}
+
+impl OpenKind<'_> {
+    fn reserve_context(self) -> &'static str {
+        match self {
+            Self::Tcp { .. } => "reserve AnyTLS stream capacity",
+            Self::Uot => "reserve AnyTLS UoT stream capacity",
+        }
+    }
+
+    async fn open(
+        self,
+        session: &Arc<Session>,
+        timeout: Duration,
+        reservation: StreamReservation,
+    ) -> std::result::Result<spike_anytls::MuxStream, AnyTlsOpenError> {
+        match self {
+            Self::Tcp { host, port } => session.open_stream(host, port, timeout, reservation).await,
+            Self::Uot => session.open_uot_stream(timeout, reservation).await,
+        }
+    }
+}
+
+async fn open_with_retry<F, Fut>(
+    key: &PoolKey,
+    session: Arc<Session>,
+    reservation: StreamReservation,
+    kind: OpenKind<'_>,
+    open_timeout: Duration,
+    retry_connect: Option<F>,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<(Arc<Session>, StreamReservation)>> + Send,
+{
+    match kind.open(&session, open_timeout, reservation).await {
+        Ok(stream) => Ok(AnyStream::new(stream)),
+        Err(first_error) => {
+            if let Some(connect_fresh) = retry_connect
+                && should_retry_reused_open(&session, &first_error, open_timeout).await
+            {
+                remove_session(key, &session);
+                async {
+                    let (fresh, reservation) = connect_fresh().await?;
+                    Ok::<_, anyhow::Error>(AnyStream::new(
+                        kind.open(&fresh, open_timeout, reservation).await?,
+                    ))
+                }
+                .await
+                .with_context(|| format!("after reused session open failed: {first_error:#}"))
+            } else {
+                if !session.alive() {
+                    remove_session(key, &session);
+                }
+                Err(first_error.into())
+            }
+        }
+    }
+}
+
+async fn dial_direct(
+    endpoint: &AnyTlsEndpoint<'_>,
+    transport_scope: &str,
+    reuse: bool,
+    kind: OpenKind<'_>,
+    opts: crate::runtime::outbound::DialOptions,
+) -> Result<AnyStream> {
+    let key = PoolKey::new(
+        endpoint,
+        transport_scope.to_string(),
+        Some(opts.physical_identity()),
+    );
+    if !reuse {
+        let session = connect_anytls(&key.endpoint(), opts).await?;
+        let reservation = session
+            .try_reserve_stream()
+            .context(kind.reserve_context())?;
+        return Ok(AnyStream::new(
+            kind.open(&session, opts.timeout, reservation).await?,
+        ));
+    }
+    let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
+    let retry = reused.then_some(|| create_direct_session(&key, opts));
+    open_with_retry(&key, session, reservation, kind, opts.timeout, retry).await
+}
+
+async fn dial_over(
+    stream: AnyStream,
+    password: &str,
+    kind: OpenKind<'_>,
+    open_timeout: Duration,
+) -> Result<AnyStream> {
+    let session = Session::from_raw(stream, password).await?;
+    let reservation = session
+        .try_reserve_stream()
+        .context(kind.reserve_context())?;
+    Ok(AnyStream::new(
+        kind.open(&session, open_timeout, reservation).await?,
+    ))
+}
+
+async fn dial_over_reused<F, Fut>(
+    transport_scope: String,
+    endpoint: &AnyTlsEndpoint<'_>,
+    kind: OpenKind<'_>,
+    open_timeout: Duration,
+    connect: F,
+) -> Result<AnyStream>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<AnyStream>> + Send,
+{
+    let key = PoolKey::new(endpoint, transport_scope, None);
+    let (session, reservation, retry) =
+        match acquire_raw_session(&key, endpoint.password, connect).await? {
+            AcquiredRawSession::Created {
+                session,
+                reservation,
+            } => (session, reservation, None),
+            AcquiredRawSession::Reused {
+                session,
+                reservation,
+                connect,
+            } => (
+                session,
+                reservation,
+                Some(|| create_raw_session(&key, endpoint.password, connect)),
+            ),
+        };
+    open_with_retry(&key, session, reservation, kind, open_timeout, retry).await
+}
+
 /// Dial AnyTLS and open a tunnel to `target_host:target_port`.
 ///
 /// When `reuse` is true, multiplexed sessions are pooled so concurrent dials
@@ -129,47 +265,17 @@ pub async fn dial_anytls(
     target_port: u16,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let key = PoolKey::new(
+    dial_direct(
         endpoint,
-        transport_scope.to_string(),
-        Some(opts.physical_identity()),
-    );
-    if !reuse {
-        let session = connect_anytls(&key.endpoint(), opts).await?;
-        let reservation = session
-            .try_reserve_stream()
-            .context("reserve AnyTLS stream capacity")?;
-        let stream = session
-            .open_stream(target_host, target_port, opts.timeout, reservation)
-            .await?;
-        return Ok(AnyStream::new(stream));
-    }
-    let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
-    match session
-        .open_stream(target_host, target_port, opts.timeout, reservation)
-        .await
-    {
-        Ok(stream) => Ok(AnyStream::new(stream)),
-        Err(first_error) => {
-            if reused && should_retry_reused_open(&session, &first_error, opts.timeout).await {
-                remove_session(&key, &session);
-                async {
-                    let (fresh, reservation) = create_direct_session(&key, opts).await?;
-                    let stream = fresh
-                        .open_stream(target_host, target_port, opts.timeout, reservation)
-                        .await?;
-                    Ok::<_, anyhow::Error>(AnyStream::new(stream))
-                }
-                .await
-                .with_context(|| format!("after reused session open failed: {first_error:#}"))
-            } else {
-                if !session.alive() {
-                    remove_session(&key, &session);
-                }
-                Err(first_error.into())
-            }
-        }
-    }
+        transport_scope,
+        reuse,
+        OpenKind::Tcp {
+            host: target_host,
+            port: target_port,
+        },
+        opts,
+    )
+    .await
 }
 
 /// Dial AnyTLS and open a UDP-over-TCP v2 packet stream.
@@ -183,42 +289,7 @@ pub(crate) async fn dial_anytls_udp(
     reuse: bool,
     opts: crate::runtime::outbound::DialOptions,
 ) -> Result<AnyStream> {
-    let key = PoolKey::new(
-        endpoint,
-        transport_scope.to_string(),
-        Some(opts.physical_identity()),
-    );
-    if !reuse {
-        let session = connect_anytls(&key.endpoint(), opts).await?;
-        let reservation = session
-            .try_reserve_stream()
-            .context("reserve AnyTLS UoT stream capacity")?;
-        return Ok(AnyStream::new(
-            session.open_uot_stream(opts.timeout, reservation).await?,
-        ));
-    }
-    let (session, reservation, reused) = get_or_create_session(&key, opts).await?;
-    match session.open_uot_stream(opts.timeout, reservation).await {
-        Ok(stream) => Ok(AnyStream::new(stream)),
-        Err(first_error) => {
-            if reused && should_retry_reused_open(&session, &first_error, opts.timeout).await {
-                remove_session(&key, &session);
-                async {
-                    let (fresh, reservation) = create_direct_session(&key, opts).await?;
-                    Ok::<_, anyhow::Error>(AnyStream::new(
-                        fresh.open_uot_stream(opts.timeout, reservation).await?,
-                    ))
-                }
-                .await
-                .with_context(|| format!("after reused session open failed: {first_error:#}"))
-            } else {
-                if !session.alive() {
-                    remove_session(&key, &session);
-                }
-                Err(first_error.into())
-            }
-        }
-    }
+    dial_direct(endpoint, transport_scope, reuse, OpenKind::Uot, opts).await
 }
 
 /// Dial over an already-connected transport (underlying-proxy). No pooling.
@@ -229,14 +300,16 @@ pub async fn dial_anytls_over(
     target_port: u16,
     open_timeout: Duration,
 ) -> Result<AnyStream> {
-    let session = Session::from_raw(stream, password).await?;
-    let reservation = session
-        .try_reserve_stream()
-        .context("reserve AnyTLS stream capacity")?;
-    let s = session
-        .open_stream(target_host, target_port, open_timeout, reservation)
-        .await?;
-    Ok(AnyStream::new(s))
+    dial_over(
+        stream,
+        password,
+        OpenKind::Tcp {
+            host: target_host,
+            port: target_port,
+        },
+        open_timeout,
+    )
+    .await
 }
 
 /// Open a UoT v2 packet stream over an already TLS-wrapped transport.
@@ -245,13 +318,7 @@ pub(crate) async fn dial_anytls_udp_over(
     password: &str,
     open_timeout: Duration,
 ) -> Result<AnyStream> {
-    let session = Session::from_raw(stream, password).await?;
-    let reservation = session
-        .try_reserve_stream()
-        .context("reserve AnyTLS UoT stream capacity")?;
-    Ok(AnyStream::new(
-        session.open_uot_stream(open_timeout, reservation).await?,
-    ))
+    dial_over(stream, password, OpenKind::Uot, open_timeout).await
 }
 
 /// Reuse an AnyTLS session established through an arbitrary underlying
@@ -269,55 +336,17 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
-    let key = PoolKey::new(endpoint, transport_scope, None);
-    match acquire_raw_session(&key, endpoint.password, connect).await? {
-        AcquiredRawSession::Created {
-            session,
-            reservation,
-        } => match session
-            .open_stream(target_host, target_port, open_timeout, reservation)
-            .await
-        {
-            Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(error) => {
-                if !session.alive() {
-                    remove_session(&key, &session);
-                }
-                Err(error.into())
-            }
+    dial_over_reused(
+        transport_scope,
+        endpoint,
+        OpenKind::Tcp {
+            host: target_host,
+            port: target_port,
         },
-        AcquiredRawSession::Reused {
-            session,
-            reservation,
-            connect,
-        } => match session
-            .open_stream(target_host, target_port, open_timeout, reservation)
-            .await
-        {
-            Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(first_error) => {
-                if should_retry_reused_open(&session, &first_error, open_timeout).await {
-                    remove_session(&key, &session);
-                    async {
-                        let (fresh, reservation) =
-                            create_raw_session(&key, endpoint.password, connect).await?;
-                        Ok::<_, anyhow::Error>(AnyStream::new(
-                            fresh
-                                .open_stream(target_host, target_port, open_timeout, reservation)
-                                .await?,
-                        ))
-                    }
-                    .await
-                    .with_context(|| format!("after reused session open failed: {first_error:#}"))
-                } else {
-                    if !session.alive() {
-                        remove_session(&key, &session);
-                    }
-                    Err(first_error.into())
-                }
-            }
-        },
-    }
+        open_timeout,
+        connect,
+    )
+    .await
 }
 
 /// Reuse an AnyTLS session over an arbitrary underlying transport and open a
@@ -332,47 +361,14 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<AnyStream>> + Send,
 {
-    let key = PoolKey::new(endpoint, transport_scope, None);
-    match acquire_raw_session(&key, endpoint.password, connect).await? {
-        AcquiredRawSession::Created {
-            session,
-            reservation,
-        } => match session.open_uot_stream(open_timeout, reservation).await {
-            Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(error) => {
-                if !session.alive() {
-                    remove_session(&key, &session);
-                }
-                Err(error.into())
-            }
-        },
-        AcquiredRawSession::Reused {
-            session,
-            reservation,
-            connect,
-        } => match session.open_uot_stream(open_timeout, reservation).await {
-            Ok(stream) => Ok(AnyStream::new(stream)),
-            Err(first_error) => {
-                if should_retry_reused_open(&session, &first_error, open_timeout).await {
-                    remove_session(&key, &session);
-                    async {
-                        let (fresh, reservation) =
-                            create_raw_session(&key, endpoint.password, connect).await?;
-                        Ok::<_, anyhow::Error>(AnyStream::new(
-                            fresh.open_uot_stream(open_timeout, reservation).await?,
-                        ))
-                    }
-                    .await
-                    .with_context(|| format!("after reused session open failed: {first_error:#}"))
-                } else {
-                    if !session.alive() {
-                        remove_session(&key, &session);
-                    }
-                    Err(first_error.into())
-                }
-            }
-        },
-    }
+    dial_over_reused(
+        transport_scope,
+        endpoint,
+        OpenKind::Uot,
+        open_timeout,
+        connect,
+    )
+    .await
 }
 
 async fn connect_anytls(
@@ -393,13 +389,7 @@ struct PoolKey {
     port: u16,
     password: String,
     cdn: Option<crate::profile::AnyTlsCdn>,
-    sni: Option<String>,
-    skip_cert_verify: bool,
-    server_cert_fingerprint_sha256: Option<[u8; 32]>,
-    alpn: Vec<String>,
-    verify_name: Option<String>,
-    client_identity: Option<Arc<TlsClientIdentity>>,
-    client_fingerprint: crate::runtime::transport::tls::ClientFingerprint,
+    tls: TlsConfig,
     physical_dial: Option<crate::runtime::outbound::PhysicalDialIdentity>,
 }
 
@@ -416,13 +406,15 @@ impl PoolKey {
             port: endpoint.port,
             password: endpoint.password.to_string(),
             cdn: endpoint.cdn.cloned(),
-            sni: tls.sni.map(str::to_string),
-            skip_cert_verify: tls.skip_cert_verify,
-            server_cert_fingerprint_sha256: tls.fingerprint,
-            alpn: tls.alpn.to_vec(),
-            verify_name: tls.verify_name.map(str::to_string),
-            client_identity: tls.client_identity.cloned().map(Arc::new),
-            client_fingerprint: tls.client_fingerprint,
+            tls: TlsConfig {
+                sni: tls.sni.map(str::to_string),
+                skip_cert_verify: tls.skip_cert_verify,
+                server_cert_fingerprint_sha256: tls.fingerprint,
+                alpn: tls.alpn.to_vec(),
+                client_identity: tls.client_identity.cloned().map(Arc::new),
+                server_cert_verify_name: tls.verify_name.map(str::to_string),
+                client_fingerprint: tls.client_fingerprint,
+            },
             physical_dial,
         }
     }
@@ -433,16 +425,7 @@ impl PoolKey {
             port: self.port,
             password: &self.password,
             cdn: self.cdn.as_ref(),
-            tls: TlsSettings {
-                sni: self.sni.as_deref(),
-                skip_cert_verify: self.skip_cert_verify,
-                fingerprint: self.server_cert_fingerprint_sha256,
-                alpn: &self.alpn,
-                verify_name: self.verify_name.as_deref(),
-                client_identity: self.client_identity.as_deref(),
-                client_fingerprint: self.client_fingerprint,
-                client_random: None,
-            },
+            tls: self.tls.as_settings(None),
         }
     }
 
@@ -813,13 +796,11 @@ mod tests {
             port: 443,
             password: "mock-secret".into(),
             cdn: None,
-            sni: None,
-            skip_cert_verify: false,
-            server_cert_fingerprint_sha256: None,
-            alpn: vec!["h2".into()],
-            verify_name: Some("proxy.example.test".into()),
-            client_identity: None,
-            client_fingerprint: Default::default(),
+            tls: TlsConfig {
+                alpn: vec!["h2".into()],
+                server_cert_verify_name: Some("proxy.example.test".into()),
+                ..TlsConfig::default()
+            },
             physical_dial: Some(options.physical_identity()),
         }
     }
@@ -849,13 +830,14 @@ mod tests {
         let mut variants = vec![cdn.clone(); 9];
         variants[0].cdn.as_mut().unwrap().host = "other.example.test".into();
         variants[1].cdn.as_mut().unwrap().path = "/carrier?route=2".into();
-        variants[2].sni = Some("origin.example.test".into());
-        variants[3].skip_cert_verify = true;
-        variants[4].server_cert_fingerprint_sha256 = Some([1; 32]);
-        variants[5].alpn = vec![];
-        variants[6].verify_name = Some("other.example.test".into());
+        variants[2].tls.sni = Some("origin.example.test".into());
+        variants[3].tls.skip_cert_verify = true;
+        variants[4].tls.server_cert_fingerprint_sha256 = Some([1; 32]);
+        variants[5].tls.alpn = vec![];
+        variants[6].tls.server_cert_verify_name = Some("other.example.test".into());
         variants[7].transport_scope = "mock-next-generation-or-underlying".into();
-        variants[8].client_fingerprint = crate::runtime::transport::tls::ClientFingerprint::Apple26;
+        variants[8].tls.client_fingerprint =
+            crate::runtime::transport::tls::ClientFingerprint::Apple26;
         for variant in variants {
             assert_ne!(cdn, variant);
         }

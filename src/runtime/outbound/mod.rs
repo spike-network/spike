@@ -55,6 +55,7 @@ use crate::runtime::outbound::tuic::TuicConfig;
 use crate::runtime::outbound::vmess::VmessSecurity;
 use crate::runtime::transport::PolicyDatagram;
 pub(crate) use crate::runtime::transport::socket::{PhysicalDialIdentity, bind_udp_socket};
+use crate::runtime::transport::tls::TlsConfig;
 use anyhow::{Context, Result, bail};
 use spike_transport::AnyStream;
 pub use spike_transport::{ClientFingerprint, DialOptions, EcnMode, InterfaceBinding, IpVersion};
@@ -167,16 +168,7 @@ pub enum Outbound {
         password: Option<String>,
         /// When true, connect to the proxy with TLS (Surge `https` type).
         tls: bool,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        /// Validate the server certificate against this name instead of the SNI
-        /// (Surge `server-cert-verify-name`).
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
+        tls_config: TlsConfig,
         always_use_connect: bool,
         headers: Option<String>,
     },
@@ -187,14 +179,7 @@ pub enum Outbound {
         password: Option<String>,
         /// SOCKS5 over TLS (Surge `socks5-tls`).
         tls: bool,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
+        tls_config: TlsConfig,
         /// Surge requires an explicit `udp-relay=true` opt-in.
         udp_relay: bool,
     },
@@ -218,18 +203,8 @@ pub enum Outbound {
         server: String,
         port: u16,
         password: String,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
-        ws: bool,
-        ws_path: Option<String>,
-        ws_headers: Option<String>,
-        ws_http_upgrade: bool,
+        tls_config: TlsConfig,
+        ws: ws::WsConfig,
     },
     Snell {
         server: String,
@@ -263,26 +238,14 @@ pub enum Outbound {
         password: String,
         cdn: Option<crate::profile::AnyTlsCdn>,
         udp_relay: bool,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
+        tls_config: TlsConfig,
         reuse: bool,
     },
     Hysteria2 {
         server: String,
         port: u16,
         password: String,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
+        tls_config: TlsConfig,
         /// Inclusive port range for hopping.
         port_hopping: Option<PortHoppingConfig>,
         salamander: Option<String>,
@@ -295,14 +258,7 @@ pub enum Outbound {
         port: u16,
         username: Option<String>,
         password: Option<String>,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
+        tls_config: TlsConfig,
         headers: Option<String>,
         max_streams: usize,
         /// Enable RFC 9298 CONNECT-UDP over the HTTP/2 session.
@@ -318,12 +274,7 @@ pub enum Outbound {
         port: u16,
         username: Option<String>,
         password: Option<String>,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
+        tls_config: TlsConfig,
         port_hopping: Option<PortHoppingConfig>,
     },
     Vmess {
@@ -333,20 +284,10 @@ pub enum Outbound {
         security: VmessSecurity,
         /// Wrap with TLS when true (sni present or explicit).
         tls: bool,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
-        /// ClientHello template (`client-fingerprint`) for the TLS wrapper.
-        client_fingerprint: ClientFingerprint,
+        tls_config: TlsConfig,
         /// AEAD (true) or legacy alterId (false) handshake (`vmess-aead`).
         aead: bool,
-        ws: bool,
-        ws_path: Option<String>,
-        ws_headers: Option<String>,
-        ws_http_upgrade: bool,
+        ws: ws::WsConfig,
     },
     Tuic {
         server: String,
@@ -354,12 +295,7 @@ pub enum Outbound {
         token: Option<String>,
         uuid: Option<String>,
         password: Option<String>,
-        sni: Option<String>,
-        skip_cert_verify: bool,
-        server_cert_fingerprint_sha256: Option<[u8; 32]>,
-        alpn: Vec<String>,
-        client_identity: Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
-        server_cert_verify_name: Option<String>,
+        tls_config: TlsConfig,
         port_hopping: Option<PortHoppingConfig>,
     },
     Ssh(ssh::SshConfig),
@@ -480,83 +416,128 @@ impl Outbound {
             | Self::Tuic { .. } => true,
         }
     }
-}
-
-fn hysteria2_config(outbound: &Outbound) -> Hy2Config {
-    let Outbound::Hysteria2 {
-        server,
-        port,
-        password,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        client_identity,
-        server_cert_verify_name,
-        port_hopping,
-        salamander,
-        gecko,
-        download_bandwidth,
-        upload_bandwidth,
-    } = outbound
-    else {
-        unreachable!("hysteria2 config requested for another outbound")
-    };
-    let download_bandwidth_bps = download_bandwidth
-        .as_deref()
-        .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps);
-    Hy2Config {
-        server: server.clone(),
-        port: *port,
-        password: password.clone(),
-        sni: sni.clone(),
-        skip_cert_verify: *skip_cert_verify,
-        server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-        alpn: alpn.clone(),
-        client_identity: client_identity.clone(),
-        server_cert_verify_name: server_cert_verify_name.clone(),
-        port_hopping: port_hopping.clone(),
-        salamander: salamander.clone(),
-        gecko: gecko.clone(),
-        download_bandwidth_bps,
-        upload_bandwidth_bps: upload_bandwidth
-            .as_deref()
-            .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps)
-            .or(download_bandwidth_bps),
+    pub(crate) fn h3_connect_config(&self) -> Option<h3_connect::H3ConnectConfig> {
+        match self {
+            Self::H2Connect {
+                server,
+                port,
+                username,
+                password,
+                tls_config,
+                headers,
+                max_streams,
+                client_random,
+                h3: true,
+                ..
+            } => Some(h3_connect::H3ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: tls_config.sni.clone(),
+                skip_cert_verify: tls_config.skip_cert_verify,
+                server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+                client_identity: tls_config.client_identity.clone(),
+                server_cert_verify_name: tls_config.server_cert_verify_name.clone(),
+                headers: headers.clone(),
+                max_streams: *max_streams,
+                alpn: tls_config.alpn.clone(),
+                port_hopping: None,
+                client_random: client_random.clone(),
+            }),
+            Self::Masque {
+                server,
+                port,
+                username,
+                password,
+                tls_config,
+                port_hopping,
+            } => Some(h3_connect::H3ConnectConfig {
+                server: server.clone(),
+                port: *port,
+                username: username.clone(),
+                password: password.clone(),
+                sni: tls_config.sni.clone(),
+                skip_cert_verify: tls_config.skip_cert_verify,
+                server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+                client_identity: tls_config.client_identity.clone(),
+                server_cert_verify_name: tls_config.server_cert_verify_name.clone(),
+                headers: None,
+                max_streams: 0,
+                alpn: tls_config.alpn.clone(),
+                port_hopping: port_hopping.clone(),
+                client_random: None,
+            }),
+            _ => None,
+        }
     }
-}
 
-fn tuic_config(outbound: &Outbound) -> TuicConfig {
-    let Outbound::Tuic {
-        server,
-        port,
-        token,
-        uuid,
-        password,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        client_identity,
-        server_cert_verify_name,
-        port_hopping,
-    } = outbound
-    else {
-        unreachable!("TUIC config requested for another outbound")
-    };
-    TuicConfig {
-        server: server.clone(),
-        port: *port,
-        token: token.clone(),
-        uuid: uuid.clone(),
-        password: password.clone(),
-        sni: sni.clone(),
-        skip_cert_verify: *skip_cert_verify,
-        server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-        alpn: alpn.clone(),
-        client_identity: client_identity.clone(),
-        server_cert_verify_name: server_cert_verify_name.clone(),
-        port_hopping: port_hopping.clone(),
+    pub(crate) fn hysteria2_config(&self) -> Option<Hy2Config> {
+        let Self::Hysteria2 {
+            server,
+            port,
+            password,
+            tls_config,
+            port_hopping,
+            salamander,
+            gecko,
+            download_bandwidth,
+            upload_bandwidth,
+        } = self
+        else {
+            return None;
+        };
+        let download_bandwidth_bps = download_bandwidth
+            .as_deref()
+            .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps);
+        Some(Hy2Config {
+            server: server.clone(),
+            port: *port,
+            password: password.clone(),
+            sni: tls_config.sni.clone(),
+            skip_cert_verify: tls_config.skip_cert_verify,
+            server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+            alpn: tls_config.alpn.clone(),
+            client_identity: tls_config.client_identity.clone(),
+            server_cert_verify_name: tls_config.server_cert_verify_name.clone(),
+            port_hopping: port_hopping.clone(),
+            salamander: salamander.clone(),
+            gecko: gecko.clone(),
+            download_bandwidth_bps,
+            upload_bandwidth_bps: upload_bandwidth
+                .as_deref()
+                .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps)
+                .or(download_bandwidth_bps),
+        })
+    }
+
+    pub(crate) fn tuic_config(&self) -> Option<TuicConfig> {
+        let Self::Tuic {
+            server,
+            port,
+            token,
+            uuid,
+            password,
+            tls_config,
+            port_hopping,
+        } = self
+        else {
+            return None;
+        };
+        Some(TuicConfig {
+            server: server.clone(),
+            port: *port,
+            token: token.clone(),
+            uuid: uuid.clone(),
+            password: password.clone(),
+            sni: tls_config.sni.clone(),
+            skip_cert_verify: tls_config.skip_cert_verify,
+            server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+            alpn: tls_config.alpn.clone(),
+            client_identity: tls_config.client_identity.clone(),
+            server_cert_verify_name: tls_config.server_cert_verify_name.clone(),
+            port_hopping: port_hopping.clone(),
+        })
     }
 }
 
@@ -607,13 +588,7 @@ pub async fn dial_with_transport(
             username,
             password,
             tls,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             ..
         } => {
             let mut stream = match transport {
@@ -629,16 +604,7 @@ pub async fn dial_with_transport(
                     crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
                         stream,
                         server,
-                        crate::runtime::transport::tls::TlsSettings {
-                            sni: sni.as_deref(),
-                            skip_cert_verify: *skip_cert_verify,
-                            fingerprint: *server_cert_fingerprint_sha256,
-                            alpn,
-                            verify_name: server_cert_verify_name.as_deref(),
-                            client_identity: client_identity.as_deref(),
-                            client_fingerprint: *client_fingerprint,
-                            client_random: None,
-                        },
+                        tls_config.as_settings(None),
                     )
                     .await
                     .with_context(|| format!("TLS to socks5-tls {server}"))?;
@@ -719,38 +685,15 @@ pub async fn dial_with_transport(
             server,
             port,
             password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             ws,
-            ws_path,
-            ws_headers,
-            ws_http_upgrade,
         } => {
             let endpoint = trojan::TrojanEndpoint {
                 server,
                 port: *port,
                 password,
-                tls: crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify: *skip_cert_verify,
-                    fingerprint: *server_cert_fingerprint_sha256,
-                    alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint: *client_fingerprint,
-                    client_random: None,
-                },
-                ws: crate::runtime::outbound::ws::WsSettings::when(
-                    *ws,
-                    ws_path.as_deref(),
-                    ws_headers.as_deref(),
-                    *ws_http_upgrade,
-                ),
+                tls: tls_config.as_settings(None),
+                ws: ws.as_settings(),
             };
             if let Some(t) = transport {
                 let stream = endpoint
@@ -892,13 +835,7 @@ pub async fn dial_with_transport(
             password,
             cdn,
             udp_relay: _,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             reuse,
         } => {
             let endpoint = anytls::AnyTlsEndpoint {
@@ -906,16 +843,7 @@ pub async fn dial_with_transport(
                 port: *port,
                 password,
                 cdn: cdn.as_ref(),
-                tls: crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify: *skip_cert_verify,
-                    fingerprint: *server_cert_fingerprint_sha256,
-                    alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint: *client_fingerprint,
-                    client_random: None,
-                },
+                tls: tls_config.as_settings(None),
             };
             if let Some(t) = transport {
                 let t = anytls::wrap_carrier(t, &endpoint, opts.timeout)
@@ -938,21 +866,17 @@ pub async fn dial_with_transport(
             if transport.is_some() {
                 bail!("hysteria2 cannot use underlying-proxy (requires QUIC/UDP)");
             }
-            let cfg = hysteria2_config(value);
+            let cfg = value
+                .hysteria2_config()
+                .expect("hysteria2 config requested for Hysteria2 outbound");
             hysteria2::dial_hysteria2(&cfg, target_host, target_port, opts, reuse_scope).await
         }
-        Outbound::H2Connect {
+        value @ Outbound::H2Connect {
             server,
             port,
             username,
             password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             headers,
             max_streams,
             udp_relay: _,
@@ -964,22 +888,9 @@ pub async fn dial_with_transport(
                 if transport.is_some() {
                     bail!("trust-tunnel h3 requires a UDP-capable underlying-proxy");
                 }
-                let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
-                    server: server.clone(),
-                    port: *port,
-                    username: username.clone(),
-                    password: password.clone(),
-                    sni: sni.clone(),
-                    skip_cert_verify: *skip_cert_verify,
-                    server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-                    client_identity: client_identity.clone(),
-                    server_cert_verify_name: server_cert_verify_name.clone(),
-                    headers: headers.clone(),
-                    max_streams: *max_streams,
-                    alpn: alpn.clone(),
-                    port_hopping: None,
-                    client_random: client_random.clone(),
-                };
+                let config = value
+                    .h3_connect_config()
+                    .expect("H3 config requested for H2Connect h3 outbound");
                 let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
                     target_host,
                     target_port,
@@ -998,13 +909,13 @@ pub async fn dial_with_transport(
                 port: *port,
                 username: username.clone(),
                 password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-                alpn: alpn.clone(),
-                client_identity: client_identity.clone(),
-                server_cert_verify_name: server_cert_verify_name.clone(),
-                client_fingerprint: *client_fingerprint,
+                sni: tls_config.sni.clone(),
+                skip_cert_verify: tls_config.skip_cert_verify,
+                server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+                alpn: tls_config.alpn.clone(),
+                client_identity: tls_config.client_identity.clone(),
+                server_cert_verify_name: tls_config.server_cert_verify_name.clone(),
+                client_fingerprint: tls_config.client_fingerprint,
                 headers: headers.clone(),
                 max_streams: *max_streams,
                 trust_tunnel: *trust_tunnel,
@@ -1029,38 +940,13 @@ pub async fn dial_with_transport(
                 .await
             }
         }
-        Outbound::Masque {
-            server,
-            port,
-            username,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            port_hopping,
-        } => {
+        value @ Outbound::Masque { .. } => {
             if transport.is_some() {
                 bail!("MASQUE requires a UDP-capable underlying-proxy");
             }
-            let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
-                server: server.clone(),
-                port: *port,
-                username: username.clone(),
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-                client_identity: client_identity.clone(),
-                server_cert_verify_name: server_cert_verify_name.clone(),
-                headers: None,
-                max_streams: 0,
-                alpn: alpn.clone(),
-                port_hopping: port_hopping.clone(),
-                client_random: None,
-            };
+            let config = value
+                .h3_connect_config()
+                .expect("H3 config requested for Masque outbound");
             let request = crate::runtime::outbound::h3_connect::tcp_connect_request(
                 target_host,
                 target_port,
@@ -1075,18 +961,9 @@ pub async fn dial_with_transport(
             uuid,
             security,
             tls,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             aead,
             ws,
-            ws_path,
-            ws_headers,
-            ws_http_upgrade,
         } => {
             let endpoint = vmess::VmessEndpoint {
                 server,
@@ -1095,22 +972,8 @@ pub async fn dial_with_transport(
                 security: *security,
                 legacy: !*aead,
                 use_tls: *tls,
-                tls: crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify: *skip_cert_verify,
-                    fingerprint: *server_cert_fingerprint_sha256,
-                    alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint: *client_fingerprint,
-                    client_random: None,
-                },
-                ws: crate::runtime::outbound::ws::WsSettings::when(
-                    *ws,
-                    ws_path.as_deref(),
-                    ws_headers.as_deref(),
-                    *ws_http_upgrade,
-                ),
+                tls: tls_config.as_settings(None),
+                ws: ws.as_settings(),
             };
             if let Some(t) = transport {
                 let t = endpoint
@@ -1130,7 +993,9 @@ pub async fn dial_with_transport(
             if transport.is_some() {
                 bail!("tuic cannot use underlying-proxy (requires QUIC/UDP)");
             }
-            let cfg = tuic_config(value);
+            let cfg = value
+                .tuic_config()
+                .expect("TUIC config requested for Tuic outbound");
             tuic::dial_tuic(&cfg, target_host, target_port, opts, reuse_scope).await
         }
     }
@@ -1147,13 +1012,7 @@ pub(crate) async fn dial_http_forward(
         server,
         port,
         tls,
-        sni,
-        skip_cert_verify,
-        server_cert_fingerprint_sha256,
-        alpn,
-        client_identity,
-        server_cert_verify_name,
-        client_fingerprint,
+        tls_config,
         ..
     } = outbound
     else {
@@ -1171,16 +1030,7 @@ pub(crate) async fn dial_http_forward(
         stream = crate::runtime::transport::tls::wrap_tls_stream_proxy_configured_with_identity(
             stream,
             server,
-            crate::runtime::transport::tls::TlsSettings {
-                sni: sni.as_deref(),
-                skip_cert_verify: *skip_cert_verify,
-                fingerprint: *server_cert_fingerprint_sha256,
-                alpn,
-                verify_name: server_cert_verify_name.as_deref(),
-                client_identity: client_identity.as_deref(),
-                client_fingerprint: *client_fingerprint,
-                client_random: None,
-            },
+            tls_config.as_settings(None),
         )
         .await
         .with_context(|| format!("TLS to https proxy {server}"))?;
@@ -1201,7 +1051,9 @@ pub(crate) async fn dial_with_datagram(
     match outbound {
         value @ Outbound::Hysteria2 { .. } => {
             hysteria2::dial_hysteria2_over_policy(
-                &hysteria2_config(value),
+                &value
+                    .hysteria2_config()
+                    .expect("hysteria2 config requested for Hysteria2 outbound"),
                 target_host,
                 target_port,
                 opts,
@@ -1212,7 +1064,9 @@ pub(crate) async fn dial_with_datagram(
         }
         value @ Outbound::Tuic { .. } => {
             tuic::dial_tuic_over_policy(
-                &tuic_config(value),
+                &value
+                    .tuic_config()
+                    .expect("TUIC config requested for Tuic outbound"),
                 target_host,
                 target_port,
                 opts,
@@ -1221,40 +1075,14 @@ pub(crate) async fn dial_with_datagram(
             )
             .await
         }
-        Outbound::H2Connect {
-            server,
-            port,
-            username,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            headers,
-            max_streams,
+        value @ Outbound::H2Connect {
             trust_tunnel,
-            client_random,
             h3: true,
             ..
         } => {
-            let config = h3_connect::H3ConnectConfig {
-                server: server.clone(),
-                port: *port,
-                username: username.clone(),
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-                client_identity: client_identity.clone(),
-                server_cert_verify_name: server_cert_verify_name.clone(),
-                headers: headers.clone(),
-                max_streams: *max_streams,
-                alpn: alpn.clone(),
-                port_hopping: None,
-                client_random: client_random.clone(),
-            };
+            let config = value
+                .h3_connect_config()
+                .expect("H3 config requested for H2Connect h3 outbound");
             let request = h3_connect::tcp_connect_request(
                 target_host,
                 target_port,
@@ -1262,38 +1090,13 @@ pub(crate) async fn dial_with_datagram(
             )?;
             h3_connect::open_stream_over_policy(&config, reuse_scope, request, opts, datagram).await
         }
-        Outbound::Masque {
-            server,
-            port,
-            username,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            port_hopping,
-        } => {
+        value @ Outbound::Masque { port_hopping, .. } => {
             if port_hopping.is_some() {
                 bail!("MASQUE port-hopping cannot be combined with underlying-proxy");
             }
-            let config = h3_connect::H3ConnectConfig {
-                server: server.clone(),
-                port: *port,
-                username: username.clone(),
-                password: password.clone(),
-                sni: sni.clone(),
-                skip_cert_verify: *skip_cert_verify,
-                server_cert_fingerprint_sha256: *server_cert_fingerprint_sha256,
-                client_identity: client_identity.clone(),
-                server_cert_verify_name: server_cert_verify_name.clone(),
-                headers: None,
-                max_streams: 0,
-                alpn: alpn.clone(),
-                port_hopping: None,
-                client_random: None,
-            };
+            let config = value
+                .h3_connect_config()
+                .expect("H3 config requested for Masque outbound");
             let request = h3_connect::tcp_connect_request(target_host, target_port, None)?;
             h3_connect::open_stream_over_policy(&config, reuse_scope, request, opts, datagram).await
         }
@@ -1799,7 +1602,7 @@ mod parse_tests {
                 username,
                 password,
                 tls,
-                skip_cert_verify,
+                tls_config,
                 ..
             } => {
                 assert_eq!(server, "proxy.example.test");
@@ -1807,7 +1610,7 @@ mod parse_tests {
                 assert_eq!(username.as_deref(), Some("mock-user"));
                 assert_eq!(password.as_deref(), Some("mock-pass"));
                 assert!(tls);
-                assert!(skip_cert_verify);
+                assert!(tls_config.skip_cert_verify);
             }
             _ => panic!("expected Http"),
         }
@@ -1829,6 +1632,11 @@ mod parse_tests {
 
     #[tokio::test]
     async fn tls_protocols_negotiate_tls_over_underlying_streams() {
+        let tls_config = TlsConfig {
+            skip_cert_verify: true,
+            client_fingerprint: ClientFingerprint::Apple26,
+            ..TlsConfig::default()
+        };
         let protocols = [
             Outbound::Http {
                 server: "proxy.example".into(),
@@ -1836,13 +1644,7 @@ mod parse_tests {
                 username: None,
                 password: None,
                 tls: true,
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
+                tls_config: tls_config.clone(),
                 always_use_connect: false,
                 headers: None,
             },
@@ -1852,30 +1654,15 @@ mod parse_tests {
                 username: None,
                 password: None,
                 tls: true,
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
+                tls_config: tls_config.clone(),
                 udp_relay: false,
             },
             Outbound::Trojan {
                 server: "proxy.example".into(),
                 port: 443,
                 password: "test-password".into(),
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
-                ws: false,
-                ws_path: None,
-                ws_headers: None,
-                ws_http_upgrade: false,
+                tls_config: tls_config.clone(),
+                ws: ws::WsConfig::default(),
             },
             Outbound::AnyTls {
                 server: "proxy.example".into(),
@@ -1883,13 +1670,7 @@ mod parse_tests {
                 password: "test-password".into(),
                 cdn: None,
                 udp_relay: true,
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
+                tls_config: tls_config.clone(),
                 reuse: false,
             },
             Outbound::Vmess {
@@ -1898,31 +1679,16 @@ mod parse_tests {
                 uuid: "00000000-0000-0000-0000-000000000000".into(),
                 security: VmessSecurity::Aes128Gcm,
                 tls: true,
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
+                tls_config: tls_config.clone(),
                 aead: true,
-                ws: false,
-                ws_path: None,
-                ws_headers: None,
-                ws_http_upgrade: false,
+                ws: ws::WsConfig::default(),
             },
             Outbound::H2Connect {
                 server: "proxy.example".into(),
                 port: 443,
                 username: None,
                 password: None,
-                sni: None,
-                skip_cert_verify: true,
-                server_cert_fingerprint_sha256: None,
-                alpn: Vec::new(),
-                client_identity: None,
-                server_cert_verify_name: None,
-                client_fingerprint: ClientFingerprint::Apple26,
+                tls_config,
                 headers: None,
                 max_streams: 3,
                 udp_relay: false,

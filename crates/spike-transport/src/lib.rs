@@ -76,15 +76,18 @@ pub use socket::{
 pub use socket_interface::SocketInterface;
 #[cfg(unix)]
 pub use socket_interface::last_outbound_interface;
-pub use stream::{AnyStream, AsyncRw, OutboundRoute, finish_pending_write, format_route_chain};
+pub use stream::{
+    AnyStream, AsyncRw, GuardedStream, OutboundRoute, finish_pending_write, format_route_chain,
+};
 pub use tcp_connection::TcpConnection;
 pub use tcp_retransmission::{
     TcpRetransmissionObservation, TcpRetransmissionSample, TcpRetransmissionSource,
     TcpRetransmissionTelemetry, collect,
 };
 pub use tls::{
-    TlsClientIdentity, TlsSettings, cached_tls_config_alpn, cached_tls_config_alpn_with_identity,
-    resolve_sni, stream_tls_provider, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
+    TlsClientIdentity, TlsConfig, TlsSettings, cached_tls_config_alpn,
+    cached_tls_config_alpn_with_identity, resolve_sni, stream_tls_provider,
+    wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
     wrap_tls_stream_proxy_configured_with_identity,
 };
 pub use traffic::{

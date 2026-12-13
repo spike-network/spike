@@ -290,9 +290,10 @@ async fn cdn_tcp_and_uot_traverse_verified_nested_tls_and_reuse() {
         let key = PoolKey {
             cdn: Some(cdn),
             server: "192.0.2.1".into(),
-            sni: Some(ORIGIN.into()),
-            alpn: vec![],
-            verify_name: None,
+            tls: TlsConfig {
+                sni: Some(ORIGIN.into()),
+                ..TlsConfig::default()
+            },
             physical_dial: None,
             ..tests::direct_pool_key(&scope, Default::default())
         };

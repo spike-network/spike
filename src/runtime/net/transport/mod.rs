@@ -29,8 +29,8 @@ pub(crate) mod tls {
     #[cfg(test)]
     pub(crate) use spike_transport::cached_tls_config_alpn_with_identity;
     pub(crate) use spike_transport::{
-        ClientFingerprint, TlsClientIdentity, TlsSettings, cached_tls_config_alpn, resolve_sni,
-        wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
+        ClientFingerprint, TlsClientIdentity, TlsConfig, TlsSettings, cached_tls_config_alpn,
+        resolve_sni, wrap_tls_stream_negotiated, wrap_tls_stream_proxy_configured,
         wrap_tls_stream_proxy_configured_with_identity,
     };
 }

@@ -141,13 +141,7 @@ async fn run_outbound_session_transport(
             username,
             password,
             tls,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             udp_relay: _,
         } => {
             let (control, datagram) = match underlying {
@@ -168,16 +162,7 @@ async fn run_outbound_session_transport(
                 port: sport,
                 user: username.as_deref(),
                 pass: password.as_deref(),
-                tls: tls.then(|| crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify,
-                    fingerprint: server_cert_fingerprint_sha256,
-                    alpn: &alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint,
-                    client_random: None,
-                }),
+                tls: tls.then(|| tls_config.as_settings(None)),
                 shadow_tls: shadow_tls.as_ref(),
             };
             let transport = Socks5UdpTransport {
@@ -200,17 +185,8 @@ async fn run_outbound_session_transport(
             server,
             port: sport,
             password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             ws,
-            ws_path,
-            ws_headers,
-            ws_http_upgrade,
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
@@ -235,22 +211,8 @@ async fn run_outbound_session_transport(
                 server: &server,
                 port: sport,
                 password: &password,
-                tls: crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify,
-                    fingerprint: server_cert_fingerprint_sha256,
-                    alpn: &alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint,
-                    client_random: None,
-                },
-                ws: crate::runtime::outbound::ws::WsSettings::when(
-                    ws,
-                    ws_path.as_deref(),
-                    ws_headers.as_deref(),
-                    ws_http_upgrade,
-                ),
+                tls: tls_config.as_settings(None),
+                ws: ws.as_settings(),
             };
             session_trojan(reply_sink, &endpoint, transport, opts, rx, idle_timeout).await
         }
@@ -259,13 +221,7 @@ async fn run_outbound_session_transport(
             port: sport,
             username,
             password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             headers,
             max_streams,
             udp_relay,
@@ -293,13 +249,13 @@ async fn run_outbound_session_transport(
                 port: sport,
                 username,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                client_fingerprint,
+                sni: tls_config.sni,
+                skip_cert_verify: tls_config.skip_cert_verify,
+                server_cert_fingerprint_sha256: tls_config.server_cert_fingerprint_sha256,
+                alpn: tls_config.alpn,
+                client_identity: tls_config.client_identity,
+                server_cert_verify_name: tls_config.server_cert_verify_name,
+                client_fingerprint: tls_config.client_fingerprint,
                 headers,
                 max_streams,
                 trust_tunnel,
@@ -316,19 +272,7 @@ async fn run_outbound_session_transport(
             )
             .await
         }
-        Outbound::Masque {
-            server,
-            port: sport,
-            username,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            port_hopping,
-        } => {
+        outbound @ Outbound::Masque { .. } => {
             if shadow_tls.is_some() {
                 bail!("MASQUE CONNECT-UDP does not support ShadowTLS");
             }
@@ -342,22 +286,9 @@ async fn run_outbound_session_transport(
                     bail!("invalid stream transport prepared for MASQUE")
                 }
             };
-            let config = crate::runtime::outbound::h3_connect::H3ConnectConfig {
-                server,
-                port: sport,
-                username,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                client_identity,
-                server_cert_verify_name,
-                headers: None,
-                max_streams: 0,
-                alpn,
-                port_hopping,
-                client_random: None,
-            };
+            let config = outbound
+                .h3_connect_config()
+                .expect("H3 config requested for Masque outbound");
             session_masque_connect_udp(
                 reply_sink,
                 config,
@@ -369,22 +300,7 @@ async fn run_outbound_session_transport(
             )
             .await
         }
-        Outbound::Hysteria2 {
-            server,
-            port: sport,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            port_hopping,
-            salamander,
-            gecko,
-            download_bandwidth,
-            upload_bandwidth,
-        } => {
+        outbound @ Outbound::Hysteria2 { .. } => {
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
@@ -395,29 +311,9 @@ async fn run_outbound_session_transport(
                     bail!("invalid stream transport prepared for Hysteria2")
                 }
             };
-            let down = download_bandwidth
-                .as_deref()
-                .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps);
-            let up = upload_bandwidth
-                .as_deref()
-                .and_then(crate::runtime::outbound::brutal::parse_bandwidth_bps)
-                .or(down);
-            let cfg = Hy2Config {
-                server,
-                port: sport,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                port_hopping,
-                salamander,
-                gecko,
-                download_bandwidth_bps: down,
-                upload_bandwidth_bps: up,
-            };
+            let cfg = outbound
+                .hysteria2_config()
+                .expect("hysteria2 config requested for Hysteria2 outbound");
             session_hy2(
                 reply_sink,
                 cfg,
@@ -429,20 +325,7 @@ async fn run_outbound_session_transport(
             )
             .await
         }
-        Outbound::Tuic {
-            server,
-            port: sport,
-            token,
-            uuid,
-            password,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            port_hopping,
-        } => {
+        outbound @ Outbound::Tuic { .. } => {
             let underlying = match underlying {
                 PreparedUnderlying::None => None,
                 PreparedUnderlying::Datagram(datagram) => Some(datagram),
@@ -453,20 +336,9 @@ async fn run_outbound_session_transport(
                     bail!("invalid stream transport prepared for TUIC")
                 }
             };
-            let cfg = TuicConfig {
-                server,
-                port: sport,
-                token,
-                uuid,
-                password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                port_hopping,
-            };
+            let cfg = outbound
+                .tuic_config()
+                .expect("TUIC config requested for Tuic outbound");
             session_tuic(
                 reply_sink,
                 cfg,
@@ -557,13 +429,7 @@ async fn run_outbound_session_transport(
             password,
             cdn,
             udp_relay,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             reuse,
         } => {
             if !udp_relay {
@@ -584,16 +450,7 @@ async fn run_outbound_session_transport(
                     port: sport,
                     password: &password,
                     cdn: cdn.as_ref(),
-                    tls: crate::runtime::transport::tls::TlsSettings {
-                        sni: sni.as_deref(),
-                        skip_cert_verify,
-                        fingerprint: server_cert_fingerprint_sha256,
-                        alpn: &alpn,
-                        verify_name: server_cert_verify_name.as_deref(),
-                        client_identity: client_identity.as_deref(),
-                        client_fingerprint,
-                        client_random: None,
-                    },
+                    tls: tls_config.as_settings(None),
                 },
                 reuse,
                 reuse_scope,
@@ -609,18 +466,9 @@ async fn run_outbound_session_transport(
             uuid,
             security,
             tls,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             aead,
             ws,
-            ws_path,
-            ws_headers,
-            ws_http_upgrade,
         } => {
             let transport = match underlying {
                 PreparedUnderlying::None => None,
@@ -637,18 +485,9 @@ async fn run_outbound_session_transport(
                 uuid,
                 security,
                 use_tls: tls,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                verify_name: server_cert_verify_name,
-                client_identity: client_identity.as_deref().cloned(),
-                client_fingerprint,
+                tls_config,
                 legacy: !aead,
                 ws,
-                ws_path,
-                ws_headers,
-                ws_http_upgrade,
                 shadow_tls,
                 transport,
                 opts,

@@ -12,16 +12,16 @@
 
 use super::child_lifecycle::ManagedChild;
 use anyhow::{Context, Result, bail};
-use spike_transport::AnyStream;
+use spike_transport::{AnyStream, GuardedStream};
 use std::collections::HashMap;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(test)]
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
-use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -95,52 +95,6 @@ impl Drop for PluginInstance {
         {
             drop(child);
         }
-    }
-}
-
-struct PluginStream {
-    stream: spike_transport::MeteredStream<TcpStream>,
-    _instance: Arc<PluginInstance>,
-    _bridge_owner: Option<Arc<()>>,
-}
-
-impl AsyncRead for PluginStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for PluginStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -408,11 +362,10 @@ pub(crate) async fn connect(
                         }
                     }
                 }
-                return Ok(AnyStream::new(PluginStream {
-                    stream: spike_transport::TcpTrafficContext::capture().meter(stream),
-                    _instance: instance,
-                    _bridge_owner: bridge_owner,
-                }));
+                return Ok(AnyStream::new(GuardedStream::new(
+                    spike_transport::TcpTrafficContext::capture().meter(stream),
+                    (instance, bridge_owner),
+                )));
             }
             Err(error) => {
                 last_error = Some(error);
@@ -711,6 +664,7 @@ async fn recv_live_bridged_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -1546,11 +1500,10 @@ mod tests {
                 .unwrap();
             assert!(tcp.nodelay().unwrap());
 
-            let mut plugin_stream = PluginStream {
-                stream: spike_transport::TcpTrafficContext::capture().meter(tcp),
-                _instance: Arc::clone(&instance),
-                _bridge_owner: None,
-            };
+            let mut plugin_stream = GuardedStream::new(
+                spike_transport::TcpTrafficContext::capture().meter(tcp),
+                (Arc::clone(&instance), None::<Arc<()>>),
+            );
             assert!(plugin_stream.is_write_vectored());
 
             let mut parts: [&[u8]; 3] = [b"hello-", b"vectored-", b"sip003"];

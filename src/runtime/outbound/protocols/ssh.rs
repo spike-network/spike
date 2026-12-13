@@ -8,18 +8,14 @@
 use anyhow::{Context, Result, bail};
 use russh::client;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyBase64};
-use spike_transport::AnyStream;
+use spike_transport::{AnyStream, GuardedStream};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::warn;
 
 const MAX_POOLED_SESSIONS: usize = 256;
@@ -345,10 +341,10 @@ impl SshSession {
                 ));
             }
         };
-        Ok(AnyStream::new(OwnedSshChannel {
-            inner: channel.into_stream(),
-            _guard: guard,
-        }))
+        Ok(AnyStream::new(GuardedStream::new(
+            channel.into_stream(),
+            guard,
+        )))
     }
 
     async fn open_channel(
@@ -381,42 +377,6 @@ impl Drop for ActiveChannelGuard {
         if self.session.active_channels.fetch_sub(1, Ordering::AcqRel) == 1 {
             *self.session.idle_since.lock().unwrap() = Instant::now();
         }
-    }
-}
-
-struct OwnedSshChannel {
-    inner: russh::ChannelStream<client::Msg>,
-    _guard: ActiveChannelGuard,
-}
-
-impl AsyncRead for OwnedSshChannel {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buffer)
-    }
-}
-
-impl AsyncWrite for OwnedSshChannel {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buffer.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        Pin::new(&mut self.inner).poll_write(cx, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -683,53 +643,17 @@ mod tests {
     use crate::runtime::dns::ConnectorDnsContext;
     #[cfg(unix)]
     use crate::runtime::outbound::DialOptions;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-
-    struct ObservedStream {
-        inner: tokio::io::DuplexStream,
-        _ownership: Arc<()>,
-    }
-
-    impl AsyncRead for ObservedStream {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            cx: &mut TaskContext<'_>,
-            buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_read(cx, buffer)
-        }
-    }
-
-    impl AsyncWrite for ObservedStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            cx: &mut TaskContext<'_>,
-            buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.inner).poll_write(cx, buffer)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: Pin<&mut Self>,
-            cx: &mut TaskContext<'_>,
-        ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     fn observed_pair() -> (AnyStream, tokio::io::DuplexStream, Weak<()>) {
         let (inner, peer) = tokio::io::duplex(65536);
         let ownership = Arc::new(());
         let weak = Arc::downgrade(&ownership);
         (
-            AnyStream::new(ObservedStream {
-                inner,
-                _ownership: ownership,
-            }),
+            AnyStream::new(GuardedStream::new(inner, ownership)),
             peer,
             weak,
         )

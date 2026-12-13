@@ -1,7 +1,7 @@
 //! Effective transport identity for automatic-group history, never diagnostics.
 
 use super::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 fn tls_identity(
     identity: &Option<Arc<crate::runtime::transport::tls::TlsClientIdentity>>,
@@ -20,11 +20,44 @@ macro_rules! fields {
     ($($field:ident),* $(,)?) => { json!({$(stringify!($field): $field),*}) };
 }
 
-fn with_http_upgrade(mut material: serde_json::Value, http_upgrade: bool) -> serde_json::Value {
-    if http_upgrade && let Some(fields) = material.get_mut(1).and_then(|f| f.as_object_mut()) {
-        fields.insert("ws_http_upgrade".into(), json!(true));
+/// Emit the exact flat TLS keys expected by persisted group-history digests.
+/// `client_fingerprint` is intentionally omitted here and added only when non-default.
+fn write_tls_history_fields(fields: &mut Map<String, Value>, tls: &TlsConfig) {
+    fields.insert("sni".into(), json!(tls.sni));
+    fields.insert("skip_cert_verify".into(), json!(tls.skip_cert_verify));
+    fields.insert(
+        "server_cert_fingerprint_sha256".into(),
+        json!(tls.server_cert_fingerprint_sha256),
+    );
+    fields.insert("alpn".into(), json!(tls.alpn));
+    fields.insert(
+        "client_identity".into(),
+        json!(tls_identity(&tls.client_identity)),
+    );
+    fields.insert(
+        "server_cert_verify_name".into(),
+        json!(tls.server_cert_verify_name),
+    );
+}
+
+fn write_ws_history_fields(
+    fields: &mut Map<String, Value>,
+    ws: &ws::WsConfig,
+    always_include_http_upgrade: bool,
+) {
+    fields.insert("ws".into(), json!(ws.enabled));
+    fields.insert("ws_path".into(), json!(ws.path));
+    fields.insert("ws_headers".into(), json!(ws.headers));
+    if always_include_http_upgrade || ws.http_upgrade {
+        fields.insert("ws_http_upgrade".into(), json!(ws.http_upgrade));
     }
-    material
+}
+
+fn tagged_with_tls(kind: &str, mut base: Value, tls: &TlsConfig) -> Value {
+    if let Some(fields) = base.as_object_mut() {
+        write_tls_history_fields(fields, tls);
+    }
+    json!([kind, base])
 }
 
 impl Outbound {
@@ -40,72 +73,35 @@ impl Outbound {
                 username,
                 password,
                 tls,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 always_use_connect,
                 headers,
-            } => {
-                let client_identity = tls_identity(client_identity);
-                json!([
-                    "http",
-                    fields!(
-                        server,
-                        port,
-                        username,
-                        password,
-                        tls,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        always_use_connect,
-                        headers
-                    )
-                ])
-            }
+            } => tagged_with_tls(
+                "http",
+                fields!(
+                    server,
+                    port,
+                    username,
+                    password,
+                    tls,
+                    always_use_connect,
+                    headers
+                ),
+                tls_config,
+            ),
             Self::Socks5 {
                 server,
                 port,
                 username,
                 password,
                 tls,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 udp_relay,
-            } => {
-                let client_identity = tls_identity(client_identity);
-                json!([
-                    "socks5",
-                    fields!(
-                        server,
-                        port,
-                        username,
-                        password,
-                        tls,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        udp_relay
-                    )
-                ])
-            }
+            } => tagged_with_tls(
+                "socks5",
+                fields!(server, port, username, password, tls, udp_relay),
+                tls_config,
+            ),
             Self::Shadowsocks {
                 server,
                 port,
@@ -162,40 +158,17 @@ impl Outbound {
                 server,
                 port,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 ws,
-                ws_path,
-                ws_headers,
-                ws_http_upgrade,
             } => {
-                let client_identity = tls_identity(client_identity);
-                let material = json!([
-                    "trojan",
-                    fields!(
-                        server,
-                        port,
-                        password,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        ws,
-                        ws_path,
-                        ws_headers
-                    )
-                ]);
-                // Only an enabled carrier joins the identity, so existing
-                // WebSocket and plain-TLS history stays valid.
-                with_http_upgrade(material, *ws_http_upgrade)
+                let mut base = fields!(server, port, password);
+                if let Some(fields) = base.as_object_mut() {
+                    write_tls_history_fields(fields, tls_config);
+                    // Only an enabled http_upgrade carrier joins the identity, so
+                    // existing WebSocket and plain-TLS history stays valid.
+                    write_ws_history_fields(fields, ws, false);
+                }
+                json!(["trojan", base])
             }
             Self::Snell {
                 server,
@@ -237,86 +210,46 @@ impl Outbound {
                 password,
                 cdn,
                 udp_relay,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 reuse,
-            } => {
-                let client_identity = tls_identity(client_identity);
-                json!([
-                    "anytls",
-                    fields!(
-                        server,
-                        port,
-                        password,
-                        cdn,
-                        udp_relay,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        reuse
-                    )
-                ])
-            }
+            } => tagged_with_tls(
+                "anytls",
+                fields!(server, port, password, cdn, udp_relay, reuse),
+                tls_config,
+            ),
             Self::Hysteria2 {
                 server,
                 port,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
+                tls_config,
                 port_hopping,
                 salamander,
                 gecko,
                 download_bandwidth,
                 upload_bandwidth,
             } => {
-                let client_identity = tls_identity(client_identity);
                 let port_hopping = hopping(port_hopping);
-                json!([
+                tagged_with_tls(
                     "hysteria2",
                     fields!(
                         server,
                         port,
                         password,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
                         port_hopping,
                         salamander,
                         gecko,
                         download_bandwidth,
                         upload_bandwidth
-                    )
-                ])
+                    ),
+                    tls_config,
+                )
             }
             Self::H2Connect {
                 server,
                 port,
                 username,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 headers,
                 max_streams,
                 udp_relay,
@@ -324,66 +257,40 @@ impl Outbound {
                 client_random,
                 h3,
             } => {
-                let client_identity = tls_identity(client_identity);
-                let mut material = json!([
-                    "h2connect",
-                    fields!(
-                        server,
-                        port,
-                        username,
-                        password,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        headers,
-                        max_streams,
-                        udp_relay,
-                        trust_tunnel,
-                        h3
-                    )
-                ]);
-                // Joins only when set, so earlier history stays valid.
-                if let Some(rule) = client_random
-                    && let Some(fields) = material[1].as_object_mut()
-                {
-                    fields.insert("client_random".into(), json!(rule.profile_value()));
+                let mut base = fields!(
+                    server,
+                    port,
+                    username,
+                    password,
+                    headers,
+                    max_streams,
+                    udp_relay,
+                    trust_tunnel,
+                    h3
+                );
+                if let Some(fields) = base.as_object_mut() {
+                    write_tls_history_fields(fields, tls_config);
+                    // Joins only when set, so earlier history stays valid.
+                    if let Some(rule) = client_random {
+                        fields.insert("client_random".into(), json!(rule.profile_value()));
+                    }
                 }
-                material
+                json!(["h2connect", base])
             }
             Self::Masque {
                 server,
                 port,
                 username,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
+                tls_config,
                 port_hopping,
             } => {
-                let client_identity = tls_identity(client_identity);
                 let port_hopping = hopping(port_hopping);
-                json!([
+                tagged_with_tls(
                     "masque",
-                    fields!(
-                        server,
-                        port,
-                        username,
-                        password,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        port_hopping
-                    )
-                ])
+                    fields!(server, port, username, password, port_hopping),
+                    tls_config,
+                )
             }
             Self::Vless(config) => {
                 let crate::runtime::outbound::vless::VlessConfig {
@@ -392,46 +299,20 @@ impl Outbound {
                     port,
                     id,
                     tls,
-                    sni,
-                    skip_cert_verify,
-                    server_cert_fingerprint_sha256,
-                    alpn,
-                    client_identity,
-                    server_cert_verify_name,
-                    // Joins below only when it differs from the default.
-                    client_fingerprint: _,
+                    tls_config,
                     ws,
-                    ws_path,
-                    ws_headers,
-                    ws_http_upgrade,
                 } = config.as_ref();
                 let id = hex::encode(id);
                 let reality_mldsa65 = reality
                     .as_ref()
                     .and_then(|config| config.mldsa65_verify_key());
                 let reality = reality.as_ref().map(|config| config.history_key());
-                let client_identity = tls_identity(client_identity);
-                json!([
-                    "vless",
-                    fields!(
-                        reality,
-                        reality_mldsa65,
-                        server,
-                        port,
-                        id,
-                        tls,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        ws,
-                        ws_path,
-                        ws_headers,
-                        ws_http_upgrade
-                    )
-                ])
+                let mut base = fields!(reality, reality_mldsa65, server, port, id, tls);
+                if let Some(fields) = base.as_object_mut() {
+                    write_tls_history_fields(fields, tls_config);
+                    write_ws_history_fields(fields, ws, true);
+                }
+                json!(["vless", base])
             }
             Self::Vmess {
                 server,
@@ -439,48 +320,22 @@ impl Outbound {
                 uuid,
                 security,
                 tls,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
-                // Joins below only when it differs from the default.
-                client_fingerprint: _,
+                tls_config,
                 aead,
                 ws,
-                ws_path,
-                ws_headers,
-                ws_http_upgrade,
             } => {
                 let security = match security {
                     VmessSecurity::Aes128Gcm => "aes128gcm",
                     VmessSecurity::Chacha20Poly1305 => "chacha20poly1305",
                 };
-                let client_identity = tls_identity(client_identity);
-                let material = json!([
-                    "vmess",
-                    fields!(
-                        server,
-                        port,
-                        uuid,
-                        security,
-                        tls,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        aead,
-                        ws,
-                        ws_path,
-                        ws_headers
-                    )
-                ]);
-                // Only an enabled carrier joins the identity, so existing
-                // WebSocket and plain-TLS history stays valid.
-                with_http_upgrade(material, *ws_http_upgrade)
+                let mut base = fields!(server, port, uuid, security, tls, aead);
+                if let Some(fields) = base.as_object_mut() {
+                    write_tls_history_fields(fields, tls_config);
+                    // Only an enabled http_upgrade carrier joins the identity, so
+                    // existing WebSocket and plain-TLS history stays valid.
+                    write_ws_history_fields(fields, ws, false);
+                }
+                json!(["vmess", base])
             }
             Self::Tuic {
                 server,
@@ -488,33 +343,15 @@ impl Outbound {
                 token,
                 uuid,
                 password,
-                sni,
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                client_identity,
-                server_cert_verify_name,
+                tls_config,
                 port_hopping,
             } => {
-                let client_identity = tls_identity(client_identity);
                 let port_hopping = hopping(port_hopping);
-                json!([
+                tagged_with_tls(
                     "tuic",
-                    fields!(
-                        server,
-                        port,
-                        token,
-                        uuid,
-                        password,
-                        sni,
-                        skip_cert_verify,
-                        server_cert_fingerprint_sha256,
-                        alpn,
-                        client_identity,
-                        server_cert_verify_name,
-                        port_hopping
-                    )
-                ])
+                    fields!(server, port, token, uuid, password, port_hopping),
+                    tls_config,
+                )
             }
             Self::Ssh(ssh::SshConfig {
                 server,
@@ -560,34 +397,21 @@ impl Outbound {
     fn non_default_client_fingerprint(&self) -> Option<ClientFingerprint> {
         let (fingerprint, tls) = match self {
             Self::Http {
-                tls,
-                client_fingerprint,
-                ..
+                tls, tls_config, ..
             }
             | Self::Socks5 {
-                tls,
-                client_fingerprint,
-                ..
+                tls, tls_config, ..
             }
             | Self::Vmess {
-                tls,
-                client_fingerprint,
-                ..
-            } => (*client_fingerprint, *tls),
-            Self::Trojan {
-                client_fingerprint, ..
+                tls, tls_config, ..
+            } => (tls_config.client_fingerprint, *tls),
+            Self::Trojan { tls_config, .. } | Self::AnyTls { tls_config, .. } => {
+                (tls_config.client_fingerprint, true)
             }
-            | Self::AnyTls {
-                client_fingerprint, ..
-            } => (*client_fingerprint, true),
-            Self::H2Connect {
-                client_fingerprint,
-                h3,
-                ..
-            } => (*client_fingerprint, !*h3),
+            Self::H2Connect { tls_config, h3, .. } => (tls_config.client_fingerprint, !*h3),
             Self::Vless(config) => match &config.reality {
                 Some(reality) => (reality.fingerprint(), true),
-                None => (config.client_fingerprint, config.tls),
+                None => (config.tls_config.client_fingerprint, config.tls),
             },
             _ => return None,
         };
@@ -652,13 +476,12 @@ mod tests {
             username: None,
             password: None,
             tls: true,
-            sni: Some("sni.example.test".into()),
-            skip_cert_verify: false,
-            server_cert_fingerprint_sha256: None,
-            alpn: vec!["http/1.1".into()],
-            client_identity: None,
-            server_cert_verify_name: None,
-            client_fingerprint: ClientFingerprint::Apple26,
+            tls_config: TlsConfig {
+                sni: Some("sni.example.test".into()),
+                alpn: vec!["http/1.1".into()],
+                client_fingerprint: ClientFingerprint::Apple26,
+                ..TlsConfig::default()
+            },
             always_use_connect: false,
             headers: None,
         };
@@ -673,36 +496,23 @@ mod tests {
                 .unwrap(),
             )
         };
-        if let Outbound::Http {
-            client_identity, ..
-        } = &mut first
-        {
-            *client_identity = Some(identity(4));
+        if let Outbound::Http { tls_config, .. } = &mut first {
+            tls_config.client_identity = Some(identity(4));
         }
-        if let Outbound::Http {
-            client_identity, ..
-        } = &mut second
-        {
-            *client_identity = Some(identity(5));
+        if let Outbound::Http { tls_config, .. } = &mut second {
+            tls_config.client_identity = Some(identity(5));
         }
         assert_eq!(format!("{first:?}"), format!("{second:?}"));
         assert_ne!(first.history_fingerprint(), second.history_fingerprint());
         let baseline = make().history_fingerprint();
         for variant in 0..4 {
             let mut changed = make();
-            if let Outbound::Http {
-                skip_cert_verify,
-                server_cert_fingerprint_sha256,
-                alpn,
-                server_cert_verify_name,
-                ..
-            } = &mut changed
-            {
+            if let Outbound::Http { tls_config, .. } = &mut changed {
                 match variant {
-                    0 => *skip_cert_verify = true,
-                    1 => *server_cert_fingerprint_sha256 = Some([7; 32]),
-                    2 => alpn.push("h2".into()),
-                    _ => *server_cert_verify_name = Some("verify.example.test".into()),
+                    0 => tls_config.skip_cert_verify = true,
+                    1 => tls_config.server_cert_fingerprint_sha256 = Some([7; 32]),
+                    2 => tls_config.alpn.push("h2".into()),
+                    _ => tls_config.server_cert_verify_name = Some("verify.example.test".into()),
                 }
             }
             assert_ne!(baseline, changed.history_fingerprint());
@@ -717,13 +527,10 @@ mod tests {
             username: None,
             password: None,
             tls,
-            sni: None,
-            skip_cert_verify: false,
-            server_cert_fingerprint_sha256: None,
-            alpn: Vec::new(),
-            client_identity: None,
-            server_cert_verify_name: None,
-            client_fingerprint,
+            tls_config: TlsConfig {
+                client_fingerprint,
+                ..TlsConfig::default()
+            },
             always_use_connect: false,
             headers: None,
         };

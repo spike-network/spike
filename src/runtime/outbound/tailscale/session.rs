@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine as _;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 const POLICY_PROXY_AUTH_REQUIRED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"spike\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 

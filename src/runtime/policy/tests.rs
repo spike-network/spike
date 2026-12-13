@@ -72,27 +72,15 @@ fn client_fingerprint_defaults_to_apple_26_only_for_tcp_tls() {
     use crate::runtime::outbound::ClientFingerprint as Fp;
     fn fingerprint(body: &str) -> Fp {
         match outbound_from_proxy_body(body).unwrap() {
-            Outbound::Http {
-                client_fingerprint, ..
-            }
-            | Outbound::Socks5 {
-                client_fingerprint, ..
-            }
-            | Outbound::Trojan {
-                client_fingerprint, ..
-            }
-            | Outbound::AnyTls {
-                client_fingerprint, ..
-            }
-            | Outbound::H2Connect {
-                client_fingerprint, ..
-            }
-            | Outbound::Vmess {
-                client_fingerprint, ..
-            } => client_fingerprint,
+            Outbound::Http { tls_config, .. }
+            | Outbound::Socks5 { tls_config, .. }
+            | Outbound::Trojan { tls_config, .. }
+            | Outbound::AnyTls { tls_config, .. }
+            | Outbound::H2Connect { tls_config, .. }
+            | Outbound::Vmess { tls_config, .. } => tls_config.client_fingerprint,
             Outbound::Vless(config) => match config.reality {
                 Some(reality) => reality.fingerprint(),
-                None => config.client_fingerprint,
+                None => config.tls_config.client_fingerprint,
             },
             other => panic!("unexpected outbound {other:?}"),
         }
@@ -475,10 +463,7 @@ fn proxy_editor_draft_loads_its_own_keystore_context() {
         .unwrap();
     assert!(matches!(
         &draft.find_leaf(&target).unwrap().outbound,
-        Outbound::Http {
-            client_identity: Some(_),
-            ..
-        }
+        Outbound::Http { tls_config, .. } if tls_config.client_identity.is_some()
     ));
     assert!(!table.has_policy(&target));
 }
@@ -595,16 +580,15 @@ fn vmess_parsed() {
             port,
             uuid,
             tls,
-            sni,
-            skip_cert_verify,
+            tls_config,
             ..
         } => {
             assert_eq!(server, "1.2.3.4");
             assert_eq!(port, 443);
             assert!(uuid.contains("0233d11c"));
             assert!(tls);
-            assert_eq!(sni.as_deref(), Some("www.example.com"));
-            assert!(skip_cert_verify);
+            assert_eq!(tls_config.sni.as_deref(), Some("www.example.com"));
+            assert!(tls_config.skip_cert_verify);
         }
         _ => panic!("expected vmess"),
     }
@@ -622,8 +606,8 @@ fn vless_parses_its_transports_and_rejects_unimplemented_features() {
             assert_eq!(config.server, "proxy.example.test");
             assert_eq!(config.port, 443);
             assert_eq!(config.id[15], 1);
-            assert!(config.tls && config.ws && config.ws_http_upgrade);
-            assert_eq!(config.ws_path.as_deref(), Some("/up"));
+            assert!(config.tls && config.ws.enabled && config.ws.http_upgrade);
+            assert_eq!(config.ws.path.as_deref(), Some("/up"));
         }
         _ => panic!("expected vless"),
     }
@@ -633,7 +617,9 @@ fn vless_parses_its_transports_and_rejects_unimplemented_features() {
     ))
     .unwrap()
     {
-        Outbound::Vless(config) => assert!(!config.tls && !config.ws && !config.ws_http_upgrade),
+        Outbound::Vless(config) => {
+            assert!(!config.tls && !config.ws.enabled && !config.ws.http_upgrade)
+        }
         _ => panic!("expected vless"),
     }
     for (extra, expected) in [
@@ -661,7 +647,7 @@ fn vmess_websocket_does_not_imply_tls_and_aead_is_opt_in() {
         {
             Outbound::Vmess { tls, ws, .. } => {
                 assert!(!tls);
-                assert!(ws);
+                assert!(ws.enabled);
             }
             _ => panic!("expected vmess"),
         }
@@ -702,13 +688,9 @@ fn common_tls_parameters_are_parsed_and_dangerous_gaps_fail_closed() {
     ))
     .unwrap();
     match outbound {
-        Outbound::Http {
-            server_cert_fingerprint_sha256,
-            alpn,
-            ..
-        } => {
-            assert_eq!(server_cert_fingerprint_sha256, Some([0x11; 32]));
-            assert_eq!(alpn, ["http/1.1"]);
+        Outbound::Http { tls_config, .. } => {
+            assert_eq!(tls_config.server_cert_fingerprint_sha256, Some([0x11; 32]));
+            assert_eq!(tls_config.alpn, ["http/1.1"]);
         }
         _ => panic!("expected HTTPS outbound"),
     }
@@ -718,14 +700,10 @@ fn common_tls_parameters_are_parsed_and_dangerous_gaps_fail_closed() {
         )
         .unwrap();
     match outbound {
-        Outbound::Http {
-            sni,
-            server_cert_verify_name,
-            ..
-        } => {
-            assert_eq!(sni.as_deref(), Some("cdn.example.com"));
+        Outbound::Http { tls_config, .. } => {
+            assert_eq!(tls_config.sni.as_deref(), Some("cdn.example.com"));
             assert_eq!(
-                server_cert_verify_name.as_deref(),
+                tls_config.server_cert_verify_name.as_deref(),
                 Some("origin.example.com")
             );
         }
@@ -789,10 +767,10 @@ fn client_cert_loads_pkcs12_from_keystore_and_builds_tls_config() {
         .unwrap();
     let table = PolicyTable::from_profile(&profile).unwrap();
     let identity = match &table.find_leaf("Secure").unwrap().outbound {
-        Outbound::Http {
-            client_identity: Some(identity),
-            ..
-        } => identity,
+        Outbound::Http { tls_config, .. } => tls_config
+            .client_identity
+            .as_ref()
+            .expect("expected HTTPS client identity"),
         other => panic!("expected HTTPS client identity, got {other:?}"),
     };
     crate::runtime::transport::tls::cached_tls_config_alpn_with_identity(
@@ -940,14 +918,11 @@ fn tuic_token_parsed() {
             .unwrap();
     match leaf.outbound {
         Outbound::Tuic {
-            token,
-            alpn,
-            skip_cert_verify,
-            ..
+            token, tls_config, ..
         } => {
             assert_eq!(token.as_deref(), Some("secret"));
-            assert_eq!(alpn, vec!["h3".to_string()]);
-            assert!(skip_cert_verify);
+            assert_eq!(tls_config.alpn, vec!["h3".to_string()]);
+            assert!(tls_config.skip_cert_verify);
         }
         _ => panic!("expected tuic"),
     }
@@ -1032,16 +1007,15 @@ fn hysteria2_parsed() {
             server,
             port,
             password,
-            sni,
-            skip_cert_verify,
+            tls_config,
             port_hopping,
             ..
         } => {
             assert_eq!(server, "1.2.3.4");
             assert_eq!(port, 443);
             assert_eq!(password, "secret");
-            assert_eq!(sni.as_deref(), Some("www.example.com"));
-            assert!(skip_cert_verify);
+            assert_eq!(tls_config.sni.as_deref(), Some("www.example.com"));
+            assert!(tls_config.skip_cert_verify);
             let port_hopping = port_hopping.expect("port hopping");
             assert_eq!(port_hopping.ports(), &[28000, 29000, 29001]);
             assert_eq!(port_hopping.interval(), Duration::from_secs(15));
@@ -1100,14 +1074,14 @@ fn anytls_parsed() {
             server,
             port,
             password,
-            skip_cert_verify,
+            tls_config,
             reuse,
             ..
         } => {
             assert_eq!(server, "example.com");
             assert_eq!(port, 443);
             assert_eq!(password, "secret");
-            assert!(skip_cert_verify);
+            assert!(tls_config.skip_cert_verify);
             assert!(reuse);
         }
         _ => panic!("expected anytls"),
@@ -1128,16 +1102,11 @@ fn anytls_explicit_tls_flag_preserves_outbound_options() {
     for suffix in ["", ", tls=true"] {
         let leaf = leaf_from_proxy_body(&format!("{base}{suffix}")).unwrap();
         assert!(leaf.tfo);
-        let Outbound::AnyTls {
-            sni,
-            skip_cert_verify,
-            ..
-        } = leaf.outbound
-        else {
+        let Outbound::AnyTls { tls_config, .. } = leaf.outbound else {
             panic!("expected AnyTLS");
         };
-        assert_eq!(sni.as_deref(), Some("origin.example.test"));
-        assert!(skip_cert_verify);
+        assert_eq!(tls_config.sni.as_deref(), Some("origin.example.test"));
+        assert!(tls_config.skip_cert_verify);
     }
     assert!(leaf_from_proxy_body(&format!("{base}, tls=false")).is_err());
     assert!(leaf_from_proxy_body(&format!("{base}, tls=mock-invalid")).is_err());
@@ -1155,16 +1124,15 @@ fn anytls_cdn_contract_builds_distinct_carrier_and_udp_capability() {
         let Outbound::AnyTls {
             server,
             cdn,
-            sni,
-            alpn,
+            tls_config,
             ..
         } = outbound
         else {
             panic!("expected AnyTLS")
         };
         assert_eq!(server, "203.0.113.10");
-        assert_eq!(sni.as_deref(), Some("origin.example.test"));
-        assert!(alpn.is_empty());
+        assert_eq!(tls_config.sni.as_deref(), Some("origin.example.test"));
+        assert!(tls_config.alpn.is_empty());
         assert_eq!(cdn.is_some(), index == 1);
         if let Some(cdn) = cdn {
             assert_eq!(cdn.host, "cdn.example.test");
@@ -2835,7 +2803,7 @@ fn masque_parses_tcp_and_udp_transport_parameters() {
             port,
             username,
             password,
-            alpn,
+            tls_config,
             port_hopping: Some(hopping),
             ..
         } => {
@@ -2843,7 +2811,7 @@ fn masque_parses_tcp_and_udp_transport_parameters() {
             assert_eq!(*port, 443);
             assert_eq!(username.as_deref(), Some("mock-user"));
             assert_eq!(password.as_deref(), Some("mock-pass"));
-            assert_eq!(alpn, &["h3"]);
+            assert_eq!(tls_config.alpn, &["h3"]);
             assert_eq!(hopping.ports(), &[5443, 6443]);
             assert_eq!(hopping.interval(), std::time::Duration::from_secs(15));
         }
@@ -2884,13 +2852,7 @@ fn quic_blocking_obeys_global_and_policy_modes() {
         username: None,
         password: None,
         tls: false,
-        sni: None,
-        skip_cert_verify: false,
-        server_cert_fingerprint_sha256: None,
-        alpn: Vec::new(),
-        client_identity: None,
-        server_cert_verify_name: None,
-        client_fingerprint: Default::default(),
+        tls_config: Default::default(),
         always_use_connect: false,
         headers: None,
     });
@@ -2901,13 +2863,7 @@ fn quic_blocking_obeys_global_and_policy_modes() {
         username: None,
         password: None,
         tls: false,
-        sni: None,
-        skip_cert_verify: false,
-        server_cert_fingerprint_sha256: None,
-        alpn: Vec::new(),
-        client_identity: None,
-        server_cert_verify_name: None,
-        client_fingerprint: Default::default(),
+        tls_config: Default::default(),
         udp_relay: true,
     });
 
@@ -2969,9 +2925,7 @@ fn imported_share_links_build_runtime_outbounds() {
         outbound_from_proxy_body(&proxy.definition).unwrap();
     }
     match outbound_from_proxy_body(&imports[1].proxy.as_ref().unwrap().definition).unwrap() {
-        Outbound::Trojan {
-            ws_http_upgrade, ..
-        } => assert!(ws_http_upgrade),
+        Outbound::Trojan { ws, .. } => assert!(ws.http_upgrade),
         _ => panic!("expected trojan"),
     }
 }

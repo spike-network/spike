@@ -11,7 +11,7 @@ use crate::runtime::RuntimeDirectories;
 use crate::runtime::directories::ensure_private_directory;
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
-use spike_transport::AnyStream;
+use spike_transport::{AnyStream, GuardedStream};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -23,9 +23,8 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
@@ -1258,11 +1257,10 @@ impl TailscaleSession {
                 };
                 match tokio::time::timeout(budget, attempt).await {
                     Ok(Ok(stream)) => {
-                        return Ok(AnyStream::new(OwnedTailscaleStream {
+                        return Ok(AnyStream::new(GuardedStream::new(
                             stream,
-                            _session: Arc::clone(self),
-                            _lease: lease,
-                        }));
+                            (Arc::clone(self), lease),
+                        )));
                     }
                     Ok(Err(error)) => {
                         daemon_answered_every_attempt &= error
@@ -1834,43 +1832,6 @@ impl Drop for TailscaleSession {
         {
             drop(child);
         }
-    }
-}
-
-struct OwnedTailscaleStream {
-    stream: spike_transport::MeteredStream<TcpStream>,
-    _session: Arc<TailscaleSession>,
-    _lease: TailscaleSessionLease,
-}
-
-impl AsyncRead for OwnedTailscaleStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(context, buffer)
-    }
-}
-
-impl AsyncWrite for OwnedTailscaleStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut TaskContext<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(context)
     }
 }
 

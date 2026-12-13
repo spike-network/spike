@@ -3,6 +3,68 @@
 use super::super::*;
 
 impl PolicyEngine {
+    /// Dial the carrier stream to `server:port` through an optional `underlying-proxy`
+    /// and optional `ShadowTLS` wrapper, preserving recorded outbound route metadata.
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_leaf_carrier(
+        self: &Arc<Self>,
+        underlying: Option<&str>,
+        shadow_tls: Option<&crate::runtime::outbound::shadow_tls::ShadowTlsConfig>,
+        server: &str,
+        port: u16,
+        chain: &[String],
+        dial_opts: crate::runtime::outbound::DialOptions,
+        probe_resolver: &Option<Arc<crate::runtime::dns::DnsResolver>>,
+        direct_label: &str,
+        shadow_label: &str,
+    ) -> Result<AnyStream> {
+        let transport = if let Some(underlying) = underlying {
+            self.dial_inner(
+                underlying,
+                server,
+                port,
+                chain.to_vec(),
+                DialContext::unresolved(probe_resolver.clone()),
+            )
+            .await
+            .with_context(|| format!("underlying-proxy `{underlying}` to {server}:{port}"))?
+        } else {
+            AnyStream::new(
+                crate::runtime::outbound::tcp_connect(server, port, dial_opts)
+                    .await
+                    .with_context(|| format!("{direct_label} {server}:{port}"))?,
+            )
+        };
+        let Some(config) = shadow_tls else {
+            return Ok(transport);
+        };
+        let route = transport.outbound_route_parts();
+        let mut wrapped = crate::runtime::outbound::shadow_tls::wrap(
+            transport,
+            server,
+            config,
+            dial_opts.timeout,
+        )
+        .await
+        .with_context(|| shadow_label.to_owned())?;
+        if let Some((route_chain, node)) = route {
+            wrapped.set_outbound_route(route_chain, node);
+        }
+        Ok(wrapped)
+    }
+
+    async fn explain_via_scope(&self, underlying: Option<&str>, server: &str) -> String {
+        let Some(und) = underlying else {
+            return "DIRECT".to_owned();
+        };
+        let explained = self.explain_policy(und, server, "TCP").await;
+        if explained.policy_chain.is_empty() {
+            und.to_owned()
+        } else {
+            explained.policy_chain.join("::")
+        }
+    }
+
     pub(super) async fn dial_http_leaf_transport(
         self: &Arc<Self>,
         leaf_name: &str,
@@ -162,46 +224,18 @@ impl PolicyEngine {
                     target_port,
                     leaf_dial_opts.timeout,
                     || async {
-                        let transport = if let Some(underlying) = underlying.as_deref() {
-                            self.dial_inner(
-                                underlying,
-                                &config.server,
-                                config.port,
-                                chain.clone(),
-                                DialContext::unresolved(dial_context.probe_resolver.clone()),
-                            )
-                            .await
-                            .with_context(|| {
-                                format!(
-                                    "underlying-proxy `{underlying}` to {}:{}",
-                                    config.server, config.port
-                                )
-                            })?
-                        } else {
-                            AnyStream::new(
-                                crate::runtime::outbound::tcp_connect(
-                                    &config.server,
-                                    config.port,
-                                    leaf_dial_opts,
-                                )
-                                .await
-                                .with_context(|| {
-                                    format!("SSH connect {}:{}", config.server, config.port)
-                                })?,
-                            )
-                        };
-                        if let Some(shadow) = shadow_tls.as_ref() {
-                            crate::runtime::outbound::shadow_tls::wrap(
-                                transport,
-                                &config.server,
-                                shadow,
-                                leaf_dial_opts.timeout,
-                            )
-                            .await
-                            .context("SSH over ShadowTLS")
-                        } else {
-                            Ok(transport)
-                        }
+                        self.dial_leaf_carrier(
+                            underlying.as_deref(),
+                            shadow_tls.as_deref(),
+                            &config.server,
+                            config.port,
+                            &chain,
+                            leaf_dial_opts,
+                            &dial_context.probe_resolver,
+                            "SSH connect",
+                            "SSH over ShadowTLS",
+                        )
+                        .await
                     },
                 )
                 .await,
@@ -300,13 +334,7 @@ impl PolicyEngine {
             password,
             cdn,
             udp_relay: _,
-            sni,
-            skip_cert_verify,
-            server_cert_fingerprint_sha256,
-            alpn,
-            client_identity,
-            server_cert_verify_name,
-            client_fingerprint,
+            tls_config,
             reuse: true,
         } = &leaf.outbound
             && (leaf.underlying.is_some() || leaf.shadow_tls.is_some())
@@ -326,16 +354,7 @@ impl PolicyEngine {
                 port: *port,
                 password,
                 cdn: cdn.as_ref(),
-                tls: crate::runtime::transport::tls::TlsSettings {
-                    sni: sni.as_deref(),
-                    skip_cert_verify: *skip_cert_verify,
-                    fingerprint: *server_cert_fingerprint_sha256,
-                    alpn,
-                    verify_name: server_cert_verify_name.as_deref(),
-                    client_identity: client_identity.as_deref(),
-                    client_fingerprint: *client_fingerprint,
-                    client_random: None,
-                },
+                tls: tls_config.as_settings(None),
             };
             return finish_outbound_route(
                 crate::runtime::outbound::anytls::dial_anytls_over_reused(
@@ -345,41 +364,19 @@ impl PolicyEngine {
                     target_port,
                     leaf_dial_opts.timeout,
                     || async {
-                        let transport = if let Some(underlying) = underlying.as_deref() {
-                            self.dial_inner(
-                                underlying,
+                        let transport = self
+                            .dial_leaf_carrier(
+                                underlying.as_deref(),
+                                shadow_tls.as_deref(),
                                 server,
                                 *port,
-                                chain.clone(),
-                                DialContext::unresolved(dial_context.probe_resolver.clone()),
+                                &chain,
+                                leaf_dial_opts,
+                                &dial_context.probe_resolver,
+                                "ShadowTLS connect",
+                                "AnyTLS over ShadowTLS",
                             )
-                            .await
-                            .with_context(|| {
-                                format!("underlying-proxy `{underlying}` to {server}:{port}")
-                            })?
-                        } else {
-                            AnyStream::new(
-                                crate::runtime::outbound::tcp_connect(
-                                    server,
-                                    *port,
-                                    leaf_dial_opts,
-                                )
-                                .await
-                                .with_context(|| format!("ShadowTLS connect {server}:{port}"))?,
-                            )
-                        };
-                        let transport = if let Some(config) = shadow_tls.as_ref() {
-                            crate::runtime::outbound::shadow_tls::wrap(
-                                transport,
-                                server,
-                                config,
-                                leaf_dial_opts.timeout,
-                            )
-                            .await
-                            .context("AnyTLS over ShadowTLS")?
-                        } else {
-                            transport
-                        };
+                            .await?;
                         crate::runtime::outbound::anytls::wrap_carrier(
                             transport,
                             &endpoint,
@@ -406,16 +403,7 @@ impl PolicyEngine {
         {
             let underlying = leaf.underlying.clone();
             let shadow_tls = leaf.shadow_tls.clone();
-            let via = if let Some(und) = underlying.as_deref() {
-                let explained = self.explain_policy(und, server, "TCP").await;
-                if explained.policy_chain.is_empty() {
-                    und.to_owned()
-                } else {
-                    explained.policy_chain.join("::")
-                }
-            } else {
-                "DIRECT".into()
-            };
+            let via = self.explain_via_scope(underlying.as_deref(), server).await;
             let base_scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let shadow_identity = shadow_tls
                 .as_ref()
@@ -447,37 +435,18 @@ impl PolicyEngine {
                 target_port,
                 store_scope,
                 || async {
-                    let transport = if let Some(und) = underlying.as_deref() {
-                        self.dial_inner(
-                            und,
-                            server,
-                            *port,
-                            chain.clone(),
-                            DialContext::unresolved(dial_context.probe_resolver.clone()),
-                        )
-                        .await?
-                    } else {
-                        AnyStream::new(
-                            crate::runtime::outbound::tcp_connect(server, *port, leaf_dial_opts)
-                                .await?,
-                        )
-                    };
-                    if let Some(config) = shadow_tls.as_ref() {
-                        let route = transport.outbound_route_parts();
-                        let mut wrapped = crate::runtime::outbound::shadow_tls::wrap(
-                            transport,
-                            server,
-                            config,
-                            leaf_dial_opts.timeout,
-                        )
-                        .await?;
-                        if let Some((chain, node)) = route {
-                            wrapped.set_outbound_route(chain, node);
-                        }
-                        Ok(wrapped)
-                    } else {
-                        Ok(transport)
-                    }
+                    self.dial_leaf_carrier(
+                        underlying.as_deref(),
+                        shadow_tls.as_deref(),
+                        server,
+                        *port,
+                        &chain,
+                        leaf_dial_opts,
+                        &dial_context.probe_resolver,
+                        "snell ECH connect",
+                        "snell ECH over ShadowTLS",
+                    )
+                    .await
                 },
             )
             .await;
@@ -505,16 +474,7 @@ impl PolicyEngine {
             let shadow_tls = leaf.shadow_tls.clone();
             let server = server.clone();
             let port = *port;
-            let via_scope = if let Some(und) = underlying.as_deref() {
-                let explained = self.explain_policy(und, &server, "TCP").await;
-                if explained.policy_chain.is_empty() {
-                    und.to_string()
-                } else {
-                    explained.policy_chain.join("::")
-                }
-            } else {
-                "DIRECT".to_string()
-            };
+            let via_scope = self.explain_via_scope(underlying.as_deref(), &server).await;
             let base_scope = self.reusable_transport_scope(policy, underlying.as_deref());
             let shadow_version = shadow_tls
                 .as_ref()
@@ -538,6 +498,7 @@ impl PolicyEngine {
                     .join("::");
                 Some(format!("{base_scope}:via={via}:shadow={shadow_version}"))
             };
+            let shadow_label = format!("ShadowTLS v{shadow_version} for `{policy}`");
             let result =
                 crate::runtime::outbound::snell::v6::reuse::dial_reused_with_physical_identity(
                     client,
@@ -554,43 +515,18 @@ impl PolicyEngine {
                     },
                     store_scope,
                     || async {
-                        let transport = if let Some(und) = underlying.as_deref() {
-                            self.dial_inner(
-                                und,
-                                &server,
-                                port,
-                                chain.clone(),
-                                DialContext::unresolved(dial_context.probe_resolver.clone()),
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("underlying-proxy `{und}` to {server}:{port}")
-                            })?
-                        } else {
-                            AnyStream::new(
-                                crate::runtime::outbound::tcp_connect(
-                                    &server,
-                                    port,
-                                    leaf_dial_opts,
-                                )
-                                .await
-                                .with_context(|| format!("snell v6 connect {server}:{port}"))?,
-                            )
-                        };
-                        if let Some(config) = shadow_tls.as_ref() {
-                            crate::runtime::outbound::shadow_tls::wrap(
-                                transport,
-                                &server,
-                                config,
-                                leaf_dial_opts.timeout,
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("ShadowTLS v{} for `{policy}`", config.version().as_u8())
-                            })
-                        } else {
-                            Ok(transport)
-                        }
+                        self.dial_leaf_carrier(
+                            underlying.as_deref(),
+                            shadow_tls.as_deref(),
+                            &server,
+                            port,
+                            &chain,
+                            leaf_dial_opts,
+                            &dial_context.probe_resolver,
+                            "snell v6 connect",
+                            &shadow_label,
+                        )
+                        .await
                     },
                 )
                 .await;
