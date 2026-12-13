@@ -360,43 +360,154 @@ impl QueuedDatagram {
     }
 }
 
+/// Bounded in-flight background tasks keyed by `K` with per-key metadata `M`.
+/// Dropping this container aborts every in-flight task immediately.
+struct KeyedPendingTasks<K, M, O> {
+    pending: HashMap<K, (tokio::task::Id, M)>,
+    tasks: JoinSet<(K, Result<O>)>,
+}
+
+impl<K, M, O> Default for KeyedPendingTasks<K, M, O> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+            tasks: JoinSet::new(),
+        }
+    }
+}
+
+impl<K, M, O> KeyedPendingTasks<K, M, O>
+where
+    K: Clone + Eq + std::hash::Hash + Send + 'static,
+    O: Send + 'static,
+{
+    fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.pending.contains_key(key)
+    }
+
+    fn get<Q>(&self, key: &Q) -> Option<&M>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.pending.get(key).map(|(_, meta)| meta)
+    }
+
+    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut M>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.pending.get_mut(key).map(|(_, meta)| meta)
+    }
+
+    fn spawn<F>(&mut self, key: K, meta: M, timeout_label: &'static str, work: F)
+    where
+        F: Future<Output = Result<O>> + Send + 'static,
+    {
+        let task_key = key.clone();
+        let task = self
+            .tasks
+            .spawn(async move {
+                let outcome = tokio::time::timeout(OPENING_MAX_AGE, work)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "{timeout_label} timed out after {OPENING_MAX_AGE:?}"
+                        ))
+                    });
+                (task_key, outcome)
+            })
+            .id();
+        self.pending.insert(key, (task, meta));
+    }
+
+    /// The next finished task. Pending forever while nothing is in flight.
+    async fn join_next(&mut self) -> Result<(K, Result<O>), tokio::task::JoinError> {
+        match self.tasks.join_next().await {
+            Some(joined) => joined,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn remove_by_task_id(&mut self, task_id: tokio::task::Id) -> Option<(K, M)> {
+        let key = self
+            .pending
+            .iter()
+            .find_map(|(key, (id, _))| (*id == task_id).then(|| key.clone()))?;
+        let (_, meta) = self.pending.remove(&key)?;
+        Some((key, meta))
+    }
+
+    fn take_completed(
+        &mut self,
+        joined: Result<(K, Result<O>), tokio::task::JoinError>,
+        failure_log: &'static str,
+        surface_join_error: bool,
+    ) -> Option<(K, M, Result<O>)> {
+        match joined {
+            Ok((key, outcome)) => {
+                let (_, meta) = self.pending.remove(&key)?;
+                Some((key, meta, outcome))
+            }
+            Err(error) => {
+                if surface_join_error {
+                    if let Some((key, meta)) = self.remove_by_task_id(error.id()) {
+                        return Some((key, meta, Err(anyhow::Error::from(error))));
+                    }
+                } else {
+                    self.pending.retain(|_, (id, _)| *id != error.id());
+                }
+                debug!(error = %error, "{failure_log}");
+                None
+            }
+        }
+    }
+}
+
 /// Transports being opened for one association. Proxy handshakes run as
 /// tasks, so the association loop keeps forwarding packets of established
 /// sessions meanwhile. Packets for an opening session wait here, bounded, and
 /// are sent in order once it is ready.
 #[derive(Default)]
 pub(super) struct TypedOpeningSessions {
-    queued: HashMap<SessionKey, TypedOpeningSession>,
-    tasks: JoinSet<OpenedUdpSession>,
-}
-
-struct TypedOpeningSession {
-    task: tokio::task::Id,
-    packets: Vec<QueuedDatagram>,
+    inner: KeyedPendingTasks<SessionKey, Vec<QueuedDatagram>, UdpSessionHandle>,
 }
 
 impl TypedOpeningSessions {
     pub(super) fn len(&self) -> usize {
-        self.queued.len()
+        self.inner.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
+        self.inner.is_empty()
     }
 
     pub(super) fn contains(&self, key: &SessionKey) -> bool {
-        self.queued.contains_key(key)
+        self.inner.contains(key)
     }
 
     pub(super) fn queue(&mut self, key: &SessionKey, packet: QueuedDatagram) -> Result<()> {
-        let opening = self
-            .queued
+        let packets = self
+            .inner
             .get_mut(key)
             .context("UDP session is not opening")?;
-        if opening.packets.len() >= OPENING_QUEUE_MAX {
+        if packets.len() >= OPENING_QUEUE_MAX {
             bail!("UDP session is still opening and its queue is full");
         }
-        opening.packets.push(packet);
+        packets.push(packet);
         Ok(())
     }
 
@@ -404,35 +515,12 @@ impl TypedOpeningSessions {
     where
         F: Future<Output = Result<UdpSessionHandle>> + Send + 'static,
     {
-        let task_key = key.clone();
-        let task = self
-            .tasks
-            .spawn(async move {
-                let opened = tokio::time::timeout(OPENING_MAX_AGE, open)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "UDP session open timed out after {OPENING_MAX_AGE:?}"
-                        ))
-                    });
-                (task_key, opened)
-            })
-            .id();
-        self.queued.insert(
-            key,
-            TypedOpeningSession {
-                task,
-                packets: vec![first],
-            },
-        );
+        self.inner.spawn(key, vec![first], "UDP session open", open);
     }
 
     /// The next finished open. Pending forever while nothing is opening.
     pub(super) async fn join_next(&mut self) -> Result<OpenedUdpSession, tokio::task::JoinError> {
-        match self.tasks.join_next().await {
-            Some(joined) => joined,
-            None => std::future::pending().await,
-        }
+        self.inner.join_next().await
     }
 
     /// Installs a finished open and sends its queued packets. A transport no
@@ -445,16 +533,10 @@ impl TypedOpeningSessions {
         sessions: &mut HashMap<SessionKey, UdpSessionHandle>,
         reapers: &mut Vec<JoinHandle<()>>,
     ) {
-        let (key, opened) = match joined {
-            Ok(opened) => opened,
-            Err(error) => {
-                // Only the task knew its key.
-                self.queued.retain(|_, opening| opening.task != error.id());
-                debug!(error = %error, "socks5 udp session open task failed");
-                return;
-            }
-        };
-        let Some(opening) = self.queued.remove(&key) else {
+        let Some((key, packets, opened)) =
+            self.inner
+                .take_completed(joined, "socks5 udp session open task failed", false)
+        else {
             return;
         };
         let handle = match opened {
@@ -462,7 +544,7 @@ impl TypedOpeningSessions {
             Err(error) => {
                 debug!(
                     error = %error,
-                    dropped = opening.packets.len(),
+                    dropped = packets.len(),
                     "socks5 udp packet drop"
                 );
                 return;
@@ -473,13 +555,13 @@ impl TypedOpeningSessions {
             .any(|entry| entry.matches_session_key(&key))
         {
             debug!(
-                dropped = opening.packets.len(),
+                dropped = packets.len(),
                 "socks5 udp session route changed while opening"
             );
             push_reaper(reapers, handle.begin_abort().spawn_reaper());
             return;
         }
-        for packet in opening.packets {
+        for packet in packets {
             let (host, port, payload) = packet.into_parts();
             match handle.try_send(host, port, Vec::from(payload)) {
                 Ok(true) => {}
@@ -765,31 +847,22 @@ pub(super) type ResolvedRouteBatch = (
     Vec<(SocketAddr, Bytes)>,
 );
 
-pub(super) struct CompletedRouteResolution {
-    destination: UdpDestination,
-    outcome: Result<RouteResolutionOutcome>,
-}
-
-struct PendingRouteResolution {
-    task: tokio::task::Id,
-    packets: Vec<(SocketAddr, Bytes)>,
-}
+pub(super) type CompletedRouteResolution = (UdpDestination, Result<RouteResolutionOutcome>);
 
 /// Bounded asynchronous policy/DNS route resolutions for one association.
 /// Dropping this container aborts every in-flight resolution task immediately.
 #[derive(Default)]
 pub(super) struct PendingRouteResolutions {
-    queued: HashMap<UdpDestination, PendingRouteResolution>,
-    tasks: JoinSet<CompletedRouteResolution>,
+    inner: KeyedPendingTasks<UdpDestination, Vec<(SocketAddr, Bytes)>, RouteResolutionOutcome>,
 }
 
 impl PendingRouteResolutions {
     pub(super) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
+        self.inner.is_empty()
     }
 
     pub(super) fn contains(&self, destination: &UdpDestination) -> bool {
-        self.queued.contains_key(destination)
+        self.inner.contains(destination)
     }
 
     pub(super) fn queue(
@@ -798,14 +871,14 @@ impl PendingRouteResolutions {
         from: SocketAddr,
         payload: Bytes,
     ) -> Result<()> {
-        let pending = self
-            .queued
+        let packets = self
+            .inner
             .get_mut(destination)
             .context("UDP route is not resolving")?;
-        if pending.packets.len() >= OPENING_QUEUE_MAX {
+        if packets.len() >= OPENING_QUEUE_MAX {
             bail!("UDP route is still resolving and its queue is full");
         }
-        pending.packets.push((from, payload));
+        packets.push((from, payload));
         Ok(())
     }
 
@@ -819,32 +892,14 @@ impl PendingRouteResolutions {
     where
         F: Future<Output = Result<RouteResolutionOutcome>> + Send + 'static,
     {
-        if self.queued.len() >= MAX_PENDING_RESOLUTIONS {
+        if self.inner.len() >= MAX_PENDING_RESOLUTIONS {
             bail!("too many pending UDP route resolutions for this association");
         }
-        let task_destination = destination.clone();
-        let task = self
-            .tasks
-            .spawn(async move {
-                let outcome = tokio::time::timeout(OPENING_MAX_AGE, resolve)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "UDP route resolution timed out after {OPENING_MAX_AGE:?}"
-                        ))
-                    });
-                CompletedRouteResolution {
-                    destination: task_destination,
-                    outcome,
-                }
-            })
-            .id();
-        self.queued.insert(
+        self.inner.spawn(
             destination,
-            PendingRouteResolution {
-                task,
-                packets: vec![(from, first_payload)],
-            },
+            vec![(from, first_payload)],
+            "UDP route resolution",
+            resolve,
         );
         Ok(())
     }
@@ -852,26 +907,17 @@ impl PendingRouteResolutions {
     pub(super) async fn join_next(
         &mut self,
     ) -> Result<CompletedRouteResolution, tokio::task::JoinError> {
-        match self.tasks.join_next().await {
-            Some(joined) => joined,
-            None => std::future::pending().await,
-        }
+        self.inner.join_next().await
     }
 
     pub(super) fn take_completed(
         &mut self,
         joined: Result<CompletedRouteResolution, tokio::task::JoinError>,
     ) -> Option<ResolvedRouteBatch> {
-        let completed = match joined {
-            Ok(completed) => completed,
-            Err(error) => {
-                self.queued.retain(|_, pending| pending.task != error.id());
-                debug!(error = %error, "socks5 udp route resolution task failed");
-                return None;
-            }
-        };
-        let pending = self.queued.remove(&completed.destination)?;
-        Some((completed.destination, completed.outcome, pending.packets))
+        let (destination, packets, outcome) =
+            self.inner
+                .take_completed(joined, "socks5 udp route resolution task failed", false)?;
+        Some((destination, outcome, packets))
     }
 }
 
@@ -955,76 +1001,59 @@ impl CompletedPolicyReconcile {
 /// changes never stall active datagram forwarding.
 #[derive(Default)]
 pub(super) struct PendingPolicyReconciles {
-    in_flight: HashMap<String, tokio::task::Id>,
-    tasks: JoinSet<CompletedPolicyReconcile>,
+    inner: KeyedPendingTasks<String, u64, Vec<RevalidatedRouteUpdate>>,
 }
 
 impl PendingPolicyReconciles {
     pub(super) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
+        self.inner.is_empty()
     }
 
     pub(super) fn contains(&self, policy_key: &str) -> bool {
-        self.in_flight.contains_key(policy_key)
+        self.inner.contains(policy_key)
     }
 
     pub(super) fn spawn<F>(&mut self, policy_key: String, target_generation: u64, reconcile: F)
     where
         F: Future<Output = Result<Vec<RevalidatedRouteUpdate>>> + Send + 'static,
     {
-        let task_policy_key = policy_key.clone();
-        let task = self
-            .tasks
-            .spawn(async move {
-                let outcome = tokio::time::timeout(OPENING_MAX_AGE, reconcile)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "UDP policy reconciliation timed out after {OPENING_MAX_AGE:?}"
-                        ))
-                    });
-                CompletedPolicyReconcile {
-                    policy_key: task_policy_key,
-                    target_generation,
-                    outcome,
-                }
-            })
-            .id();
-        self.in_flight.insert(policy_key, task);
+        self.inner.spawn(
+            policy_key,
+            target_generation,
+            "UDP policy reconciliation",
+            reconcile,
+        );
     }
 
     pub(super) async fn join_next(
         &mut self,
     ) -> Result<CompletedPolicyReconcile, tokio::task::JoinError> {
-        match self.tasks.join_next().await {
-            Some(joined) => joined,
-            None => std::future::pending().await,
-        }
+        let (policy_key, outcome) = self.inner.join_next().await?;
+        let target_generation = self.inner.get(&policy_key).copied().unwrap_or_default();
+        Ok(CompletedPolicyReconcile {
+            policy_key,
+            target_generation,
+            outcome,
+        })
     }
 
     pub(super) fn take_completed(
         &mut self,
         joined: Result<CompletedPolicyReconcile, tokio::task::JoinError>,
     ) -> Option<CompletedPolicyReconcile> {
-        let completed = match joined {
-            Ok(completed) => completed,
-            Err(error) => {
-                self.in_flight.retain(|_, id| *id != error.id());
-                debug!(error = %error, "socks5 udp policy reconcile task failed");
-                return None;
-            }
-        };
-        self.in_flight.remove(&completed.policy_key);
-        Some(completed)
+        let joined = joined.map(|completed| (completed.policy_key, completed.outcome));
+        let (policy_key, target_generation, outcome) =
+            self.inner
+                .take_completed(joined, "socks5 udp policy reconcile task failed", false)?;
+        Some(CompletedPolicyReconcile {
+            policy_key,
+            target_generation,
+            outcome,
+        })
     }
 }
 
 pub(super) type CompletedRouteRefresh = (UdpDestination, u64, Result<RouteResolutionOutcome>);
-
-struct PendingRouteRefresh {
-    task: tokio::task::Id,
-    spawn_generation: u64,
-}
 
 /// Bounded, deduplicated, packetless background route refreshes and leaf
 /// revalidations for already-cached destinations so established flows keep
@@ -1032,22 +1061,21 @@ struct PendingRouteRefresh {
 /// Dropping this container aborts every in-flight refresh task immediately.
 #[derive(Default)]
 pub(super) struct PendingRouteRefreshes {
-    in_flight: HashMap<UdpDestination, PendingRouteRefresh>,
-    tasks: JoinSet<CompletedRouteResolution>,
+    inner: KeyedPendingTasks<UdpDestination, u64, RouteResolutionOutcome>,
 }
 
 impl PendingRouteRefreshes {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.in_flight.len()
+        self.inner.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
+        self.inner.is_empty()
     }
 
     pub(super) fn contains(&self, destination: &UdpDestination) -> bool {
-        self.in_flight.contains_key(destination)
+        self.inner.contains(destination)
     }
 
     pub(super) fn spawn<F>(
@@ -1059,79 +1087,29 @@ impl PendingRouteRefreshes {
     where
         F: Future<Output = Result<RouteResolutionOutcome>> + Send + 'static,
     {
-        if self.in_flight.contains_key(&destination) {
+        if self.inner.contains(&destination) {
             return Ok(());
         }
-        if self.in_flight.len() >= MAX_PENDING_RESOLUTIONS {
+        if self.inner.len() >= MAX_PENDING_RESOLUTIONS {
             bail!("too many pending UDP route refreshes for this association");
         }
-        let task_destination = destination.clone();
-        let task = self
-            .tasks
-            .spawn(async move {
-                let outcome = tokio::time::timeout(OPENING_MAX_AGE, refresh)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "UDP route refresh timed out after {OPENING_MAX_AGE:?}"
-                        ))
-                    });
-                CompletedRouteResolution {
-                    destination: task_destination,
-                    outcome,
-                }
-            })
-            .id();
-        self.in_flight.insert(
-            destination,
-            PendingRouteRefresh {
-                task,
-                spawn_generation,
-            },
-        );
+        self.inner
+            .spawn(destination, spawn_generation, "UDP route refresh", refresh);
         Ok(())
     }
 
     pub(super) async fn join_next(
         &mut self,
     ) -> Result<CompletedRouteResolution, tokio::task::JoinError> {
-        match self.tasks.join_next().await {
-            Some(joined) => joined,
-            None => std::future::pending().await,
-        }
+        self.inner.join_next().await
     }
 
     pub(super) fn take_completed(
         &mut self,
         joined: Result<CompletedRouteResolution, tokio::task::JoinError>,
     ) -> Option<CompletedRouteRefresh> {
-        let completed = match joined {
-            Ok(completed) => completed,
-            Err(error) => {
-                let task_id = error.id();
-                let destination = self
-                    .in_flight
-                    .iter()
-                    .find_map(|(dest, pending)| (pending.task == task_id).then(|| dest.clone()));
-                if let Some(destination) = destination
-                    && let Some(pending) = self.in_flight.remove(&destination)
-                {
-                    return Some((
-                        destination,
-                        pending.spawn_generation,
-                        Err(anyhow::Error::from(error)),
-                    ));
-                }
-                debug!(error = %error, "socks5 udp route refresh task failed");
-                return None;
-            }
-        };
-        let pending = self.in_flight.remove(&completed.destination)?;
-        Some((
-            completed.destination,
-            pending.spawn_generation,
-            completed.outcome,
-        ))
+        self.inner
+            .take_completed(joined, "socks5 udp route refresh task failed", true)
     }
 }
 
