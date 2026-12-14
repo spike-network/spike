@@ -326,19 +326,19 @@ enum Commands {
         command: GlobalPolicyCmd,
     },
     /// Show status from a running Spike control API
-    Status(management_cli::QueryArgs),
+    Status(QueryArgs),
     /// Show application, Core, CLI, and controller protocol versions
-    Version(management_cli::QueryArgs),
+    Version(QueryArgs),
     /// Transactionally reload a running Spike instance
     Reload {
         #[command(flatten)]
-        query: management_cli::QueryArgs,
+        query: QueryArgs,
         /// Compile and classify the candidate without changing the runtime
         #[arg(long)]
         preview: bool,
     },
     /// Gracefully shut down the running instance
-    Stop(management_cli::QueryArgs),
+    Stop(QueryArgs),
     /// Fetch live/recent connections from a running spike API
     Connections {
         #[command(flatten)]
@@ -353,7 +353,7 @@ enum Commands {
     Kill {
         id: u64,
         #[command(flatten)]
-        query: management_cli::QueryArgs,
+        query: QueryArgs,
     },
     /// Query or clear DNS state in a running instance
     Dns {
@@ -399,7 +399,7 @@ enum Commands {
         #[arg(value_name = "GROUP")]
         group: String,
         #[command(flatten)]
-        query: management_cli::QueryArgs,
+        query: QueryArgs,
     },
     /// Inspect, validate, or switch profiles in the running instance
     Profile {
@@ -410,7 +410,7 @@ enum Commands {
     SwitchProfile {
         name: String,
         #[command(flatten)]
-        query: management_cli::QueryArgs,
+        query: QueryArgs,
     },
     /// Force an update of the active managed profile
     ManagedProfile {
@@ -448,7 +448,7 @@ enum Commands {
         #[arg(value_enum)]
         level: LogLevelArg,
         #[command(flatten)]
-        query: management_cli::QueryArgs,
+        query: QueryArgs,
     },
     /// Follow live runtime measurements
     Watch {
@@ -473,15 +473,15 @@ enum Commands {
         command: management_cli::FeatureCmd,
     },
     /// Show the passive network environment
-    Summary(management_cli::QueryArgs),
+    Summary(QueryArgs),
     /// Show active routing, group selections, and feature settings
-    Environment(management_cli::QueryArgs),
+    Environment(QueryArgs),
     /// Change active environment settings (key=value). Every key is checked
     /// first, then the changes are applied in order
     Set(management_cli::SetArgs),
     /// Compare the original profile with the effective profile
     #[command(name = "profile-diff")]
-    ProfileDiff(management_cli::QueryArgs),
+    ProfileDiff(QueryArgs),
     /// Read structured script log records
     ScriptLog(management_cli::ScriptLogArgs),
     /// Read structured Logbook records
@@ -1207,7 +1207,7 @@ fn resolve_control_socket_path(
 #[derive(Subcommand, Debug)]
 enum FlushCmd {
     /// Clear DNS cache and fake-IP mappings
-    Dns(management_cli::QueryArgs),
+    Dns(QueryArgs),
 }
 
 fn main() -> ExitCode {

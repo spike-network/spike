@@ -1,15 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
-use spike_control_client::{ControlApiClient, ControlClientError};
+use spike_control_client::ControlClientError;
 use spike_control_types::{
-    ControlConnectionKill, ControlConnections, ControlDnsFlush, ControlGeoIpLookup, ControlGroup,
-    ControlGroupSelection, ControlGroupTest, ControlGroups, ControlHttpProbe, ControlLogs,
-    ControlOutbound, ControlOutboundRequest, ControlPerformance, ControlPolicies,
-    ControlPolicyAvoidance, ControlPolicyAvoidanceAction, ControlPolicyAvoidanceRequest,
-    ControlReload, ControlReloadPreview, ControlRouteExplainRequest, ControlRouteExplanation,
-    ControlRuleUsage, ControlStatus, ControlThroughputDirection, ControlThroughputTestRequest,
-    ControlThroughputTestStatus, ControlThroughputTestTask, ControlThroughputTestTasks,
-    ControlTrafficStatRecords, ControlVirtualIpLookup,
+    ControlOutboundRequest, ControlPolicyAvoidanceAction, ControlPolicyAvoidanceRequest,
+    ControlRouteExplainRequest, ControlThroughputDirection, ControlThroughputTestRequest,
+    ControlThroughputTestStatus, ControlThroughputTestTask,
 };
 use spike_core::runtime::{OutboundMode, RuntimeDirectories};
 use std::io::Write as _;
@@ -17,95 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use super::management_cli::{self, QueryArgs};
+use super::management_cli;
 use super::output::*;
-use super::{CONTROL_EXIT_ERROR, ControlClientArgs, raw_requested};
-
-pub(crate) trait ControlOutput {
-    fn to_pretty_json(&self) -> serde_json::Result<String>;
-}
-
-macro_rules! impl_control_output {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl ControlOutput for $ty {
-                fn to_pretty_json(&self) -> serde_json::Result<String> {
-                    serde_json::to_string_pretty(self)
-                }
-            }
-        )*
-    };
-}
-
-impl_control_output!(
-    serde_json::Value,
-    ControlConnectionKill,
-    ControlConnections,
-    ControlDnsFlush,
-    ControlGeoIpLookup,
-    ControlGroup,
-    ControlGroupSelection,
-    ControlGroupTest,
-    ControlGroups,
-    ControlHttpProbe,
-    ControlLogs,
-    ControlOutbound,
-    ControlPerformance,
-    ControlPolicies,
-    ControlPolicyAvoidance,
-    ControlReload,
-    ControlReloadPreview,
-    ControlRouteExplanation,
-    ControlRuleUsage,
-    ControlStatus,
-    ControlThroughputTestTasks,
-    ControlTrafficStatRecords,
-    ControlVirtualIpLookup,
-);
-
-pub(crate) fn with_control_client(
-    client: ControlClientArgs,
-    runtime_dir: &Path,
-    action: impl FnOnce(ControlApiClient) -> Result<ExitCode>,
-) -> Result<ExitCode> {
-    match client.into_client(runtime_dir) {
-        Ok(client) => action(client),
-        Err(error) => Ok(report_control_error(error)),
-    }
-}
-
-pub(crate) fn run_control_with_exit<T: ControlOutput>(
-    query: QueryArgs,
-    runtime_dir: &Path,
-    request: impl FnOnce(&ControlApiClient) -> Result<T, ControlClientError>,
-    render: impl FnOnce(&T),
-    exit_code: impl FnOnce(&T) -> ExitCode,
-) -> Result<ExitCode> {
-    match query
-        .client
-        .into_client(runtime_dir)
-        .and_then(|client| request(&client))
-    {
-        Ok(value) => {
-            if raw_requested(query.json) {
-                println!("{}", value.to_pretty_json()?);
-            } else {
-                render(&value);
-            }
-            Ok(exit_code(&value))
-        }
-        Err(error) => Ok(report_control_error(error)),
-    }
-}
-
-pub(crate) fn run_control<T: ControlOutput>(
-    query: QueryArgs,
-    runtime_dir: &Path,
-    request: impl FnOnce(&ControlApiClient) -> Result<T, ControlClientError>,
-    render: impl FnOnce(&T),
-) -> Result<ExitCode> {
-    run_control_with_exit(query, runtime_dir, request, render, |_| ExitCode::SUCCESS)
-}
+use super::{CONTROL_EXIT_ERROR, raw_requested};
 
 fn print_probe_value(
     response: &serde_json::Value,

@@ -1,8 +1,8 @@
 mod resources;
 pub(crate) use resources::*;
 
-use super::control_commands::{run_control, with_control_client};
-use super::{ControlClientArgs, raw_requested, report_control_error};
+use super::output::{QueryArgs, run_control, with_control_client};
+use super::{raw_requested, report_control_error};
 use anyhow::Result;
 #[cfg(target_os = "macos")]
 use anyhow::{Context, ensure};
@@ -24,15 +24,6 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-
-#[derive(Args, Debug)]
-pub(crate) struct QueryArgs {
-    #[command(flatten)]
-    pub(crate) client: ControlClientArgs,
-    /// Print the complete response as JSON
-    #[arg(long)]
-    pub(crate) json: bool,
-}
 
 #[derive(Args, Debug)]
 pub(super) struct SetArgs {

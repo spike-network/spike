@@ -1,9 +1,8 @@
 use super::{
-    QueryArgs, describe_module, describe_module_line, run_profile_diff, run_value,
-    urlencoding_query,
+    describe_module, describe_module_line, run_profile_diff, run_value, urlencoding_query,
 };
-use crate::control_commands::{
-    ControlOutput, run_control, run_control_with_exit, with_control_client,
+use crate::output::{
+    ControlOutput, QueryArgs, run_control, run_control_with_exit, with_control_client,
 };
 use crate::{raw_requested, report_control_error};
 use anyhow::{Context, Result};
