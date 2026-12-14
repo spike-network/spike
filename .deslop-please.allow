@@ -4,13 +4,3 @@ shallow-module spike_control_types
 wide-directory crates/
 wide-directory crates/spike-app/tests/
 wide-directory tests/
-long-file crates/spike-app/tests/management_cli.rs
-long-file crates/spike-app/tests/provider_refresh.rs
-long-file crates/spike-app/tests/spike_api.rs
-long-file src/runtime/dns/tests.rs
-long-file src/runtime/group/tests.rs
-long-file src/runtime/group/tests/probe_paths.rs
-long-file src/runtime/inbound/http/tests.rs
-long-file src/runtime/outbound/wireguard/tests.rs
-long-file src/runtime/policy/tests.rs
-long-file src/runtime/udp_relay/tests.rs
