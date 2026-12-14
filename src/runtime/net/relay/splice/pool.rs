@@ -325,6 +325,12 @@ impl<P: Send + 'static> Drop for ReaperGuard<P> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) trait PipeFds {
+    fn read_fd(&self) -> std::os::fd::RawFd;
+    fn write_fd(&self) -> std::os::fd::RawFd;
+}
+
 /// Checked-out upload and download pipes backed by a single active-pair permit.
 pub(super) struct PooledPair<P: Send + 'static> {
     upload: PooledPipe<P>,
@@ -360,6 +366,7 @@ impl<P: Send + 'static> PooledPipe<P> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn get(&self) -> &P {
         self.pipe.as_ref().expect("live pooled pipe")
     }
@@ -401,6 +408,19 @@ impl<P: Send + 'static> PooledPipe<P> {
     /// Permanently prevent this pipe from being recycled into the idle pool.
     pub(super) fn mark_io_error(&mut self) {
         self.io_error = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<P: PipeFds + Send + 'static> PooledPipe<P> {
+    #[inline]
+    pub(super) fn read_fd(&self) -> std::os::fd::RawFd {
+        self.pipe.as_ref().expect("live pooled pipe").read_fd()
+    }
+
+    #[inline]
+    pub(super) fn write_fd(&self) -> std::os::fd::RawFd {
+        self.pipe.as_ref().expect("live pooled pipe").write_fd()
     }
 }
 

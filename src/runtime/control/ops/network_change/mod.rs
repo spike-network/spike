@@ -159,11 +159,16 @@ impl ChangeBurst {
     }
 
     fn record(&mut self, now: tokio::time::Instant) {
-        self.last = now;
+        self.last = self.last.max(now);
     }
 
     fn deadline(&self) -> tokio::time::Instant {
         (self.last + Self::QUIET).min(self.started + Self::CAP)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn span(&self) -> std::time::Duration {
+        self.last.saturating_duration_since(self.started)
     }
 }
 
@@ -630,7 +635,7 @@ async fn run_macos_routes(plane: Arc<ControlPlane>) -> anyhow::Result<()> {
             other_messages = batch.other_messages,
             malformed_messages = batch.malformed_messages,
             overflowed = batch.overflowed,
-            burst_ms = burst.last.duration_since(burst.started).as_millis(),
+            burst_ms = burst.span().as_millis(),
             "coalesced macOS network path candidate notifications"
         );
         if !confirm_path_fingerprint_change(&mut path_fingerprint, "route-socket") {

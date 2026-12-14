@@ -1,7 +1,6 @@
 use super::raw::RawIo;
 use std::{
     io,
-    os::fd::AsRawFd,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -20,8 +19,8 @@ impl AsyncRead for SocketIo {
             return Poll::Ready(Ok(()));
         }
         loop {
-            ready!(self.0.socket().poll_read_ready(cx))?;
-            match self.0.socket().try_read(buf.initialize_unfilled()) {
+            ready!(self.0.poll_read_ready(cx))?;
+            match self.0.try_read(buf.initialize_unfilled()) {
                 Ok(n) => {
                     buf.advance(n);
                     self.0.received(n);
@@ -47,8 +46,8 @@ impl AsyncWrite for SocketIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         loop {
-            ready!(self.0.socket().poll_write_ready(cx))?;
-            match self.0.socket().try_write(buf) {
+            ready!(self.0.poll_write_ready(cx))?;
+            match self.0.try_write(buf) {
                 Ok(n) => {
                     self.0.sent(n);
                     return Poll::Ready(Ok(n));
@@ -70,7 +69,7 @@ impl AsyncWrite for SocketIo {
     }
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
         // SAFETY: the owning Arc keeps this live socket open for the syscall.
-        let result = unsafe { libc::shutdown(self.0.socket().as_raw_fd(), libc::SHUT_WR) };
+        let result = unsafe { libc::shutdown(self.0.raw_fd(), libc::SHUT_WR) };
         Poll::Ready(if result == 0 {
             Ok(())
         } else {

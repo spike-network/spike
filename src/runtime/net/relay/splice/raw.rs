@@ -2,8 +2,14 @@
 use crate::runtime::stats::activity::ActivityStream;
 use crate::runtime::transport::PrefixedStream;
 use spike_transport::{AnyStream, MeteredStream, TcpConnection};
-use std::{any::Any, sync::Arc};
-use tokio::net::TcpStream;
+use std::{
+    any::Any,
+    io,
+    os::fd::{AsFd, AsRawFd, RawFd},
+    sync::Arc,
+    task::{Context, Poll},
+};
+use tokio::{io::Interest, net::TcpStream};
 
 pub(super) struct Prefix {
     pub bytes: Vec<u8>,
@@ -12,7 +18,16 @@ pub(super) struct Prefix {
 }
 
 pub(super) trait RawIo: Send + Sync {
-    fn socket(&self) -> &TcpStream;
+    fn raw_fd(&self) -> RawFd;
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize>;
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize>;
     fn received(&self, _: usize) {}
     fn sent(&self, _: usize) {}
     fn prefixes(&mut self) -> Vec<Prefix> {
@@ -86,18 +101,75 @@ impl Endpoint {
 }
 
 impl RawIo for TcpStream {
-    fn socket(&self) -> &TcpStream {
-        self
+    fn raw_fd(&self) -> RawFd {
+        self.as_raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpStream::poll_read_ready(self, cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpStream::poll_write_ready(self, cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::try_read(self, buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        TcpStream::try_write(self, buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        TcpStream::try_io(self, interest, f)
     }
 }
 impl RawIo for TcpConnection {
-    fn socket(&self) -> &TcpStream {
-        self.get_ref()
+    fn raw_fd(&self) -> RawFd {
+        self.as_fd().as_raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpConnection::poll_read_ready(self, cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        TcpConnection::poll_write_ready(self, cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpConnection::try_read(self, buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        TcpConnection::try_write(self, buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        TcpConnection::try_io(self, interest, f)
     }
 }
 impl RawIo for Box<dyn RawIo> {
-    fn socket(&self) -> &TcpStream {
-        (**self).socket()
+    fn raw_fd(&self) -> RawFd {
+        (**self).raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        (**self).poll_read_ready(cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        (**self).poll_write_ready(cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        (**self).try_read(buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        (**self).try_write(buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        (**self).try_io(interest, f)
     }
     fn received(&self, n: usize) {
         (**self).received(n);
@@ -113,8 +185,27 @@ impl RawIo for Box<dyn RawIo> {
     }
 }
 impl<S: RawIo> RawIo for MeteredStream<S> {
-    fn socket(&self) -> &TcpStream {
-        self.get_ref().socket()
+    fn raw_fd(&self) -> RawFd {
+        self.get_ref().raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.get_ref().try_read(buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.get_ref().try_write(buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.get_ref().try_io(interest, f)
     }
     fn received(&self, n: usize) {
         self.get_ref().received(n);
@@ -126,8 +217,27 @@ impl<S: RawIo> RawIo for MeteredStream<S> {
     }
 }
 impl<S: RawIo> RawIo for ActivityStream<S> {
-    fn socket(&self) -> &TcpStream {
-        self.get_ref().socket()
+    fn raw_fd(&self) -> RawFd {
+        self.get_ref().raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.get_ref().try_read(buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.get_ref().try_write(buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.get_ref().try_io(interest, f)
     }
     fn received(&self, n: usize) {
         self.get_ref().received(n);
@@ -150,8 +260,27 @@ impl<S: RawIo> RawIo for ActivityStream<S> {
     }
 }
 impl<S: RawIo> RawIo for PrefixedStream<S> {
-    fn socket(&self) -> &TcpStream {
-        self.get_ref().socket()
+    fn raw_fd(&self) -> RawFd {
+        self.get_ref().raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.get_ref().try_read(buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.get_ref().try_write(buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.get_ref().try_io(interest, f)
     }
     fn received(&self, n: usize) {
         self.get_ref().received(n);

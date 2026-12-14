@@ -12,7 +12,7 @@ mod tests;
 #[cfg(target_os = "linux")]
 use super::{FirstChunk, RelayObservers};
 #[cfg(target_os = "linux")]
-use pool::{PooledPair, PooledPipe, SplicePipePool};
+use pool::{PipeFds, PooledPair, PooledPipe, SplicePipePool};
 #[cfg(target_os = "linux")]
 use raw::{Endpoint, Prefix, RawIo};
 #[cfg(target_os = "linux")]
@@ -62,6 +62,19 @@ impl Pipe {
             )
         };
         Ok(pipe)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PipeFds for Pipe {
+    #[inline]
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    #[inline]
+    fn write_fd(&self) -> RawFd {
+        self.write.as_raw_fd()
     }
 }
 
@@ -197,6 +210,52 @@ fn unsupported(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+async fn async_io_raw(
+    io: &dyn RawIo,
+    interest: Interest,
+    mut f: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
+    loop {
+        std::future::poll_fn(|cx| match interest {
+            Interest::READABLE => io.poll_read_ready(cx),
+            Interest::WRITABLE => io.poll_write_ready(cx),
+            _ => unreachable!("splice only waits on READABLE or WRITABLE"),
+        })
+        .await?;
+        match io.try_io(interest, &mut f) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn peek_raw(io: &dyn RawIo, buf: &mut [u8]) -> io::Result<usize> {
+    let fd = io.raw_fd();
+    async_io_raw(io, Interest::READABLE, || {
+        loop {
+            // SAFETY: `fd` belongs to the live `io` socket and `buf` is valid for writes.
+            let count = unsafe {
+                libc::recv(
+                    fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if count >= 0 {
+                return Ok(count as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
 async fn direction<C: Calls>(
     source: Arc<dyn RawIo>,
     target: Arc<dyn RawIo>,
@@ -207,6 +266,10 @@ async fn direction<C: Calls>(
 ) -> io::Result<()> {
     let mut read = SocketIo(source.clone());
     let mut write = SocketIo(target.clone());
+    let source_fd = source.raw_fd();
+    let target_fd = target.raw_fd();
+    let pipe_read_fd = pipe.read_fd();
+    let pipe_write_fd = pipe.write_fd();
     // Previously consumed bytes precede kernel data. Only observers outside the
     // prefix layer see replayed reads; physical meters must not count them twice.
     for prefix in prefixes {
@@ -225,33 +288,26 @@ async fn direction<C: Calls>(
         // The splice loop waits for readability anyway; a non-consuming peek
         // once data is there leaves the zero-copy path and its timing intact.
         let mut head = [0_u8; super::FIRST_CHUNK_PEEK];
-        if let Ok(count @ 1..) = source.socket().peek(&mut head).await {
+        if let Ok(count @ 1..) = peek_raw(&*source, &mut head).await {
             observe(&head[..count]);
         }
     }
     loop {
         debug_assert_eq!(pipe.buffered_bytes(), 0);
-        let filled = source
-            .socket()
-            .async_io(Interest::READABLE, || {
-                let result = calls.splice(
-                    Step::Read,
-                    source.socket().as_raw_fd(),
-                    pipe.get().write.as_raw_fd(),
-                    CHUNK,
-                );
-                match &result {
-                    Ok(count) => pipe.record_buffered(*count),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => pipe.mark_io_error(),
-                }
-                result
-            })
-            .await;
+        let filled = async_io_raw(&*source, Interest::READABLE, || {
+            let result = calls.splice(Step::Read, source_fd, pipe_write_fd, CHUNK);
+            match &result {
+                Ok(count) => pipe.record_buffered(*count),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => pipe.mark_io_error(),
+            }
+            result
+        })
+        .await;
         let count = match filled {
             Ok(0) => {
                 // Pipe is clean (0 buffered bytes, no error): return it before shutdown.
@@ -275,28 +331,22 @@ async fn direction<C: Calls>(
         };
         source.received(count);
         while pipe.buffered_bytes() > 0 {
-            let drained = target
-                .socket()
-                .async_io(Interest::WRITABLE, || {
-                    let result = calls.splice(
-                        Step::Write,
-                        pipe.get().read.as_raw_fd(),
-                        target.socket().as_raw_fd(),
-                        pipe.buffered_bytes(),
-                    );
-                    match &result {
-                        Ok(0) => pipe.mark_io_error(),
-                        Ok(written) => pipe.record_drained(*written),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => pipe.mark_io_error(),
-                    }
-                    result
-                })
-                .await;
+            let drained = async_io_raw(&*target, Interest::WRITABLE, || {
+                let result =
+                    calls.splice(Step::Write, pipe_read_fd, target_fd, pipe.buffered_bytes());
+                match &result {
+                    Ok(0) => pipe.mark_io_error(),
+                    Ok(written) => pipe.record_drained(*written),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => pipe.mark_io_error(),
+                }
+                result
+            })
+            .await;
             match drained {
                 Ok(0) => {
                     pipe.mark_io_error();
@@ -338,13 +388,7 @@ async fn drain(pipe: &mut PooledPipe<Pipe>, write: &mut SocketIo) -> io::Result<
         let to_read = pipe.buffered_bytes().min(buffer.len());
         // Only this task owns the pipe, with exactly `buffered_bytes` already in it.
         // SAFETY: the live descriptor and initialized output buffer are valid.
-        let count = unsafe {
-            libc::read(
-                pipe.get().read.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                to_read,
-            )
-        };
+        let count = unsafe { libc::read(pipe.read_fd(), buffer.as_mut_ptr().cast(), to_read) };
         if count < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
