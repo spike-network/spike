@@ -140,9 +140,9 @@ impl<'a> EditableSection<'a> {
 
     fn validate_source_edit(self, original: &str, source: &str) -> Result<(), String> {
         if matches!(self, Self::Testing) {
-            crate::profile::base::validate_testing_source_edit(original, source)
+            crate::profile::line_ops::validate_testing_source_edit(original, source)
         } else {
-            crate::profile::base::validate_profile_source_edit(original, source)
+            crate::profile::line_ops::validate_profile_source_edit(original, source)
         }
     }
 }
@@ -570,7 +570,7 @@ fn update_values(
     let mut result = lines.concat();
     let newline = detect_newline(source);
     for addition in additions {
-        result = crate::profile::base::insert_named_profile_declaration(
+        result = crate::profile::line_ops::insert_named_profile_declaration(
             &result,
             name,
             section.arg(),

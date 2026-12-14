@@ -79,7 +79,7 @@ pub(in crate::profile) fn rename_keystore_source(
                         let body_update = crate::profile::serialize_proxy_definition(&definition)
                             .map_err(|_| "Keystore reference cannot be represented without changing its meaning")?;
                         result.references_changed += 1;
-                        crate::profile::base::replace_line_value(
+                        crate::profile::line_ops::replace_line_value(
                             "Proxy",
                             raw,
                             body,
@@ -102,7 +102,7 @@ pub(in crate::profile) fn rename_keystore_source(
                     && value.trim().eq_ignore_ascii_case(old) =>
                 {
                     result.references_changed += 1;
-                    crate::profile::base::replace_line_value(
+                    crate::profile::line_ops::replace_line_value(
                         &format!("WireGuard {}", section.arg.as_deref().unwrap_or_default()),
                         raw,
                         value,
@@ -122,7 +122,7 @@ pub(in crate::profile) fn rename_keystore_source(
                     && value.trim().eq_ignore_ascii_case(old) =>
                 {
                     result.references_changed += 1;
-                    crate::profile::base::replace_line_value(
+                    crate::profile::line_ops::replace_line_value(
                         "MITM",
                         raw,
                         value,
@@ -162,7 +162,7 @@ pub(in crate::profile) fn rename_keystore_source(
                             .collect::<Vec<_>>()
                             .join(",");
                         result.references_changed += 1;
-                        crate::profile::base::replace_line_value(
+                        crate::profile::line_ops::replace_line_value(
                             "MITM",
                             raw,
                             value,

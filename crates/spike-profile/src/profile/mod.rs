@@ -116,8 +116,7 @@ pub use base::encode_token as encode_profile_csv_token;
 pub use base::{
     PolicyFileEdit, ProxyProfileEntry, add_proxy_profile_entry, duplicate_proxy_profile_entry,
     local_profile_copy, new_profile_source, parse_proxy_definition, proxy_profile_entries,
-    serialize_proxy_definition, update_proxy_profile_entry, validate_profile_source_edit,
-    validate_testing_source_edit,
+    serialize_proxy_definition, update_proxy_profile_entry,
 };
 pub use comment::{
     is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,
@@ -179,6 +178,7 @@ pub use keystore_editor::{
     resolve_mitm_keystore_material, resolve_wireguard_keystore_private_key,
     serialize_keystore_definition, update_keystore_form_values,
 };
+pub use line_ops::{validate_profile_source_edit, validate_testing_source_edit};
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
     linked_managed_profile_graph_copy, linked_profile_copy, linked_profile_edit_copy,

@@ -236,7 +236,7 @@ pub fn plan_mixed_section_edit(
         }
     }
     let candidate = expand(profile_path, &documents)?;
-    crate::profile::base::validate_local_edit(&original, &candidate)?;
+    crate::profile::line_ops::validate_local_edit(&original, &candidate)?;
     Ok(MixedSectionEditPlan { documents })
 }
 

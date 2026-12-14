@@ -85,6 +85,11 @@ const GROUP_POLICY_SPEC: NamedPolicySpec<GroupDefinition> = NamedPolicySpec {
     serialize: serialize_group_definition,
 };
 
+fn remove_ponte_policy_references(source: &str, name: &str) -> Result<String, String> {
+    crate::profile::ponte_editor::remove_policy_references(source, name, None)
+        .map(|(updated, _)| updated)
+}
+
 /// Remove only the selected proxy declaration, rejecting newly invalid local references.
 /// Includes and external resources are never opened by this offline editor.
 pub fn delete_proxy_profile_entry(
@@ -92,7 +97,12 @@ pub fn delete_proxy_profile_entry(
     line: usize,
     expected_raw_line: &str,
 ) -> Result<String, String> {
-    PROXY_POLICY_SPEC.delete(source, line, expected_raw_line)
+    PROXY_POLICY_SPEC.delete(
+        source,
+        line,
+        expected_raw_line,
+        remove_ponte_policy_references,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -205,7 +215,12 @@ pub fn delete_group_profile_entry(
     line: usize,
     expected_raw_line: &str,
 ) -> Result<String, String> {
-    GROUP_POLICY_SPEC.delete(source, line, expected_raw_line)
+    GROUP_POLICY_SPEC.delete(
+        source,
+        line,
+        expected_raw_line,
+        remove_ponte_policy_references,
+    )
 }
 
 #[cfg(test)]

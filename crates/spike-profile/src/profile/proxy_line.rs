@@ -6,10 +6,19 @@
 //! an external proxy runs a local program, and a proxy that uses a Keystore
 //! item names an entry of the profile's `[Keystore]`.
 
+use serde::Serialize;
+
 use crate::profile::{
-    Entry, ImportedProxy, ProfileSectionSourceCatalog, ProxyDefinition, parse_physical_str,
-    proxy_profile_entries, serialize_proxy_definition,
+    Entry, ProfileSectionSourceCatalog, ProxyDefinition, parse_physical_str, proxy_profile_entries,
+    serialize_proxy_definition,
 };
+
+/// One imported proxy: `name = definition` in a `[Proxy]` section.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportedProxy {
+    pub name: String,
+    pub definition: String,
+}
 
 /// The profile line `name = body` for a proxy declared as `name = body`, with
 /// its credentials, or why it has none.

@@ -370,9 +370,11 @@ pub(in crate::profile) fn edit_ordered_profile_entry(
                     selected(&entries, *line, raw)?;
                     insert_line_before(source, *line, &declaration)
                 }
-                (None, None) => {
-                    crate::profile::base::insert_profile_declaration(source, section, &declaration)?
-                }
+                (None, None) => crate::profile::line_ops::insert_profile_declaration(
+                    source,
+                    section,
+                    &declaration,
+                )?,
                 _ => {
                     return Err(
                         "rewrite insertion requires both an anchor line and raw declaration".into(),

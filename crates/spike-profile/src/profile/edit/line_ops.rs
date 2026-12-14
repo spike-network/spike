@@ -1,6 +1,6 @@
 //! Shared lossless physical-line primitives and parameterized key/value section editing.
 
-use crate::profile::parse_physical_str;
+use crate::profile::{Entry, parse_physical_str};
 
 pub(in crate::profile) fn detect_newline(source: &str) -> &'static str {
     if source.contains("\r\n") {
@@ -195,7 +195,7 @@ impl KvSectionSpec {
         name: &str,
         value: &str,
     ) -> Result<String, String> {
-        crate::profile::validate_profile_source_edit(source, source)?;
+        validate_profile_source_edit(source, source)?;
         self.serialize(name, value)?;
         let entries = self.entries(source)?;
         let entry = self.selected(&entries, line, raw)?;
@@ -265,7 +265,7 @@ impl KvSectionSpec {
         before: Option<(usize, &str)>,
         anchor_mismatch_error: Option<&str>,
     ) -> Result<String, String> {
-        crate::profile::validate_profile_source_edit(source, source)?;
+        validate_profile_source_edit(source, source)?;
         let body = self.serialize(name, value)?;
         let declaration = format!("{body}{}", detect_newline(source));
         let result = if let Some((line, raw)) = before {
@@ -278,7 +278,7 @@ impl KvSectionSpec {
             }
             insert_line_before(source, line, &declaration)
         } else {
-            crate::profile::base::insert_profile_declaration(source, section, &declaration)?
+            insert_profile_declaration(source, section, &declaration)?
         };
         self.checked(result)
     }
@@ -289,7 +289,7 @@ impl KvSectionSpec {
         line: usize,
         raw: &str,
     ) -> Result<String, String> {
-        crate::profile::validate_profile_source_edit(source, source)?;
+        validate_profile_source_edit(source, source)?;
         let entries = self.entries(source)?;
         self.selected(&entries, line, raw)?;
         self.checked(delete_physical_line(source, line, raw))
@@ -302,7 +302,7 @@ impl KvSectionSpec {
         raw: &str,
         direction: i32,
     ) -> Result<String, String> {
-        crate::profile::validate_profile_source_edit(source, source)?;
+        validate_profile_source_edit(source, source)?;
         if !matches!(direction, -1 | 1) {
             return Err(format!("{} move direction must be -1 or 1", self.label));
         }
@@ -324,4 +324,210 @@ impl KvSectionSpec {
             })?;
         self.checked(swap_physical_lines(source, entry.line, target.line))
     }
+}
+
+pub(in crate::profile) fn insert_profile_declaration(
+    source: &str,
+    section_name: &str,
+    declaration: &str,
+) -> Result<String, String> {
+    insert_named_profile_declaration(source, section_name, None, declaration)
+}
+
+pub(in crate::profile) fn insert_named_profile_declaration(
+    source: &str,
+    section_name: &str,
+    arg: Option<&str>,
+    declaration: &str,
+) -> Result<String, String> {
+    let newline = detect_newline(source);
+    let profile = parse_physical_str(source).map_err(|error| error.to_string())?;
+    let mut result = source.to_string();
+    if let Some(index) = profile
+        .sections
+        .iter()
+        .position(|section| section.name == section_name && section.arg.as_deref() == arg)
+    {
+        let mut offset = profile
+            .sections
+            .get(index + 1)
+            .map_or(source.len(), |section| line_offset(source, section.line));
+        // Keep blank lines separating this section from the next one below the new declaration.
+        let body_start = line_offset(source, profile.sections[index].line + 1);
+        while offset > body_start && source[..offset].ends_with('\n') {
+            let start = source[..offset - 1].rfind('\n').map_or(0, |end| end + 1);
+            if start < body_start || !source[start..offset].trim().is_empty() {
+                break;
+            }
+            offset = start;
+        }
+        let prefix = if offset > 0 && !source[..offset].ends_with('\n') {
+            newline
+        } else {
+            ""
+        };
+        result.insert_str(offset, &format!("{prefix}{declaration}"));
+    } else if arg.is_some() && !profile.sections.is_empty() {
+        // Keep separators inside the new section, so scoped edits can verify
+        // that every byte outside it (including the preamble) is unchanged.
+        let offset = line_offset(source, profile.sections[0].line);
+        let header = format!("{section_name} {}", arg.unwrap_or_default());
+        result.insert_str(
+            offset,
+            &format!("[{header}]{newline}{declaration}{newline}"),
+        );
+    } else {
+        if !result.is_empty() {
+            if !result.ends_with('\n') {
+                result.push_str(newline);
+            }
+            if arg.is_none() {
+                result.push_str(newline);
+            }
+        }
+        let header = arg.map_or_else(
+            || section_name.to_string(),
+            |arg| format!("{section_name} {arg}"),
+        );
+        result.push_str(&format!("[{header}]{newline}{declaration}"));
+    }
+    Ok(result)
+}
+
+pub(in crate::profile) fn line_matches(
+    section: &str,
+    raw: &str,
+    name: Option<&str>,
+    value: &str,
+    requirement: Option<&str>,
+) -> bool {
+    let Ok(profile) = parse_physical_str(&format!("[{section}]\n{raw}")) else {
+        return false;
+    };
+    let entries: Vec<_> = profile
+        .sections
+        .iter()
+        .flat_map(|section| &section.entries)
+        .collect();
+    if entries.len() != 1 {
+        return false;
+    }
+    if let Some((actual_name, actual_value)) = entries[0].kv_or_named() {
+        return Some(actual_name) == name
+            && actual_value == value
+            && entries[0].requirement() == requirement;
+    }
+    matches!(
+        entries[0],
+        Entry::List {
+            value: actual_value,
+            requirement: actual_requirement,
+            ..
+        } if name.is_none()
+            && actual_value == value
+            && actual_requirement.as_deref() == requirement
+    )
+}
+
+pub(in crate::profile) fn replace_line_value(
+    section: &str,
+    raw: &str,
+    old: &str,
+    value: &str,
+    name: Option<&str>,
+    requirement: Option<&str>,
+) -> Result<String, String> {
+    for (start, _) in raw.match_indices(old) {
+        let mut candidate = raw.to_string();
+        candidate.replace_range(start..start + old.len(), value);
+        if line_matches(section, &candidate, name, value, requirement) {
+            return Ok(candidate);
+        }
+    }
+    Err("policy reference cannot be updated without changing its annotations".into())
+}
+
+/// Validate a complete local source edit without resolving external documents.
+pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), String> {
+    validate_source_edit(original, source, true, false)
+}
+
+/// Validate physical Testing declarations; callers must validate the expanded
+/// file before publishing, since includes are not available in this view.
+pub fn validate_testing_source_edit(original: &str, source: &str) -> Result<(), String> {
+    validate_source_edit(original, source, true, true)
+}
+
+pub(in crate::profile) fn validate_source_edit(
+    original: &str,
+    source: &str,
+    check_rule_policies: bool,
+    local_testing_sources: bool,
+) -> Result<(), String> {
+    if crate::profile::profile_source_metadata(original)?
+        .iter()
+        .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
+    {
+        return Err("managed profiles are read-only; create a local copy first".into());
+    }
+    let mut candidate = parse_physical_str(source).map_err(|error| error.to_string())?;
+    // A malformed original has no reliable semantic baseline; a repair must
+    // pass validation against an empty document rather than retain old errors.
+    let mut original = parse_physical_str(original)
+        .or_else(|_| parse_physical_str(""))
+        .map_err(|error| error.to_string())?;
+    if local_testing_sources {
+        for profile in [&mut original, &mut candidate] {
+            for section in profile
+                .sections
+                .iter_mut()
+                .filter(|section| section.name == "Testing")
+            {
+                section
+                    .entries
+                    .retain(|entry| !matches!(entry, Entry::Include { .. }));
+            }
+        }
+    }
+    validate_local_edit_with_policies(&original, &candidate, check_rule_policies)?;
+    if crate::profile::parse_port_forwarding(&original).is_ok() {
+        crate::profile::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(in crate::profile) fn validate_local_edit(
+    original: &crate::profile::Profile,
+    candidate: &crate::profile::Profile,
+) -> Result<(), String> {
+    validate_local_edit_with_policies(original, candidate, true)
+}
+
+fn validate_local_edit_with_policies(
+    original: &crate::profile::Profile,
+    candidate: &crate::profile::Profile,
+    check_rule_policies: bool,
+) -> Result<(), String> {
+    let validation = crate::profile::ValidateOptions {
+        check_rulesets: false,
+        check_rule_policies,
+        strict_rule_types: !check_rule_policies,
+        strict_rule_schema: !check_rule_policies,
+        ..Default::default()
+    };
+    let previous = crate::profile::validate(original, &validation);
+    for diagnostic in crate::profile::validate(candidate, &validation).diagnostics {
+        if diagnostic.severity == crate::profile::Severity::Error
+            && !previous
+                .diagnostics
+                .iter()
+                .any(|old| old.severity == diagnostic.severity && old.message == diagnostic.message)
+        {
+            return Err(format!(
+                "profile edit would invalidate configuration: {}",
+                diagnostic.message
+            ));
+        }
+    }
+    Ok(())
 }

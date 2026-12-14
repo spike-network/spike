@@ -40,7 +40,7 @@ pub struct RuleProfileNote {
 
 /// Validate local rule syntax; callers must validate the expanded file's policy graph.
 pub fn validate_rule_source_edit(original: &str, source: &str) -> Result<(), String> {
-    crate::profile::base::validate_source_edit(original, source, false, false)?;
+    crate::profile::line_ops::validate_source_edit(original, source, false, false)?;
     // Apply the editor's serialization checks to changed bodies without
     // evaluating their conditions or rejecting unchanged legacy declarations.
     let previous = rule_profile_entries(original)?;
@@ -323,7 +323,7 @@ pub fn add_rule_profile_entry(
     let result = if let Some(entry) = entry {
         insert_line_before(source, entry.line, &declaration)
     } else {
-        crate::profile::base::insert_profile_declaration(source, "Rule", &declaration)?
+        crate::profile::line_ops::insert_profile_declaration(source, "Rule", &declaration)?
     };
     checked(result)
 }

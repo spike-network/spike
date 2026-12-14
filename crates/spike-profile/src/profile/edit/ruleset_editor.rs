@@ -490,7 +490,7 @@ pub fn edit_ruleset_profile_entry(
                     result = insert_line_before(source, entry.line, &declaration);
                 }
                 (None, None) => {
-                    result = crate::profile::base::insert_named_profile_declaration(
+                    result = crate::profile::line_ops::insert_named_profile_declaration(
                         source,
                         "Ruleset",
                         Some(name),

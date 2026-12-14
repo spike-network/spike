@@ -186,7 +186,7 @@ pub fn plan_file_policy_delete(
         sources(&plan.documents),
     )
     .map_err(|error| error.to_string())?;
-    crate::profile::base::validate_local_edit(&original, &candidate)?;
+    crate::profile::line_ops::validate_local_edit(&original, &candidate)?;
     validate_ponte_references_after_removal(&candidate, name)?;
     if crate::profile::parse_port_forwarding(&original).is_ok() {
         crate::profile::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
@@ -440,7 +440,7 @@ pub fn plan_resolved_file_policy_delete(
             }
         }
     }
-    crate::profile::base::validate_local_edit(original, &candidate)?;
+    crate::profile::line_ops::validate_local_edit(original, &candidate)?;
     validate_ponte_references_after_removal(&candidate, name)?;
     if crate::profile::parse_port_forwarding(original).is_ok() {
         crate::profile::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
@@ -618,7 +618,7 @@ fn plan_resolved_rename(
             }
         }
     }
-    crate::profile::base::validate_local_edit(original, &candidate)?;
+    crate::profile::line_ops::validate_local_edit(original, &candidate)?;
     if matches!(kind, RenameKind::Policy) {
         validate_ponte_references_after_removal(&candidate, old)?;
     }

@@ -157,7 +157,7 @@ pub(in crate::profile) fn remove_policy_references(
                 comment
             }
         } else {
-            crate::profile::base::replace_line_value(
+            crate::profile::line_ops::replace_line_value(
                 "Ponte",
                 raw,
                 &entry.value,

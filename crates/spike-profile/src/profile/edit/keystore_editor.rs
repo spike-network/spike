@@ -524,7 +524,7 @@ pub fn edit_keystore_profile_entry(
                 raw.replace_range(name_start..name_start + entry.name.len(), name);
                 result.insert_str(offset(*line), &format!("{raw}{newline}"));
             } else {
-                result = crate::profile::base::insert_profile_declaration(
+                result = crate::profile::line_ops::insert_profile_declaration(
                     source,
                     "Keystore",
                     &format!("{body}{newline}"),

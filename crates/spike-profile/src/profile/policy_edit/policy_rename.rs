@@ -55,7 +55,7 @@ pub fn rename_policy_profile_entries(
     crate::profile::base::validate_policy_name(&original, name, Some(old))?;
     let result = rename_policy_source(source, &original, selected_section, old, name, None)?;
     let candidate = parse_str(&result.source, &options).map_err(|error| error.to_string())?;
-    crate::profile::base::validate_local_edit(&original, &candidate)?;
+    crate::profile::line_ops::validate_local_edit(&original, &candidate)?;
     if crate::profile::parse_port_forwarding(&original).is_ok() {
         crate::profile::parse_port_forwarding(&candidate).map_err(|error| error.to_string())?;
     }
@@ -244,12 +244,18 @@ pub(in crate::profile) fn renamed_line(
 ) -> Result<String, String> {
     crate::profile::base::renamed_declaration_candidates(raw, old, body, requirement, name)
         .find(|candidate| {
-            crate::profile::base::line_matches(section, candidate, Some(name), body, requirement)
+            crate::profile::line_ops::line_matches(
+                section,
+                candidate,
+                Some(name),
+                body,
+                requirement,
+            )
         })
         .ok_or("policy cannot be renamed without changing its annotations".into())
 }
 
-use crate::profile::base::replace_line_value;
+use crate::profile::line_ops::replace_line_value;
 
 fn rename_proxy_references(body: &str, old: &str, name: &str) -> Result<Option<String>, String> {
     let mut definition = crate::profile::parse_proxy_definition(body)?;

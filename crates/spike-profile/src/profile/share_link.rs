@@ -8,14 +8,8 @@
 use base64::Engine as _;
 use serde::Serialize;
 
+pub use super::proxy_line::ImportedProxy;
 use crate::profile::base::encode_token;
-
-/// One imported proxy: `name = definition` in a `[Proxy]` section.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ImportedProxy {
-    pub name: String,
-    pub definition: String,
-}
 
 /// The outcome for one non-empty input line, numbered from 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
