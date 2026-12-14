@@ -1,7 +1,7 @@
 use super::*;
 // RustCrypto stays in the tests as a reference independent of ring.
-use aes_gcm::Aes128Gcm;
 use aes_gcm::aead::Aead;
+use aes_gcm::{Aes128Gcm, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use std::collections::VecDeque;
 use std::sync::{
