@@ -7,7 +7,7 @@
 use super::fields::Fields;
 use super::output::{Converted, GENERAL, Output, field_error, fits_line, line_of};
 use super::yaml::{self, Node, YamlError};
-use super::{dns, group, rule};
+use super::{dns, group, rule, rule_set};
 use std::net::IpAddr;
 
 /// Whether `text` is a YAML configuration rather than a profile.
@@ -65,7 +65,14 @@ pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
     general(&mut top, &root, &mut out)?;
     dns::convert(&mut top, &root, &mut out)?;
     let names = group::convert(&mut top, &mut out)?;
-    rule::convert(&mut top, &root, &names, &mut out)?;
+    let rule_sets = rule_set::convert(&mut top, &mut out)?;
+    rule::convert(
+        &mut top,
+        &root,
+        &names,
+        &|name| rule_sets.rule(name),
+        &mut out,
+    )?;
     for (line, message) in top.unread() {
         out.note(line, GENERAL, message);
     }
@@ -401,6 +408,113 @@ peer = (public-key=bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x, allowed-ips="0.
                     "rule `DOMAIN-KEYWORD,mock,Missing`: the target `Missing` is not available; the rule rejects"
                 ),
                 (83, RULE, "rules after `MATCH` never apply and are left out"),
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_rule_providers_into_rule_sets() {
+        let sample = r#"rule-providers:
+  remote:
+    type: http
+    behavior: domain
+    url: "https://rules.example.test/ads,list.yaml"
+    path: ./ruleset/ads.yaml
+    interval: 86400
+    proxy: DIRECT
+  local:
+    type: file
+    behavior: ipcidr
+    path: ./ruleset/lan.yaml
+  bare:
+    type: file
+    behavior: classical
+    path: LAN
+  inline list:
+    type: inline
+    behavior: classical
+    payload:
+      - DOMAIN-SUFFIX,example.test
+      - DST-PORT,8080
+      - GEOSITE,mock
+  empty:
+    type: inline
+    behavior: domain
+    payload:
+      - "*.one.example.test"
+  text:
+    type: http
+    behavior: domain
+    format: text
+    url: https://rules.example.test/ads.txt
+  odd:
+    type: file
+    behavior: unknown
+    path: ./odd.yaml
+rules:
+  - RULE-SET,remote,REJECT
+  - RULE-SET,local,DIRECT,no-resolve
+  - RULE-SET,bare,DIRECT
+  - RULE-SET,inline list,DIRECT
+  - RULE-SET,empty,DIRECT
+  - RULE-SET,text,REJECT
+  - RULE-SET,missing,REJECT
+  - AND,((RULE-SET,local),(NETWORK,UDP)),REJECT
+  - MATCH,DIRECT
+"#;
+        let converted = convert_config(sample).unwrap();
+        assert_eq!(
+            converted.text,
+            "[Rule]\n\
+             RULE-SET,\"https://rules.example.test/ads,list.yaml\",REJECT,update-interval=86400\n\
+             RULE-SET,./ruleset/lan.yaml,DIRECT,no-resolve\n\
+             RULE-SET,./LAN,DIRECT\n\
+             RULE-SET,inline-list,DIRECT\n\
+             FINAL,DIRECT\n\
+             [Ruleset inline-list]\n\
+             DOMAIN-SUFFIX,example.test\n\
+             DEST-PORT,8080\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    8,
+                    "rule provider `remote`: the `proxy` option is not supported and is ignored"
+                ),
+                (
+                    23,
+                    "rule provider `inline list`: the item is left out: `GEOSITE` rules are not supported"
+                ),
+                (
+                    28,
+                    "rule provider `empty`: the item is left out: `*.one.example.test` is not supported"
+                ),
+                (
+                    29,
+                    "the rule provider `text` is left out: the `text` format is not supported"
+                ),
+                (
+                    34,
+                    "the rule provider `odd` is left out: the `unknown` behavior is not supported"
+                ),
+                (
+                    44,
+                    "the rule `RULE-SET,text,REJECT` is left out: the rule provider `text` is left out"
+                ),
+                (
+                    45,
+                    "the rule `RULE-SET,missing,REJECT` is left out: the rule provider `missing` is not defined"
+                ),
+                (
+                    46,
+                    "the rule `AND,((RULE-SET,local),(NETWORK,UDP)),REJECT` is left out: `RULE-SET` is supported only as a rule of its own"
+                ),
             ]
         );
     }

@@ -195,10 +195,11 @@ include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQU
 | `proxy-groups` 类型 | `select`、`url-test`、`fallback`、`load-balance`；`relay` 与其他类型成为 `select, REJECT` 并告警（链式代理请用 `dialer-proxy`） |
 | `proxy-groups` 成员 | `proxies` 按名称引用（`DIRECT`、`REJECT`、`REJECT-DROP` 为内建策略，`COMPATIBLE` 为 `REJECT`，`PASS` 与不可用成员省略并告警）；`use` → `include-other-group`；`include-all` → `include-all-proxies=true` 加全部 provider；`include-all-proxies`、`include-all-providers` 同理。`filter` / `exclude-filter`（反引号分隔多个表达式）→ `policy-regex-filter`，与 YAML 一致只筛选 `use` / `include-all` 带来的成员。没有任何成员的组写为 `REJECT` 成员并告警 |
 | `proxy-groups` 参数 | `url`、`interval`、`timeout`（毫秒，向上取整为秒）、`tolerance`（`url-test`）、`hidden`、`icon` → `icon-url`；`load-balance` 的 `strategy` 缺省或 `consistent-hashing` / `sticky-sessions` → `persistent=true`，`round-robin` 不加；`lazy` 忽略；其余键告警 |
+| `rule-providers` | `behavior` 须为 `domain`、`ipcidr` 或 `classical`（各项按自身写法读取，见上文 RULE-SET 的 YAML payload 列表）。`http`（`url`，`interval` → `update-interval`，缺省或 `0` 使用默认周期）成为远程 RULE-SET，`file`（`path`，相对配置所在目录）成为本地 RULE-SET，两者只支持 `yaml` 格式，`text` 与 `mrs` 格式的 provider 告警后省略；`inline` 的 `payload` 逐项转换为 `[Ruleset 名称]` 段（名称只保留字母、数字、`-`、`_`，与内置的 `SYSTEM` / `LAN` 和其他段区分），不能转换的项告警后省略，没有可用项时引用它的规则永不命中，直接省略。`http` 的缓存 `path` 不需要，忽略；`proxy`、`size-limit`、`header` 等其余键告警后忽略 |
 | `rules` 原样 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-WILDCARD`、`IP-CIDR`、`IP-CIDR6`、`IP-ASN`、`GEOIP`、`PROCESS-NAME`、`PROCESS-PATH`；IP 类保留 `no-resolve` |
-| `rules` 改写 | `MATCH` → `FINAL`（之后的规则不会生效，告警后省略；没有 `MATCH` 时追加 `FINAL,DIRECT`）；`GEOIP,LAN` → `RULE-SET,LAN`（不能出现在逻辑规则内）；`SRC-IP-CIDR` → `SRC-IP`；`DST-PORT` → `DEST-PORT`，`SRC-PORT` / `IN-PORT` 原样，`/` 分隔的端口列表改写为 `OR`；`NETWORK` → `PROTOCOL`；`AND` / `OR` / `NOT` 逐个子规则转换，任一子规则不支持则整条省略 |
-| `rules` 省略 | `GEOSITE`、`RULE-SET`（`rule-providers`）、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-GEOIP`、`SRC-IP-ASN`、`SRC-IP-SUFFIX`、`IN-TYPE`、`IN-USER`、`IN-NAME`、`UID`、`DSCP`、`SUB-RULE`、`*-REGEX` 及带 `src` 选项的规则告警后省略；目标为 `PASS` 的规则不影响匹配，直接省略；目标不可用的规则改为 `REJECT` 并告警 |
-| 其他顶层键 | `external-controller`、`secret`、`tun`、`sniffer`、`profile`、`rule-providers` 等告警后忽略；转换不会开启系统代理、TUN 或 DNS 劫持 |
+| `rules` 改写 | `MATCH` → `FINAL`（之后的规则不会生效，告警后省略；没有 `MATCH` 时追加 `FINAL,DIRECT`）；`GEOIP,LAN` → `RULE-SET,LAN`；`RULE-SET,名称` 指向对应的 provider，`http` 的 `update-interval` 写在策略之后，保留 `no-resolve`，provider 未定义或已省略时规则告警后省略（两者都不能出现在逻辑规则内）；`SRC-IP-CIDR` → `SRC-IP`；`DST-PORT` → `DEST-PORT`，`SRC-PORT` / `IN-PORT` 原样，`/` 分隔的端口列表改写为 `OR`；`NETWORK` → `PROTOCOL`；`AND` / `OR` / `NOT` 逐个子规则转换，任一子规则不支持则整条省略 |
+| `rules` 省略 | `GEOSITE`、`DOMAIN-REGEX`、`IP-SUFFIX`、`SRC-GEOIP`、`SRC-IP-ASN`、`SRC-IP-SUFFIX`、`IN-TYPE`、`IN-USER`、`IN-NAME`、`UID`、`DSCP`、`SUB-RULE`、`*-REGEX` 及带 `src` 选项的规则告警后省略；目标为 `PASS` 的规则不影响匹配，直接省略；目标不可用的规则改为 `REJECT` 并告警 |
+| 其他顶层键 | `external-controller`、`secret`、`tun`、`sniffer`、`profile` 等告警后忽略；转换不会开启系统代理、TUN 或 DNS 劫持 |
 
 ## Section 兼容性
 

@@ -10,6 +10,7 @@ mod output;
 mod payload;
 mod proxy;
 mod rule;
+mod rule_set;
 pub(crate) mod yaml;
 
 pub(crate) use config::{convert_config, is_yaml_config};

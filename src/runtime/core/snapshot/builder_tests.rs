@@ -1725,6 +1725,11 @@ async fn snapshot_loads_a_yaml_configuration_with_its_providers() {
     )
     .unwrap();
     std::fs::write(
+        fixture.0.join("blocked.yaml"),
+        "payload:\n  - '+.blocked.example.test'\n  - '*.one.example.test'\n",
+    )
+    .unwrap();
+    std::fs::write(
         &path,
         r#"mixed-port: 7890
 dns:
@@ -1749,7 +1754,17 @@ proxy-providers:
 proxy-groups:
   - {name: Proxy, type: select, proxies: [Auto, Exit, My Tunnel, DIRECT], use: [nodes]}
   - {name: Auto, type: url-test, proxies: [Exit, Relay], url: "https://example.test/generate_204", interval: 300}
+rule-providers:
+  blocked: {type: file, behavior: domain, path: blocked.yaml}
+  pinned:
+    type: inline
+    behavior: classical
+    payload:
+      - DOMAIN,pinned.example.test
+      - DST-PORT,8443
 rules:
+  - RULE-SET,blocked,REJECT
+  - RULE-SET,pinned,DIRECT
   - DOMAIN-SUFFIX,example.test,Proxy
   - GEOIP,LAN,DIRECT
   - DST-PORT,25/465,REJECT
@@ -1798,6 +1813,8 @@ rules:
     assert_eq!(
         rules,
         [
+            "RULE-SET,blocked.yaml,REJECT",
+            "RULE-SET,pinned,DIRECT",
             "DOMAIN-SUFFIX,example.test,Proxy",
             "RULE-SET,LAN,DIRECT",
             "OR,((DEST-PORT,25),(DEST-PORT,465)),REJECT",
@@ -1805,8 +1822,22 @@ rules:
         ]
     );
     assert!(snapshot.router.rule_count() > rules.len());
+    let policy = |host: &str, port| {
+        snapshot
+            .router
+            .match_policy(&crate::runtime::router::RequestMeta {
+                host: host.into(),
+                port,
+                ..Default::default()
+            })
+    };
+    assert_eq!(policy("blocked.example.test", 443), "REJECT");
+    assert_eq!(policy("a.blocked.example.test", 443), "REJECT");
+    assert_eq!(policy("pinned.example.test", 443), "DIRECT");
+    assert_eq!(policy("other.example.test", 8443), "DIRECT");
+    assert_eq!(policy("a.one.example.test", 443), "Proxy");
     let notes = &snapshot.profile.conversion_notes;
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].line, Some(28));
+    assert_eq!(notes[0].line, Some(38));
     assert!(notes[0].message.contains("GEOSITE"), "{notes:?}");
 }

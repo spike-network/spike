@@ -6,7 +6,7 @@
 //! is left out with its reason.
 
 use super::rule;
-use super::yaml::{self, YamlError};
+use super::yaml::{self, Node, YamlError};
 use std::net::IpAddr;
 
 /// One item of a payload list.
@@ -44,6 +44,11 @@ pub(crate) fn members(text: &str) -> Result<Vec<Member>, YamlError> {
             message: "`payload` is missing".into(),
         });
     };
+    items(payload)
+}
+
+/// The items of a `payload` value: a list, or null for none.
+pub(super) fn items(payload: &Node) -> Result<Vec<Member>, YamlError> {
     if payload.is_null() {
         return Ok(Vec::new());
     }

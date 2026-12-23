@@ -22,10 +22,22 @@ const SAME: &[&str] = &[
 /// Rule types that match an IP address and accept `no-resolve`.
 const RESOLVING: &[&str] = &["IP-CIDR", "IP-CIDR6", "IP-ASN", "GEOIP"];
 
+/// What a `RULE-SET` rule converts to.
+pub(super) enum SetUse {
+    /// The rule's condition, and the parameters that follow its policy.
+    Rule { condition: String, params: String },
+    /// The set matches no connection, so the rule never applies.
+    Never,
+}
+
+/// Finds the rule set a `RULE-SET` rule names.
+pub(super) type SetLookup<'a> = &'a dyn Fn(&str) -> Result<SetUse, String>;
+
 pub(super) fn convert(
     top: &mut Fields<'_>,
     root: &Node,
     names: &Names,
+    rule_sets: SetLookup<'_>,
     out: &mut Output,
 ) -> Result<(), YamlError> {
     let rules = match top.get("rules") {
@@ -56,7 +68,7 @@ pub(super) fn convert(
             );
             continue;
         };
-        match rule(text.trim(), names) {
+        match rule(text.trim(), names, rule_sets) {
             Ok(Converted::Rule { line, note }) => {
                 if let Some(note) = note {
                     out.note(item.line, RULE, format!("rule `{text}`: {note}"));
@@ -74,7 +86,7 @@ pub(super) fn convert(
                     );
                 }
             }
-            Ok(Converted::Pass) => {}
+            Ok(Converted::Never) => {}
             Err(reason) => out.note(
                 item.line,
                 RULE,
@@ -95,11 +107,12 @@ enum Converted {
         /// What changed, such as a target that is not available.
         note: Option<String>,
     },
-    /// The rule targets `PASS`, so it never decides a connection.
-    Pass,
+    /// The rule targets `PASS` or an empty rule set, so it never decides a
+    /// connection.
+    Never,
 }
 
-fn rule(text: &str, names: &Names) -> Result<Converted, String> {
+fn rule(text: &str, names: &Names, rule_sets: SetLookup<'_>) -> Result<Converted, String> {
     let fields = split(text);
     let kind = fields[0].trim().to_ascii_uppercase();
     let (matcher, target, options) = match kind.as_str() {
@@ -121,7 +134,7 @@ fn rule(text: &str, names: &Names) -> Result<Converted, String> {
     let no_resolve = no_resolve(options)?;
     let (policy, note) = match names.target(target) {
         Target::Policy(policy) => (policy, None),
-        Target::Pass => return Ok(Converted::Pass),
+        Target::Pass => return Ok(Converted::Never),
         Target::Missing => (
             "REJECT".to_string(),
             Some(format!(
@@ -136,17 +149,22 @@ fn rule(text: &str, names: &Names) -> Result<Converted, String> {
             note,
         });
     };
-    let condition = if kind == "GEOIP" && payload.eq_ignore_ascii_case("LAN") {
+    let (condition, params) = if kind == "GEOIP" && payload.eq_ignore_ascii_case("LAN") {
         // Private and local addresses, as the configuration's `LAN` means.
-        "RULE-SET,LAN".to_string()
+        ("RULE-SET,LAN".to_string(), String::new())
+    } else if kind == "RULE-SET" {
+        match rule_sets(payload)? {
+            SetUse::Rule { condition, params } => (condition, params),
+            SetUse::Never => return Ok(Converted::Never),
+        }
     } else {
-        condition(kind, payload)?
+        (condition(kind, payload)?, String::new())
     };
-    let resolving = RESOLVING.contains(&kind);
+    let resolving = RESOLVING.contains(&kind) || kind == "RULE-SET";
     let line = if no_resolve && resolving {
-        format!("{condition},{policy},no-resolve")
+        format!("{condition},{policy}{params},no-resolve")
     } else {
-        format!("{condition},{policy}")
+        format!("{condition},{policy}{params}")
     };
     Ok(Converted::Rule { line, note })
 }
@@ -203,7 +221,7 @@ fn condition(kind: &str, payload: &str) -> Result<String, String> {
             other => Err(format!("unknown network `{other}`")),
         },
         "AND" | "OR" | "NOT" => logical(kind, payload),
-        "RULE-SET" => Err("rule providers are not supported".into()),
+        "RULE-SET" => Err("`RULE-SET` is supported only as a rule of its own".into()),
         other => Err(format!("`{other}` rules are not supported")),
     }
 }
@@ -321,6 +339,7 @@ mod tests {
         );
         assert!(condition("GEOSITE", "example").is_err());
         assert!(condition("AND", "((GEOSITE,example),(NETWORK,UDP))").is_err());
+        assert!(condition("AND", "((RULE-SET,ads),(NETWORK,UDP))").is_err());
         assert!(condition("DST-PORT", "http").is_err());
     }
 }
