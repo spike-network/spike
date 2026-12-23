@@ -384,6 +384,15 @@ pub(crate) fn resource_expansions<'a>(
         .chain(hosts)
 }
 
+/// Options for requests about a whole document, which may be a YAML
+/// configuration read as the profile it converts to.
+pub(crate) fn document_options() -> ParseOptions {
+    ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::default()
+    }
+}
+
 pub(crate) async fn load_cached_sources(
     path: &Path,
     cache_root: &Path,
@@ -490,11 +499,7 @@ pub(super) fn resolved_module_paths(
 ) -> Result<BTreeSet<PathBuf>> {
     // Callers have already loaded the root with their own options; a YAML
     // configuration converts to a profile without modules.
-    let yaml_config = ParseOptions {
-        yaml_config: true,
-        ..ParseOptions::default()
-    };
-    let mut discovery = crate::profile::parse_file(root, &yaml_config)?;
+    let mut discovery = crate::profile::parse_file(root, &document_options())?;
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
         catalog.merge_enabled_into_profile(&mut discovery)?;

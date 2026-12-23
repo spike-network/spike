@@ -16,7 +16,11 @@ pub fn file_editor_namespace_info(
     installed_dir: Option<&Path>,
 ) -> Result<serde_json::Value> {
     let inspect = || -> Result<bool> {
-        let profile = crate::profile::parse_file(path, &crate::profile::ParseOptions::default())?;
+        let options = crate::profile::ParseOptions {
+            yaml_config: true,
+            ..crate::profile::ParseOptions::default()
+        };
+        let profile = crate::profile::parse_file(path, &options)?;
         if profile.sections.iter().any(|section| {
             (section.name == "Module" && !section.entries.is_empty())
                 || section.entries.iter().any(|entry| match entry {

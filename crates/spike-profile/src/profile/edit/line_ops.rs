@@ -1,6 +1,6 @@
 //! Shared lossless physical-line primitives and parameterized key/value section editing.
 
-use crate::profile::{Entry, parse_physical_str};
+use crate::profile::{Entry, ParseOptions, Profile, parse_physical_str, parse_str};
 
 pub(in crate::profile) fn detect_newline(source: &str) -> &'static str {
     if source.contains("\r\n") {
@@ -452,6 +452,16 @@ pub fn validate_profile_source_edit(original: &str, source: &str) -> Result<(), 
     validate_source_edit(original, source, true, false)
 }
 
+/// [`validate_profile_source_edit`] for the text of a whole document, where a
+/// YAML configuration is checked as the profile it converts to.
+pub fn validate_document_source_edit(original: &str, source: &str) -> Result<(), String> {
+    let options = ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::physical()
+    };
+    validate_source_edit_with(original, source, true, false, &options)
+}
+
 /// Validate physical Testing declarations; callers must validate the expanded
 /// file before publishing, since includes are not available in this view.
 pub fn validate_testing_source_edit(original: &str, source: &str) -> Result<(), String> {
@@ -464,18 +474,35 @@ pub(in crate::profile) fn validate_source_edit(
     check_rule_policies: bool,
     local_testing_sources: bool,
 ) -> Result<(), String> {
+    validate_source_edit_with(
+        original,
+        source,
+        check_rule_policies,
+        local_testing_sources,
+        &ParseOptions::physical(),
+    )
+}
+
+fn validate_source_edit_with(
+    original: &str,
+    source: &str,
+    check_rule_policies: bool,
+    local_testing_sources: bool,
+    options: &ParseOptions,
+) -> Result<(), String> {
+    let parse = |text: &str| -> Result<Profile, String> {
+        parse_str(text, options).map_err(|error| error.to_string())
+    };
     if crate::profile::profile_source_metadata(original)?
         .iter()
         .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"))
     {
         return Err("managed profiles are read-only; create a local copy first".into());
     }
-    let mut candidate = parse_physical_str(source).map_err(|error| error.to_string())?;
+    let mut candidate = parse(source)?;
     // A malformed original has no reliable semantic baseline; a repair must
     // pass validation against an empty document rather than retain old errors.
-    let mut original = parse_physical_str(original)
-        .or_else(|_| parse_physical_str(""))
-        .map_err(|error| error.to_string())?;
+    let mut original = parse(original).or_else(|_| parse(""))?;
     if local_testing_sources {
         for profile in [&mut original, &mut candidate] {
             for section in profile

@@ -541,7 +541,7 @@ fn malformed_document_metadata_and_repair_do_not_expose_source() {
         request(&json!({ "command": "document_info", "source": original }).to_string()).unwrap();
     assert_eq!(
         result,
-        json!({ "managed": true, "sections": [], "syntax_valid": false, "syntax_error_line": 1 })
+        json!({ "managed": true, "yaml_config": false, "sections": [], "syntax_valid": false, "syntax_error_line": 1 })
     );
     assert!(!result.to_string().contains("config.example.test"));
     let repaired = "[Rule]\r\nFINAL,DIRECT\r\n";
@@ -552,6 +552,65 @@ fn malformed_document_metadata_and_repair_do_not_expose_source() {
         request(&json!({ "command": "document_info", "source": repaired }).to_string()).unwrap();
     assert_eq!(info["syntax_valid"], true);
     assert!(info["syntax_error_line"].is_null());
+}
+
+#[test]
+fn yaml_documents_are_checked_as_the_profiles_they_convert_to() {
+    let original = "mixed-port: 7890\nproxies:\n  - {name: Node, type: http, server: proxy.example.test, port: 8080}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: [Node, DIRECT]}\nrules:\n  - MATCH,Proxy\n";
+    let info =
+        request(&json!({ "command": "document_info", "source": original }).to_string()).unwrap();
+    assert_eq!(
+        info,
+        json!({ "managed": false, "yaml_config": true, "sections": [], "syntax_valid": true, "syntax_error_line": null })
+    );
+    let broken = original.replace("  - MATCH,Proxy\n", "  - MATCH,Proxy\n  - [unclosed\n");
+    let info =
+        request(&json!({ "command": "document_info", "source": broken }).to_string()).unwrap();
+    assert_eq!(info["yaml_config"], true);
+    assert_eq!(info["syntax_valid"], false);
+    assert!(info["syntax_error_line"].as_u64().unwrap() >= 7, "{info}");
+    let edit = |source: &str| {
+        request(
+            &json!({ "command": "validate_document_edit", "original": original, "source": source })
+                .to_string(),
+        )
+    };
+    assert_eq!(
+        edit(&original.replace("[Node, DIRECT]", "[DIRECT, Node]")).unwrap(),
+        json!({ "valid": true })
+    );
+    assert!(edit(&original.replace("rules:\n  - MATCH,Proxy\n", "rules: MATCH\n")).is_err());
+    assert!(edit(&broken).is_err());
+    let repaired = request(
+        &json!({ "command": "validate_document_edit", "original": broken, "source": original })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(repaired, json!({ "valid": true }));
+    // Section edits keep reading profile text only.
+    assert!(validate_profile_source_edit(original, original).is_err());
+
+    let directory = crate::TestDir::new("spike-ffi-yaml-document");
+    let path = directory.join("Config.conf");
+    let cache = directory.join("cache");
+    std::fs::write(&path, original).unwrap();
+    let namespace = json!({"command":"file_editor_namespace_info", "path":path});
+    assert_eq!(
+        request(&namespace.to_string()).unwrap()["requires_cached_validation"],
+        false
+    );
+    let checked = request(
+        &json!({"command":"validate_cached_document", "path":path, "cache_dir":cache}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        checked["summary"],
+        json!({"rule_declarations": 1, "proxies": 1})
+    );
+    let edit = json!({"command":"validate_cached_document_edit", "path":path,
+        "cache_dir":cache, "edited_paths":[path]});
+    assert_eq!(request(&edit.to_string()).unwrap()["error_ids"], json!([]));
+    assert!(!cache.exists());
 }
 
 #[test]

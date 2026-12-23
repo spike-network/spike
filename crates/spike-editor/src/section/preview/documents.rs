@@ -216,7 +216,10 @@ pub async fn validate_cached_document(
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
 ) -> Result<Value> {
-    let cached = load_cached_sources(path, cache_root, installed_dir, expected_binding).await?;
+    let options = document_options();
+    let cached =
+        load_cached_sources_with(path, cache_root, installed_dir, expected_binding, &options)
+            .await?;
     let invalid = document_errors(&cached.loaded.profile).len();
     if invalid > 0 {
         return Err(spike_core::runtime::user_error::UserError::new(
@@ -225,7 +228,14 @@ pub async fn validate_cached_document(
         .arg("count", invalid)
         .into());
     }
-    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    load_cached_sources_with(
+        path,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+        &options,
+    )
+    .await?;
     let rule_count = cached
         .loaded
         .profile
@@ -387,7 +397,8 @@ pub(super) async fn validate_cached_document_edit_with_guard(
         edited_paths.len() <= 256,
         "Cached edit exceeds the source limit"
     );
-    let cached = load_cached_sources(path, cache_root, installed_dir, None).await?;
+    let options = document_options();
+    let cached = load_cached_sources_with(path, cache_root, installed_dir, None, &options).await?;
     let edited = collect_edited_local_paths(&cached, cache_root, installed_dir, edited_paths)?;
     let (guard_binding, publication_guard_binding) =
         compute_edit_guard_bindings(&cached, cache_root, installed_dir, &edited)?;
@@ -412,7 +423,14 @@ pub(super) async fn validate_cached_document_edit_with_guard(
         allowed_error_ids.is_none_or(|previous| error_ids.iter().all(|id| previous.contains(id))),
         "Cached edit introduces invalid declarations or references"
     );
-    load_cached_sources(path, cache_root, installed_dir, Some(&cached.binding)).await?;
+    load_cached_sources_with(
+        path,
+        cache_root,
+        installed_dir,
+        Some(&cached.binding),
+        &options,
+    )
+    .await?;
     Ok(
         serde_json::json!({"binding": cached.binding, "guard_binding": guard_binding, "publication_guard_binding": publication_guard_binding,
         "error_ids": error_ids}),

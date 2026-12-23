@@ -244,7 +244,7 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
         })?;
         LinkedDocumentEditPlan { source, editable_sections } => val: str_err(spike_core::profile::linked_profile_edit_plan(&source, &editable_sections))?;
         LinkedManagedDocumentCopy { source, sections, editable_sections } => key("source"): str_err(spike_core::profile::linked_managed_profile_edit_copy(&source, &sections, &editable_sections))?;
-        ValidateDocumentEdit { original, source } => valid: str_err(validate_profile_source_edit(&original, &source))?;
+        ValidateDocumentEdit { original, source } => valid: str_err(spike_core::profile::validate_document_source_edit(&original, &source))?;
         DeleteNamedSection { source, section, name } => key("source"): str_err(spike_core::profile::delete_named_profile_section(&source, &section, &name))?;
     );
 

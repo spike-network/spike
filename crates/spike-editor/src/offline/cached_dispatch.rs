@@ -658,15 +658,29 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
             let managed = str_err(spike_core::profile::profile_source_metadata(&source))?
                 .iter()
                 .any(|meta| meta.key.eq_ignore_ascii_case("MANAGED-CONFIG"));
-            let profile = match parse_physical_str(&source) {
+            // A YAML configuration has no profile sections to edit in place;
+            // it is checked as the profile it converts to and edited as text.
+            let yaml_config = spike_core::profile::is_yaml_config(&source);
+            let options = ParseOptions {
+                yaml_config,
+                ..ParseOptions::physical()
+            };
+            let profile = match spike_core::profile::parse_str(&source, &options) {
                 Ok(profile) => profile,
                 Err(error) => {
                     let line = error.line();
-                    return Ok(
-                        json!({ "managed": managed, "sections": [], "syntax_valid": false, "syntax_error_line": line }),
-                    );
+                    return Ok(json!({
+                        "managed": managed, "yaml_config": yaml_config, "sections": [],
+                        "syntax_valid": false, "syntax_error_line": line,
+                    }));
                 }
             };
+            if yaml_config {
+                return Ok(json!({
+                    "managed": managed, "yaml_config": true, "sections": [],
+                    "syntax_valid": true, "syntax_error_line": null,
+                }));
+            }
             let sections: Vec<_> = profile.sections.iter().map(|section| {
                 let includes: Vec<_> = section.entries.iter().filter_map(|entry| {
                     if let spike_core::profile::Entry::Include { paths, .. } = entry {
@@ -680,9 +694,10 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
                 )).count();
                 json!({ "name": section.name, "arg": section.arg, "includes": includes, "local_declarations": local_declarations })
             }).collect();
-            Ok(
-                json!({ "managed": managed, "sections": sections, "syntax_valid": true, "syntax_error_line": null }),
-            )
+            Ok(json!({
+                "managed": managed, "yaml_config": false, "sections": sections,
+                "syntax_valid": true, "syntax_error_line": null,
+            }))
         }
         Request::RenamePolicy {
             source,

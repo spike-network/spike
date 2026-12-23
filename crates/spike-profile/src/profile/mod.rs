@@ -185,7 +185,9 @@ pub use keystore_editor::{
     resolve_mitm_keystore_material, resolve_wireguard_keystore_private_key,
     serialize_keystore_definition, update_keystore_form_values,
 };
-pub use line_ops::{validate_profile_source_edit, validate_testing_source_edit};
+pub use line_ops::{
+    validate_document_source_edit, validate_profile_source_edit, validate_testing_source_edit,
+};
 pub use linked_editor::{
     LinkedProfileEditPlan, LinkedProfileSection, linked_managed_profile_edit_copy,
     linked_managed_profile_graph_copy, linked_profile_copy, linked_profile_edit_copy,
