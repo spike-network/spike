@@ -447,6 +447,7 @@ pub(super) fn list_profile_groups(
         &ParseOptions {
             expand_includes: true,
             current_platform_only: true,
+            yaml_config: true,
             ..Default::default()
         },
         &directories.cache_dir,

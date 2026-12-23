@@ -384,6 +384,7 @@ impl ControlPlane {
             let options = crate::profile::ParseOptions {
                 expand_includes: false,
                 base_dir: path.parent().map(Path::to_path_buf),
+                yaml_config: true,
                 ..Default::default()
             };
             let base = crate::profile::parse_file(&path, &options)

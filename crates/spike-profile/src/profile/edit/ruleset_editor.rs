@@ -89,7 +89,7 @@ pub fn serialize_ruleset_definition(definition: &RulesetDefinition) -> Result<St
     let value = if matches!(schema.arity, RuleArity::Logical) {
         value.to_string()
     } else {
-        crate::profile::base::encode_token(value).map_err(|_| "invalid ruleset value")?
+        crate::profile::definition::encode_token(value).map_err(|_| "invalid ruleset value")?
     };
     let mut fields = vec![definition.rule_type.clone(), value];
     fields.extend(definition.modifiers.iter().cloned());

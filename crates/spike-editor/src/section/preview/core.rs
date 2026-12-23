@@ -161,6 +161,7 @@ pub(super) fn empty_profile() -> Profile {
         sections: Vec::new(),
         expanded_includes: Vec::new(),
         include_requirements: Vec::new(),
+        conversion_notes: Vec::new(),
     }
 }
 

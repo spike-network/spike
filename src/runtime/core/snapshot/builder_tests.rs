@@ -1712,3 +1712,101 @@ async fn reload_refetches_a_remote_include_whose_cache_is_missing() {
     .await
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_loads_a_yaml_configuration_with_its_providers() {
+    let fixture = EditorFixture::new();
+    let source = fixture.source();
+    let path = fixture.0.join("Owner.yaml");
+    std::fs::write(
+        fixture.0.join("nodes.yaml"),
+        "proxies:\n  - {name: HK Node, type: socks5, server: 192.0.2.10, port: 1080}\n  - {name: Test Node, type: socks5, server: 192.0.2.11, port: 1080}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        r#"mixed-port: 7890
+dns:
+  nameserver: [192.0.2.53]
+  fake-ip-filter: ["+.example.test"]
+proxies:
+  - {name: Relay, type: http, server: 192.0.2.1, port: 8080, username: mock-user, password: mock-pass}
+  - {name: Exit, type: trojan, server: proxy.example.test, port: 443, password: mock-secret, dialer-proxy: Relay}
+  - name: My Tunnel
+    type: wireguard
+    server: 192.0.2.2
+    port: 51820
+    ip: 10.0.0.2
+    private-key: CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=
+    public-key: CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo=
+proxy-providers:
+  nodes:
+    type: file
+    path: nodes.yaml
+    filter: HK
+    override: {additional-prefix: "sub | ", dialer-proxy: Relay}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [Auto, Exit, My Tunnel, DIRECT], use: [nodes]}
+  - {name: Auto, type: url-test, proxies: [Exit, Relay], url: "https://example.test/generate_204", interval: 300}
+rules:
+  - DOMAIN-SUFFIX,example.test,Proxy
+  - GEOIP,LAN,DIRECT
+  - DST-PORT,25/465,REJECT
+  - GEOSITE,example,DIRECT
+  - MATCH,Proxy
+"#,
+    )
+    .unwrap();
+    let security = ListenerSecurityConfig::new(Default::default(), false);
+    let metrics = Arc::new(crate::runtime::stats::RuntimeMetrics::default());
+    let stores = RuntimeStores::open_for_editor(&path, &source.state_dir).await;
+    let mut options = editor_options(&source, &security, &metrics);
+    options.editor_source_directories = None;
+    let snapshot = build_editor_fixture(&path, &stores, &source, options)
+        .await
+        .unwrap();
+
+    let table = snapshot.engine.table();
+    for policy in [
+        "Relay",
+        "Exit",
+        "My Tunnel",
+        "Proxy",
+        "Auto",
+        "nodes",
+        "sub | HK Node",
+    ] {
+        assert!(table.has_policy(policy), "{policy}");
+    }
+    assert!(!table.has_policy("sub | Test Node"));
+    assert_eq!(
+        table.find_group("nodes").unwrap().members,
+        ["sub | HK Node"]
+    );
+    let rules: Vec<_> = snapshot
+        .profile
+        .sections
+        .iter()
+        .filter(|section| section.name == "Rule")
+        .flat_map(|section| &section.entries)
+        .filter_map(|entry| match entry {
+            crate::profile::Entry::List { value, .. } => Some(value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "DOMAIN-SUFFIX,example.test,Proxy",
+            "RULE-SET,LAN,DIRECT",
+            "OR,((DEST-PORT,25),(DEST-PORT,465)),REJECT",
+            "FINAL,Proxy",
+        ]
+    );
+    assert!(snapshot.router.rule_count() > rules.len());
+    let notes = &snapshot.profile.conversion_notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].line, Some(28));
+    assert!(notes[0].message.contains("GEOSITE"), "{notes:?}");
+}

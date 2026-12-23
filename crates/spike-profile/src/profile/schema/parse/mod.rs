@@ -1,5 +1,6 @@
 //! Surge profile parser.
 
+use crate::profile::Diagnostic;
 use crate::profile::ast::{
     Entry, IncludeRequirement, Meta, Profile, Section, SectionKind, classify_section,
     split_section_header,
@@ -32,6 +33,11 @@ pub struct ParseOptions {
     /// Skip lines and includes whose platform-only marker excludes the running
     /// platform, as the runtime does. Editors keep the default and see every line.
     pub current_platform_only: bool,
+    /// Read a root document written as a YAML configuration (`proxies`,
+    /// `proxy-groups`, `rules`, ...) as the profile it converts to. Runtime
+    /// loaders opt in. Editors keep the default, which rejects such a document
+    /// as before, because the converted profile cannot be written back to it.
+    pub yaml_config: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +61,7 @@ impl Default for ParseOptions {
             keep_comments: false,
             max_include_depth: 32,
             current_platform_only: false,
+            yaml_config: false,
         }
     }
 }
@@ -106,6 +113,33 @@ impl ParseError {
             file: file.display().to_string(),
             line,
             message: message.into(),
+        }
+    }
+
+    /// The same error at the line `map` gives for its line.
+    fn with_line(self, map: impl Fn(usize) -> usize) -> Self {
+        match self {
+            Self::At {
+                file,
+                line,
+                message,
+            } => Self::At {
+                file,
+                line: map(line),
+                message,
+            },
+            Self::Coded {
+                file,
+                line,
+                error,
+                detail,
+            } => Self::Coded {
+                file,
+                line: map(line),
+                error: error.arg("line", map(line)),
+                detail,
+            },
+            other => other,
         }
     }
 
@@ -216,6 +250,22 @@ pub fn parse_str(input: &str, options: &ParseOptions) -> Result<Profile, ParseEr
         expanded_bytes: 0,
     };
     ctx.parse_document(input, &fake, 0, None, None, None)
+}
+
+/// The profile text a document loads as: a YAML configuration converts to
+/// profile syntax, and any other document is returned as written.
+pub fn profile_text(input: &str) -> Result<std::borrow::Cow<'_, str>, ParseError> {
+    if !crate::profile::clash::is_yaml_config(input) {
+        return Ok(std::borrow::Cow::Borrowed(input));
+    }
+    let converted = crate::profile::clash::convert_config(input).map_err(|error| {
+        ParseError::at(
+            Path::new("<string>"),
+            error.line,
+            format!("YAML configuration: {}", error.message),
+        )
+    })?;
+    Ok(std::borrow::Cow::Owned(converted.text))
 }
 
 /// Parse a profile file from disk.
@@ -358,6 +408,48 @@ impl IncludeSection {
 }
 
 impl Context {
+    /// Parses the profile a YAML configuration converts to, with the lines
+    /// and file of the YAML source.
+    fn parse_yaml_config(&mut self, input: &str, file: &Path) -> Result<Profile, ParseError> {
+        let converted = crate::profile::clash::convert_config(input).map_err(|error| {
+            ParseError::at(
+                file,
+                error.line,
+                format!("YAML configuration: {}", error.message),
+            )
+        })?;
+        // The converted text stands in for the source in the size budget.
+        self.expanded_bytes -= input.len();
+        let source_line = |line: usize| {
+            line.checked_sub(1)
+                .and_then(|index| converted.lines.get(index))
+                .copied()
+                .unwrap_or(1)
+        };
+        let mut profile = self
+            .parse_document(&converted.text, file, 0, None, None, None)
+            .map_err(|error| error.with_line(source_line))?;
+        for section in &mut profile.sections {
+            section.line = source_line(section.line);
+            for entry in &mut section.entries {
+                entry.set_line(source_line(entry.line()));
+            }
+        }
+        profile.conversion_notes = converted
+            .notes
+            .into_iter()
+            .map(|note| {
+                Diagnostic::warning(
+                    note.message,
+                    Some(note.line),
+                    Some(file.to_path_buf()),
+                    Some(note.section),
+                )
+            })
+            .collect();
+        Ok(profile)
+    }
+
     fn parse_document(
         &mut self,
         input: &str,
@@ -387,12 +479,16 @@ impl Context {
                     .arg("limit", MAX_PROFILE_EXPANDED_BYTES),
             ));
         }
+        if depth == 0 && self.options.yaml_config && crate::profile::clash::is_yaml_config(input) {
+            return self.parse_yaml_config(input, file);
+        }
         let mut profile = Profile {
             path: None,
             meta: Vec::new(),
             sections: Vec::new(),
             expanded_includes: Vec::new(),
             include_requirements: Vec::new(),
+            conversion_notes: Vec::new(),
         };
 
         let mut current: Option<Section> = None;

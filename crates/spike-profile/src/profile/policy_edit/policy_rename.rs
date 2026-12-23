@@ -388,7 +388,7 @@ fn rename_ponte_reference(
 ) -> Result<Option<String>, String> {
     if key.eq_ignore_ascii_case("client-proxy-name") {
         if crate::profile::rule_schema::unquote_token(value).eq(old) {
-            return Ok(Some(crate::profile::base::encode_token(name)?));
+            return Ok(Some(crate::profile::definition::encode_token(name)?));
         }
         return Ok(None);
     }
@@ -397,7 +397,7 @@ fn rename_ponte_reference(
     }
     let tokens = crate::profile::rule_schema::split_rule_csv(value)
         .map_err(|_| "Ponte server policy list cannot be parsed safely")?;
-    let encoded = crate::profile::base::encode_token(name)?;
+    let encoded = crate::profile::definition::encode_token(name)?;
     let mut candidate = value.to_string();
     let mut bytes = value.len();
     let mut changed = false;

@@ -79,7 +79,8 @@ impl Default for ValidateOptions {
 
 /// Validate a profile and return diagnostics.
 pub fn validate(profile: &Profile, options: &ValidateOptions) -> ValidationReport {
-    let mut diags = Vec::new();
+    // What reading a YAML configuration left out or changed.
+    let mut diags = profile.conversion_notes.clone();
 
     for section in &profile.sections {
         for entry in &section.entries {

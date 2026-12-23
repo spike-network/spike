@@ -1,0 +1,500 @@
+//! Converts a whole YAML configuration into profile text.
+//!
+//! Each setting keeps its meaning or is reported: one without a counterpart
+//! is left out with a note at its line. A policy that cannot be converted is
+//! left out, and rules that name it reject instead of taking another path.
+
+use super::fields::Fields;
+use super::output::{Converted, GENERAL, Output, field_error, fits_line, line_of};
+use super::yaml::{self, Node, YamlError};
+use super::{dns, group, rule};
+use std::net::IpAddr;
+
+/// Whether `text` is a YAML configuration rather than a profile.
+///
+/// Its first line that is not blank, a comment or a document marker starts
+/// a mapping key at the left margin. A profile starts with a section header
+/// or a comment, so only the first such line is looked at.
+pub(crate) fn is_yaml_config(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in text.lines() {
+        let line = line.trim_end();
+        let content = line.trim_start();
+        if content.is_empty()
+            || content.starts_with('#')
+            || line == "---"
+            || line.starts_with("--- ")
+            || line.starts_with('%')
+        {
+            continue;
+        }
+        return line.len() == content.len() && starts_with_key(line);
+    }
+    false
+}
+
+fn starts_with_key(line: &str) -> bool {
+    let rest = if let Some(quoted) = line.strip_prefix('"') {
+        quoted.split_once('"').map(|(_, rest)| rest)
+    } else if let Some(quoted) = line.strip_prefix('\'') {
+        quoted.split_once('\'').map(|(_, rest)| rest)
+    } else {
+        let end = line
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+            .unwrap_or(line.len());
+        (end > 0).then(|| &line[end..])
+    };
+    rest.and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// Converts a YAML configuration into profile text.
+pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
+    let root = yaml::load(text)?.ok_or_else(|| YamlError {
+        line: 1,
+        message: "the configuration is empty".into(),
+    })?;
+    let mut top = Fields::new(&root, "").map_err(|_| YamlError {
+        line: root.line,
+        message: format!(
+            "a YAML configuration must be a mapping, not {}",
+            root.kind_name()
+        ),
+    })?;
+    let mut out = Output::new();
+    general(&mut top, &root, &mut out)?;
+    dns::convert(&mut top, &root, &mut out)?;
+    let names = group::convert(&mut top, &mut out)?;
+    rule::convert(&mut top, &root, &names, &mut out)?;
+    for (line, message) in top.unread() {
+        out.note(line, GENERAL, message);
+    }
+    Ok(out.finish())
+}
+
+/// Listeners, logging and databases.
+fn general(top: &mut Fields<'_>, root: &Node, out: &mut Output) -> Result<(), YamlError> {
+    let allow_lan = top
+        .flag("allow-lan")
+        .map_err(field_error(root, "allow-lan"))?;
+    let bind = top
+        .nonempty("bind-address")
+        .map_err(field_error(root, "bind-address"))?;
+    let host = if allow_lan {
+        match bind.map(str::trim) {
+            None | Some("*") => "0.0.0.0".to_string(),
+            Some(address) => match address.parse::<IpAddr>() {
+                Ok(IpAddr::V6(address)) => format!("[{address}]"),
+                Ok(address) => address.to_string(),
+                Err(_) => {
+                    out.note(
+                        line_of(root, "bind-address"),
+                        GENERAL,
+                        "`bind-address` is not an IP address; the listeners use all addresses",
+                    );
+                    "0.0.0.0".to_string()
+                }
+            },
+        }
+    } else {
+        "127.0.0.1".to_string()
+    };
+    let http = top.port("port").map_err(field_error(root, "port"))?;
+    let socks = top
+        .port("socks-port")
+        .map_err(field_error(root, "socks-port"))?;
+    let mixed = top
+        .port("mixed-port")
+        .map_err(field_error(root, "mixed-port"))?;
+    if let Some(port) = http {
+        out.push(
+            GENERAL,
+            line_of(root, "port"),
+            format!("http-listen = {host}:{port}"),
+        );
+    }
+    if let Some(port) = socks {
+        out.push(
+            GENERAL,
+            line_of(root, "socks-port"),
+            format!("socks5-listen = {host}:{port}"),
+        );
+    }
+    if let Some(port) = mixed {
+        out.push(
+            GENERAL,
+            line_of(root, "mixed-port"),
+            format!("mixed-port = {port}"),
+        );
+        if allow_lan && http.is_none() && socks.is_none() {
+            out.note(
+                line_of(root, "mixed-port"),
+                GENERAL,
+                "`allow-lan` does not apply to `mixed-port`, which stays on the loopback address; \
+                 set `port` or `socks-port` for access from the LAN",
+            );
+        }
+    }
+    if allow_lan && (http.is_some() || socks.is_some()) {
+        // Spike refuses a LAN listener without a password unless it only
+        // serves private addresses, which is what `allow-lan` is used for.
+        out.push(
+            GENERAL,
+            line_of(root, "allow-lan"),
+            "proxy-restricted-to-lan = true".into(),
+        );
+    }
+    if let Some(level) = top
+        .nonempty("log-level")
+        .map_err(field_error(root, "log-level"))?
+    {
+        let line = line_of(root, "log-level");
+        let level = match level.trim().to_ascii_lowercase().as_str() {
+            "debug" => Some("verbose"),
+            "info" => Some("info"),
+            "warning" | "error" => Some("warning"),
+            "silent" => {
+                out.note(
+                    line,
+                    GENERAL,
+                    "`log-level: silent` is not supported; warnings are logged",
+                );
+                Some("warning")
+            }
+            other => {
+                out.note(
+                    line,
+                    GENERAL,
+                    format!("unknown `log-level` `{other}` is ignored"),
+                );
+                None
+            }
+        };
+        if let Some(level) = level {
+            out.push(GENERAL, line, format!("loglevel = {level}"));
+        }
+    }
+    if let Some(ipv6) = top.bool("ipv6").map_err(field_error(root, "ipv6"))? {
+        out.push(GENERAL, line_of(root, "ipv6"), format!("ipv6 = {ipv6}"));
+    }
+    if let Some(mode) = top.nonempty("mode").map_err(field_error(root, "mode"))?
+        && !mode.trim().eq_ignore_ascii_case("rule")
+    {
+        out.note(
+            line_of(root, "mode"),
+            GENERAL,
+            format!("`mode: {}` is not supported; the rules apply", mode.trim()),
+        );
+    }
+    let geox = root.get("geox-url");
+    if let Some(mut urls) = top
+        .map("geox-url", "geox-url.")
+        .map_err(field_error(root, "geox-url"))?
+    {
+        for (key, setting) in [("mmdb", "geoip-maxmind-url"), ("asn", "asn-maxmind-url")] {
+            let url = urls.nonempty(key).map_err(|message| YamlError {
+                line: geox.map_or(1, |node| line_of(node, key)),
+                message,
+            })?;
+            if let Some(url) = url {
+                let line = geox.map_or(1, |node| line_of(node, key));
+                let entry = format!("{setting} = {}", url.trim());
+                if fits_line(&entry) {
+                    out.push(GENERAL, line, entry);
+                } else {
+                    out.note(
+                        line,
+                        GENERAL,
+                        format!("the `geox-url.{key}` URL cannot be written to a profile line"),
+                    );
+                }
+            }
+        }
+        for (line, message) in urls.unread() {
+            out.note(line, GENERAL, message);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::output::{GROUP, PROXY, RULE};
+    use super::*;
+
+    const SAMPLE: &str = r#"# mock configuration
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: true
+external-controller: 127.0.0.1:9090
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - +.example.test
+  default-nameserver: [192.0.2.53]
+  nameserver:
+    - https://dns.example.test/dns-query
+    - tls://192.0.2.54:853
+  nameserver-policy:
+    "+.corp.example.test": [192.0.2.55, "tls://192.0.2.56:853"]
+hosts:
+  router.example.test: 192.0.2.1
+proxies:
+  - {name: "HK 01", type: ss, server: 203.0.113.1, port: 8388, cipher: aes-128-gcm, password: mock-pass, udp: true}
+  - name: "JP, 02"
+    type: trojan
+    server: 203.0.113.2
+    port: 443
+    password: mock-secret
+    sni: example.test
+    dialer-proxy: "HK 01"
+  - name: WG
+    type: wireguard
+    server: 203.0.113.3
+    port: 51820
+    ip: 10.0.0.2/32
+    private-key: bW9jay1wcml2YXRlLWtleS1tb2NrLXByaXZhdGUta2V5
+    public-key: bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x
+  - {name: Broken, type: unknown-kind, server: 203.0.113.4, port: 1}
+proxy-providers:
+  sub:
+    type: http
+    url: https://example.test/sub.yaml
+    interval: 3600
+    path: ./providers/sub.yaml
+    health-check: {enable: true, url: https://example.test/generate_204, interval: 300}
+    override:
+      additional-prefix: "[sub] "
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [Auto, "HK 01", "JP, 02", WG, Broken, DIRECT]
+    use: [sub]
+  - name: Auto
+    type: url-test
+    proxies: ["HK 01", "JP, 02"]
+    url: https://example.test/generate_204
+    interval: 300
+    tolerance: 50
+    timeout: 2500
+    lazy: true
+  - name: Balance
+    type: load-balance
+    use: [sub]
+    filter: "HK`JP"
+    exclude-filter: "test"
+    strategy: round-robin
+  - name: Chain
+    type: relay
+    proxies: ["HK 01", WG]
+rules:
+  - DOMAIN-SUFFIX,example.test,Proxy
+  - DOMAIN,direct.example.test,DIRECT
+  - GEOSITE,example,Proxy
+  - IP-CIDR,192.0.2.0/24,Auto,no-resolve
+  - GEOIP,LAN,DIRECT
+  - DST-PORT,22/2222,REJECT
+  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
+  - DOMAIN-KEYWORD,mock,Missing
+  - DOMAIN,pass.example.test,PASS
+  - MATCH,Proxy
+  - DOMAIN,late.example.test,DIRECT
+"#;
+
+    const EXPECTED: &str = r#"[General]
+mixed-port = 7890
+loglevel = info
+ipv6 = true
+dns-server = 192.0.2.53
+encrypted-dns-server = https://dns.example.test/dns-query, tls://192.0.2.54:853
+always-real-ip = *.lan, example.test, *.example.test
+[Proxy]
+HK 01 = ss, 203.0.113.1, 8388, encrypt-method=aes-128-gcm, password=mock-pass, udp-relay=true
+JP， 02 = trojan, 203.0.113.2, 443, password=mock-secret, sni=example.test, underlying-proxy=HK 01
+WG = wireguard, section-name=WG
+[Proxy Group]
+Proxy = select, Auto, HK 01, JP， 02, WG, DIRECT, include-other-group=sub
+Auto = url-test, HK 01, JP， 02, url=https://example.test/generate_204, interval=300, timeout=3, tolerance=50
+Balance = load-balance, include-other-group=sub, policy-regex-filter=^(?!.*(?:(?:test)))(?=.*(?:(?:HK)|(?:JP)))
+Chain = select, REJECT
+sub = select, policy-path=https://example.test/sub.yaml, update-interval=3600, external-policy-name-prefix="[sub] ", hidden=true
+[Rule]
+DOMAIN-SUFFIX,example.test,Proxy
+DOMAIN,direct.example.test,DIRECT
+IP-CIDR,192.0.2.0/24,Auto,no-resolve
+RULE-SET,LAN,DIRECT
+OR,((DEST-PORT,22),(DEST-PORT,2222)),REJECT
+AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT
+DOMAIN-KEYWORD,mock,REJECT
+FINAL,Proxy
+[Host]
+router.example.test = 192.0.2.1
+corp.example.test = server:192.0.2.55, tls://192.0.2.56:853
+*.corp.example.test = server:192.0.2.55, tls://192.0.2.56:853
+[WireGuard WG]
+private-key = bW9jay1wcml2YXRlLWtleS1tb2NrLXByaXZhdGUta2V5
+self-ip = 10.0.0.2
+peer = (public-key=bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x, allowed-ips="0.0.0.0/0, ::/0", endpoint=203.0.113.3:51820)
+"#;
+
+    #[test]
+    fn converts_a_whole_configuration() {
+        let converted = convert_config(SAMPLE).unwrap();
+        assert_eq!(converted.text, EXPECTED);
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.section, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    7,
+                    GENERAL,
+                    "the `external-controller` option is not supported and is ignored"
+                ),
+                (
+                    10,
+                    GENERAL,
+                    "the `dns.ipv6` option is not supported and is ignored"
+                ),
+                (
+                    12,
+                    GENERAL,
+                    "the `dns.fake-ip-range` option is not supported and is ignored"
+                ),
+                (
+                    26,
+                    PROXY,
+                    "the proxy `JP, 02` is named `JP， 02` in the profile"
+                ),
+                (
+                    40,
+                    PROXY,
+                    "the proxy `Broken` is left out: the `unknown-kind` proxy type is not supported"
+                ),
+                (
+                    51,
+                    GROUP,
+                    "proxy group `Proxy`: the member `Broken` is not available and is left out"
+                ),
+                (
+                    69,
+                    GROUP,
+                    "the proxy group `Chain` rejects: `relay` groups are not supported; use `dialer-proxy` instead"
+                ),
+                (
+                    75,
+                    RULE,
+                    "the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                ),
+                (
+                    80,
+                    RULE,
+                    "rule `DOMAIN-KEYWORD,mock,Missing`: the target `Missing` is not available; the rule rejects"
+                ),
+                (83, RULE, "rules after `MATCH` never apply and are left out"),
+            ]
+        );
+    }
+
+    #[test]
+    fn loads_as_a_profile_with_source_lines_and_notes() {
+        let options = crate::profile::ParseOptions {
+            yaml_config: true,
+            ..Default::default()
+        };
+        let profile = crate::profile::parse_str(SAMPLE, &options).unwrap();
+        let lines: Vec<_> = profile
+            .sections
+            .iter()
+            .map(|section| {
+                (
+                    section.name.as_str(),
+                    section.line,
+                    section.entries[0].line(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("General", 2, 2),
+                ("Proxy", 25, 25),
+                ("Proxy Group", 51, 51),
+                ("Rule", 73, 73),
+                ("Host", 23, 23),
+                ("WireGuard", 33, 33),
+            ]
+        );
+        let report = crate::profile::validate(&profile, &Default::default());
+        assert!(report.ok(), "{:?}", report.diagnostics);
+        let warnings = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == crate::profile::Severity::Warning)
+            .count();
+        assert_eq!(warnings, 10);
+
+        // Editors write profiles back, so they do not read the configuration.
+        let error = crate::profile::parse_str(SAMPLE, &Default::default()).unwrap_err();
+        assert!(error.to_string().contains(":2:"), "{error}");
+        // Exports show the profile a configuration loads as.
+        let small = "mixed-port: 7890\nproxies:\n  - {name: A, type: http, server: 192.0.2.1, port: 80}\nproxy-groups:\n  - {name: G, type: select, proxies: [A], interval: 0}\nrules: [\"MATCH,G\"]\n";
+        assert_eq!(
+            crate::profile::profile_text(small).unwrap(),
+            "[General]\nmixed-port = 7890\n[Proxy]\nA = http, 192.0.2.1, 80\n[Proxy Group]\nG = select, A\n[Rule]\nFINAL,G\n"
+        );
+        assert_eq!(
+            crate::profile::profile_text("[Rule]\nFINAL,DIRECT\n").unwrap(),
+            "[Rule]\nFINAL,DIRECT\n"
+        );
+    }
+
+    #[test]
+    fn detects_configurations_by_their_first_line() {
+        for text in [
+            "port: 7890\n",
+            "\u{feff}# comment\n---\nproxies:\n",
+            "'mixed-port': 7890",
+            "dns:\n  enable: true\n",
+        ] {
+            assert!(is_yaml_config(text), "{text:?}");
+        }
+        for text in [
+            "[General]\nloglevel = notify\n",
+            "#!MANAGED-CONFIG https://example.test/a.conf\n[Rule]\n",
+            "  port: 7890\n",
+            "http-listen = 0.0.0.0:6152\n",
+            "port:7890\n",
+            "",
+        ] {
+            assert!(!is_yaml_config(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn listeners_follow_allow_lan() {
+        let text = |yaml: &str| convert_config(yaml).unwrap().text;
+        assert_eq!(
+            text("port: 7890\nsocks-port: 7891\nmixed-port: 7892\n"),
+            "[General]\nhttp-listen = 127.0.0.1:7890\nsocks5-listen = 127.0.0.1:7891\nmixed-port = 7892\n[Rule]\nFINAL,DIRECT\n"
+        );
+        assert_eq!(
+            text("allow-lan: true\nbind-address: \"::1\"\nport: 7890\n"),
+            "[General]\nhttp-listen = [::1]:7890\nproxy-restricted-to-lan = true\n[Rule]\nFINAL,DIRECT\n"
+        );
+        let converted =
+            convert_config("allow-lan: true\nmixed-port: 7890\nlog-level: silent\n").unwrap();
+        assert_eq!(converted.notes.len(), 2);
+        assert!(convert_config("- a\n").is_err());
+        assert!(convert_config("port: [1]\n").is_err());
+    }
+}

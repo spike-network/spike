@@ -681,6 +681,7 @@ impl ControlPlane {
                 &crate::profile::ParseOptions {
                     expand_includes: true,
                     base_dir: path.parent().map(Path::to_path_buf),
+                    yaml_config: true,
                     ..Default::default()
                 },
             )?;
@@ -715,6 +716,9 @@ impl ControlPlane {
         tokio::task::spawn_blocking(move || {
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("read {}", path.display()))?;
+            // The redaction reads profile syntax, so a YAML configuration is
+            // exported as the profile it loads as.
+            let text = crate::profile::profile_text(&text)?;
             Ok(crate::runtime::effective_config::redact_profile_text(&text))
         })
         .await

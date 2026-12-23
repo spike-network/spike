@@ -457,6 +457,7 @@ async fn load_snapshot_inner(
             &ParseOptions {
                 expand_includes: true,
                 current_platform_only: true,
+                yaml_config: true,
                 ..Default::default()
             },
             crate::runtime::provider::remote_include::RemoteLoadOptions {
@@ -479,6 +480,7 @@ async fn load_snapshot_inner(
     let mut profile = loaded.profile;
     // Editor candidate namespaces are parsed without platform filtering.
     profile.retain_current_platform();
+    log_conversion_notes(&profile.conversion_notes);
 
     if options.activate_runtime_state
         && let Some(error) = device_store.take_load_warning()
@@ -1069,6 +1071,29 @@ pub(in crate::runtime) async fn apply_group_selections(
         });
     }
     warnings
+}
+
+/// Notes on a YAML configuration logged one by one; the rest are counted.
+const MAX_LOGGED_CONVERSION_NOTES: usize = 16;
+
+/// Logs what loading a YAML configuration left out or changed.
+fn log_conversion_notes(notes: &[crate::profile::Diagnostic]) {
+    for note in notes.iter().take(MAX_LOGGED_CONVERSION_NOTES) {
+        warn!(
+            line = note.line.unwrap_or_default(),
+            section = note.section.as_deref().unwrap_or(""),
+            "YAML configuration: {}",
+            note.message
+        );
+    }
+    if let Some(more) = notes.len().checked_sub(MAX_LOGGED_CONVERSION_NOTES)
+        && more > 0
+    {
+        warn!(
+            more,
+            "YAML configuration: more notes are not logged; check the profile to list them all"
+        );
+    }
 }
 
 pub(crate) fn log_selection_warnings(snapshot: &RuntimeSnapshot) {

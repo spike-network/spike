@@ -1,5 +1,6 @@
 //! Lossless structural proxy editing shared by native clients.
 
+use crate::profile::definition::encode_token;
 use crate::profile::line_ops::{
     delete_physical_line, detect_newline, insert_profile_declaration, line_offset,
     replace_body_preserving_annotations, validate_local_edit,
@@ -600,23 +601,6 @@ pub(in crate::profile) fn with_inline_comment(
         return Err("comment cannot be kept after this declaration".into());
     }
     Ok(line)
-}
-
-pub fn encode_token(value: &str) -> Result<String, String> {
-    if value.contains(['\r', '\n', '\0']) {
-        return Err("proxy fields must be single-line text without NUL bytes".into());
-    }
-    if value.is_empty()
-        || value.trim() != value
-        || value.contains([',', '=', '"', '\'', '\\', '#', ';'])
-    {
-        Ok(format!(
-            "\"{}\"",
-            value.replace('\\', "\\\\").replace('"', "\\\"")
-        ))
-    } else {
-        Ok(value.to_string())
-    }
 }
 
 #[cfg(test)]

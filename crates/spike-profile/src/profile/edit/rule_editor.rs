@@ -109,12 +109,12 @@ pub fn serialize_rule_definition(definition: &RuleDefinition) -> Result<String, 
         RuleArity::Logical => {
             fields.push(definition.value.clone().ok_or("enter a rule expression")?)
         }
-        _ => fields.push(crate::profile::base::encode_token(
+        _ => fields.push(crate::profile::definition::encode_token(
             definition.value.as_deref().ok_or("enter a rule value")?,
         )?),
     }
     if let Some(policy) = &definition.policy {
-        fields.push(crate::profile::base::encode_token(policy)?);
+        fields.push(crate::profile::definition::encode_token(policy)?);
     }
     fields.extend(definition.modifiers.iter().cloned());
     let body = fields.join(",");

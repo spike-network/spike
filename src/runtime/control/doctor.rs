@@ -467,6 +467,7 @@ async fn load_and_check_profile(
         &ParseOptions {
             expand_includes: true,
             current_platform_only: true,
+            yaml_config: true,
             ..Default::default()
         },
         &options.directories.cache_dir,

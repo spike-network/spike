@@ -1,8 +1,6 @@
 //! Builds the proxy definitions that imported share links and YAML proxy
 //! lists become.
 
-use crate::profile::base::encode_token;
-
 /// Builds `type, server, port, key=value, ...` with each field encoded.
 pub(in crate::profile) struct Definition {
     fields: Vec<String>,
@@ -13,6 +11,13 @@ impl Definition {
         Ok(Self {
             fields: vec![kind.into(), encode_token(host)?, port.to_string()],
         })
+    }
+
+    /// `kind, key=value, ...`, for a definition without a server.
+    pub(in crate::profile) fn bare(kind: &str) -> Self {
+        Self {
+            fields: vec![kind.into()],
+        }
     }
 
     pub(in crate::profile) fn param(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -88,5 +93,24 @@ pub(in crate::profile) fn vmess_cipher(
             definition.param("encrypt-method", cipher)
         }
         Some(other) => Err(format!("the vmess `{other}` cipher is not supported")),
+    }
+}
+
+/// A profile field as written: quoted when it holds a separator, a quote or
+/// edge spaces, and refused when it spans lines.
+pub fn encode_token(value: &str) -> Result<String, String> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err("proxy fields must be single-line text without NUL bytes".into());
+    }
+    if value.is_empty()
+        || value.trim() != value
+        || value.contains([',', '=', '"', '\'', '\\', '#', ';'])
+    {
+        Ok(format!(
+            "\"{}\"",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        ))
+    } else {
+        Ok(value.to_string())
     }
 }

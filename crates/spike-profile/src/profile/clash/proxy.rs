@@ -5,8 +5,7 @@
 //! change what reaches the server, or weaken its authentication, are never
 //! dropped.
 
-use std::collections::HashSet;
-
+use super::fields::Fields;
 use super::yaml::Node;
 use crate::profile::definition::{Definition, client_fingerprint, vmess_cipher};
 
@@ -76,153 +75,135 @@ pub(crate) fn convert(node: &Node) -> Result<Proxy, String> {
     })
 }
 
-/// Reads fields of one mapping and remembers which were read.
-struct Fields<'a> {
-    node: &'a Node,
-    prefix: &'static str,
-    used: HashSet<&'static str>,
+/// A converted WireGuard proxy, which needs a profile section of its own.
+pub(crate) struct WireGuard {
+    /// The lines of its `[WireGuard]` section.
+    pub section: Vec<String>,
+    /// The `dialer-proxy` name as written.
+    pub dialer: Option<String>,
+    /// Ignored options.
+    pub notes: Vec<String>,
 }
 
-impl<'a> Fields<'a> {
-    fn new(node: &'a Node, prefix: &'static str) -> Result<Self, String> {
-        if node.entries().is_none() {
-            return Err(format!(
-                "{} must be a mapping, not {}",
-                if prefix.is_empty() {
-                    "a proxy"
-                } else {
-                    prefix.trim_end_matches('.')
-                },
-                node.kind_name()
-            ));
-        }
-        Ok(Self {
-            node,
-            prefix,
-            used: HashSet::new(),
-        })
+pub(crate) fn wireguard(node: &Node) -> Result<WireGuard, String> {
+    let mut fields = Fields::new(node, "")?;
+    fields.require("name")?;
+    fields.ignore(["type"]);
+    let mut notes = Vec::new();
+    let mut section = vec![format!(
+        "private-key = {}",
+        fields.require("private-key")?.trim()
+    )];
+    let ip = fields.nonempty("ip")?;
+    let ipv6 = fields.nonempty("ipv6")?;
+    if ip.is_none() && ipv6.is_none() {
+        return Err("`ip` or `ipv6` is required".into());
     }
-
-    fn get(&mut self, key: &'static str) -> Option<&'a Node> {
-        self.used.insert(key);
-        self.peek(key)
+    if let Some(ip) = ip {
+        section.push(format!("self-ip = {}", strip_prefix_length(ip)));
     }
-
-    /// A field's value, without counting it as read.
-    fn peek(&self, key: &str) -> Option<&'a Node> {
-        self.node.get(key).filter(|value| !value.is_null())
+    if let Some(ip) = ipv6 {
+        section.push(format!("self-ip-v6 = {}", strip_prefix_length(ip)));
     }
-
-    /// Counts fields as read: options that have no effect on the definition.
-    fn ignore(&mut self, keys: impl IntoIterator<Item = &'static str>) {
-        self.used.extend(keys);
+    if let Some(mtu) = fields.number("mtu")? {
+        section.push(format!("mtu = {mtu}"));
     }
-
-    fn label(&self, key: &str) -> String {
-        format!("`{}{key}`", self.prefix)
+    let dns = fields.list("dns")?;
+    if fields.flag("remote-dns-resolve")? && !dns.is_empty() {
+        section.push(format!("dns-server = {}", dns.join(", ")));
     }
-
-    fn str(&mut self, key: &'static str) -> Result<Option<&'a str>, String> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(value) => value.scalar().map(Some).ok_or_else(|| {
-                format!(
-                    "{} must be a string, not {}",
-                    self.label(key),
-                    value.kind_name()
-                )
-            }),
-        }
+    if fields.get("amnezia-wg-option").is_some() {
+        return Err("`amnezia-wg-option` is not supported".into());
     }
-
-    fn nonempty(&mut self, key: &'static str) -> Result<Option<&'a str>, String> {
-        Ok(self.str(key)?.filter(|value| !value.trim().is_empty()))
-    }
-
-    fn require(&mut self, key: &'static str) -> Result<&'a str, String> {
-        self.nonempty(key)?
-            .ok_or_else(|| format!("{} is required", self.label(key)))
-    }
-
-    fn bool(&mut self, key: &'static str) -> Result<Option<bool>, String> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(value) => value
-                .as_bool()
-                .map(Some)
-                .ok_or_else(|| format!("{} must be true or false", self.label(key))),
-        }
-    }
-
-    fn flag(&mut self, key: &'static str) -> Result<bool, String> {
-        Ok(self.bool(key)?.unwrap_or(false))
-    }
-
-    fn port(&mut self, key: &'static str) -> Result<Option<u16>, String> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(value) => value
-                .as_u16()
-                .filter(|port| *port != 0)
-                .map(Some)
-                .ok_or_else(|| format!("{} must be a port number", self.label(key))),
-        }
-    }
-
-    fn number(&mut self, key: &'static str) -> Result<Option<u64>, String> {
-        match self.get(key) {
-            None => Ok(None),
-            Some(value) => value
-                .as_u64()
-                .map(Some)
-                .ok_or_else(|| format!("{} must be a whole number", self.label(key))),
-        }
-    }
-
-    /// A list of strings; a single string is read as a comma-separated list.
-    fn list(&mut self, key: &'static str) -> Result<Vec<&'a str>, String> {
-        match self.get(key) {
-            None => Ok(Vec::new()),
-            Some(value) => match value.items() {
-                Some(items) => items
-                    .iter()
-                    .filter(|item| !item.is_null())
-                    .map(|item| {
-                        item.scalar()
-                            .map(str::trim)
-                            .ok_or_else(|| format!("{} must be a list of strings", self.label(key)))
-                    })
-                    .collect(),
-                None => Ok(value
-                    .scalar()
-                    .ok_or_else(|| format!("{} must be a list of strings", self.label(key)))?
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .collect()),
-            },
-        }
-    }
-
-    fn map(&mut self, key: &'static str, prefix: &'static str) -> Result<Option<Self>, String> {
-        self.get(key)
-            .map(|value| Fields::new(value, prefix))
-            .transpose()
-    }
-
-    /// Reports every field that was not read.
-    fn finish(self, notes: &mut Vec<String>) {
-        for (key, value) in self.node.entries().unwrap_or_default() {
-            let Some(key) = key.scalar() else { continue };
-            // An option switched off is the same as one left out.
-            if !self.used.contains(key) && !value.is_null() && value.as_bool() != Some(false) {
-                notes.push(format!(
-                    "the `{}{key}` option is not supported and is ignored",
-                    self.prefix
-                ));
+    fields.ignore(["udp"]);
+    let keepalive = fields.number("persistent-keepalive")?;
+    let peers = match fields.get("peers").and_then(Node::items) {
+        Some(peers) if !peers.is_empty() => {
+            if fields.peek("public-key").is_some() {
+                return Err("`peers` cannot be combined with a top-level peer".into());
             }
+            peers
+                .iter()
+                .map(|peer| {
+                    let mut peer = Fields::new(peer, "peers.")?;
+                    let line = wireguard_peer(&mut peer, keepalive)?;
+                    peer.finish(&mut notes);
+                    Ok(line)
+                })
+                .collect::<Result<Vec<_>, String>>()?
         }
+        _ => vec![wireguard_peer(&mut fields, keepalive)?],
+    };
+    section.extend(peers.into_iter().map(|peer| format!("peer = ({peer})")));
+    if section.iter().any(|line| line.contains(['\r', '\n', '\0'])) {
+        return Err("WireGuard fields must be single-line text".into());
     }
+    let dialer = fields.nonempty("dialer-proxy")?.map(str::to_string);
+    fields.finish(&mut notes);
+    Ok(WireGuard {
+        section,
+        dialer,
+        notes,
+    })
+}
+
+fn wireguard_peer(fields: &mut Fields<'_>, keepalive: Option<u64>) -> Result<String, String> {
+    let server = fields.require("server")?.trim();
+    let port = fields.port("port")?.ok_or("`port` is required")?;
+    let endpoint = if server.contains(':') {
+        format!("[{server}]:{port}")
+    } else {
+        format!("{server}:{port}")
+    };
+    let mut definition = Definition::bare("peer");
+    definition.param("public-key", fields.require("public-key")?.trim())?;
+    let preshared = match fields.nonempty("pre-shared-key")? {
+        Some(key) => Some(key),
+        None => fields.nonempty("preshared-key")?,
+    };
+    definition.optional("preshared-key", preshared.map(str::trim))?;
+    let allowed = fields.list("allowed-ips")?;
+    let allowed = if allowed.is_empty() {
+        "0.0.0.0/0, ::/0".to_string()
+    } else {
+        allowed.join(", ")
+    };
+    definition.param("allowed-ips", &allowed)?;
+    definition.param("endpoint", &endpoint)?;
+    if let Some(keepalive) = keepalive.filter(|keepalive| *keepalive > 0) {
+        definition.param("keepalive", &keepalive.to_string())?;
+    }
+    if let Some(reserved) = fields.get("reserved") {
+        let client_id = match reserved.items() {
+            Some(bytes) => {
+                let bytes = bytes
+                    .iter()
+                    .map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|bytes| bytes.len() == 3)
+                    .ok_or("`reserved` must hold three bytes")?;
+                format!("{}/{}/{}", bytes[0], bytes[1], bytes[2])
+            }
+            None => reserved
+                .text()
+                .ok_or("`reserved` must hold three bytes")?
+                .trim()
+                .to_string(),
+        };
+        definition.param("client-id", &client_id)?;
+    }
+    Ok(definition
+        .body()
+        .strip_prefix("peer, ")
+        .unwrap_or_default()
+        .to_string())
+}
+
+fn strip_prefix_length(address: &str) -> &str {
+    let address = address.trim();
+    address
+        .split_once('/')
+        .map_or(address, |(address, _)| address.trim())
 }
 
 /// Options every proxy type shares.

@@ -68,7 +68,7 @@ pub fn serialize_ssid_setting_definition(
     if definition.expression.contains(['\r', '\n', '\0']) || definition.parameters.is_empty() {
         return Err("Invalid subnet setting declaration".into());
     }
-    let encoded = crate::profile::base::encode_token(&definition.expression)
+    let encoded = crate::profile::definition::encode_token(&definition.expression)
         .map_err(|_| "Invalid subnet setting network expression")?;
     let expression = if encoded == definition.expression && encoded.chars().any(char::is_whitespace)
     {

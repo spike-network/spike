@@ -1277,6 +1277,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             let opts = ParseOptions {
                 expand_includes: !no_includes,
                 keep_comments,
+                yaml_config: true,
                 ..Default::default()
             };
             let profile = load_profile_sync(&file, &opts, &directories)?;
@@ -1303,6 +1304,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             let opts = ParseOptions {
                 expand_includes: !no_includes,
                 current_platform_only: true,
+                yaml_config: true,
                 ..Default::default()
             };
             let profile = match load_profile_sync(&file, &opts, &directories) {
@@ -1382,6 +1384,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &ParseOptions {
                     expand_includes: true,
                     current_platform_only: true,
+                    yaml_config: true,
                     ..Default::default()
                 },
                 &directories,
@@ -1430,6 +1433,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &ParseOptions {
                     expand_includes: true,
                     current_platform_only: true,
+                    yaml_config: true,
                     ..Default::default()
                 },
                 &directories,
@@ -1519,6 +1523,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 &ParseOptions {
                     expand_includes: true,
                     current_platform_only: true,
+                    yaml_config: true,
                     ..Default::default()
                 },
                 &directories,

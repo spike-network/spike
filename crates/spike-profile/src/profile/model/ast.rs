@@ -34,6 +34,10 @@ pub struct Profile {
     #[doc(hidden)]
     #[serde(skip)]
     pub include_requirements: Vec<IncludeRequirement>,
+    /// What reading a YAML configuration as this profile left out or changed.
+    #[doc(hidden)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conversion_notes: Vec<crate::profile::Diagnostic>,
 }
 
 #[doc(hidden)]
@@ -192,6 +196,16 @@ impl Entry {
             | Entry::List { line, .. }
             | Entry::Include { line, .. }
             | Entry::Comment { line, .. } => *line,
+        }
+    }
+
+    pub(crate) fn set_line(&mut self, value: usize) {
+        match self {
+            Entry::KeyValue { line, .. }
+            | Entry::Named { line, .. }
+            | Entry::List { line, .. }
+            | Entry::Include { line, .. }
+            | Entry::Comment { line, .. } => *line = value,
         }
     }
 

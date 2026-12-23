@@ -33,6 +33,7 @@ pub async fn prepare_embedded_tun_plan(
             &ParseOptions {
                 expand_includes: true,
                 current_platform_only: true,
+                yaml_config: true,
                 ..Default::default()
             },
             &directories.cache_dir,
