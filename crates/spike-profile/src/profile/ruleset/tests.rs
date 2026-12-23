@@ -1008,3 +1008,140 @@ fn unreadable_payload_lists_fail_the_rule_set() {
                 .contains("invalid RULE-SET payload list `broken.yaml`")
     }));
 }
+
+#[test]
+fn text_payload_lists_expand_one_item_per_line() {
+    let dir = tempfile_dir();
+    // Without the parameter the same lines read as rule lines.
+    let lines = "# mock rule provider\n\
+                 +.ads.example.test\n\
+                 DOMAIN-KEYWORD,mock\n\
+                 DST-PORT,8080\n\
+                 // comment\n\
+                 '*.one.example.test'\n\
+                 192.0.2.0/24\n";
+    fs::write(dir.join("mock.list"), lines).unwrap();
+    let conf = dir.join("main.conf");
+    fs::write(
+        &conf,
+        "[Rule]\n\
+         RULE-SET,mock.list,DIRECT,payload-format=text\n\
+         RULE-SET,https://rules.example.test/mock.txt,REJECT,update-interval=60,payload-format=TEXT,no-resolve\n\
+         FINAL,REJECT\n",
+    )
+    .unwrap();
+    let profile = parse_file(&conf, &ParseOptions::physical()).unwrap();
+    let mut remote = std::collections::HashMap::new();
+    remote.insert(
+        "https://rules.example.test/mock.txt".into(),
+        "203.0.113.0/24\n".into(),
+    );
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.to_path_buf(),
+            remote_texts: remote,
+            ..Default::default()
+        },
+    );
+    let rules: Vec<_> = report
+        .rules
+        .iter()
+        .map(|rule| {
+            (
+                rule.rule.rtype.as_str(),
+                rule.rule.value.as_deref().unwrap_or_default(),
+                rule.rule.policy.as_deref().unwrap_or_default(),
+                rule.line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("DOMAIN-SUFFIX", "ads.example.test", "DIRECT", Some(2)),
+            ("DOMAIN-KEYWORD", "mock", "DIRECT", Some(3)),
+            ("DEST-PORT", "8080", "DIRECT", Some(4)),
+            ("IP-CIDR", "192.0.2.0/24", "DIRECT", Some(7)),
+            ("IP-CIDR", "203.0.113.0/24", "REJECT", Some(1)),
+            ("FINAL", "", "REJECT", Some(4)),
+        ]
+    );
+    assert!(
+        report.rules[4]
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag == "no-resolve")
+    );
+    let warnings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity != Severity::Info)
+        .map(|diagnostic| {
+            (
+                diagnostic.severity,
+                diagnostic.line,
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        [(
+            Severity::Warning,
+            Some(6),
+            "RULE-SET `mock.list` line 6: the item is left out: \
+             `'*.one.example.test'` is not supported"
+        )]
+    );
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .find(|d| d.line == Some(6))
+            .unwrap()
+            .file
+            .as_deref(),
+        Some(dir.join("mock.list").as_path())
+    );
+}
+
+#[test]
+fn payload_format_applies_to_files_and_downloads_alone() {
+    let profile = crate::profile::parse_physical_str(
+        "[Rule]\n\
+         RULE-SET,LAN,DIRECT,payload-format=text\n\
+         RULE-SET,Mock,DIRECT,payload-format=text\n\
+         FINAL,REJECT\n\
+         [Ruleset Mock]\n\
+         DOMAIN,example.test\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(&profile, &ExpandOptions::default());
+    let warnings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            (
+                Some(2),
+                "RULE-SET `LAN` is not a file or a download; payload-format is ignored"
+            ),
+            (
+                Some(3),
+                "RULE-SET `Mock` is not a file or a download; payload-format is ignored"
+            ),
+        ]
+    );
+    assert!(
+        report
+            .rules
+            .iter()
+            .any(|rule| rule.rule.value.as_deref() == Some("example.test"))
+    );
+}

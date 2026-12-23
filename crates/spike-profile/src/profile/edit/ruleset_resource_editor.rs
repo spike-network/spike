@@ -299,6 +299,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_payload_lists_list_as_rule_lines() {
+        // The resource alone does not say it is read one item per line.
+        let source = "+.example.test\n192.0.2.0/24\nexample.test\nDOMAIN-KEYWORD,mock\n";
+        let listed: Vec<_> = ruleset_resource_entries(source)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.line, entry.error.is_some()))
+            .collect();
+        assert_eq!(listed, [(1, true), (2, true), (3, true), (4, false)]);
+    }
+
+    #[test]
     fn payload_lists_list_their_items_and_refuse_entry_edits() {
         let source =
             "# mock\npayload:\n  - '+.example.test'\n  - '*.one.example.test'\n  - DST-PORT,443\n";

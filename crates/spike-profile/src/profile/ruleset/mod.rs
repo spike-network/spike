@@ -422,6 +422,7 @@ fn expand_one(
 
     // Built-ins
     if let Some((builtin_name, entries)) = builtin_ruleset(&ref_name) {
+        note_unread_payload_format(&rule, &ref_name, line, file, report);
         let origin = format!("builtin:{builtin_name}");
         for (index, body) in entries.iter().enumerate() {
             if state.budget_exhausted {
@@ -533,8 +534,9 @@ fn expand_one(
                 depth,
                 allow_local_references: false,
             };
-            if is_payload_set(&rule, text) {
+            if let Some(form) = payload_form(&rule, text) {
                 let source = PayloadSource {
+                    form,
                     text,
                     name: &ref_name,
                     file: None,
@@ -636,6 +638,7 @@ fn expand_one(
 
     // Inline [Ruleset Name]
     if let Some(inline) = find_inline_ruleset(profile, &ref_name) {
+        note_unread_payload_format(&rule, &ref_name, line, file, report);
         let key = format!("inline:{}", ref_name.to_ascii_lowercase());
         if !state.stack.insert(key.clone()) {
             report.diagnostics.push(Diagnostic {
@@ -789,8 +792,9 @@ fn expand_one(
         depth,
         allow_local_references: true,
     };
-    if is_payload_set(&rule, &text) {
+    if let Some(form) = payload_form(&rule, &text) {
         let source = PayloadSource {
+            form,
             text: &text,
             name: &ref_name,
             file: Some(path.as_path()),
@@ -1058,14 +1062,63 @@ fn expand_set_body_line(
     }
 }
 
-/// Whether a `RULE-SET` source is a YAML `payload` list rather than rule
-/// lines. Only the first line that is not blank or a comment is read.
-fn is_payload_set(rule: &ParsedRule, text: &str) -> bool {
-    rule.rtype.eq_ignore_ascii_case("RULE-SET") && crate::profile::clash::is_payload(text)
+/// How a `RULE-SET` source is written as a payload list.
+#[derive(Clone, Copy)]
+enum PayloadForm {
+    /// A YAML document with a `payload` list.
+    Yaml,
+    /// One item per line, as `payload-format=text` declares.
+    Text,
 }
 
-/// A `RULE-SET` source written as a YAML `payload` list.
+/// Whether a `RULE-SET` rule declares its source a payload list written one
+/// item per line.
+fn declares_payload_text(rule: &ParsedRule) -> bool {
+    rule.rtype.eq_ignore_ascii_case("RULE-SET")
+        && rule.params.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("payload-format") && value.trim().eq_ignore_ascii_case("text")
+        })
+}
+
+/// How a `RULE-SET` source is a payload list rather than rule lines: as its
+/// rule declares, or as YAML when the first line that is not blank or a
+/// comment is `payload:`.
+fn payload_form(rule: &ParsedRule, text: &str) -> Option<PayloadForm> {
+    if declares_payload_text(rule) {
+        Some(PayloadForm::Text)
+    } else if rule.rtype.eq_ignore_ascii_case("RULE-SET") && crate::profile::clash::is_payload(text)
+    {
+        Some(PayloadForm::Yaml)
+    } else {
+        None
+    }
+}
+
+/// `payload-format` describes a file or a download; the items of a built-in
+/// or `[Ruleset]` set are read as they are.
+fn note_unread_payload_format(
+    rule: &ParsedRule,
+    name: &str,
+    line: usize,
+    file: Option<&Path>,
+    report: &mut ExpandReport,
+) {
+    if declares_payload_text(rule) {
+        report.diagnostics.push(Diagnostic {
+            severity: Severity::Warning,
+            message: format!(
+                "RULE-SET `{name}` is not a file or a download; payload-format is ignored"
+            ),
+            line: Some(line),
+            file: file.map(Path::to_path_buf),
+            section: Some("Rule".into()),
+        });
+    }
+}
+
+/// A `RULE-SET` source written as a payload list.
 struct PayloadSource<'a> {
+    form: PayloadForm,
     text: &'a str,
     /// The reference: a URL or a path.
     name: &'a str,
@@ -1086,13 +1139,18 @@ fn expand_payload(
     state: &mut ExpansionState,
 ) {
     let PayloadSource {
+        form,
         text,
         name,
         file,
         module,
     } = source;
     let set_type = frame.set_type;
-    let members = match crate::profile::clash::payload_members(text) {
+    let members = match form {
+        PayloadForm::Text => Ok(crate::profile::clash::payload_text_members(text)),
+        PayloadForm::Yaml => crate::profile::clash::payload_members(text),
+    };
+    let members = match members {
         Ok(members) => members,
         Err(error) => {
             report.diagnostics.push(Diagnostic {

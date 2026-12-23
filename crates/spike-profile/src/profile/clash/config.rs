@@ -447,6 +447,17 @@ peer = (public-key=bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x, allowed-ips="0.
     behavior: domain
     format: text
     url: https://rules.example.test/ads.txt
+    interval: 3600
+  local text:
+    type: file
+    behavior: classical
+    format: TEXT
+    path: ./ruleset/local.list
+  binary:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://rules.example.test/ads.mrs
   odd:
     type: file
     behavior: unknown
@@ -458,6 +469,8 @@ rules:
   - RULE-SET,inline list,DIRECT
   - RULE-SET,empty,DIRECT
   - RULE-SET,text,REJECT
+  - RULE-SET,local text,DIRECT
+  - RULE-SET,binary,REJECT
   - RULE-SET,missing,REJECT
   - AND,((RULE-SET,local),(NETWORK,UDP)),REJECT
   - MATCH,DIRECT
@@ -470,6 +483,8 @@ rules:
              RULE-SET,./ruleset/lan.yaml,DIRECT,no-resolve\n\
              RULE-SET,./LAN,DIRECT\n\
              RULE-SET,inline-list,DIRECT\n\
+             RULE-SET,https://rules.example.test/ads.txt,REJECT,update-interval=3600,payload-format=text\n\
+             RULE-SET,./ruleset/local.list,DIRECT,payload-format=text\n\
              FINAL,DIRECT\n\
              [Ruleset inline-list]\n\
              DOMAIN-SUFFIX,example.test\n\
@@ -496,23 +511,23 @@ rules:
                     "rule provider `empty`: the item is left out: `*.one.example.test` is not supported"
                 ),
                 (
-                    29,
-                    "the rule provider `text` is left out: the `text` format is not supported"
-                ),
-                (
-                    34,
-                    "the rule provider `odd` is left out: the `unknown` behavior is not supported"
-                ),
-                (
-                    44,
-                    "the rule `RULE-SET,text,REJECT` is left out: the rule provider `text` is left out"
+                    40,
+                    "the rule provider `binary` is left out: the `mrs` format is not supported"
                 ),
                 (
                     45,
+                    "the rule provider `odd` is left out: the `unknown` behavior is not supported"
+                ),
+                (
+                    57,
+                    "the rule `RULE-SET,binary,REJECT` is left out: the rule provider `binary` is left out"
+                ),
+                (
+                    58,
                     "the rule `RULE-SET,missing,REJECT` is left out: the rule provider `missing` is not defined"
                 ),
                 (
-                    46,
+                    59,
                     "the rule `AND,((RULE-SET,local),(NETWORK,UDP)),REJECT` is left out: `RULE-SET` is supported only as a rule of its own"
                 ),
             ]

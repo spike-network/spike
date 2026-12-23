@@ -611,6 +611,15 @@ fn validate_parsed_rule(
                     schema.name
                 ),
             );
+        } else if key.eq_ignore_ascii_case("payload-format")
+            && schema.name == "RULE-SET"
+            && !value.trim().eq_ignore_ascii_case("text")
+        {
+            push(
+                diags,
+                schema_sev,
+                format!("RULE-SET payload-format `{value}` must be `text`"),
+            );
         } else if key.eq_ignore_ascii_case("notification-interval")
             && value.trim().parse::<u64>().is_err()
         {
@@ -660,6 +669,9 @@ fn validate_parsed_rule(
         if k.eq_ignore_ascii_case("update-interval")
             && matches!(schema.name, "RULE-SET" | "DOMAIN-SET")
         {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("payload-format") && schema.name == "RULE-SET" {
             continue;
         }
         push(
@@ -1162,6 +1174,47 @@ mod tests {
             diagnostic.severity == Severity::Error
                 && diagnostic.message.contains("must be an integer")
         }));
+    }
+
+    #[test]
+    fn validates_rule_set_payload_formats() {
+        let profile = crate::profile::parse_str(
+            "[Rule]\n\
+             RULE-SET,https://sets.example.test/rules.list,DIRECT,update-interval=60,payload-format=text\n\
+             RULE-SET,rules.list,DIRECT,payload-format=TEXT\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&profile, &profile.all_policy_names(), true, true, true);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let invalid = crate::profile::parse_str(
+            "[Rule]\n\
+             RULE-SET,rules.list,DIRECT,payload-format=mrs\n\
+             DOMAIN-SET,domains.list,DIRECT,payload-format=text\n",
+            &crate::profile::ParseOptions::default(),
+        )
+        .unwrap();
+        let (diagnostics, _) =
+            validate_rules(&invalid, &invalid.all_policy_names(), true, true, true);
+        let messages: Vec<_> = diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.severity, diagnostic.message.as_str()))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (
+                    Severity::Error,
+                    "RULE-SET payload-format `mrs` must be `text`"
+                ),
+                (
+                    Severity::Warning,
+                    "unrecognized rule parameter `payload-format=...`"
+                ),
+            ]
+        );
     }
 
     #[test]

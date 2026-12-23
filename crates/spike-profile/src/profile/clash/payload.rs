@@ -47,6 +47,25 @@ pub(crate) fn members(text: &str) -> Result<Vec<Member>, YamlError> {
     items(payload)
 }
 
+/// The items of a payload list written one per line, the text form of a rule
+/// provider. Each line is trimmed; blank lines and lines that start with `#`
+/// or `//` are comments.
+pub(crate) fn text_members(text: &str) -> Vec<Member> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let item = line.trim();
+            (!item.is_empty() && !item.starts_with('#') && !item.starts_with("//")).then(|| {
+                Member {
+                    line: index + 1,
+                    body: member(item),
+                }
+            })
+        })
+        .collect()
+}
+
 /// The items of a `payload` value: a list, or null for none.
 pub(super) fn items(payload: &Node) -> Result<Vec<Member>, YamlError> {
     if payload.is_null() {
@@ -183,6 +202,37 @@ mod tests {
         assert_eq!(members[13].0, 15);
         assert!(members[13].1.is_err());
         assert_eq!(members.len(), 14);
+    }
+
+    #[test]
+    fn reads_text_lists_one_item_per_line() {
+        let text = "\u{feff}# mock list\r\n\
+                    +.suffix.example.test\r\n\
+                    \n\
+                    \x20 example.test \n\
+                    // another comment\n\
+                    192.0.2.0/24\n\
+                    DOMAIN-KEYWORD,mock\n\
+                    DST-PORT,8080\n\
+                    '+.quoted.example.test'\n\
+                    example.test # trailing\n";
+        let members: Vec<_> = text_members(text)
+            .into_iter()
+            .map(|member| (member.line, member.body))
+            .collect();
+        let ok = |line, body: &str| (line, Ok(body.to_string()));
+        assert_eq!(members[0], ok(2, "DOMAIN-SUFFIX,suffix.example.test"));
+        assert_eq!(members[1], ok(4, "DOMAIN,example.test"));
+        assert_eq!(members[2], ok(6, "IP-CIDR,192.0.2.0/24"));
+        assert_eq!(members[3], ok(7, "DOMAIN-KEYWORD,mock"));
+        assert_eq!(members[4], ok(8, "DEST-PORT,8080"));
+        // Text items are not quoted, and lines carry no trailing comments.
+        for (index, line) in [(5, 9), (6, 10)] {
+            assert_eq!(members[index].0, line);
+            assert!(members[index].1.is_err(), "{:?}", members[index]);
+        }
+        assert_eq!(members.len(), 7);
+        assert!(text_members("").is_empty());
     }
 
     #[test]

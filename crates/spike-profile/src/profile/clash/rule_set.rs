@@ -128,16 +128,21 @@ fn provider(
         "domain" | "ipcidr" | "classical" => {}
         other => return Err(format!("the `{other}` behavior is not supported")),
     }
-    if kind != "inline" {
+    // A text list holds one item per line; `payload-format=text` says so to
+    // the rule set, which otherwise reads rule lines or a YAML list.
+    let format = if kind == "inline" {
+        ""
+    } else {
         match fields
             .str("format")?
             .map(|format| format.trim().to_ascii_lowercase())
             .as_deref()
         {
-            None | Some("yaml") => {}
+            None | Some("yaml") => "",
+            Some("text") => ",payload-format=text",
             Some(other) => return Err(format!("the `{other}` format is not supported")),
         }
-    }
+    };
     let set = match kind.as_str() {
         "http" => {
             let url = fields.require("url")?.trim();
@@ -147,8 +152,8 @@ fn provider(
             // The cache file of the download.
             fields.ignore(["path"]);
             let params = match fields.number("interval")?.filter(|interval| *interval > 0) {
-                Some(interval) => format!(",update-interval={interval}"),
-                None => String::new(),
+                Some(interval) => format!(",update-interval={interval}{format}"),
+                None => format.to_string(),
             };
             Set::Source {
                 reference: Source::Url(url.to_string()),
@@ -157,7 +162,7 @@ fn provider(
         }
         "file" => Set::Source {
             reference: Source::File(fields.require("path")?.trim().to_string()),
-            params: String::new(),
+            params: format.to_string(),
         },
         "inline" => {
             let items = fields.get("payload").map_or(Ok(Vec::new()), |node| {

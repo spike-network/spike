@@ -636,6 +636,15 @@ fn rule_parameter_classification(rule_type: &str, name: &str, value: &str) -> Cl
             }
         };
     }
+    if name == "payload-format" && rule_type == "RULE-SET" {
+        return if value.trim().eq_ignore_ascii_case("text") {
+            active(
+                "file and remote sets are read one payload item per line, each item as the rule with its meaning",
+            )
+        } else {
+            unsupported("payload-format accepts only `text`")
+        };
+    }
     if matches!(name, "notification-text" | "notification-interval") {
         if name == "notification-interval" && value.trim().parse::<u64>().is_err() {
             return unsupported(

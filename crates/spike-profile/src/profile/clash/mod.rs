@@ -16,7 +16,7 @@ pub(crate) mod yaml;
 pub(crate) use config::convert_config;
 pub use config::is_yaml_config;
 pub use payload::is_payload;
-pub(crate) use payload::members as payload_members;
+pub(crate) use payload::{members as payload_members, text_members as payload_text_members};
 
 use crate::profile::definition::clean_name;
 use yaml::Node;

@@ -356,6 +356,24 @@ fn rule_notification_parameters_are_active_and_invalid_intervals_are_visible() {
 }
 
 #[test]
+fn rule_set_payload_format_is_active_only_as_text_on_rule_sets() {
+    for value in ["text", "TEXT"] {
+        assert_eq!(
+            rule_parameter_classification("RULE-SET", "payload-format", value).status,
+            CapabilityStatus::Active
+        );
+    }
+    assert_eq!(
+        rule_parameter_classification("RULE-SET", "payload-format", "mrs").status,
+        CapabilityStatus::Unsupported
+    );
+    assert_eq!(
+        rule_parameter_classification("DOMAIN-SET", "payload-format", "text").status,
+        CapabilityStatus::Unsupported
+    );
+}
+
+#[test]
 fn parameter_and_modifier_capabilities_are_reported_per_occurrence() {
     let profile = parse_str(
         "[Proxy]\n\
