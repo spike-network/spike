@@ -526,37 +526,48 @@ fn expand_one(
                 return;
             }
             let diagnostic_start = report.diagnostics.len();
-            for (idx, raw_line) in text.lines().enumerate() {
-                if state.budget_exhausted {
-                    break;
-                }
-                if is_comment_or_empty(raw_line) {
-                    continue;
-                }
-                let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
-                    domain_set_line_to_rule(raw_line.trim())
-                } else {
-                    ruleset_file_member(raw_line)
+            let frame = SetFrame {
+                set_type: &rule.rtype,
+                policy: &policy,
+                flags: &rule.flags,
+                depth,
+                allow_local_references: false,
+            };
+            if is_payload_set(&rule, text) {
+                let source = PayloadSource {
+                    text,
+                    name: &ref_name,
+                    file: None,
+                    module,
                 };
-                expand_set_body_line(
-                    profile,
-                    &body,
-                    SetFrame {
-                        set_type: &rule.rtype,
-                        policy: &policy,
-                        flags: &rule.flags,
-                        depth,
-                        allow_local_references: false,
-                    },
-                    RuleSite {
-                        line: idx + 1,
-                        file: None,
-                        module,
-                    },
-                    options,
-                    report,
-                    state,
-                );
+                expand_payload(profile, source, frame, options, report, state);
+            } else {
+                for (idx, raw_line) in text.lines().enumerate() {
+                    if state.budget_exhausted {
+                        break;
+                    }
+                    if is_comment_or_empty(raw_line) {
+                        continue;
+                    }
+                    let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
+                        domain_set_line_to_rule(raw_line.trim())
+                    } else {
+                        ruleset_file_member(raw_line)
+                    };
+                    expand_set_body_line(
+                        profile,
+                        &body,
+                        frame,
+                        RuleSite {
+                            line: idx + 1,
+                            file: None,
+                            module,
+                        },
+                        options,
+                        report,
+                        state,
+                    );
+                }
             }
             if report.diagnostics[diagnostic_start..]
                 .iter()
@@ -771,38 +782,49 @@ fn expand_one(
     };
 
     let diagnostic_start = report.diagnostics.len();
-    for (idx, raw_line) in text.lines().enumerate() {
-        if state.budget_exhausted {
-            break;
-        }
-        let line_no = idx + 1;
-        if is_comment_or_empty(raw_line) {
-            continue;
-        }
-        let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
-            domain_set_line_to_rule(raw_line.trim())
-        } else {
-            ruleset_file_member(raw_line)
+    let frame = SetFrame {
+        set_type: &rule.rtype,
+        policy: &policy,
+        flags: &rule.flags,
+        depth,
+        allow_local_references: true,
+    };
+    if is_payload_set(&rule, &text) {
+        let source = PayloadSource {
+            text: &text,
+            name: &ref_name,
+            file: Some(path.as_path()),
+            module,
         };
-        expand_set_body_line(
-            profile,
-            &body,
-            SetFrame {
-                set_type: &rule.rtype,
-                policy: &policy,
-                flags: &rule.flags,
-                depth,
-                allow_local_references: true,
-            },
-            RuleSite {
-                line: line_no,
-                file: Some(path.as_path()),
-                module,
-            },
-            options,
-            report,
-            state,
-        );
+        expand_payload(profile, source, frame, options, report, state);
+    } else {
+        for (idx, raw_line) in text.lines().enumerate() {
+            if state.budget_exhausted {
+                break;
+            }
+            let line_no = idx + 1;
+            if is_comment_or_empty(raw_line) {
+                continue;
+            }
+            let body = if rule.rtype.eq_ignore_ascii_case("DOMAIN-SET") {
+                domain_set_line_to_rule(raw_line.trim())
+            } else {
+                ruleset_file_member(raw_line)
+            };
+            expand_set_body_line(
+                profile,
+                &body,
+                frame,
+                RuleSite {
+                    line: line_no,
+                    file: Some(path.as_path()),
+                    module,
+                },
+                options,
+                report,
+                state,
+            );
+        }
     }
 
     if report.diagnostics[diagnostic_start..]
@@ -1032,6 +1054,88 @@ fn expand_set_body_line(
                 file: file.map(|p| p.to_path_buf()),
                 section: Some("Rule".into()),
             });
+        }
+    }
+}
+
+/// Whether a `RULE-SET` source is a YAML `payload` list rather than rule
+/// lines. Only the first line that is not blank or a comment is read.
+fn is_payload_set(rule: &ParsedRule, text: &str) -> bool {
+    rule.rtype.eq_ignore_ascii_case("RULE-SET") && crate::profile::clash::is_payload(text)
+}
+
+/// A `RULE-SET` source written as a YAML `payload` list.
+struct PayloadSource<'a> {
+    text: &'a str,
+    /// The reference: a URL or a path.
+    name: &'a str,
+    /// The file of a local source; lines of a remote source have none.
+    file: Option<&'a Path>,
+    module: Option<&'a str>,
+}
+
+/// Expands a payload list item by item. An item without a profile rule is
+/// left out with a warning; a list that cannot be read fails like an invalid
+/// line.
+fn expand_payload(
+    profile: &Profile,
+    source: PayloadSource<'_>,
+    frame: SetFrame<'_>,
+    options: &ExpandOptions,
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+) {
+    let PayloadSource {
+        text,
+        name,
+        file,
+        module,
+    } = source;
+    let set_type = frame.set_type;
+    let members = match crate::profile::clash::payload_members(text) {
+        Ok(members) => members,
+        Err(error) => {
+            report.diagnostics.push(Diagnostic {
+                severity: Severity::Error,
+                message: format!(
+                    "invalid {set_type} payload list `{name}`: {}",
+                    error.message
+                ),
+                line: Some(error.line),
+                file: file.map(Path::to_path_buf),
+                section: Some("Rule".into()),
+            });
+            return;
+        }
+    };
+    for member in members {
+        if state.budget_exhausted {
+            break;
+        }
+        match member.body {
+            Ok(body) => expand_set_body_line(
+                profile,
+                &body,
+                frame,
+                RuleSite {
+                    line: member.line,
+                    file,
+                    module,
+                },
+                options,
+                report,
+                state,
+            ),
+            Err(reason) => report.diagnostics.push(Diagnostic {
+                severity: Severity::Warning,
+                message: format!(
+                    "{set_type} `{name}` line {}: the item is left out: {reason}",
+                    member.line
+                ),
+                line: Some(member.line),
+                file: file.map(Path::to_path_buf),
+                section: Some("Rule".into()),
+            }),
         }
     }
 }

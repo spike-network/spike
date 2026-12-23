@@ -1,16 +1,20 @@
-//! Reads YAML configurations: the `proxies` list on its own, or the whole
-//! configuration as the profile it converts to.
+//! Reads YAML configurations: the `proxies` list on its own, the whole
+//! configuration as the profile it converts to, and the `payload` lists of
+//! rule providers as rule sets.
 
 mod config;
 mod dns;
 mod fields;
 mod group;
 mod output;
+mod payload;
 mod proxy;
 mod rule;
 pub(crate) mod yaml;
 
 pub(crate) use config::{convert_config, is_yaml_config};
+pub use payload::is_payload;
+pub(crate) use payload::members as payload_members;
 
 use crate::profile::definition::clean_name;
 use yaml::Node;

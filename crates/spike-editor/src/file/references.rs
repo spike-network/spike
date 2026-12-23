@@ -242,7 +242,11 @@ pub(crate) fn rename_configuration_shape(source: &str) -> Result<Value> {
 
 /// Inspect a physical ruleset without introducing section headers into its
 /// stored content. Line numbers remain relative to the original resource.
+/// A YAML payload list names no files: its items cannot be rule sets.
 pub fn ruleset_file_references(source: &str) -> Result<Vec<FileProfileReference>> {
+    if profile::is_payload_list(source) {
+        return Ok(Vec::new());
+    }
     let wrapped = format!("[Ruleset]\n{source}");
     let mut references = file_profile_references(&wrapped)?;
     for reference in &mut references {
@@ -551,6 +555,12 @@ mod tests {
     fn remote_and_unrelated_values_are_not_file_references() {
         let source = "[Rule]\nRULE-SET,https://config.example.test/rules,DIRECT\nDOMAIN,Old.conf,DIRECT\n[Host]\nOld.conf = 203.0.113.1\n[Script]\nInline = true\n[Unknown]\nValue = Old.conf\n";
         assert!(file_profile_references(source).unwrap().is_empty());
+    }
+
+    #[test]
+    fn payload_lists_have_no_file_references() {
+        let source = "payload:\n  - '+.example.test'\n  - DOMAIN,Old.conf\n";
+        assert!(ruleset_file_references(source).unwrap().is_empty());
     }
 
     #[test]

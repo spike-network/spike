@@ -118,15 +118,7 @@ fn rule(text: &str, names: &Names) -> Result<Converted, String> {
             )
         }
     };
-    let mut no_resolve = false;
-    for option in options.iter().map(|option| option.trim()) {
-        match option.to_ascii_lowercase().as_str() {
-            "no-resolve" => no_resolve = true,
-            "src" => return Err("the `src` option is not supported".into()),
-            "" => {}
-            other => return Err(format!("the `{other}` option is not supported")),
-        }
-    }
+    let no_resolve = no_resolve(options)?;
     let (policy, note) = match names.target(target) {
         Target::Policy(policy) => (policy, None),
         Target::Pass => return Ok(Converted::Pass),
@@ -157,6 +149,36 @@ fn rule(text: &str, names: &Names) -> Result<Converted, String> {
         format!("{condition},{policy}")
     };
     Ok(Converted::Rule { line, note })
+}
+
+/// Whether a rule's options ask for `no-resolve`; any other option but an
+/// empty one is not supported.
+fn no_resolve(options: &[&str]) -> Result<bool, String> {
+    let mut no_resolve = false;
+    for option in options.iter().map(|option| option.trim()) {
+        match option.to_ascii_lowercase().as_str() {
+            "no-resolve" => no_resolve = true,
+            "src" => return Err("the `src` option is not supported".into()),
+            "" => {}
+            other => return Err(format!("the `{other}` option is not supported")),
+        }
+    }
+    Ok(no_resolve)
+}
+
+/// A rule set item written as a rule without its target,
+/// `TYPE,VALUE[,no-resolve]`, as the rule set line it reads as.
+pub(super) fn member(text: &str) -> Result<String, String> {
+    let fields = split(text);
+    let kind = fields[0].trim().to_ascii_uppercase();
+    let payload = fields.get(1).map_or("", |payload| payload.trim());
+    let no_resolve = no_resolve(fields.get(2..).unwrap_or_default())?;
+    let condition = condition(&kind, payload)?;
+    Ok(if no_resolve && RESOLVING.contains(&kind.as_str()) {
+        format!("{condition},no-resolve")
+    } else {
+        condition
+    })
 }
 
 /// The profile condition of one rule, without its target.

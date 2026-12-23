@@ -13,10 +13,10 @@ use crate::runtime::user_error::{UserError, codes};
 use crate::runtime::{ControlProviderRefreshItem, ControlProviderRefreshItemStatus};
 use anyhow::{Result, bail};
 use futures_util::stream::{self, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 const REMOTE_RULESET_LOAD_CONCURRENCY: usize = 8;
 const MAX_REMOTE_RULESET_DOCUMENTS: usize = 128;
@@ -337,6 +337,10 @@ async fn load_inner(
         );
     }
 
+    if !editor {
+        log_left_out_items(&report);
+    }
+
     let sources = LoadedRulesetSources {
         texts: options.remote_texts,
         resources: report.remote_rulesets.clone(),
@@ -344,6 +348,31 @@ async fn load_inner(
         local_texts: report.loaded_local_texts.clone(),
     };
     Ok((report, sources, loaded))
+}
+
+/// Left-out rule set items logged one by one; the rest are counted.
+const MAX_LOGGED_LEFT_OUT_ITEMS: usize = 16;
+
+/// Logs the rule set items expansion left out, once each though a set may be
+/// referenced more than once.
+fn log_left_out_items(report: &ExpandReport) {
+    let mut seen = HashSet::new();
+    for diagnostic in &report.diagnostics {
+        if diagnostic.severity != Severity::Warning || !seen.insert(diagnostic.message.as_str()) {
+            continue;
+        }
+        if seen.len() <= MAX_LOGGED_LEFT_OUT_ITEMS {
+            warn!("{}", diagnostic.message);
+        }
+    }
+    if let Some(more) = seen.len().checked_sub(MAX_LOGGED_LEFT_OUT_ITEMS)
+        && more > 0
+    {
+        warn!(
+            more,
+            "more left-out rule set items are not logged; check the profile to list them all"
+        );
+    }
 }
 
 pub(super) fn collect_scripts(profile: &Profile) -> HashMap<String, String> {

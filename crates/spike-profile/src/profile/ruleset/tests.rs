@@ -847,3 +847,164 @@ fn missing_file_errors() {
 fn tempfile_dir() -> crate::profile::TestDir {
     crate::profile::TestDir::new("ruleset")
 }
+
+#[test]
+fn remote_payload_lists_expand_item_by_item() {
+    let profile = crate::profile::parse_physical_str(
+        "[Rule]\nRULE-SET,https://rules.example.test/mock.yaml,REJECT,no-resolve\nFINAL,DIRECT\n",
+    )
+    .unwrap();
+    let mut remote = std::collections::HashMap::new();
+    remote.insert(
+        "https://rules.example.test/mock.yaml".into(),
+        "# mock rule provider\npayload:\n\
+         \x20 - '+.ads.example.test'\n\
+         \x20 - tracker.example.test\n\
+         \x20 - '*.one.example.test'\n\
+         \x20 - 192.0.2.0/24\n\
+         \x20 - GEOSITE,mock\n"
+            .into(),
+    );
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            remote_texts: remote,
+            ..Default::default()
+        },
+    );
+    let rules: Vec<_> = report
+        .rules
+        .iter()
+        .map(|rule| {
+            (
+                rule.rule.rtype.as_str(),
+                rule.rule.value.as_deref().unwrap_or_default(),
+                rule.rule.policy.as_deref().unwrap_or_default(),
+                rule.line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules[..3],
+        [
+            ("DOMAIN-SUFFIX", "ads.example.test", "REJECT", Some(3)),
+            ("DOMAIN", "tracker.example.test", "REJECT", Some(4)),
+            ("IP-CIDR", "192.0.2.0/24", "REJECT", Some(6)),
+        ]
+    );
+    assert!(
+        report.rules[2]
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag == "no-resolve")
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity != Severity::Error),
+        "{:?}",
+        report.diagnostics
+    );
+    let warnings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings[0].0, Some(5));
+    assert!(
+        warnings[0]
+            .1
+            .contains("https://rules.example.test/mock.yaml")
+    );
+    assert!(warnings[0].1.contains("*.one.example.test"));
+    assert_eq!(warnings[1].0, Some(7));
+    assert!(warnings[1].1.contains("GEOSITE"));
+}
+
+#[test]
+fn local_payload_lists_read_rules_without_targets() {
+    let dir = tempfile_dir();
+    fs::write(
+        dir.join("mock.yaml"),
+        "payload:\n\
+         \x20 - DOMAIN-KEYWORD,mock\n\
+         \x20 - DST-PORT,8080-8081\n\
+         \x20 - IP-CIDR6,2001:db8::/32,no-resolve\n\
+         \x20 - PROCESS-NAME,mock-app\n",
+    )
+    .unwrap();
+    let conf = dir.join("main.conf");
+    fs::write(&conf, "[Rule]\nRULE-SET,mock.yaml,DIRECT\nFINAL,REJECT\n").unwrap();
+    let profile = parse_file(&conf, &ParseOptions::physical()).unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.to_path_buf(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.severity == Severity::Info),
+        "{:?}",
+        report.diagnostics
+    );
+    let rules: Vec<_> = report
+        .rules
+        .iter()
+        .map(|rule| {
+            (
+                rule.rule.rtype.as_str(),
+                rule.rule.value.as_deref().unwrap_or_default(),
+                rule.line,
+                rule.file.as_deref() == Some(dir.join("mock.yaml").as_path()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("DOMAIN-KEYWORD", "mock", Some(2), true),
+            ("DEST-PORT", "8080-8081", Some(3), true),
+            ("IP-CIDR6", "2001:db8::/32", Some(4), true),
+            ("PROCESS-NAME", "mock-app", Some(5), true),
+            ("FINAL", "", Some(3), false),
+        ]
+    );
+    assert!(
+        report.rules[2]
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag == "no-resolve")
+    );
+}
+
+#[test]
+fn unreadable_payload_lists_fail_the_rule_set() {
+    let dir = tempfile_dir();
+    fs::write(dir.join("broken.yaml"), "payload: example.test\n").unwrap();
+    let profile =
+        crate::profile::parse_physical_str("[Rule]\nRULE-SET,broken.yaml,DIRECT\nFINAL,REJECT\n")
+            .unwrap();
+    let diagnostics = validate_rulesets(
+        &profile,
+        &ExpandOptions {
+            base_dir: dir.to_path_buf(),
+            ..Default::default()
+        },
+    );
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Error
+            && diagnostic
+                .message
+                .contains("invalid RULE-SET payload list `broken.yaml`")
+    }));
+}

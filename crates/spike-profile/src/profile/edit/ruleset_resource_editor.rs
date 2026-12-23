@@ -14,6 +14,9 @@ pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, Str
     {
         return Err("ruleset resource exceeds the size limit or contains NUL bytes".into());
     }
+    if crate::profile::clash::is_payload(source) {
+        return payload_entries(source);
+    }
     let mut entries = Vec::new();
     for (index, raw) in source.split_inclusive('\n').enumerate() {
         let body = raw.trim();
@@ -41,10 +44,58 @@ pub fn ruleset_resource_entries(source: &str) -> Result<Vec<DomainSetEntry>, Str
     Ok(entries)
 }
 
+/// The items of a YAML payload list, each as the rule it reads as; an item
+/// without one carries why it is left out.
+fn payload_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
+    let members = crate::profile::clash::payload_members(source)
+        .map_err(|error| format!("line {}: {}", error.line, error.message))?;
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    Ok(members
+        .into_iter()
+        .map(|member| {
+            let raw_line = lines.get(member.line - 1).copied().unwrap_or_default();
+            let (value, parsed) = match member.body {
+                Ok(body) => {
+                    let parsed = parse_ruleset_definition(&body).and_then(|definition| {
+                        serialize_ruleset_definition(&definition)?;
+                        Ok(definition)
+                    });
+                    (body, parsed)
+                }
+                Err(reason) => (raw_line.trim().to_owned(), Err(reason)),
+            };
+            DomainSetEntry {
+                line: member.line,
+                raw_line: raw_line.to_owned(),
+                value,
+                rule_type: parsed
+                    .as_ref()
+                    .ok()
+                    .map(|definition| definition.rule_type.clone()),
+                error: parsed.as_ref().err().cloned(),
+                definition: parsed.ok(),
+                comment: None,
+            }
+        })
+        .collect())
+}
+
+/// Entry edits rewrite lines, which would break a payload list's YAML.
+fn reject_payload(source: &str) -> Result<(), String> {
+    if crate::profile::clash::is_payload(source) {
+        return Err("YAML payload lists cannot be edited entry by entry".into());
+    }
+    Ok(())
+}
+
 /// Rules kept behind `#` in a RULE-SET resource. `value` is the rule without
-/// the marker or its inline comment; other comments are not listed.
+/// the marker or its inline comment; other comments are not listed. A YAML
+/// payload list has none: its `#` lines are comments.
 pub fn ruleset_resource_disabled_entries(source: &str) -> Result<Vec<DomainSetEntry>, String> {
     ruleset_resource_entries(source)?;
+    if crate::profile::clash::is_payload(source) {
+        return Ok(Vec::new());
+    }
     Ok(source
         .split_inclusive('\n')
         .enumerate()
@@ -78,6 +129,7 @@ pub fn set_ruleset_resource_entry_enabled(
     expected_raw_line: &str,
     enabled: bool,
 ) -> Result<String, String> {
+    reject_payload(source)?;
     let entries = ruleset_resource_entries(source)?;
     let disabled = ruleset_resource_disabled_entries(source)?;
     let stale = || "ruleset source changed; reload before editing".to_owned();
@@ -118,6 +170,7 @@ pub fn edit_ruleset_resource_entry(
     mutation: RulesetProfileMutation,
 ) -> Result<String, String> {
     use crate::profile::line_ops::{detect_newline, split_line_ending, swap_physical_lines};
+    reject_payload(source)?;
     let entries = ruleset_resource_entries(source)?;
     let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_owned).collect();
     let checked = |line: usize, raw: &str| {
@@ -244,6 +297,39 @@ pub fn edit_ruleset_resource_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_lists_list_their_items_and_refuse_entry_edits() {
+        let source =
+            "# mock\npayload:\n  - '+.example.test'\n  - '*.one.example.test'\n  - DST-PORT,443\n";
+        let entries = ruleset_resource_entries(source).unwrap();
+        let listed: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.line, entry.value.as_str(), entry.error.is_some()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (3, "DOMAIN-SUFFIX,example.test", false),
+                (4, "- '*.one.example.test'", true),
+                (5, "DEST-PORT,443", false),
+            ]
+        );
+        assert_eq!(entries[0].raw_line, "  - '+.example.test'\n");
+        assert!(
+            ruleset_resource_disabled_entries(source)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            set_ruleset_resource_entry_enabled(source, 3, &entries[0].raw_line, false).is_err()
+        );
+        assert!(
+            ruleset_resource_entries("payload: example.test\n")
+                .unwrap_err()
+                .starts_with("line 1:")
+        );
+    }
 
     #[test]
     fn plain_entries_and_edits_preserve_physical_text_and_reject_injection() {
