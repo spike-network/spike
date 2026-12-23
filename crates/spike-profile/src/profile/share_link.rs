@@ -9,7 +9,7 @@ use base64::Engine as _;
 use serde::Serialize;
 
 pub use super::proxy_line::ImportedProxy;
-use crate::profile::clash::{YamlProxyList, yaml_proxy_list};
+use crate::profile::clash::{DialerProxy, YamlProxyList, yaml_proxy_list};
 use crate::profile::definition::{Definition, clean_name, client_fingerprint, vmess_cipher};
 
 /// The outcome for one non-empty input line, numbered from 1.
@@ -29,7 +29,7 @@ pub struct ShareLinkImport {
 /// tried as a Base64 subscription body holding the links. A YAML
 /// configuration's `proxies` list is imported proxy by proxy.
 pub fn import_share_links(text: &str) -> Vec<ShareLinkImport> {
-    match yaml_proxy_list(text) {
+    match yaml_proxy_list(text, DialerProxy::Underlying) {
         YamlProxyList::NotYaml => {}
         YamlProxyList::Invalid { line, error } => {
             return vec![ShareLinkImport {

@@ -5,9 +5,13 @@
 //! Name = type, server, port, …
 //! Name=type,server,port,…
 //! ```
-//! A full profile with a `[Proxy]` section is also accepted.
+//! A full profile with a `[Proxy]` section, and a YAML configuration's
+//! `proxies` list, are also accepted.
 
-use crate::profile::{ParseOptions, is_full_line_comment, parse_str, strip_inline_comment};
+use crate::profile::{
+    DialerProxy, ParseOptions, YamlProxyList, is_full_line_comment, parse_str,
+    strip_inline_comment, yaml_proxy_list,
+};
 use crate::runtime::provider::remote_cache::{self, RemoteCacheOptions};
 use anyhow::Result;
 use std::path::PathBuf;
@@ -50,6 +54,45 @@ impl Default for PolicyPathLoadOptions {
 pub struct ExternalProxy {
     pub name: String,
     pub body: String,
+    /// Why a YAML entry has no definition; such a proxy is skipped.
+    pub error: Option<String>,
+    /// Options of a YAML entry that were ignored.
+    pub notes: Vec<String>,
+}
+
+impl ExternalProxy {
+    fn new(name: String, body: String) -> Self {
+        Self {
+            name,
+            body,
+            error: None,
+            notes: Vec::new(),
+        }
+    }
+}
+
+/// A policy list's YAML `proxies`, or `None` for other lists. A
+/// `dialer-proxy` is rejected, as the group may rename the proxy it names.
+fn yaml_policy_list(text: &str) -> Option<Result<Vec<ExternalProxy>, ()>> {
+    match yaml_proxy_list(text, DialerProxy::Reject) {
+        YamlProxyList::NotYaml => None,
+        YamlProxyList::Invalid { .. } => Some(Err(())),
+        YamlProxyList::Proxies(list) => Some(Ok(list
+            .into_iter()
+            .map(|listed| {
+                let (body, error) = match listed.definition {
+                    Ok(body) => (body, None),
+                    Err(error) => (String::new(), Some(error)),
+                };
+                ExternalProxy {
+                    name: listed.name,
+                    body,
+                    error,
+                    notes: listed.notes,
+                }
+            })
+            .collect())),
+    }
 }
 
 /// Returns only the `[Proxy]` sections of a complete profile, so other
@@ -94,16 +137,16 @@ fn parse_proxy_sections(
 
 /// Parse policy-path text into proxy definitions.
 pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
+    if let Some(list) = yaml_policy_list(text) {
+        return list.unwrap_or_default();
+    }
     // Full profile with [Proxy]?
     if let Some(Ok(profile)) = parse_proxy_sections(text) {
         let mut out = Vec::new();
         for section in profile.sections_named("Proxy") {
             for entry in &section.entries {
                 if let crate::profile::Entry::Named { name, body, .. } = entry {
-                    out.push(ExternalProxy {
-                        name: name.clone(),
-                        body: body.clone(),
-                    });
+                    out.push(ExternalProxy::new(name.clone(), body.clone()));
                 }
             }
         }
@@ -133,10 +176,7 @@ pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
             if body.is_empty() {
                 continue;
             }
-            out.push(ExternalProxy {
-                name,
-                body: body.to_string(),
-            });
+            out.push(ExternalProxy::new(name, body.to_string()));
         }
     }
     out
@@ -146,6 +186,9 @@ pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
 /// interpreted as a policy list. Blank and comment-only lists are valid empty
 /// providers; arbitrary response bodies must not silently become empty lists.
 pub(crate) fn policy_list_is_malformed(text: &str) -> bool {
+    if let Some(list) = yaml_policy_list(text) {
+        return list.is_err();
+    }
     if let Some(profile) = parse_proxy_sections(text) {
         let Ok(profile) = profile else {
             return true;
@@ -458,6 +501,49 @@ FINAL,A
             "Mock = http, proxy.example.test, 8080\n"
         ));
         assert!(policy_list_is_malformed("unexpected response body\n"));
+    }
+
+    #[test]
+    fn yaml_lists_keep_each_proxy_with_its_outcome() {
+        let text = "\
+mixed-port: 7890
+proxies:
+  - {name: Mock A, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+  - {name: Mock B, type: trojan, server: proxy.example.test, port: 443, password: mock-pass, dialer-proxy: Mock A}
+  - {name: Mock C, type: http, server: 192.0.2.3, port: 8080, smux: {enabled: true}}
+rules:
+  - MATCH,DIRECT
+";
+        assert!(!policy_list_is_malformed(text));
+        let list = parse_policy_list(text);
+        let names = list
+            .iter()
+            .map(|proxy| proxy.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["Mock A", "Mock B", "Mock C"]);
+        assert_eq!(list[0].error, None);
+        assert!(
+            list[0].body.starts_with("ss, 192.0.2.1, 8388"),
+            "{}",
+            list[0].body
+        );
+        assert!(list[1].error.as_deref().unwrap().contains("`dialer-proxy`"));
+        assert_eq!(list[2].error, None);
+        assert_eq!(list[2].notes.len(), 1, "{:?}", list[2].notes);
+    }
+
+    #[test]
+    fn yaml_lists_are_malformed_only_when_unreadable() {
+        assert!(!policy_list_is_malformed("proxies: []\n"));
+        assert!(!policy_list_is_malformed("proxies:\n"));
+        assert!(parse_policy_list("proxies:\n").is_empty());
+        assert!(policy_list_is_malformed("proxies:\n  - {name: a\n"));
+        assert!(policy_list_is_malformed("proxies: none\n"));
+        assert!(parse_policy_list("proxies: none\n").is_empty());
+        // A configuration without its own proxies is not a policy list.
+        assert!(policy_list_is_malformed(
+            "mixed-port: 7890\nproxy-providers: {}\n"
+        ));
     }
 
     #[test]

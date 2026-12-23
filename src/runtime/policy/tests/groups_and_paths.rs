@@ -833,6 +833,55 @@ async fn policy_path_skips_entries_that_restate_builtin_policies() {
     table.validate_compiled_policy_names().unwrap();
 }
 
+#[tokio::test]
+async fn policy_path_loads_yaml_proxy_lists_and_skips_unconvertible_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sub.yaml"),
+        r#"mixed-port: 7890
+proxies:
+  - {name: DIRECT, type: direct}
+  - {name: Node A, type: http, server: 192.0.2.1, port: 8080, mptcp: true}
+  - {name: Node B, type: trojan, server: proxy.example.test, port: 443, password: mock-pass, dialer-proxy: Node A}
+  - {name: Node C, type: socks5, server: 192.0.2.3, port: 1080}
+  - {name: Other, type: vless, server: 192.0.2.4, port: 443, uuid: 00000000-0000-4000-8000-000000000001, flow: xtls-rprx-vision}
+rules:
+  - MATCH,DIRECT
+"#,
+    )
+    .unwrap();
+    let profile = parse_str(
+        "[Proxy Group]\nProvider = select, policy-path=sub.yaml, policy-regex-filter=^Node\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(report.ok(), "{:?}", report.errors);
+    // `Node B` names its dialer, which a policy list cannot reference; the
+    // filter drops `Other` before its conversion error counts.
+    assert_eq!(report.skipped_lines, 1);
+    assert_eq!(
+        table.find_group("Provider").unwrap().members,
+        ["Node A", "Node C"]
+    );
+    assert!(table.find_leaf("Node A").is_some());
+    table.validate_compiled_policy_names().unwrap();
+}
+
 #[test]
 fn include_other_group_preserves_separately_declared_group_member() {
     let profile = parse_str(

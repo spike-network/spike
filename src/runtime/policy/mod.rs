@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -34,6 +34,8 @@ use parse::*;
 pub use parse::{import_share_links, leaf_from_proxy_body, outbound_from_proxy_body};
 
 const POLICY_PATH_LOAD_CONCURRENCY: usize = 8;
+/// Distinct ignored YAML options logged per policy list.
+const MAX_LOGGED_IGNORED_OPTIONS: usize = 16;
 pub const SMART_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(test)]
@@ -1107,14 +1109,15 @@ impl PolicyTable {
                     fetch_policy,
                 )
                 .await;
-                if let Ok((text, _)) = &result && policy_list_is_malformed(text)
+                let malformed = matches!(&result, Ok((text, _)) if policy_list_is_malformed(text));
+                if malformed
                     && let Some(generation) = &fetch_policy.cache_generation {
                     generation.record_provider_load("policy-path", &path,
                         Some("Provider returned a malformed policy list.".into()));
                 }
                 if let Some(progress) = progress {
                     let (status, error) = match &result {
-                        Ok((text, _)) if policy_list_is_malformed(text) => (
+                        Ok(_) if malformed => (
                             ControlProviderRefreshItemStatus::Failed,
                             Some(bounded_provider_refresh_item_error(format!(
                                 "{group_name}: {display_path}: provider returned a malformed policy list"
@@ -1139,7 +1142,7 @@ impl PolicyTable {
                         error,
                     });
                 }
-                (group_name, gdef, display_path, result)
+                (group_name, gdef, display_path, result, malformed)
             })
         }))
         .buffered(POLICY_PATH_LOAD_CONCURRENCY);
@@ -1169,7 +1172,7 @@ impl PolicyTable {
             .collect();
         let mut next_name_suffixes = HashMap::new();
 
-        for (group_name, gdef, display_path, result) in loads {
+        for (group_name, gdef, display_path, result, malformed) in loads {
             match result {
                 Ok((text, source)) => {
                     contents.insert(
@@ -1177,13 +1180,14 @@ impl PolicyTable {
                         (blake3::hash(text.as_bytes()), text.len()),
                     );
                     let list = parse_policy_list(&text);
-                    if list.is_empty() && policy_list_is_malformed(&text) {
+                    if list.is_empty() && malformed {
                         report.errors.push(format!(
                             "{group_name}: {display_path}: provider returned a malformed policy list"
                         ));
                         continue;
                     }
                     let mut added = 0usize;
+                    let mut ignored_options = BTreeSet::new();
                     for ext in list {
                         // Subscriptions often restate built-in policies such as
                         // `DIRECT = direct`; those stay built-in, not members.
@@ -1194,6 +1198,17 @@ impl PolicyTable {
                         if !name_matches_filter(&ext.name, gdef.policy_regex_filter.as_deref()) {
                             continue;
                         }
+                        if let Some(error) = &ext.error {
+                            report.skipped_lines += 1;
+                            tracing::warn!(
+                                group = %group_name,
+                                proxy = %ext.name,
+                                error = %error,
+                                "skip unsupported external proxy"
+                            );
+                            continue;
+                        }
+                        ignored_options.extend(ext.notes);
                         let (mut name, body) = apply_external_modifiers(
                             &ext.name,
                             &ext.body,
@@ -1236,6 +1251,9 @@ impl PolicyTable {
                                 );
                             }
                         }
+                    }
+                    for note in ignored_options.iter().take(MAX_LOGGED_IGNORED_OPTIONS) {
+                        tracing::warn!(group = %group_name, path = %display_path, "{note}");
                     }
                     report.groups_loaded += 1;
                     report.proxies_added += added;

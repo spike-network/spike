@@ -33,12 +33,21 @@ pub enum YamlProxyList {
     Proxies(Vec<ListedProxy>),
 }
 
-/// Reads the `proxies` list of a YAML configuration. A `dialer-proxy`
-/// becomes `underlying-proxy`, naming another proxy of the profile.
+/// What a listed proxy's `dialer-proxy` becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialerProxy {
+    /// `underlying-proxy`, naming another proxy of the profile.
+    Underlying,
+    /// An error: the list is loaded as a policy group's members, whose names
+    /// the group may prefix or suffix.
+    Reject,
+}
+
+/// Reads the `proxies` list of a YAML configuration.
 ///
 /// Only a text with a top-level `proxies:` line is parsed as YAML, so other
 /// texts are not parsed twice.
-pub fn yaml_proxy_list(text: &str) -> YamlProxyList {
+pub fn yaml_proxy_list(text: &str, dialer: DialerProxy) -> YamlProxyList {
     if !has_proxies_key(text) {
         return YamlProxyList::NotYaml;
     }
@@ -68,18 +77,23 @@ pub fn yaml_proxy_list(text: &str) -> YamlProxyList {
         items
             .iter()
             .filter(|item| !item.is_null())
-            .map(listed_proxy)
+            .map(|item| listed_proxy(item, dialer))
             .collect(),
     )
 }
 
-fn listed_proxy(item: &Node) -> ListedProxy {
+fn listed_proxy(item: &Node, dialer: DialerProxy) -> ListedProxy {
     let name = proxy::proxy_name(item).map(clean_name).unwrap_or_default();
     let mut notes = Vec::new();
     let definition = proxy::convert(item).and_then(|converted| {
         notes = converted.notes;
         let mut definition = converted.definition;
         if let Some(underlying) = converted.dialer {
+            if dialer == DialerProxy::Reject {
+                return Err("`dialer-proxy` is not supported in a policy list; set \
+                            `underlying-proxy` on the group instead"
+                    .into());
+            }
             definition.param("underlying-proxy", &clean_name(&underlying))?;
         }
         if name.is_empty() {
@@ -112,25 +126,30 @@ fn has_proxies_key(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn yaml_proxy_list_for_import(text: &str) -> YamlProxyList {
+        yaml_proxy_list(text, DialerProxy::Underlying)
+    }
+
     #[test]
     fn reads_only_texts_with_a_top_level_proxies_key() {
         assert_eq!(
-            yaml_proxy_list("Node = ss, 192.0.2.1, 1\n"),
+            yaml_proxy_list_for_import("Node = ss, 192.0.2.1, 1\n"),
             YamlProxyList::NotYaml
         );
         assert_eq!(
-            yaml_proxy_list("rules:\n  - MATCH,DIRECT\n"),
+            yaml_proxy_list_for_import("rules:\n  - MATCH,DIRECT\n"),
             YamlProxyList::NotYaml
         );
         assert_eq!(
-            yaml_proxy_list("\u{feff}proxies:\n"),
+            yaml_proxy_list_for_import("\u{feff}proxies:\n"),
             YamlProxyList::Proxies(Vec::new())
         );
         assert_eq!(
-            yaml_proxy_list("proxies: []\n"),
+            yaml_proxy_list_for_import("proxies: []\n"),
             YamlProxyList::Proxies(Vec::new())
         );
-        let YamlProxyList::Invalid { line, error } = yaml_proxy_list("proxies:\n  - {name: a\n")
+        let YamlProxyList::Invalid { line, error } =
+            yaml_proxy_list_for_import("proxies:\n  - {name: a\n")
         else {
             panic!("expected an error");
         };
@@ -139,7 +158,7 @@ mod tests {
             "{line} {error}"
         );
         assert_eq!(
-            yaml_proxy_list("proxies: none\n"),
+            yaml_proxy_list_for_import("proxies: none\n"),
             YamlProxyList::Invalid {
                 line: 1,
                 error: "`proxies` must be a list, not a scalar".into()
@@ -161,7 +180,7 @@ proxies:
   - {name: B, type: vless, server: 192.0.2.1, port: 443, uuid: 00000000-0000-4000-8000-000000000001, flow: xtls-rprx-vision}
   - {name: C, type: ss, server: 192.0.2.2, port: 8388, cipher: aes-128-gcm, password: p, smux: {enabled: true}}
 ";
-        let YamlProxyList::Proxies(list) = yaml_proxy_list(text) else {
+        let YamlProxyList::Proxies(list) = yaml_proxy_list_for_import(text) else {
             panic!("expected proxies");
         };
         assert_eq!(list.len(), 3);
@@ -173,5 +192,17 @@ proxies:
         assert_eq!((list[1].line, list[1].name.as_str()), (9, "B"));
         assert!(list[1].definition.as_ref().unwrap_err().contains("flow"));
         assert_eq!(list[2].notes.len(), 1, "{:?}", list[2].notes);
+
+        let YamlProxyList::Proxies(members) = yaml_proxy_list(text, DialerProxy::Reject) else {
+            panic!("expected proxies");
+        };
+        assert!(
+            members[0]
+                .definition
+                .as_ref()
+                .unwrap_err()
+                .contains("`dialer-proxy`")
+        );
+        assert_eq!(members[2], list[2]);
     }
 }
