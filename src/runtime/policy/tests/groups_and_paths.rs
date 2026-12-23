@@ -1054,6 +1054,50 @@ fn imported_share_links_build_runtime_outbounds() {
 }
 
 #[test]
+fn imported_yaml_proxies_build_runtime_outbounds() {
+    let text = r#"
+proxies:
+  - {name: SS, type: ss, server: 192.0.2.1, port: 8388, cipher: aes-128-gcm, password: mock-pass, udp: true, plugin: obfs, plugin-opts: {mode: http, host: cover.example.test}}
+  - {name: SS TLS, type: ss, server: 192.0.2.1, port: 443, cipher: 2022-blake3-aes-128-gcm, password: AAAAAAAAAAAAAAAAAAAAAA==, plugin: shadow-tls, plugin-opts: {host: cover.example.test, password: mock-secret, version: 3}}
+  - name: VMess
+    type: vmess
+    server: proxy.example.test
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    alterId: 0
+    cipher: auto
+    tls: true
+    servername: cover.example.test
+    network: ws
+    ws-opts: {path: /ws, headers: {Host: cover.example.test}, v2ray-http-upgrade: true}
+    client-fingerprint: chrome
+  - {name: VLESS, type: vless, server: proxy.example.test, port: 443, uuid: 00000000-0000-4000-8000-000000000001, tls: true, servername: cover.example.test, reality-opts: {public-key: CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk, short-id: "0102"}, client-fingerprint: chrome}
+  - {name: Trojan, type: trojan, server: proxy.example.test, port: 443, password: mock-pass, sni: cover.example.test, skip-cert-verify: true, alpn: [h2, http/1.1]}
+  - {name: Snell, type: snell, server: 192.0.2.2, port: 8000, psk: mock-secret, version: 4, udp: true, obfs-opts: {mode: http, host: cover.example.test}}
+  - {name: HTTP, type: http, server: 192.0.2.3, port: 443, tls: true, username: mock-user, password: mock-pass, headers: {X-Mock: one}}
+  - {name: SOCKS, type: socks5, server: 192.0.2.3, port: 1080, username: mock-user, password: mock-pass, udp: true, dialer-proxy: HTTP}
+  - {name: Hysteria, type: hysteria2, server: proxy.example.test, ports: "443,8000-9000", hop-interval: 30, password: mock-pass, up: 30 Mbps, down: 200, obfs: salamander, obfs-password: mock-secret}
+  - {name: TUIC, type: tuic, server: proxy.example.test, ip: 203.0.113.9, port: 443, uuid: 00000000-0000-4000-8000-000000000001, password: mock-pass, alpn: [h3]}
+  - {name: AnyTLS, type: anytls, server: proxy.example.test, port: 443, password: mock-pass, client-fingerprint: safari, ip-version: ipv4-prefer, tfo: true}
+  - {name: SSH, type: ssh, server: 192.0.2.4, port: 22, username: mock-user, password: mock-pass}
+"#;
+    let imports = crate::runtime::import_share_links(text);
+    assert_eq!(imports.len(), 12);
+    for import in &imports {
+        let proxy = import
+            .proxy
+            .as_ref()
+            .unwrap_or_else(|| panic!("{import:?}"));
+        outbound_from_proxy_body(&proxy.definition).unwrap();
+    }
+    assert_eq!(imports[1].line, 4);
+    match outbound_from_proxy_body(&imports[2].proxy.as_ref().unwrap().definition).unwrap() {
+        Outbound::Vmess { ws, .. } => assert!(ws.http_upgrade),
+        _ => panic!("expected vmess"),
+    }
+}
+
+#[test]
 fn dns_to_the_own_wireguard_address_is_answered_locally() {
     let profile = parse_str(
         "[Proxy]\nTunnel = wireguard, section-name=mock-tunnel\n\

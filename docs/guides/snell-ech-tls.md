@@ -29,6 +29,6 @@ UDP 使用同一 Identity v2 首包和 v4 UDP-over-TCP framing，不使用复用
 限制：stock rustls 将内层 ALPN 同时暴露在外层 ClientHello；不维护私有 TLS 补丁。
 当前验收为 RFC HPKE 向量、合成 ECH ClientHello 解密及进程内 mock 数据面测试，
 没有使用真实节点，尚未获得外部 reference、长期 soak 或生产互操作证据。
-Core 当前不导入 Clash YAML 节点，因此本项不新增 YAML 转换器或控制平面。
+YAML 节点导入只把 `obfs-opts` 的 `http` / `tls` 映射为 `obfs`，不生成 `ech-tls`；该模式须在 profile 中显式书写。
 
 参见 [ECH 传输](../reference/ech-transport.md) 和 [Identity v2](../reference/snell-identity-v2.md)。

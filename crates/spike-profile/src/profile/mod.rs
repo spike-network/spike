@@ -6,8 +6,11 @@ mod anytls_cdn;
 mod ast;
 #[path = "edit/base.rs"]
 mod base;
+mod clash;
 #[path = "model/comment.rs"]
 mod comment;
+#[path = "edit/definition.rs"]
+mod definition;
 #[path = "model/device.rs"]
 mod device;
 #[path = "policy_edit/dhcp_editor.rs"]
@@ -118,6 +121,7 @@ pub use base::{
     local_profile_copy, new_profile_source, parse_proxy_definition, proxy_profile_entries,
     serialize_proxy_definition, update_proxy_profile_entry,
 };
+pub use clash::{ListedProxy, YamlProxyList, yaml_proxy_list};
 pub use comment::{
     is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,
 };

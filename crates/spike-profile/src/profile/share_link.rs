@@ -1,5 +1,5 @@
-//! Converts `ss://`, `vmess://`, `trojan://` and `vless://` share links, and
-//! pasted `[Proxy]` lines, into proxy definitions.
+//! Converts `ss://`, `vmess://`, `trojan://` and `vless://` share links,
+//! pasted `[Proxy]` lines and YAML `proxies` lists into proxy definitions.
 //!
 //! A link either becomes a definition every runtime parameter of which keeps
 //! the link's meaning, or it is rejected with the reason; transports and
@@ -9,7 +9,8 @@ use base64::Engine as _;
 use serde::Serialize;
 
 pub use super::proxy_line::ImportedProxy;
-use crate::profile::base::encode_token;
+use crate::profile::clash::{YamlProxyList, yaml_proxy_list};
+use crate::profile::definition::{Definition, clean_name, client_fingerprint, vmess_cipher};
 
 /// The outcome for one non-empty input line, numbered from 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -19,11 +20,48 @@ pub struct ShareLinkImport {
     pub proxy: Option<ImportedProxy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Options of the source that were ignored, when the proxy was imported.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Imports every link in `text`, one per line. Text without any link is
-/// tried as a Base64 subscription body holding the links.
+/// tried as a Base64 subscription body holding the links. A YAML
+/// configuration's `proxies` list is imported proxy by proxy.
 pub fn import_share_links(text: &str) -> Vec<ShareLinkImport> {
+    match yaml_proxy_list(text) {
+        YamlProxyList::NotYaml => {}
+        YamlProxyList::Invalid { line, error } => {
+            return vec![ShareLinkImport {
+                line,
+                proxy: None,
+                error: Some(error),
+                warnings: Vec::new(),
+            }];
+        }
+        YamlProxyList::Proxies(list) => {
+            return list
+                .into_iter()
+                .map(|listed| match listed.definition {
+                    Ok(definition) => ShareLinkImport {
+                        line: listed.line,
+                        proxy: Some(ImportedProxy {
+                            name: listed.name,
+                            definition,
+                        }),
+                        error: None,
+                        warnings: listed.notes,
+                    },
+                    Err(error) => ShareLinkImport {
+                        line: listed.line,
+                        proxy: None,
+                        error: Some(error),
+                        warnings: Vec::new(),
+                    },
+                })
+                .collect();
+        }
+    }
     let decoded;
     let text = if text.contains("://") {
         text
@@ -44,11 +82,13 @@ pub fn import_share_links(text: &str) -> Vec<ShareLinkImport> {
                 line: index + 1,
                 proxy: Some(proxy),
                 error: None,
+                warnings: Vec::new(),
             },
             Err(error) => ShareLinkImport {
                 line: index + 1,
                 proxy: None,
                 error: Some(error),
+                warnings: Vec::new(),
             },
         })
         .collect()
@@ -150,45 +190,16 @@ impl Link {
     }
 }
 
-/// Builds `type, server, port, key=value, ...` with each field encoded.
-struct Definition {
-    fields: Vec<String>,
-}
-
-impl Definition {
-    fn new(kind: &str, host: &str, port: u16) -> Result<Self, String> {
-        Ok(Self {
-            fields: vec![kind.into(), encode_token(host)?, port.to_string()],
-        })
-    }
-
-    fn param(&mut self, key: &str, value: &str) -> Result<(), String> {
-        self.fields.push(format!("{key}={}", encode_token(value)?));
-        Ok(())
-    }
-
-    fn optional(&mut self, key: &str, value: Option<&str>) -> Result<(), String> {
-        match value {
-            Some(value) => self.param(key, value),
-            None => Ok(()),
-        }
-    }
-
-    fn finish(self, name: &str, host: &str, port: u16) -> ImportedProxy {
-        ImportedProxy {
-            name: proxy_name(name, host, port),
-            definition: self.fields.join(", "),
-        }
+fn finish(definition: Definition, name: &str, host: &str, port: u16) -> ImportedProxy {
+    ImportedProxy {
+        name: proxy_name(name, host, port),
+        definition: definition.body(),
     }
 }
 
 /// Proxy names end at the first `=`, so it and control characters are replaced.
 fn proxy_name(name: &str, host: &str, port: u16) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| if c == '=' || c.is_control() { ' ' } else { c })
-        .collect();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = clean_name(name);
     if cleaned.is_empty() {
         if host.contains(':') {
             format!("[{host}]:{port}")
@@ -287,7 +298,7 @@ fn shadowsocks(link: &str) -> Result<ImportedProxy, String> {
             }
         }
     }
-    Ok(definition.finish(&name, &parsed.host, parsed.port))
+    Ok(finish(definition, &name, &parsed.host, parsed.port))
 }
 
 /// Transport fields shared by the URI forms of VMess, Trojan and VLESS.
@@ -330,38 +341,6 @@ fn tls_params(
         definition.param("skip-cert-verify", "true")?;
     }
     client_fingerprint(definition, fingerprint)
-}
-
-/// Maps a link's `fp` to `client-fingerprint`: an exact profile value, or a
-/// browser family after an optional `hello` prefix and before the first `_`
-/// (`HelloChrome_Auto` is Chromium). `auto` is the default and is omitted.
-fn client_fingerprint(definition: &mut Definition, value: Option<&str>) -> Result<(), String> {
-    let Some(value) = value.map(|value| value.trim().to_ascii_lowercase()) else {
-        return Ok(());
-    };
-    let mapped = match value.as_str() {
-        exact @ ("auto" | "none" | "apple-26" | "chromium-155") => exact,
-        // Older profile spellings of the Chromium template.
-        "chrome133" | "chrome-133" => "chromium-155",
-        _ => {
-            let family = value.strip_prefix("hello").unwrap_or(&value);
-            match family.split('_').next().unwrap_or_default() {
-                "360" | "android" | "chrome" | "edge" | "qq" => "chromium-155",
-                "ios" | "safari" => "apple-26",
-                "firefox" | "golang" | "random" | "randomized" | "randomizedalpn"
-                | "randomizednoalpn" | "unsafe" => "auto",
-                _ => {
-                    return Err(format!(
-                        "unknown TLS client fingerprint `{value}` in the link"
-                    ));
-                }
-            }
-        }
-    };
-    if mapped != "auto" {
-        definition.param("client-fingerprint", mapped)?;
-    }
-    Ok(())
 }
 
 /// `vmess://base64(JSON)` as most clients share it, or the URI form.
@@ -421,7 +400,12 @@ fn vmess(link: &str) -> Result<ImportedProxy, String> {
         }
         Some(other) => return Err(format!("the vmess `{other}` security is not supported")),
     }
-    Ok(definition.finish(&field("ps").unwrap_or_default(), &host, port))
+    Ok(finish(
+        definition,
+        &field("ps").unwrap_or_default(),
+        &host,
+        port,
+    ))
 }
 
 fn vmess_uri(link: &str) -> Result<ImportedProxy, String> {
@@ -433,17 +417,7 @@ fn vmess_uri(link: &str) -> Result<ImportedProxy, String> {
     vmess_cipher(&mut definition, parsed.get("encryption"))?;
     definition.param("vmess-aead", "true")?;
     transport_and_security(&parsed, &mut definition, true)?;
-    Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
-}
-
-fn vmess_cipher(definition: &mut Definition, cipher: Option<&str>) -> Result<(), String> {
-    match cipher.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("auto") => Ok(()),
-        Some(cipher @ ("aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305")) => {
-            definition.param("encrypt-method", cipher)
-        }
-        Some(other) => Err(format!("the vmess `{other}` cipher is not supported")),
-    }
+    Ok(finish(definition, &parsed.name, &parsed.host, parsed.port))
 }
 
 /// Applies `type`/`host`/`path` and `security`/`sni`/`alpn`/`allowInsecure`.
@@ -508,7 +482,7 @@ fn trojan(link: &str) -> Result<ImportedProxy, String> {
         parsed.flag("allowInsecure") || parsed.flag("insecure"),
         parsed.fingerprint(),
     )?;
-    Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
+    Ok(finish(definition, &parsed.name, &parsed.host, parsed.port))
 }
 
 /// `vless://uuid@host:port?security=tls&type=ws...#name`.
@@ -563,7 +537,7 @@ fn vless(link: &str) -> Result<ImportedProxy, String> {
         }
         transport_and_security(&parsed, &mut definition, true)?;
     }
-    Ok(definition.finish(&parsed.name, &parsed.host, parsed.port))
+    Ok(finish(definition, &parsed.name, &parsed.host, parsed.port))
 }
 
 #[cfg(test)]
