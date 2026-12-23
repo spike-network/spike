@@ -1223,7 +1223,7 @@ impl ControlPlane {
                 && path.is_file(),
             "profile is unavailable"
         );
-        let options = crate::profile::ParseOptions::default();
+        let options = crate::runtime::profile_import::installed_profile_options();
         if !crate::runtime::provider::remote_include::has_remote_includes(path, &options)
             .map_err(|_| anyhow!("profile is invalid"))?
         {

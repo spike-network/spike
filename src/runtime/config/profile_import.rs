@@ -24,25 +24,47 @@ pub struct ProfileImportPlan {
     pub files: Vec<ProfileImportFile>,
 }
 
+/// Options for a document installed as a named profile: the runtime reads a
+/// YAML configuration as the profile it converts to.
+pub(crate) fn installed_profile_options() -> ParseOptions {
+    ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::default()
+    }
+}
+
+/// Names of a profile's own file: the `.conf` name it is installed under, and
+/// the extensions an imported file may carry.
+const PROFILE_EXTENSION: &str = "conf";
+const YAML_EXTENSIONS: [&str; 2] = ["yaml", "yml"];
+
 pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
     let path = path
         .canonicalize()
         .context("profile source is unreadable")?;
     let base = path.parent().context("profile has no parent directory")?;
-    let main_file = path.file_name().context("profile has no file name")?;
+    let source_name = PathBuf::from(path.file_name().context("profile has no file name")?);
+    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let yaml_file = YAML_EXTENSIONS
+        .iter()
+        .any(|yaml| extension.eq_ignore_ascii_case(yaml));
     ensure!(
-        path.extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("conf")),
-        "import requires a .conf profile"
+        yaml_file || extension.eq_ignore_ascii_case(PROFILE_EXTENSION),
+        "import requires a .conf profile or a .yaml / .yml configuration"
     );
+    // Named profiles are `.conf` files; a YAML file installs under that name.
+    let main_file = if yaml_file {
+        source_name.with_extension(PROFILE_EXTENSION)
+    } else {
+        source_name.clone()
+    };
     let mut snapshots = BTreeMap::new();
-    let options = ParseOptions::default();
+    let options = installed_profile_options();
     let first = profile::parse_file(&path, &options)?;
     let (module_profile, module_sources) =
         profile::profile_local_module_import(first.clone(), &path, &options)?;
     let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();
     paths.extend(module_sources);
-    paths.insert(path.clone());
     let mut sets = Vec::new();
     collect_resources(
         &module_profile,
@@ -87,6 +109,9 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
         }
         insert_snapshot(&mut snapshots, relative, bytes, &mut total)?;
     }
+    // A YAML file installed under its `.conf` name keeps its own name only
+    // when one of its resources reads it.
+    let root_is_resource = !paths.insert(path.clone());
     for file in paths {
         let relative = portable_path(base, &file)?;
         let bytes = read_file(&file)?;
@@ -114,8 +139,22 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
             "profile sources changed during import planning"
         );
     }
+    if main_file != source_name {
+        ensure!(
+            !snapshots.contains_key(&main_file),
+            "the configuration uses `{}`, the name it would be installed under; rename one of them before importing",
+            main_file.display()
+        );
+        let root = if root_is_resource {
+            snapshots.get(&source_name).cloned()
+        } else {
+            snapshots.remove(&source_name)
+        }
+        .context("profile import snapshot is missing its configuration")?;
+        snapshots.insert(main_file.clone(), root);
+    }
     Ok(ProfileImportPlan {
-        main_file: PathBuf::from(main_file),
+        main_file,
         files: snapshots
             .into_iter()
             .map(|(relative_path, bytes)| ProfileImportFile {
@@ -147,7 +186,7 @@ pub fn plan_downloaded_profile(
         text,
         &ParseOptions {
             expand_includes: false,
-            ..ParseOptions::default()
+            ..installed_profile_options()
         },
     )
     .context("downloaded profile is invalid")?;
@@ -158,10 +197,13 @@ pub fn plan_downloaded_profile(
         .and_then(|(_, rest)| rest.split_once('/'))
         .and_then(|(_, path)| path.rsplit('/').next())
         .unwrap_or("");
-    let stem = segment
-        .get(segment.len().saturating_sub(5)..)
-        .filter(|ext| ext.eq_ignore_ascii_case(".conf"))
-        .map_or(segment, |_| &segment[..segment.len() - 5]);
+    let stem = std::iter::once(PROFILE_EXTENSION)
+        .chain(YAML_EXTENSIONS)
+        .find_map(|extension| {
+            let (stem, ext) = segment.rsplit_once('.')?;
+            ext.eq_ignore_ascii_case(extension).then_some(stem)
+        })
+        .unwrap_or(segment);
     let stem: String = stem
         .chars()
         .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\' | ':'))
@@ -785,6 +827,121 @@ mod tests {
         assert_eq!(files[Path::new("Example.conf")], source);
         assert_eq!(files[Path::new("body.bin")], [0, 255, 1]);
         assert!(files.contains_key(Path::new("parts/nested.list")));
+    }
+
+    fn decoded(plan: ProfileImportPlan) -> BTreeMap<PathBuf, Vec<u8>> {
+        plan.files
+            .into_iter()
+            .map(|file| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(file.data_base64)
+                    .unwrap();
+                (file.relative_path, bytes)
+            })
+            .collect()
+    }
+
+    const YAML_CONFIG: &[u8] = b"mixed-port: 7890\nproxy-providers:\n  nodes: {type: file, path: nodes.yaml}\n  remote: {type: http, url: 'https://config.example.test/nodes', path: cache/remote.yaml}\nproxy-groups:\n  - {name: Proxy, type: select, use: [nodes]}\nrule-providers:\n  blocked: {type: file, behavior: domain, path: rules/blocked.yaml}\n  online: {type: http, behavior: domain, url: 'https://config.example.test/rules', path: cache/rules.yaml}\nrules:\n  - RULE-SET,blocked,REJECT\n  - RULE-SET,online,REJECT\n  - MATCH,Proxy\n";
+
+    #[test]
+    fn import_installs_yaml_configurations_as_conf_profiles() {
+        let fixture = Fixture::new();
+        fixture.write("nodes.yaml", b"proxies: []\n");
+        fixture.write("rules/blocked.yaml", b"payload:\n  - '+.example.test'\n");
+        for name in ["config.yaml", "Other.YML"] {
+            let root = fixture.write(name, YAML_CONFIG);
+            let plan = plan_profile_import(&root).unwrap();
+            let main = Path::new(name).with_extension("conf");
+            assert_eq!(plan.main_file, main);
+            let files = decoded(plan);
+            assert_eq!(
+                files.keys().map(PathBuf::as_path).collect::<Vec<_>>(),
+                [
+                    main.as_path(),
+                    Path::new("nodes.yaml"),
+                    Path::new("rules/blocked.yaml")
+                ]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+            );
+            assert_eq!(files[&main], YAML_CONFIG);
+        }
+        for name in ["Example.conf", "Upper.CONF"] {
+            let root = fixture.write(name, YAML_CONFIG);
+            assert_eq!(
+                plan_profile_import(&root).unwrap().main_file,
+                Path::new(name)
+            );
+        }
+        let root = fixture.write("notes.txt", YAML_CONFIG);
+        assert!(plan_profile_import(&root).is_err());
+        let root = fixture.write("broken.yaml", b"mixed-port: [\n");
+        assert!(plan_profile_import(&root).is_err());
+    }
+
+    #[test]
+    fn yaml_imports_keep_files_that_share_the_installed_name() {
+        let fixture = Fixture::new();
+        let source = b"rule-providers:\n  local: {type: file, behavior: classical, path: config.conf}\nrules:\n  - RULE-SET,local,DIRECT\n  - MATCH,DIRECT\n";
+        fixture.write("config.conf", b"payload:\n  - DOMAIN,example.test\n");
+        let root = fixture.write("config.yaml", source);
+        let error = plan_profile_import(&root).err().unwrap().to_string();
+        assert!(error.contains("config.conf"), "{error}");
+        let source = b"rule-providers:\n  local: {type: file, behavior: classical, path: self.yaml}\nrules:\n  - RULE-SET,local,DIRECT\n  - MATCH,DIRECT\n";
+        let root = fixture.write("self.yaml", source);
+        let files = decoded(plan_profile_import(&root).unwrap());
+        assert_eq!(files[Path::new("self.conf")], source);
+        assert_eq!(files[Path::new("self.yaml")], source);
+    }
+
+    #[test]
+    fn downloaded_yaml_configurations_install_as_conf_profiles() {
+        let fixture = Fixture::new();
+        let text = std::str::from_utf8(YAML_CONFIG).unwrap();
+        for (url, expected) in [
+            (
+                "https://config.example.test/sub/Clash.YAML?token=mock-secret",
+                "Clash.conf",
+            ),
+            ("https://config.example.test/home.yml", "home.conf"),
+            (
+                "https://config.example.test/subscribe?target=yaml",
+                "subscribe.conf",
+            ),
+        ] {
+            let plan = plan_downloaded_profile(url, text, &fixture.0).unwrap();
+            assert_eq!(plan.main_file, Path::new(expected), "{url}");
+            assert_eq!(decoded(plan)[Path::new(expected)], YAML_CONFIG);
+        }
+        assert!(
+            plan_downloaded_profile(
+                "https://config.example.test/a.yaml",
+                "mixed-port: [\n",
+                &fixture.0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn installed_yaml_profiles_have_no_includes_to_prefetch() {
+        let fixture = Fixture::new();
+        let has_remote_includes = |path: &Path| {
+            crate::runtime::provider::remote_include::has_remote_includes(
+                path,
+                &installed_profile_options(),
+            )
+            .unwrap()
+        };
+        assert!(!has_remote_includes(
+            &fixture.write("Config.conf", YAML_CONFIG)
+        ));
+        assert!(has_remote_includes(&fixture.write(
+            "Example.conf",
+            b"[Proxy]\n#!include https://config.example.test/proxies.dconf\n",
+        )));
     }
 
     #[test]
