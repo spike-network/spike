@@ -1034,7 +1034,7 @@ fn text_payload_lists_expand_one_item_per_line() {
     let mut remote = std::collections::HashMap::new();
     remote.insert(
         "https://rules.example.test/mock.txt".into(),
-        "203.0.113.0/24\n".into(),
+        "payload:\n203.0.113.0/24\n".into(),
     );
     let report = expand_profile_rules(
         &profile,
@@ -1063,7 +1063,7 @@ fn text_payload_lists_expand_one_item_per_line() {
             ("DOMAIN-KEYWORD", "mock", "DIRECT", Some(3)),
             ("DEST-PORT", "8080", "DIRECT", Some(4)),
             ("IP-CIDR", "192.0.2.0/24", "DIRECT", Some(7)),
-            ("IP-CIDR", "203.0.113.0/24", "REJECT", Some(1)),
+            ("IP-CIDR", "203.0.113.0/24", "REJECT", Some(2)),
             ("FINAL", "", "REJECT", Some(4)),
         ]
     );
@@ -1088,12 +1088,21 @@ fn text_payload_lists_expand_one_item_per_line() {
         .collect();
     assert_eq!(
         warnings,
-        [(
-            Severity::Warning,
-            Some(6),
-            "RULE-SET `mock.list` line 6: the item is left out: \
-             `'*.one.example.test'` is not supported"
-        )]
+        [
+            (
+                Severity::Warning,
+                Some(6),
+                "RULE-SET `mock.list` line 6: the item is left out: \
+                 `'*.one.example.test'` is not supported"
+            ),
+            // A declared text list is not read by its first line.
+            (
+                Severity::Warning,
+                Some(1),
+                "RULE-SET `https://rules.example.test/mock.txt` line 1: the item is left out: \
+                 `payload:` is not a domain"
+            ),
+        ]
     );
     assert_eq!(
         report

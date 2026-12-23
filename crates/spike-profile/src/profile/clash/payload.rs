@@ -139,7 +139,12 @@ fn domain(text: &str) -> Result<String, String> {
         // `*` stands for one label, which no profile rule matches exactly.
         return Err(format!("`{text}` is not supported"));
     }
-    if name.contains(char::is_whitespace) {
+    // A port, a quote or a key such as `payload:` would make a rule that
+    // never matches.
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
         return Err(format!("`{text}` is not a domain"));
     }
     Ok(match kind {
@@ -179,6 +184,8 @@ mod tests {
                     \x20 - GEOIP,LAN\n\
                     \x20 - GEOSITE,mock\n\
                     \x20 - [nested]\n\
+                    \x20 - example.test:443\n\
+                    \x20 - xn--mock-test_1.example.test.\n\
                     \x20 -\n";
         let members: Vec<_> = members(text)
             .unwrap()
@@ -201,7 +208,12 @@ mod tests {
         assert!(members[12].1.is_err());
         assert_eq!(members[13].0, 15);
         assert!(members[13].1.is_err());
-        assert_eq!(members.len(), 14);
+        assert_eq!(
+            members[14],
+            (16, Err("`example.test:443` is not a domain".to_string()))
+        );
+        assert_eq!(members[15], ok(17, "DOMAIN,xn--mock-test_1.example.test."));
+        assert_eq!(members.len(), 16);
     }
 
     #[test]
@@ -215,6 +227,7 @@ mod tests {
                     DOMAIN-KEYWORD,mock\n\
                     DST-PORT,8080\n\
                     '+.quoted.example.test'\n\
+                    payload:\n\
                     example.test # trailing\n";
         let members: Vec<_> = text_members(text)
             .into_iter()
@@ -227,11 +240,11 @@ mod tests {
         assert_eq!(members[3], ok(7, "DOMAIN-KEYWORD,mock"));
         assert_eq!(members[4], ok(8, "DEST-PORT,8080"));
         // Text items are not quoted, and lines carry no trailing comments.
-        for (index, line) in [(5, 9), (6, 10)] {
+        for (index, line) in [(5, 9), (6, 10), (7, 11)] {
             assert_eq!(members[index].0, line);
             assert!(members[index].1.is_err(), "{:?}", members[index]);
         }
-        assert_eq!(members.len(), 7);
+        assert_eq!(members.len(), 8);
         assert!(text_members("").is_empty());
     }
 
