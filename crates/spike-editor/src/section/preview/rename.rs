@@ -55,6 +55,15 @@ fn collect_rename_roots(
     Ok(roots)
 }
 
+/// Renames read every profile in the folder, YAML configurations included:
+/// a YAML profile is never rewritten, but the files it names stay protected.
+fn rename_options() -> ParseOptions {
+    ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::default()
+    }
+}
+
 async fn load_rename_namespaces(
     roots: BTreeSet<PathBuf>,
     cache_root: &Path,
@@ -64,13 +73,14 @@ async fn load_rename_namespaces(
     let mut namespaces = BTreeMap::new();
     let mut total = 0usize;
     for root in roots {
-        let cached = load_cached_sources(
+        let cached = load_cached_sources_with(
             &root,
             cache_root,
             installed_dir,
             expected_bindings
                 .and_then(|bindings| bindings.get(&root))
                 .map(String::as_str),
+            &rename_options(),
         )
         .await?;
         total = total
@@ -125,7 +135,14 @@ pub async fn plan_cached_profile_rename(
             root.clone(),
             cached_rename_guard(cached, installed_dir, &plan, false)?,
         );
-        load_cached_sources(root, cache_root, installed_dir, Some(&cached.binding)).await?;
+        load_cached_sources_with(
+            root,
+            cache_root,
+            installed_dir,
+            Some(&cached.binding),
+            &rename_options(),
+        )
+        .await?;
         namespace_bindings.insert(root.clone(), cached.binding.clone());
     }
     ensure!(
@@ -348,7 +365,9 @@ async fn verify_renamed_namespaces(
     let mut bindings = BTreeMap::new();
     for (original, previous) in &envelope.namespace_guards {
         let root = rename_path(original, plan);
-        let cached = load_cached_sources(&root, cache_root, installed_dir, None).await?;
+        let cached =
+            load_cached_sources_with(&root, cache_root, installed_dir, None, &rename_options())
+                .await?;
         let current = cached_rename_guard(&cached, installed_dir, plan, true)?;
         ensure!(
             current.binding == previous.binding,
@@ -361,7 +380,14 @@ async fn verify_renamed_namespaces(
         bindings.insert(root, cached.binding);
     }
     for (root, binding) in bindings {
-        load_cached_sources(&root, cache_root, installed_dir, Some(&binding)).await?;
+        load_cached_sources_with(
+            &root,
+            cache_root,
+            installed_dir,
+            Some(&binding),
+            &rename_options(),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -438,9 +464,9 @@ fn cached_rename_namespace(
     cache_root: &Path,
     installed_dir: Option<&Path>,
 ) -> Result<crate::file::rename::ResolvedRenameNamespace> {
-    let options = ParseOptions::default();
+    let options = rename_options();
     let (parsed, instance_arguments, source_arguments, module_sources) =
-        prepare_cached_editor_modules(&cached.root, installed_dir)?.into_parts();
+        prepare_cached_editor_modules_with(&cached.root, installed_dir, &options)?.into_parts();
     let local = crate::profile::apply_profile_modules_with_source_arguments(
         parsed,
         &cached.root,

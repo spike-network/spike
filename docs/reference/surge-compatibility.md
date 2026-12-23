@@ -171,7 +171,7 @@ include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQU
 
 ## YAML 配置（Clash / mihomo 格式）
 
-运行时加载 Profile 的入口（启动与重载、`spike-cli check` / `effective` / `parse` / `capture-plan` / `tproxy-plan` / `doctor`、控制面的配置检查、差异与导出）也接受整份 YAML 配置：第一行有效内容（跳过空行、`#` 注释、`---` 与 `%` 指令）是顶格的 `键:` 时，先把整份配置转换为 Profile 文本，再走普通解析、校验与运行时构建。转换后的条目保留 YAML 中的行号；每个被省略或改变语义的设置都是一条带 YAML 行号与所属 section 的警告，`check` 列出全部，运行时日志记录前 16 条并给出剩余数量。导出（脱敏）输出转换后的 Profile 文本。编辑器与原地改写（`profile section --replace`、Mac / Windows 配置编辑）不读取 YAML 配置，按“section 外内容”拒绝，因为转换结果无法写回原文件。原则是不静默改变语义：无法对应的设置被省略并告警；无法转换的策略被省略，引用它的规则改为 `REJECT`，不会改走其他出口。
+运行时加载 Profile 的入口（启动与重载、`spike-cli check` / `effective` / `parse` / `capture-plan` / `tproxy-plan` / `doctor`、控制面的配置检查、差异与导出）也接受整份 YAML 配置：第一行有效内容（跳过空行、`#` 注释、`---` 与 `%` 指令）是顶格的 `键:` 时，先把整份配置转换为 Profile 文本，再走普通解析、校验与运行时构建。转换后的条目保留 YAML 中的行号；每个被省略或改变语义的设置都是一条带 YAML 行号与所属 section 的警告，`check` 列出全部，运行时日志记录前 16 条并给出剩余数量。导出（脱敏）输出转换后的 Profile 文本。编辑器与原地改写（`profile section --replace`、Mac / Windows 配置编辑）不读取 YAML 配置，按“section 外内容”拒绝，因为转换结果无法写回原文件。Profile 文件夹里的 YAML 配置照常参与文件操作：删除或改名其他 Profile 时会读取它，它本身可以删除或改名；它引用的文件（`proxy-providers` / `rule-providers` 的 `path`）受保护，删除时列为被引用，改名时因为 YAML 中的引用无法改写而拒绝并说明原因。原则是不静默改变语义：无法对应的设置被省略并告警；无法转换的策略被省略，引用它的规则改为 `REJECT`，不会改走其他出口。
 
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|

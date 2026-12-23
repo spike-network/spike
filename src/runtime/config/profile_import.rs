@@ -325,7 +325,10 @@ pub struct LocalProfileDependencies {
 /// Binary assets are referenced by path; only configuration and nested rulesets
 /// need content snapshots because changing them can change the dependency graph.
 pub fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencies> {
-    let options = ParseOptions::default();
+    let options = ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::default()
+    };
     let first = profile::parse_file(path, &options)?;
     let (merged, modules) = profile::profile_local_module_import(first.clone(), path, &options)?;
     let mut paths: BTreeSet<_> = first.expanded_includes.iter().cloned().collect();

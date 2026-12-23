@@ -218,6 +218,24 @@ mod tests {
     }
 
     #[test]
+    fn yaml_profiles_are_checked_for_their_references() {
+        let fixture = Fixture::new();
+        let other = fixture.write("Other.conf", "[Rule]\nFINAL,DIRECT\n");
+        let referenced = fixture.write("Referenced.conf", "[Rule]\nFINAL,DIRECT\n");
+        let yaml = fixture.write(
+            "Config.conf",
+            "mixed-port: 7890\nproxy-providers:\n  nodes: {type: file, path: Referenced.conf}\nproxy-groups:\n  - {name: Proxy, type: select, use: [nodes]}\nrules:\n  - MATCH,Proxy\n",
+        );
+        let plan = plan_profile_trash(&fixture.0, &other, &[]).unwrap();
+        assert!(plan.references.is_empty());
+        validate_profile_trash_plan(&plan, &[]).unwrap();
+        let plan = plan_profile_trash(&fixture.0, &yaml, &[]).unwrap();
+        assert!(plan.references.is_empty());
+        let plan = plan_profile_trash(&fixture.0, &referenced, &[]).unwrap();
+        assert_eq!(plan.references, ["Config.conf"]);
+    }
+
+    #[test]
     fn include_module_script_and_resource_references_protect_the_selected_file() {
         for source in [
             "[Host]\n#!include Selected.conf\n",

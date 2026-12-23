@@ -13,7 +13,8 @@ mod rule;
 mod rule_set;
 pub(crate) mod yaml;
 
-pub(crate) use config::{convert_config, is_yaml_config};
+pub(crate) use config::convert_config;
+pub use config::is_yaml_config;
 pub use payload::is_payload;
 pub(crate) use payload::members as payload_members;
 

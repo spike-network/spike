@@ -106,8 +106,16 @@ pub(super) fn prepare_cached_editor_modules(
     root: &Path,
     installed_dir: Option<&Path>,
 ) -> Result<CachedEditorModules> {
-    let options = ParseOptions::default();
-    let parsed = crate::profile::parse_file(root, &options)?;
+    prepare_cached_editor_modules_with(root, installed_dir, &ParseOptions::default())
+}
+
+/// [`prepare_cached_editor_modules`] reading the root with `options`.
+pub(super) fn prepare_cached_editor_modules_with(
+    root: &Path,
+    installed_dir: Option<&Path>,
+    options: &ParseOptions,
+) -> Result<CachedEditorModules> {
+    let parsed = crate::profile::parse_file(root, options)?;
     prepare_bound_editor_modules(parsed, root, installed_dir)
 }
 
@@ -382,6 +390,24 @@ pub(crate) async fn load_cached_sources(
     installed_dir: Option<&Path>,
     expected_binding: Option<&str>,
 ) -> Result<CachedSources> {
+    load_cached_sources_with(
+        path,
+        cache_root,
+        installed_dir,
+        expected_binding,
+        &ParseOptions::default(),
+    )
+    .await
+}
+
+/// [`load_cached_sources`] reading the root with `options`.
+pub(crate) async fn load_cached_sources_with(
+    path: &Path,
+    cache_root: &Path,
+    installed_dir: Option<&Path>,
+    expected_binding: Option<&str>,
+    options: &ParseOptions,
+) -> Result<CachedSources> {
     let root = path
         .canonicalize()
         .context("Configuration is unavailable")?;
@@ -391,11 +417,10 @@ pub(crate) async fn load_cached_sources(
     let lease = CacheRead::open(cache_root).await?;
     let mut policy = remote_cache::RemoteFetchPolicy::default();
     policy.pinned_cache = true;
-    let options = ParseOptions::default();
-    let first = load(&root, &options, &lease.root, installed_dir, &policy).await?;
+    let first = load(&root, options, &lease.root, installed_dir, &policy).await?;
     let inputs = input_fingerprints(&first.profile, &root, &lease.root, installed_dir)
         .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
-    let second = load(&root, &options, &lease.root, installed_dir, &policy).await?;
+    let second = load(&root, options, &lease.root, installed_dir, &policy).await?;
     let current_inputs = input_fingerprints(&second.profile, &root, &lease.root, installed_dir)
         .map_err(|_| anyhow::anyhow!("Cached configuration sources changed; reload the sources"))?;
     ensure!(
@@ -463,7 +488,13 @@ pub(super) fn resolved_module_paths(
     root: &Path,
     installed_dir: Option<&Path>,
 ) -> Result<BTreeSet<PathBuf>> {
-    let mut discovery = crate::profile::parse_file(root, &ParseOptions::default())?;
+    // Callers have already loaded the root with their own options; a YAML
+    // configuration converts to a profile without modules.
+    let yaml_config = ParseOptions {
+        yaml_config: true,
+        ..ParseOptions::default()
+    };
+    let mut discovery = crate::profile::parse_file(root, &yaml_config)?;
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
         catalog.merge_enabled_into_profile(&mut discovery)?;

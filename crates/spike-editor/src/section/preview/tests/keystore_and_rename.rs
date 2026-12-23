@@ -399,6 +399,43 @@ async fn editor_test_sources_missing_cache_never_fetches_or_exposes_url() {
 }
 
 #[tokio::test]
+async fn cached_rename_reads_yaml_profiles_in_the_folder() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("profiles");
+    fs::create_dir(&directory).unwrap();
+    let cache = fixture.0.join("cache");
+    let other = directory.join("Other.conf");
+    let yaml = directory.join("Config.conf");
+    fs::write(&other, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::write(
+        &yaml,
+        "mixed-port: 7890\nproxy-providers:\n  nodes: {type: file, path: Other.conf}\nproxy-groups:\n  - {name: Proxy, type: select, use: [nodes]}\nrules:\n  - MATCH,Proxy\n",
+    )
+    .unwrap();
+    let request = |path: &Path| CachedProfileRenameRequest {
+        directory: directory.clone(),
+        path: path.to_path_buf(),
+        name: "Renamed".into(),
+        protected_paths: Vec::new(),
+        expected_bindings: None,
+    };
+    let plan = plan_cached_profile_rename(&cache, None, &request(&yaml))
+        .await
+        .unwrap();
+    assert!(plan.plan.destination.ends_with("Renamed.conf"));
+    let identities = apply_cached_rename(&plan);
+    validate_cached_profile_rename_result(&cache, None, &plan, &identities)
+        .await
+        .unwrap();
+    let error = plan_cached_profile_rename(&cache, None, &request(&other))
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("Rename is unavailable"), "{error}");
+}
+
+#[tokio::test]
 async fn cached_rename_result_checks_native_move_sources_and_remote_dependencies() {
     let fixture = Fixture::new();
     let directory = fixture.0.join("profiles");

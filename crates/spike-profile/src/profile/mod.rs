@@ -121,7 +121,8 @@ pub use base::{
     serialize_proxy_definition, update_proxy_profile_entry,
 };
 pub use clash::{
-    DialerProxy, ListedProxy, YamlProxyList, is_payload as is_payload_list, yaml_proxy_list,
+    DialerProxy, ListedProxy, YamlProxyList, is_payload as is_payload_list, is_yaml_config,
+    yaml_proxy_list,
 };
 pub use comment::{
     is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,

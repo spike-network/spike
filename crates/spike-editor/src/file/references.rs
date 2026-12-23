@@ -191,6 +191,11 @@ pub fn file_profile_references(source: &str) -> Result<Vec<FileProfileReference>
         source.len() <= MAX_DOCUMENT_BYTES,
         "Configuration source exceeds the size limit"
     );
+    // A YAML configuration is not written back, so it offers no reference to
+    // rewrite; the files it names still count as its dependencies.
+    if profile::is_yaml_config(source) {
+        return Ok(Vec::new());
+    }
     let profile = profile::parse_physical_str(source)
         .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
     let mut references = Vec::new();
@@ -210,6 +215,9 @@ pub(crate) fn rename_configuration_shape(source: &str) -> Result<Value> {
         source.len() <= MAX_DOCUMENT_BYTES,
         "Configuration source exceeds the size limit"
     );
+    if profile::is_yaml_config(source) {
+        return Ok(Value::String(source.to_string()));
+    }
     let parsed = profile::parse_physical_str(source)
         .map_err(|_| anyhow!("Cannot inspect configuration file references"))?;
     let mut sections = Vec::new();

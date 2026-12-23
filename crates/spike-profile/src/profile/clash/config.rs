@@ -15,7 +15,7 @@ use std::net::IpAddr;
 /// Its first line that is not blank, a comment or a document marker starts
 /// a mapping key at the left margin. A profile starts with a section header
 /// or a comment, so only the first such line is looked at.
-pub(crate) fn is_yaml_config(text: &str) -> bool {
+pub fn is_yaml_config(text: &str) -> bool {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let line = line.trim_end();
