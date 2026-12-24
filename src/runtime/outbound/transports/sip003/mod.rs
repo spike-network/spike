@@ -720,8 +720,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn connect_local_rejects_exited_plugin_even_when_port_accepts() {
+        // A real child and loopback socket run here; the held clock keeps the
+        // startup deadline from lapsing while they do.
+        let _clock = crate::runtime::test_harness::hold_paused_clock();
         tokio::time::timeout(Duration::from_secs(5), async {
             let unrelated_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let addr = unrelated_listener.local_addr().unwrap();
@@ -1470,8 +1473,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn loopback_client_socket_enables_nodelay_and_plugin_stream_forwards_vectored_writes() {
+        // A real child and loopback socket run here; the held clock keeps the
+        // startup deadline from lapsing while they do.
+        let _clock = crate::runtime::test_harness::hold_paused_clock();
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let addr = listener.local_addr().unwrap();
