@@ -1,5 +1,4 @@
 use super::*;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]
 async fn selection_state_is_atomic_private_and_reloadable() {
@@ -270,11 +269,7 @@ async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
-    let expiry = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 60;
+    let expiry = u64::MAX;
     let leases = vec![
         PersistedFakeIpLease {
             name: "persisted.example".into(),
@@ -324,11 +319,7 @@ async fn fake_ip_deferred_updates_are_coalesced() {
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
-    let expiry = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 60;
+    let expiry = u64::MAX;
 
     for index in 0..100_u8 {
         store
@@ -394,11 +385,7 @@ async fn fake_ip_state_migrates_legacy_schemas() {
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let path = fake_ip_state_path(&profile, &root.join("state"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let expiry = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 60;
+    let expiry = u64::MAX;
     for version in [1, 2] {
         std::fs::write(
         &path,
