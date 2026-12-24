@@ -185,8 +185,7 @@ pub(crate) fn run_http(command: HttpCmd, runtime_dir: &Path) -> Result<ExitCode>
         } => {
             let timeout_seconds = query
                 .client
-                .timeout
-                .unwrap_or(5)
+                .timeout_seconds_or(5)
                 .saturating_sub(1)
                 .clamp(1, 30);
             run_control_with_exit(

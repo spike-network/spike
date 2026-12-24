@@ -105,7 +105,7 @@ pub(super) fn run_benchmark(command: BenchmarkCmd, runtime_dir: &Path) -> Result
             data_size_mib,
             mut query,
         } => {
-            query.client.timeout.get_or_insert(120);
+            query.client = query.client.with_default_timeout(120);
             run_value(
                 query,
                 runtime_dir,

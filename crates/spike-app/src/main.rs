@@ -790,6 +790,18 @@ impl ControlClientArgs {
         self
     }
 
+    /// Request timeout in whole seconds, `default` when none was given.
+    fn timeout_seconds_or(&self, default: u64) -> u64 {
+        self.timeout.unwrap_or(default)
+    }
+
+    /// Point an endpoint-specific `--url` back at the control API base.
+    fn strip_legacy_endpoint(&mut self, endpoint: &str) {
+        if let Some(url) = self.url.as_mut() {
+            *url = legacy_endpoint_base_url(url, endpoint);
+        }
+    }
+
     fn into_client(self, runtime_dir: &Path) -> Result<ControlApiClient, ControlClientError> {
         let defaults = CLIENT_DEFAULTS.lock().unwrap().clone();
         #[cfg(target_os = "macos")]
@@ -1731,9 +1743,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             }
         }
         Commands::Connections { mut client } => {
-            if let Some(url) = client.url.as_mut() {
-                *url = legacy_endpoint_base_url(url, "connections");
-            }
+            client.strip_legacy_endpoint("connections");
             with_control_client(client, &directories.runtime_dir, |client| {
                 match client.connections() {
                     Ok(connections) => {
