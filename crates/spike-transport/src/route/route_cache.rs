@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Entries are stamped with the runtime clock.
+use tokio::time::Instant;
 
 pub(crate) struct RouteCache<K, V> {
     entries: HashMap<K, (Instant, V)>,
@@ -80,8 +82,8 @@ mod tests {
         start + Duration::from_millis(millis)
     }
 
-    #[test]
-    fn a_full_cache_drops_only_its_oldest_fresh_entry() {
+    #[tokio::test(start_paused = true)]
+    async fn a_full_cache_drops_only_its_oldest_fresh_entry() {
         let start = Instant::now();
         let mut cache = RouteCache::new(TTL, 2);
         cache.insert('a', 1, at(start, 0));
@@ -93,8 +95,8 @@ mod tests {
         assert_eq!(cache.get(&'c', now), Some(3));
     }
 
-    #[test]
-    fn expired_entries_are_reclaimed_before_fresh_ones() {
+    #[tokio::test(start_paused = true)]
+    async fn expired_entries_are_reclaimed_before_fresh_ones() {
         let start = Instant::now();
         let mut cache = RouteCache::new(TTL, 3);
         cache.insert('a', 1, at(start, 0));
@@ -107,8 +109,8 @@ mod tests {
         assert_eq!(cache.get(&'d', now), Some(4));
     }
 
-    #[test]
-    fn refreshing_a_cached_key_at_capacity_keeps_the_others() {
+    #[tokio::test(start_paused = true)]
+    async fn refreshing_a_cached_key_at_capacity_keeps_the_others() {
         let start = Instant::now();
         let mut cache = RouteCache::new(TTL, 2);
         cache.insert('a', 1, at(start, 0));
@@ -119,8 +121,8 @@ mod tests {
         assert_eq!(cache.get(&'b', now), Some(2));
     }
 
-    #[test]
-    fn refreshing_one_key_keeps_the_order_queue_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn refreshing_one_key_keeps_the_order_queue_bounded() {
         let start = Instant::now();
         let mut cache = RouteCache::new(TTL, 2);
         cache.insert('b', 2, start);
@@ -132,8 +134,8 @@ mod tests {
         assert_eq!(cache.get(&'b', at(start, 100)), Some(2));
     }
 
-    #[test]
-    fn entries_expire_after_the_ttl() {
+    #[tokio::test(start_paused = true)]
+    async fn entries_expire_after_the_ttl() {
         let start = Instant::now();
         let mut cache = RouteCache::new(TTL, 2);
         cache.insert('a', 1, start);

@@ -11,7 +11,10 @@ use std::sync::OnceLock;
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 use std::sync::{Arc, RwLock};
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Cached names are stamped with the runtime clock.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+use tokio::time::Instant;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 const INTERFACE_NAME_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -483,8 +486,8 @@ mod cache_tests {
         start + Duration::from_millis(millis)
     }
 
-    #[test]
-    fn ifindex_cache_reuses_arc_within_ttl_and_skips_zero() {
+    #[tokio::test(start_paused = true)]
+    async fn ifindex_cache_reuses_arc_within_ttl_and_skips_zero() {
         let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
         let start = Instant::now();
         let calls = AtomicUsize::new(0);
@@ -524,8 +527,8 @@ mod cache_tests {
         assert_eq!(other.as_ref(), "if2");
     }
 
-    #[test]
-    fn ifindex_cache_refreshes_after_ttl_and_updates_renamed_interface() {
+    #[tokio::test(start_paused = true)]
+    async fn ifindex_cache_refreshes_after_ttl_and_updates_renamed_interface() {
         let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
         let start = Instant::now();
         let calls = AtomicUsize::new(0);
@@ -570,8 +573,8 @@ mod cache_tests {
         assert!(!Arc::ptr_eq(&initial, &renamed));
     }
 
-    #[test]
-    fn ifindex_cache_does_not_cache_errors_or_missing_names() {
+    #[tokio::test(start_paused = true)]
+    async fn ifindex_cache_does_not_cache_errors_or_missing_names() {
         let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 8));
         let start = Instant::now();
         let calls = AtomicUsize::new(0);
@@ -600,8 +603,8 @@ mod cache_tests {
         assert_eq!(resolved.as_ref(), "eth0");
     }
 
-    #[test]
-    fn ifindex_cache_evicts_expired_before_oldest_fresh_at_capacity() {
+    #[tokio::test(start_paused = true)]
+    async fn ifindex_cache_evicts_expired_before_oldest_fresh_at_capacity() {
         let cache = RwLock::new(InterfaceNameCache::new(INTERFACE_NAME_CACHE_TTL, 2));
         let start = Instant::now();
 

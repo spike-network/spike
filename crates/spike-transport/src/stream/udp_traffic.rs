@@ -10,8 +10,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 #[cfg(any(target_os = "linux", windows, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Sent routes are stamped with the runtime clock.
 use tokio::net::UdpSocket;
+#[cfg(any(target_os = "linux", windows, test))]
+use tokio::time::Instant;
 
 /// Linux and Windows attribute sent datagrams by a kernel route decision,
 /// rather than macOS's last-outbound observation. One lookup per socket and
@@ -502,8 +505,8 @@ mod tests {
         Some(SocketAddr::from(([192, 0, 2, last_octet], 443)))
     }
 
-    #[test]
-    fn sent_route_cache_holds_multiple_destinations_and_reuses_arc() {
+    #[tokio::test(start_paused = true)]
+    async fn sent_route_cache_holds_multiple_destinations_and_reuses_arc() {
         let mut cache = SentRouteCache::default();
         let start = Instant::now();
         let eth0: Arc<str> = Arc::from("eth0");
@@ -532,8 +535,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sent_route_cache_evicts_least_recently_used_slot() {
+    #[tokio::test(start_paused = true)]
+    async fn sent_route_cache_evicts_least_recently_used_slot() {
         let mut cache = SentRouteCache::default();
         let start = Instant::now();
         let eth0: Arc<str> = Arc::from("eth0");
@@ -570,8 +573,8 @@ mod tests {
         assert!(Arc::ptr_eq(&hit_ninth, &eth1));
     }
 
-    #[test]
-    fn sent_route_cache_expires_entries_and_reclaims_expired_before_fresh() {
+    #[tokio::test(start_paused = true)]
+    async fn sent_route_cache_expires_entries_and_reclaims_expired_before_fresh() {
         let mut cache = SentRouteCache::default();
         let start = Instant::now();
         let eth0: Arc<str> = Arc::from("eth0");
@@ -623,8 +626,8 @@ mod tests {
         assert_eq!(cache.len(), 7);
     }
 
-    #[test]
-    fn sent_route_cache_refreshing_existing_destination_updates_in_place() {
+    #[tokio::test(start_paused = true)]
+    async fn sent_route_cache_refreshing_existing_destination_updates_in_place() {
         let mut cache = SentRouteCache::default();
         let start = Instant::now();
         let eth0: Arc<str> = Arc::from("eth0");

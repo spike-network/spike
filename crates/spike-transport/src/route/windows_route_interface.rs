@@ -8,7 +8,7 @@ use std::mem::size_of;
 use std::net::SocketAddr;
 use std::os::windows::io::{AsRawSocket, BorrowedSocket};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
 use windows_sys::Win32::Networking::WinSock::*;
 
@@ -72,7 +72,7 @@ pub fn routed_interface(
         ));
     }
     key.bound_index = binding_index(raw_index, ipv4);
-    let now = Instant::now();
+    let now = tokio::time::Instant::now();
     if let Some(interface) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -19,7 +19,7 @@ use std::mem::size_of;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CACHE_TTL: Duration = Duration::from_secs(1);
 // Keys are per socket; the cap covers a busy gateway's live connections.
@@ -80,7 +80,7 @@ pub fn routed_interface(
         destination: unmapped(destination),
         mark: socket.mark()?,
     };
-    let now = Instant::now();
+    let now = tokio::time::Instant::now();
     if let Some(cached) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
