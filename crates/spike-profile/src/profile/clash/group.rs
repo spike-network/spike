@@ -4,9 +4,10 @@
 use super::fields::Fields;
 use super::output::{GROUP, Output, PROXY, fits_line};
 use super::proxy;
-use super::yaml::{Node, YamlError};
+use super::yaml::{Kind, Node, YamlError};
 use crate::profile::BUILTIN_POLICIES;
 use crate::profile::definition::clean_name;
+use fancy_regex::Regex;
 use std::collections::{HashMap, HashSet};
 
 /// Names the configuration reserves for built-in policies.
@@ -30,6 +31,10 @@ pub(super) struct Names {
     /// Provider name → hidden group name, in the same way.
     providers: HashMap<String, Option<String>>,
     taken: HashSet<String>,
+    /// Profile names of the configuration's own proxies, in order.
+    proxies: Vec<String>,
+    /// Whether the profile also lists the proxies of inline providers.
+    provider_proxies: bool,
 }
 
 impl Names {
@@ -92,6 +97,22 @@ impl Names {
     /// Records the hidden group of a provider, or `None` when it is left out.
     fn set_provider(&mut self, name: &str, group: Option<String>) {
         self.providers.insert(name.to_string(), group);
+    }
+
+    /// Records a proxy written to the profile: one of the configuration's
+    /// own, or one of an inline provider.
+    fn add_proxy(&mut self, name: &str, own: bool) {
+        if own {
+            self.proxies.push(name.to_string());
+        } else {
+            self.provider_proxies = true;
+        }
+    }
+
+    /// The configuration's own proxies, when groups must list them so as to
+    /// leave out those of inline providers.
+    fn listed_proxies(&self) -> Option<&[String]> {
+        self.provider_proxies.then_some(self.proxies.as_slice())
     }
 
     /// The hidden groups of every provider that was converted, sorted.
@@ -254,22 +275,21 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
     resolve_dialers(&mut pending, &mut names, out);
     let mut sections = HashSet::new();
     for proxy in pending {
-        let mut line = match proxy.kind {
-            PendingKind::Proxy(body) => format!("{} = {body}", proxy.name),
-            PendingKind::WireGuard(section) => {
-                let section_name = wireguard_section_name(&proxy.name, &mut sections);
-                for entry in section {
-                    out.push(&format!("WireGuard {section_name}"), proxy.line, entry);
-                }
-                format!("{} = wireguard, section-name={section_name}", proxy.name)
-            }
+        let underlying = match proxy.dialer.as_deref().map(|dialer| names.target(dialer)) {
+            Some(Target::Policy(underlying)) => Some(underlying),
+            _ => None,
         };
-        if let Some(Target::Policy(underlying)) =
-            proxy.dialer.as_deref().map(|dialer| names.target(dialer))
-        {
-            line.push_str(&format!(", underlying-proxy={underlying}"));
-        }
-        out.push(PROXY, proxy.line, line);
+        names.add_proxy(&proxy.name, true);
+        write_proxy(
+            out,
+            &mut sections,
+            ProxyLine {
+                line: proxy.line,
+                name: proxy.name,
+                kind: proxy.kind,
+                underlying,
+            },
+        );
     }
 
     let mut hidden = Vec::new();
@@ -277,7 +297,7 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
         let Some(name) = key.text().map(str::trim) else {
             continue;
         };
-        match provider(name, spec, &names, out) {
+        match provider(name, spec, &mut names, &mut sections, out) {
             Ok(line) => hidden.push((key.line, line)),
             Err(reason) => {
                 out.note(
@@ -319,6 +339,32 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
         out.push(GROUP, line, entry);
     }
     Ok(names)
+}
+
+/// A converted proxy ready to be written.
+struct ProxyLine {
+    line: usize,
+    name: String,
+    kind: PendingKind,
+    underlying: Option<String>,
+}
+
+/// Writes a proxy line, and the section of a WireGuard proxy.
+fn write_proxy(out: &mut Output, sections: &mut HashSet<String>, proxy: ProxyLine) {
+    let mut entry = match proxy.kind {
+        PendingKind::Proxy(body) => format!("{} = {body}", proxy.name),
+        PendingKind::WireGuard(section) => {
+            let section_name = wireguard_section_name(&proxy.name, sections);
+            for entry in section {
+                out.push(&format!("WireGuard {section_name}"), proxy.line, entry);
+            }
+            format!("{} = wireguard, section-name={section_name}", proxy.name)
+        }
+    };
+    if let Some(underlying) = proxy.underlying {
+        entry.push_str(&format!(", underlying-proxy={underlying}"));
+    }
+    out.push(PROXY, proxy.line, entry);
 }
 
 /// A `[WireGuard]` section name for a proxy: its own name when that is plain
@@ -371,33 +417,7 @@ fn read_proxy(item: &Node, names: &mut Names, out: &mut Output) -> Option<Pendin
         );
         return None;
     }
-    let is_wireguard = item
-        .get("type")
-        .and_then(Node::text)
-        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("wireguard"));
-    let converted = if is_wireguard {
-        proxy::wireguard(item).and_then(|wireguard| {
-            if wireguard.section.iter().all(|line| fits_line(line)) {
-                Ok((
-                    PendingKind::WireGuard(wireguard.section),
-                    wireguard.dialer,
-                    wireguard.notes,
-                ))
-            } else {
-                Err("a value cannot be written to a profile line".into())
-            }
-        })
-    } else {
-        proxy::convert(item).and_then(|proxy| {
-            let body = proxy.definition.body();
-            if fits_line(&body) {
-                Ok((PendingKind::Proxy(body), proxy.dialer, proxy.notes))
-            } else {
-                Err("a value cannot be written to a profile line".into())
-            }
-        })
-    };
-    match converted {
+    match convert_proxy(item) {
         Ok((kind, dialer, notes)) => {
             for note in notes {
                 out.note(item.line, PROXY, format!("proxy `{yaml_name}`: {note}"));
@@ -431,6 +451,37 @@ fn read_proxy(item: &Node, names: &mut Names, out: &mut Output) -> Option<Pendin
     }
 }
 
+/// A proxy's profile definition, its `dialer-proxy` as written, and the
+/// options it ignores.
+type ConvertedProxy = (PendingKind, Option<String>, Vec<String>);
+
+fn convert_proxy(item: &Node) -> Result<ConvertedProxy, String> {
+    let is_wireguard = item
+        .get("type")
+        .and_then(Node::text)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("wireguard"));
+    if is_wireguard {
+        let wireguard = proxy::wireguard(item)?;
+        if wireguard.section.iter().all(|line| fits_line(line)) {
+            Ok((
+                PendingKind::WireGuard(wireguard.section),
+                wireguard.dialer,
+                wireguard.notes,
+            ))
+        } else {
+            Err("a value cannot be written to a profile line".into())
+        }
+    } else {
+        let proxy = proxy::convert(item)?;
+        let body = proxy.definition.body();
+        if fits_line(&body) {
+            Ok((PendingKind::Proxy(body), proxy.dialer, proxy.notes))
+        } else {
+            Err("a value cannot be written to a profile line".into())
+        }
+    }
+}
+
 /// Leaves out proxies whose `dialer-proxy` is not available, until every
 /// remaining one names an available policy.
 fn resolve_dialers(pending: &mut Vec<Pending>, names: &mut Names, out: &mut Output) {
@@ -456,11 +507,20 @@ fn resolve_dialers(pending: &mut Vec<Pending>, names: &mut Names, out: &mut Outp
     }
 }
 
-/// A hidden group that loads a provider's proxies.
-fn provider(name: &str, spec: &Node, names: &Names, out: &mut Output) -> Result<String, String> {
+/// A hidden group with a provider's proxies: one that loads them from a list,
+/// or one listing the proxies of an inline provider, which are written to
+/// the profile.
+fn provider(
+    name: &str,
+    spec: &Node,
+    names: &mut Names,
+    sections: &mut HashSet<String>,
+    out: &mut Output,
+) -> Result<String, String> {
     let mut fields = Fields::new(spec, "")?;
     let kind = fields.require("type")?.trim().to_ascii_lowercase();
     let mut params = vec!["select".to_string()];
+    let mut proxies = Vec::new();
     match kind.as_str() {
         "http" => {
             params.push(param("policy-path", fields.require("url")?.trim())?);
@@ -469,10 +529,48 @@ fn provider(name: &str, spec: &Node, names: &Names, out: &mut Output) -> Result<
             if let Some(interval) = fields.number("interval")?.filter(|interval| *interval > 0) {
                 params.push(format!("update-interval={interval}"));
             }
+            list_options(name, &mut fields, names, &mut params, out)?;
         }
-        "file" => params.push(param("policy-path", fields.require("path")?.trim())?),
+        "file" => {
+            params.push(param("policy-path", fields.require("path")?.trim())?);
+            list_options(name, &mut fields, names, &mut params, out)?;
+        }
+        "inline" => {
+            proxies = inline_proxies(name, &mut fields, names, out)?;
+            params.extend(proxies.iter().map(|proxy| proxy.name.clone()));
+        }
         other => return Err(format!("the `{other}` type is not supported")),
     }
+    // Groups that use the provider test their members themselves.
+    fields.ignore(["health-check"]);
+    params.push("hidden=true".into());
+    for (line, message) in fields.unread() {
+        out.note(line, GROUP, format!("proxy provider `{name}`: {message}"));
+    }
+    let entry = format!(
+        "{} = {}",
+        names.provider(name).unwrap_or(name),
+        params.join(", ")
+    );
+    if !fits_line(&entry) {
+        return Err("a value cannot be written to a profile line".into());
+    }
+    for proxy in proxies {
+        names.add_proxy(&proxy.name, false);
+        write_proxy(out, sections, proxy);
+    }
+    Ok(entry)
+}
+
+/// The options of a provider that loads its proxies from a list, as
+/// parameters of its group.
+fn list_options(
+    name: &str,
+    fields: &mut Fields<'_>,
+    names: &Names,
+    params: &mut Vec<String>,
+    out: &mut Output,
+) -> Result<(), String> {
     let filter = fields.nonempty("filter")?;
     let exclude = fields.nonempty("exclude-filter")?;
     if let Some(filter) = regex_filter(filter, exclude) {
@@ -483,12 +581,7 @@ fn provider(name: &str, spec: &Node, names: &Names, out: &mut Output) -> Result<
             .str("additional-prefix")?
             .filter(|prefix| !prefix.is_empty())
         {
-            // Spaces are kept: a prefix usually ends with one.
-            let prefix: String = prefix
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            params.push(param("external-policy-name-prefix", &prefix)?);
+            params.push(param("external-policy-name-prefix", &name_affix(prefix))?);
         }
         if let Some(dialer) = overrides.nonempty("dialer-proxy")? {
             let Target::Policy(dialer) = names.target(dialer) else {
@@ -506,22 +599,297 @@ fn provider(name: &str, spec: &Node, names: &Names, out: &mut Output) -> Result<
             out.note(line, GROUP, format!("proxy provider `{name}`: {message}"));
         }
     }
-    // Groups that use the provider test their members themselves.
-    fields.ignore(["health-check"]);
-    params.push("hidden=true".into());
-    for (line, message) in fields.unread() {
-        out.note(line, GROUP, format!("proxy provider `{name}`: {message}"));
+    Ok(())
+}
+
+/// Text added to proxy names; spaces are kept, as a prefix usually ends with
+/// one.
+fn name_affix(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `override` options that an inline provider sets on each of its proxies.
+const OVERRIDDEN: &[&str] = &[
+    "tfo",
+    "mptcp",
+    "udp",
+    "udp-over-tcp",
+    "up",
+    "down",
+    "dialer-proxy",
+    "skip-cert-verify",
+    "interface-name",
+    "routing-mark",
+    "ip-version",
+];
+
+/// How an inline provider renames its proxies.
+#[derive(Default)]
+struct Rename {
+    /// `override.proxy-name` replacements, applied in order.
+    patterns: Vec<(Regex, String)>,
+    prefix: String,
+    suffix: String,
+}
+
+impl Rename {
+    fn read(overrides: &mut Fields<'_>) -> Result<Self, String> {
+        let mut rename = Self::default();
+        if let Some(node) = overrides.get("proxy-name") {
+            let items = node
+                .items()
+                .ok_or_else(|| "`override.proxy-name` must be a list".to_string())?;
+            for item in items.iter().filter(|item| !item.is_null()) {
+                let mut fields = Fields::new(item, "override.proxy-name.")?;
+                let pattern = fields.require("pattern")?;
+                let pattern = Regex::new(pattern).map_err(|_| {
+                    format!("the `override.proxy-name` pattern `{pattern}` is not valid")
+                })?;
+                let target = fields.str("target")?.unwrap_or_default().to_string();
+                rename.patterns.push((pattern, target));
+            }
+        }
+        rename.prefix = name_affix(overrides.str("additional-prefix")?.unwrap_or_default());
+        rename.suffix = name_affix(overrides.str("additional-suffix")?.unwrap_or_default());
+        Ok(rename)
     }
-    let entry = format!(
-        "{} = {}",
-        names.provider(name).unwrap_or(name),
-        params.join(", ")
-    );
-    if fits_line(&entry) {
-        Ok(entry)
+
+    fn apply(&self, name: &str) -> String {
+        let mut name = name.to_string();
+        for (pattern, target) in &self.patterns {
+            if let Ok(renamed) = pattern.try_replacen(&name, 0, target.as_str()) {
+                name = renamed.into_owned();
+            }
+        }
+        format!("{}{name}{}", self.prefix, self.suffix)
+    }
+}
+
+/// Whether a provider filter matches a name; a pattern that cannot finish
+/// matching does not match.
+fn matches(pattern: &Regex, name: &str) -> bool {
+    pattern.is_match(name).unwrap_or(false)
+}
+
+/// Patterns separated by a backtick.
+fn patterns(key: &str, text: Option<&str>) -> Result<Vec<Regex>, String> {
+    text.unwrap_or_default()
+        .split('`')
+        .filter(|pattern| !pattern.is_empty())
+        .map(|pattern| {
+            Regex::new(pattern).map_err(|_| format!("the `{key}` pattern `{pattern}` is not valid"))
+        })
+        .collect()
+}
+
+/// Sets a field of a mapping, replacing the value it had.
+fn set_field(node: &mut Node, key: &str, value: &Node) {
+    let Kind::Map(entries) = &mut node.kind else {
+        return;
+    };
+    match entries
+        .iter_mut()
+        .find(|(name, _)| name.scalar() == Some(key))
+    {
+        Some(entry) => entry.1 = value.clone(),
+        None => entries.push((
+            Node {
+                line: value.line,
+                kind: Kind::Scalar {
+                    text: key.into(),
+                    plain: true,
+                },
+            },
+            value.clone(),
+        )),
+    }
+}
+
+/// The proxies of an inline provider, filtered, overridden and named in the
+/// order the configuration applies them: each `filter` pattern in turn picks
+/// the proxies it matches, and a name already picked is not picked again.
+fn inline_proxies(
+    provider: &str,
+    fields: &mut Fields<'_>,
+    names: &mut Names,
+    out: &mut Output,
+) -> Result<Vec<ProxyLine>, String> {
+    let payload = match fields.get("payload") {
+        None => &[][..],
+        Some(node) => node
+            .items()
+            .ok_or_else(|| format!("`payload` must be a list, not {}", node.kind_name()))?,
+    };
+    let filters = patterns("filter", fields.nonempty("filter")?)?;
+    let excludes = patterns("exclude-filter", fields.nonempty("exclude-filter")?)?;
+    let excluded_types: Vec<String> = fields
+        .nonempty("exclude-type")?
+        .unwrap_or_default()
+        .split('|')
+        .map(|kind| kind.trim().to_ascii_lowercase())
+        .filter(|kind| !kind.is_empty())
+        .collect();
+    let mut overridden: Vec<(&str, &Node)> = Vec::new();
+    if let Some(dialer) = fields.get("dialer-proxy") {
+        overridden.push(("dialer-proxy", dialer));
+    }
+    let mut rename = Rename::default();
+    if let Some(mut overrides) = fields.map("override", "override.")? {
+        for &key in OVERRIDDEN {
+            if let Some(value) = overrides.get(key) {
+                overridden.retain(|(set, _)| *set != key);
+                overridden.push((key, value));
+            }
+        }
+        rename = Rename::read(&mut overrides)?;
+        for (line, message) in overrides.unread() {
+            out.note(
+                line,
+                GROUP,
+                format!("proxy provider `{provider}`: {message}"),
+            );
+        }
+    }
+
+    let note = |out: &mut Output, line: usize, message: String| {
+        out.note(
+            line,
+            PROXY,
+            format!("proxy provider `{provider}`: {message}"),
+        );
+    };
+    let passes: Vec<Option<&Regex>> = if filters.is_empty() {
+        vec![None]
     } else {
-        Err("a value cannot be written to a profile line".into())
+        filters.iter().map(Some).collect()
+    };
+    let mut picked: HashMap<&str, usize> = HashMap::new();
+    let mut order = Vec::new();
+    let mut noted = HashSet::new();
+    for filter in passes {
+        for (index, item) in payload.iter().enumerate() {
+            if item.is_null() {
+                continue;
+            }
+            if let Some(kind) = item.get("type").and_then(Node::text)
+                && excluded_types.contains(&kind.trim().to_ascii_lowercase())
+            {
+                continue;
+            }
+            let Some(name) = proxy::proxy_name(item) else {
+                if noted.insert(index) {
+                    note(out, item.line, "a proxy without a name is left out".into());
+                }
+                continue;
+            };
+            if excludes.iter().any(|exclude| matches(exclude, name))
+                || filter.is_some_and(|filter| !matches(filter, name))
+            {
+                continue;
+            }
+            match picked.get(name) {
+                Some(&first) if first == index => {}
+                Some(_) => {
+                    if noted.insert(index) {
+                        note(
+                            out,
+                            item.line,
+                            format!("the name `{name}` is used twice; the proxy is left out"),
+                        );
+                    }
+                }
+                None => {
+                    picked.insert(name, index);
+                    order.push(index);
+                }
+            }
+        }
     }
+
+    // Notes that only the overridden options cause, reported once.
+    let mut shared: Vec<(usize, String)> = Vec::new();
+    let mut proxies = Vec::new();
+    for index in order {
+        let item = &payload[index];
+        let yaml_name = proxy::proxy_name(item).unwrap_or_default();
+        let converted = if overridden.is_empty() {
+            convert_proxy(item)
+        } else {
+            let mut node = item.clone();
+            for (key, value) in &overridden {
+                set_field(&mut node, key, value);
+            }
+            convert_proxy(&node)
+        };
+        let (kind, dialer, notes) = match converted {
+            Ok(converted) => converted,
+            Err(reason) => {
+                note(
+                    out,
+                    item.line,
+                    format!("the proxy `{yaml_name}` is left out: {reason}"),
+                );
+                continue;
+            }
+        };
+        let own_notes = (!overridden.is_empty())
+            .then(|| convert_proxy(item).ok().map(|(_, _, notes)| notes))
+            .flatten();
+        for message in notes {
+            if own_notes
+                .as_ref()
+                .is_some_and(|own| !own.contains(&message))
+            {
+                if !shared.iter().any(|(_, known)| *known == message) {
+                    shared.push((item.line, message));
+                }
+            } else {
+                note(out, item.line, format!("proxy `{yaml_name}`: {message}"));
+            }
+        }
+        let underlying = match dialer
+            .as_deref()
+            .map(|dialer| (dialer, names.target(dialer)))
+        {
+            None => None,
+            Some((_, Target::Policy(policy))) => Some(policy),
+            Some((dialer, _)) => {
+                note(
+                    out,
+                    item.line,
+                    format!(
+                        "the proxy `{yaml_name}` is left out: its `dialer-proxy` `{}` is not available",
+                        dialer.trim()
+                    ),
+                );
+                continue;
+            }
+        };
+        let renamed = rename.apply(yaml_name);
+        let name = names.claim(&renamed);
+        if name != renamed {
+            note(
+                out,
+                item.line,
+                format!("the proxy `{renamed}` is named `{name}` in the profile"),
+            );
+        }
+        proxies.push(ProxyLine {
+            line: item.line,
+            name,
+            kind,
+            underlying,
+        });
+    }
+    for (line, message) in shared {
+        note(out, line, message);
+    }
+    if proxies.is_empty() {
+        return Err("no proxy is available".into());
+    }
+    Ok(proxies)
 }
 
 /// The body of a proxy group line; a group that cannot be converted rejects.
@@ -578,7 +946,6 @@ fn proxy_group_params(
             ),
         }
     }
-    let members = params.len() - 1;
     let include_all = fields.flag("include-all")?;
     let all_proxies = include_all || fields.flag("include-all-proxies")?;
     let all_providers = include_all || fields.flag("include-all-providers")?;
@@ -600,6 +967,31 @@ fn proxy_group_params(
             ),
         }
     }
+    let filter = fields.nonempty("filter")?;
+    let exclude = fields.nonempty("exclude-filter")?;
+    let filter = regex_filter(filter, exclude);
+    // `include-all-proxies` would also take the proxies of inline providers,
+    // which the configuration leaves out, so the group lists its proxies,
+    // filtered the same way.
+    let listed_proxies = names.listed_proxies().filter(|_| all_proxies);
+    let list_proxies = listed_proxies.is_some();
+    if let Some(proxies) = listed_proxies {
+        listed += 1;
+        let pattern = filter.as_deref().map(|filter| Regex::new(filter).ok());
+        for proxy in proxies {
+            let kept = match &pattern {
+                None => true,
+                Some(pattern) => pattern
+                    .as_ref()
+                    .is_some_and(|pattern| matches(pattern, proxy)),
+            };
+            if kept && !params[1..].contains(proxy) {
+                params.push(proxy.clone());
+            }
+        }
+    }
+    let members = params.len() - 1;
+    let all_proxies = all_proxies && !list_proxies;
     if members == 0 && !all_proxies && providers.is_empty() {
         if listed > 0 {
             note(out, "no member is available; the group rejects".into());
@@ -614,9 +1006,9 @@ fn proxy_group_params(
     if !providers.is_empty() {
         params.push(param("include-other-group", &providers.join(", "))?);
     }
-    let filter = fields.nonempty("filter")?;
-    let exclude = fields.nonempty("exclude-filter")?;
-    if let Some(filter) = regex_filter(filter, exclude) {
+    if let Some(filter) = filter
+        && (!list_proxies || !providers.is_empty())
+    {
         params.push(param("policy-regex-filter", &filter)?);
     }
     if let Some(url) = fields.nonempty("url")? {

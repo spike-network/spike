@@ -535,6 +535,131 @@ rules:
     }
 
     #[test]
+    fn converts_inline_proxy_providers() {
+        let sample = r#"proxies:
+  - {name: Relay, type: socks5, server: 192.0.2.1, port: 1080}
+proxy-providers:
+  mine:
+    type: inline
+    filter: "HK`JP"
+    exclude-filter: test
+    exclude-type: http|vmess
+    dialer-proxy: Missing
+    override:
+      dialer-proxy: Relay
+      additional-prefix: "[m] "
+      additional-suffix: " +"
+      udp: true
+      up: 10
+      proxy-name:
+        - {pattern: '0(\d)', target: '$1'}
+      override-expr: mock
+    health-check: {enable: true, url: https://example.test/generate_204}
+    payload:
+      - {name: JP 01, type: ss, server: 203.0.113.1, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+      - {name: HK 02, type: ss, server: 203.0.113.2, port: 8388, cipher: aes-128-gcm, password: mock-pass, mptcp: true}
+      - {name: HK test, type: ss, server: 203.0.113.3, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+      - {name: HK web, type: HTTP, server: 203.0.113.4, port: 8080}
+      - {name: JP 01, type: ss, server: 203.0.113.5, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+      - {type: ss, server: 203.0.113.6, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+      - {name: HK bad, type: unknown-kind, server: 203.0.113.7, port: 1}
+  empty:
+    type: inline
+    filter: none
+    payload:
+      - {name: JP 03, type: ss, server: 203.0.113.8, port: 8388, cipher: aes-128-gcm, password: mock-pass}
+  local:
+    type: inline
+    payload:
+      - {name: Chained, type: socks5, server: 192.0.2.2, port: 1080, dialer-proxy: Gone}
+      - {name: Relay, type: socks5, server: 192.0.2.3, port: 1080}
+proxy-groups:
+  - {name: All, type: select, include-all-proxies: true, filter: Re}
+  - {name: Use, type: select, use: [mine, empty], filter: HK}
+  - {name: Every, type: select, include-all: true}
+rules:
+  - MATCH,All
+"#;
+        let converted = convert_config(sample).unwrap();
+        assert_eq!(
+            converted.text,
+            "[Proxy]\n\
+             Relay = socks5, 192.0.2.1, 1080\n\
+             [m] HK 2 + = ss, 203.0.113.2, 8388, encrypt-method=aes-128-gcm, password=mock-pass, udp-relay=true, underlying-proxy=Relay\n\
+             [m] JP 1 + = ss, 203.0.113.1, 8388, encrypt-method=aes-128-gcm, password=mock-pass, udp-relay=true, underlying-proxy=Relay\n\
+             Relay 2 = socks5, 192.0.2.3, 1080\n\
+             [Proxy Group]\n\
+             All = select, Relay\n\
+             Use = select, include-other-group=mine, policy-regex-filter=(?:HK)\n\
+             Every = select, Relay, include-other-group=\"local, mine\"\n\
+             mine = select, [m] HK 2 +, [m] JP 1 +, hidden=true\n\
+             local = select, Relay 2, hidden=true\n\
+             [Rule]\n\
+             FINAL,All\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.section, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    18,
+                    GROUP,
+                    "proxy provider `mine`: the `override.override-expr` option is not supported and is ignored"
+                ),
+                (
+                    22,
+                    PROXY,
+                    "proxy provider `mine`: proxy `HK 02`: Multipath TCP (`mptcp`) is not supported; plain TCP is used"
+                ),
+                (
+                    22,
+                    PROXY,
+                    "proxy provider `mine`: the `up` option is not supported and is ignored"
+                ),
+                (
+                    25,
+                    PROXY,
+                    "proxy provider `mine`: the name `JP 01` is used twice; the proxy is left out"
+                ),
+                (
+                    26,
+                    PROXY,
+                    "proxy provider `mine`: a proxy without a name is left out"
+                ),
+                (
+                    27,
+                    PROXY,
+                    "proxy provider `mine`: the proxy `HK bad` is left out: the `unknown-kind` proxy type is not supported"
+                ),
+                (
+                    28,
+                    GROUP,
+                    "the proxy provider `empty` is left out: no proxy is available"
+                ),
+                (
+                    36,
+                    PROXY,
+                    "proxy provider `local`: the proxy `Chained` is left out: its `dialer-proxy` `Gone` is not available"
+                ),
+                (
+                    37,
+                    PROXY,
+                    "proxy provider `local`: the proxy `Relay` is named `Relay 2` in the profile"
+                ),
+                (
+                    40,
+                    GROUP,
+                    "proxy group `Use`: the proxy provider `empty` is not available and is left out"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn loads_as_a_profile_with_source_lines_and_notes() {
         let options = crate::profile::ParseOptions {
             yaml_config: true,
