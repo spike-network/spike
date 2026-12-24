@@ -251,7 +251,7 @@ async fn vectored_partial_writes_and_streaming_flushes_stay_exact() {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
         producer
             .write_all(b"6\r\nworld!\r\n0\r\n\r\n")

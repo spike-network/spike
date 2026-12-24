@@ -391,7 +391,7 @@ async fn h2_stream_reset_keeps_healthy_pooled_connection_while_closed_connection
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while !original_driver.driver.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -651,7 +651,8 @@ async fn h1_pool_supports_concurrent_requests_reuse_and_bounded_idle_cap() {
             assert!(body.ends_with(&format!(";path=/wave3/{idx}")), "{body}");
         }
 
-        // Wait briefly for background returner tasks to settle idle/in-flight state.
+        // Let background returner tasks settle idle/in-flight state; the
+        // outer timeout bounds the wait.
         loop {
             let settled = {
                 let mut state = pool.inner.state.lock().await;
@@ -661,7 +662,7 @@ async fn h1_pool_supports_concurrent_requests_reuse_and_bounded_idle_cap() {
             if settled {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
 
         let idle_len = pool

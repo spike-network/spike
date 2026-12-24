@@ -240,7 +240,7 @@ async fn streaming_chunked_body_flushes_each_chunk_immediately() {
             if ready {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

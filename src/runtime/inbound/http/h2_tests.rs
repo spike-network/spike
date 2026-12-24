@@ -1,6 +1,7 @@
 use super::{MAX_MITM_H2_STREAMS, serve_mitm_h2_streams, unless_h2_client_gone};
 use bytes::Bytes;
 use http::{Request, Response};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::duplex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -217,19 +218,23 @@ enum ClientAction {
     Disconnect,
 }
 
-/// Runs 200 ms of server work for one request while the client does `action`.
+/// Runs one request's server work while the client does `action`. The work
+/// finishes only when released, so only the client leaving can stop it early.
 async fn h2_work_outcome(action: ClientAction) -> Result<&'static str, String> {
     let (client_io, server_io) = duplex(16 * 1024);
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
     let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let server_release = Arc::clone(&release);
     let server = tokio::spawn(async move {
         let mut connection = h2::server::handshake(server_io).await.unwrap();
         serve_mitm_h2_streams(&mut connection, move |_, mut respond| {
             let (started_tx, outcome_tx) = (started_tx.clone(), outcome_tx.clone());
+            let release = Arc::clone(&server_release);
             async move {
                 let outcome = unless_h2_client_gone(&mut respond, async {
                     started_tx.send(()).unwrap();
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    release.notified().await;
                     "mock-done"
                 })
                 .await;
@@ -254,7 +259,10 @@ async fn h2_work_outcome(action: ClientAction) -> Result<&'static str, String> {
     let (response, mut stream) = sender.send_request(request, true).unwrap();
     started_rx.recv().await.unwrap();
     match action {
-        ClientAction::Wait => assert_eq!(response.await.unwrap().status(), 200),
+        ClientAction::Wait => {
+            release.notify_one();
+            assert_eq!(response.await.unwrap().status(), 200);
+        }
         ClientAction::Reset => stream.send_reset(h2::Reason::CANCEL),
         ClientAction::Disconnect => driver.abort(),
     }

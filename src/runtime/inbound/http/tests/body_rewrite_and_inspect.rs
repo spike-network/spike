@@ -500,14 +500,21 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = origin.local_addr().unwrap();
     let origin = tokio::spawn(async move {
-        let (mut stream, _) = origin.accept().await.unwrap();
-        let mut request = vec![0; 1024];
-        let _ = stream.read(&mut request).await.unwrap();
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-            .await
-            .unwrap();
-        stream
+        loop {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = vec![0; 1024];
+                while stream.read(&mut request).await.is_ok_and(|read| read > 0) {
+                    if stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
     });
     let (mut client, server) = tokio::io::duplex(1 << 16);
     let engine = Arc::clone(&snapshot.engine);
@@ -519,16 +526,20 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
         engine,
         ConnectionLog::new(16),
     ));
-    client
-        .write_all(format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
+    // A second exchange on the same client connection proves it is kept
+    // alive before the engine retires.
     let mut response = vec![0; 1024];
-    let read = client.read(&mut response).await.unwrap();
-    assert!(response[..read].starts_with(b"HTTP/1.1 200 OK"));
-    assert!(response[..read].ends_with(b"ok"));
-    let _origin = origin.await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    for _ in 0..2 {
+        client
+            .write_all(
+                format!("GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let read = client.read(&mut response).await.unwrap();
+        assert!(response[..read].starts_with(b"HTTP/1.1 200 OK"));
+        assert!(response[..read].ends_with(b"ok"));
+    }
     assert!(!handler.is_finished(), "keep-alive client was closed early");
 
     snapshot.engine.retire();
@@ -539,6 +550,7 @@ async fn retired_engine_closes_idle_keep_alive_client_connections() {
         .unwrap()
         .unwrap();
     assert_eq!(client.read(&mut response).await.unwrap(), 0);
+    origin.abort();
 }
 
 #[tokio::test]
@@ -665,8 +677,8 @@ async fn inspect_session_redials_after_a_body_sent_with_a_304() {
             .unwrap();
         let first = read_until(&mut client, b"\r\n\r\n").await;
         assert!(first.starts_with(b"HTTP/1.1 304 Not Modified\r\n"));
-        // Let the stray body reach the kept-alive origin connection.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // The stray body arrives in the same write as the 304 headers, so the
+        // kept origin connection already holds unread bytes.
         client
             .write_all(b"GET /fresh HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
@@ -888,14 +900,17 @@ async fn connect_tunnel_records_the_protocol_and_application_of_its_first_bytes(
     assert_eq!(&banner, b"SSH-2.0-mock-server\r\n");
     client.write_all(b"SSH-2.0-mock\r\n").await.unwrap();
     assert_eq!(origin.await.unwrap(), *b"SSH-2.0-mock\r\n");
-    let mut live = Vec::new();
-    for _ in 0..100 {
-        live = conn_log.snapshot().await.1;
-        if live[0].protocol.is_some() {
-            break;
+    let live = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            let live = conn_log.snapshot().await.1;
+            if live[0].protocol.is_some() {
+                break live;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("the tunnel records its protocol");
     assert_eq!(live[0].protocol.as_deref(), Some("TCP"));
     assert_eq!(live[0].application.as_deref(), Some("SSH"));
     assert_eq!(live[0].http.as_ref().unwrap().method, "CONNECT");
