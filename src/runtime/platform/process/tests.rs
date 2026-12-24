@@ -716,10 +716,10 @@ fn one_live_scan_answers_tcp_and_udp_flows() {
     }
 }
 
-#[test]
-fn local_addresses_are_cached_briefly_and_failures_retry() {
+#[tokio::test(start_paused = true)]
+async fn local_addresses_are_cached_briefly_and_failures_retry() {
     let cache = LocalAddressCache::new(None);
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     let loads = std::cell::Cell::new(0);
     let load = |ip: &str| {
         loads.set(loads.get() + 1);

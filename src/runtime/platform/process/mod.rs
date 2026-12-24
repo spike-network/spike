@@ -422,11 +422,12 @@ fn is_same_host(ip: IpAddr) -> bool {
 /// Interface addresses are re-read at most this often on the accept path.
 const LOCAL_ADDRESS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
-type LocalAddressCache = std::sync::Mutex<Option<(std::time::Instant, Arc<[IpAddr]>)>>;
+/// Load times are read from the runtime clock.
+type LocalAddressCache = std::sync::Mutex<Option<(tokio::time::Instant, Arc<[IpAddr]>)>>;
 
 fn local_addresses() -> Arc<[IpAddr]> {
     static CACHE: LocalAddressCache = std::sync::Mutex::new(None);
-    cached_local_addresses(&CACHE, std::time::Instant::now(), || {
+    cached_local_addresses(&CACHE, tokio::time::Instant::now(), || {
         if_addrs::get_if_addrs()
             .ok()
             .map(|interfaces| interfaces.iter().map(|iface| iface.ip()).collect())
@@ -436,7 +437,7 @@ fn local_addresses() -> Arc<[IpAddr]> {
 /// Enumeration failures are not cached so the next peer retries.
 fn cached_local_addresses(
     cache: &LocalAddressCache,
-    now: std::time::Instant,
+    now: tokio::time::Instant,
     load: impl FnOnce() -> Option<Arc<[IpAddr]>>,
 ) -> Arc<[IpAddr]> {
     let mut cache = cache
