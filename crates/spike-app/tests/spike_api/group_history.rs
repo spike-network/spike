@@ -231,23 +231,10 @@ fn observation(groups: &Value, name: &str) -> Value {
 }
 
 fn stop_and_flush(runtime: &mut RunningSpike) {
-    // The child remains owned and unreaped until after the signal is delivered.
-    assert_eq!(
-        unsafe { libc::kill(runtime.child.id() as libc::pid_t, libc::SIGTERM) },
-        0
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = runtime.child.try_wait().unwrap() {
-            assert!(status.success(), "state-flushing shutdown failed: {status}");
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "shutdown exceeded fixture deadline"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let status = runtime
+        .child
+        .signal_and_wait(libc::SIGTERM, Duration::from_secs(10));
+    assert!(status.success(), "state-flushing shutdown failed: {status}");
 }
 
 fn check_configuration_history(restart: bool) {
@@ -303,7 +290,7 @@ fn check_configuration_history(restart: bool) {
         }
         std::fs::write(&file, profile(&proxies, change)).unwrap();
         if restart {
-            runtime.child = runtime.command.spawn().unwrap();
+            runtime.child.respawn(&mut runtime.command);
             runtime.wait_ready();
         } else {
             assert_eq!(
@@ -610,7 +597,7 @@ fn underlying_switch_rejects_a_late_real_probe_response() {
     for restart in [false, true] {
         if restart {
             stop_and_flush(&mut runtime);
-            runtime.child = runtime.command.spawn().unwrap();
+            runtime.child.respawn(&mut runtime.command);
             runtime.wait_ready();
         } else {
             post(&runtime, &client, "/spike/reload", serde_json::json!({}));
@@ -635,7 +622,7 @@ fn underlying_switch_rejects_a_late_real_probe_response() {
     let mut selections: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
     selections["selections"]["Transport"] = serde_json::json!("RelayA");
     std::fs::write(&files[0], serde_json::to_vec(&selections).unwrap()).unwrap();
-    runtime.child = runtime.command.spawn().unwrap();
+    runtime.child.respawn(&mut runtime.command);
     runtime.wait_ready();
     let after = get(&runtime, &client, "/spike/groups");
     assert_eq!(group(&after, "Transport")["selected"], "RelayA");

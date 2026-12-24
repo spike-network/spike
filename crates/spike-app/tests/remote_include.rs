@@ -324,7 +324,8 @@ fn runtime_uses_listener_settings_from_a_remote_general_include() {
     )
     .unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+    command
         .arg("run")
         .arg("-f")
         .arg(&profile)
@@ -335,10 +336,8 @@ fn runtime_uses_listener_settings_from_a_remote_general_include() {
         .env_remove("RUST_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut runtime = ChildGuard::from_child(child);
+        .stderr(Stdio::null());
+    let mut runtime = ChildGuard::spawn(&mut command);
     wait_for_listener(&mut runtime, mixed_port);
 }
 
@@ -379,7 +378,8 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
     let state = writable.join("state");
     let runtime_dir = writable.join("runtime");
     {
-        let child = Command::new(env!("CARGO_BIN_EXE_spike"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_spike"));
+        command
             .args(["run", "-f"])
             .arg(&profile)
             .args(["--select", "Main=DIRECT", "--cache-dir"])
@@ -397,10 +397,8 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
             .env_remove("SPIKE_GEOIP_DB")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut spike = ChildGuard::from_child(child);
+            .stderr(Stdio::null());
+        let mut spike = ChildGuard::spawn(&mut command);
         wait_for_listener(&mut spike, mixed_port);
 
         for _ in 0..200 {

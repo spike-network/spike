@@ -4,11 +4,11 @@
 mod runtime;
 
 use reqwest::blocking::Client;
-use runtime::{TempRoot, reserve_ports, spawn_child, spike_binary, wait_for_status_http};
+use runtime::{ChildGuard, TempRoot, reserve_ports, spike_binary};
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ mod modules;
 
 struct RunningSpike {
     _runtime_lock: MutexGuard<'static, ()>,
-    child: Child,
+    child: ChildGuard,
     command: Command,
     _root: TempRoot,
     dir: PathBuf,
@@ -116,7 +116,7 @@ impl RunningSpike {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let child = spawn_child(&mut command);
+        let child = ChildGuard::spawn(&mut command);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, api_port));
         let mut runtime = Self {
             _runtime_lock: runtime_lock,
@@ -131,16 +131,13 @@ impl RunningSpike {
     }
 
     fn restart(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.child = spawn_child(&mut self.command);
+        self.child.respawn(&mut self.command);
         self.wait_ready();
     }
 
     fn wait_ready(&mut self) {
         let profile = self.dir.join("profile.conf");
-        wait_for_status_http(
-            &mut self.child,
+        self.child.wait_for_status(
             &self.base_url,
             Some(CONTROL_PASSWORD),
             Some(&profile),
@@ -151,8 +148,8 @@ impl RunningSpike {
 
 impl Drop for RunningSpike {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Stop the runtime before the field drops release the runtime lock.
+        self.child.kill_and_wait();
     }
 }
 

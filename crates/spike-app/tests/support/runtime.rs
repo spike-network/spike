@@ -15,11 +15,11 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A child inherits open descriptors until exec, so a port reservation dropped
 /// while another test spawns can keep its port occupied. Serialize reservations
@@ -99,131 +99,182 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-pub fn wait_for_listener(child: &mut Child, addr: SocketAddr, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if TcpStream::connect(addr).is_ok() {
-            return;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut detail = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut detail);
+/// Runs `probe` until it yields a value. Progress never waits on the clock:
+/// each round only yields the thread, and a watchdog turns a state that never
+/// settles within `limit` into a failure.
+pub fn settle<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let expired = AtomicBool::new(false);
+    let (settled, watched) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let expired = &expired;
+        scope.spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(limit) {
+                expired.store(true, Ordering::Relaxed);
             }
-            panic!("Spike exited before listener startup on {addr}: {status}: {detail}");
+        });
+        loop {
+            if let Some(value) = probe() {
+                drop(settled);
+                return value;
+            }
+            assert!(!expired.load(Ordering::Relaxed), "{what} did not settle");
+            std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("Spike listener on {addr} did not become ready");
+    })
 }
 
-pub async fn wait_for_listener_async(child: &mut Child, addr: SocketAddr, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(addr).await.is_ok() {
-            return;
-        }
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut detail = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut detail);
+/// Calls `notify` once process `pid` exits, from a thread blocked in
+/// `waitid(WNOWAIT)`. The exit is observed without reaping, so the pid stays
+/// reserved until its owner calls `wait`.
+#[cfg(unix)]
+fn on_exit(pid: u32, notify: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        loop {
+            // SAFETY: an all-zero `siginfo_t` is a valid out-parameter.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // SAFETY: `waitid` only writes `info`; WNOWAIT leaves the child unreaped.
+            let observed = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if observed == 0
+                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
             }
-            panic!("Spike exited before listener startup on {addr}: {status}: {detail}");
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("Spike listener on {addr} did not become ready");
+        notify();
+    });
 }
 
-pub fn wait_for_status_http(
-    child: &mut Child,
-    base_url: &str,
-    bearer: Option<&str>,
-    expected_profile: Option<&Path>,
-    timeout: Duration,
-) {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-    let canonical_profile = expected_profile.map(|p| std::fs::canonicalize(p).unwrap());
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut detail = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut detail);
-            }
-            panic!("Spike exited before its API was ready: {status}\n{detail}");
-        }
-        let mut req = client.get(format!("{base_url}/spike/status"));
-        if let Some(token) = bearer {
-            req = req.bearer_auth(token);
-        }
-        if let Ok(response) = req.send().and_then(|r| r.error_for_status()) {
-            if let Some(expected) = &canonical_profile {
-                if let Ok(bytes) = response.bytes()
-                    && let Ok(status) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    && status["profile"].as_str().is_some_and(|path| {
-                        std::fs::canonicalize(path).is_ok_and(|actual| actual == *expected)
-                    })
-                {
-                    return;
-                }
-            } else {
-                return;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(25));
+/// Waits up to `limit` for `child` to exit and reaps it; `None` leaves the
+/// child running for the caller to kill.
+#[cfg(unix)]
+pub fn wait_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    if let Some(status) = child.try_wait().unwrap() {
+        return Some(status);
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    let mut detail = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut detail);
-    }
-    panic!("Spike API at {base_url} did not become ready\n{detail}");
+    let (exited, watched) = std::sync::mpsc::channel();
+    on_exit(child.id(), move || {
+        let _ = exited.send(());
+    });
+    watched.recv_timeout(limit).ok()?;
+    Some(child.wait().unwrap())
+}
+
+/// Readiness channel for Spike children. A child receives the socket path as
+/// `NOTIFY_SOCKET` and sends `READY=1` once its listeners, control endpoints
+/// and capture tasks are serving; an exit watcher adds `EXITED=<pid>` so a
+/// child that dies first wakes the waiter too.
+#[cfg(unix)]
+struct ReadySocket {
+    socket: UnixDatagram,
+    path: PathBuf,
+    _root: TempRoot,
 }
 
 #[cfg(unix)]
-pub fn wait_for_unix_socket(child: &mut Child, path: &Path, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if UnixStream::connect(path).is_ok() {
-            return;
+impl ReadySocket {
+    fn bind() -> Self {
+        let root = TempRoot::new("ready");
+        let path = root.join("notify.sock");
+        let socket = UnixDatagram::bind(&path).unwrap();
+        Self {
+            socket,
+            path,
+            _root: root,
         }
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut detail = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut detail);
-            }
-            panic!(
-                "Spike exited before Unix control startup at {}: {status}: {detail}",
-                path.display()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("Unix control API did not start at {}", path.display());
+
+    fn watch(&self, child: &Child) {
+        let pid = child.id();
+        let path = self.path.clone();
+        on_exit(pid, move || {
+            let message = format!("EXITED={pid}");
+            let _ = UnixDatagram::unbound()
+                .and_then(|socket| socket.send_to(message.as_bytes(), &path));
+        });
+    }
+
+    /// Discards notifications left by a child that has already been reaped.
+    fn discard_pending(&self) {
+        self.socket.set_nonblocking(true).unwrap();
+        let mut buffer = [0_u8; 512];
+        while self.socket.recv(&mut buffer).is_ok() {}
+        self.socket.set_nonblocking(false).unwrap();
+    }
+}
+
+/// Blocks until child `pid` reports readiness; `limit` only bounds a child
+/// that neither becomes ready nor exits.
+#[cfg(unix)]
+fn receive_ready(socket: &UnixDatagram, pid: u32, limit: Duration) -> Result<(), String> {
+    socket.set_read_timeout(Some(limit)).unwrap();
+    let exited = format!("EXITED={pid}");
+    let mut buffer = [0_u8; 512];
+    loop {
+        let size = socket
+            .recv(&mut buffer)
+            .map_err(|error| format!("no readiness notification within {limit:?}: {error}"))?;
+        for line in buffer[..size].split(|byte| *byte == b'\n') {
+            if line == b"READY=1" {
+                return Ok(());
+            }
+            if line == b"STOPPING=1" {
+                return Err("stopped before it was ready".into());
+            }
+            if line == exited.as_bytes() {
+                return Err("exited before it was ready".into());
+            }
+        }
+    }
 }
 
 /// Process guard that kills and reaps its child on drop.
 pub struct ChildGuard {
     child: Option<Child>,
+    #[cfg(unix)]
+    ready: ReadySocket,
+    /// The current child has sent `READY=1`.
+    #[cfg(unix)]
+    served: bool,
 }
 
 impl ChildGuard {
-    pub fn from_child(child: Child) -> Self {
-        Self { child: Some(child) }
+    /// Spawns `command` with a readiness socket, so the `wait_for_*` helpers
+    /// block on the child's own notification instead of probing.
+    pub fn spawn(command: &mut Command) -> Self {
+        let mut guard = Self {
+            child: None,
+            #[cfg(unix)]
+            ready: ReadySocket::bind(),
+            #[cfg(unix)]
+            served: false,
+        };
+        guard.launch(command);
+        guard
     }
 
-    pub fn spawn(command: &mut Command) -> Self {
+    fn launch(&mut self, command: &mut Command) {
+        #[cfg(unix)]
+        command.env("NOTIFY_SOCKET", &self.ready.path);
         let child = {
             let _spawning = spawn_lock();
             command.spawn().unwrap()
         };
-        Self { child: Some(child) }
+        #[cfg(unix)]
+        {
+            self.ready.watch(&child);
+            self.served = false;
+        }
+        self.child = Some(child);
     }
 
     pub fn spawn_piped_stderr(command: &mut Command) -> Self {
@@ -232,6 +283,14 @@ impl ChildGuard {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         Self::spawn(command)
+    }
+
+    /// Kills and reaps the current child, then spawns `command` in its place.
+    pub fn respawn(&mut self, command: &mut Command) {
+        self.kill_and_wait();
+        #[cfg(unix)]
+        self.ready.discard_pending();
+        self.launch(command);
     }
 
     pub fn child(&self) -> &Child {
@@ -250,17 +309,153 @@ impl ChildGuard {
         self.child_mut().try_wait()
     }
 
-    pub fn wait_for_tcp(&mut self, addr: impl Into<SocketAddr>, timeout: Duration) {
-        wait_for_listener(self.child_mut(), addr.into(), timeout);
+    /// Waits for the child's readiness notification, then requires `serving`
+    /// to confirm the endpoint the caller depends on.
+    pub fn await_ready(
+        &mut self,
+        what: &str,
+        limit: Duration,
+        mut serving: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            if !self.served {
+                receive_ready(&self.ready.socket, self.id(), limit)?;
+                self.served = true;
+            }
+            if serving() {
+                Ok(())
+            } else {
+                Err(format!("reported ready without serving {what}"))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.child_mut();
+            settle(what, limit, || {
+                if serving() {
+                    return Some(Ok(()));
+                }
+                child
+                    .try_wait()
+                    .unwrap()
+                    .map(|status| Err(format!("exited with {status}")))
+            })
+        }
     }
 
-    pub async fn wait_for_tcp_async(&mut self, addr: impl Into<SocketAddr>, timeout: Duration) {
-        wait_for_listener_async(self.child_mut(), addr.into(), timeout).await;
+    /// Async form of [`Self::await_ready`] that keeps the caller's runtime free
+    /// to drive in-process peers while the child starts.
+    pub async fn await_ready_async(
+        &mut self,
+        what: &str,
+        limit: Duration,
+        mut serving: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            if !self.served {
+                let pid = self.id();
+                let socket = self.ready.socket.try_clone().unwrap();
+                tokio::task::spawn_blocking(move || receive_ready(&socket, pid, limit))
+                    .await
+                    .unwrap()?;
+                self.served = true;
+            }
+            if serving() {
+                Ok(())
+            } else {
+                Err(format!("reported ready without serving {what}"))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let child = self.child_mut();
+            let settled = async {
+                loop {
+                    if serving() {
+                        return Ok(());
+                    }
+                    if let Some(status) = child.try_wait().unwrap() {
+                        return Err(format!("exited with {status}"));
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(limit, settled)
+                .await
+                .unwrap_or_else(|_| Err(format!("{what} did not settle")))
+        }
+    }
+
+    /// Stderr of an exited child, or a note that it is still running.
+    pub fn exit_detail(&mut self) -> String {
+        match self.child_mut().try_wait().unwrap() {
+            Some(status) => format!("exited with {status}: {}", self.read_stderr()),
+            None => String::from("still running"),
+        }
+    }
+
+    pub fn wait_for_tcp(&mut self, addr: impl Into<SocketAddr>, limit: Duration) {
+        let addr = addr.into();
+        let outcome = self.await_ready(&format!("TCP {addr}"), limit, || {
+            TcpStream::connect(addr).is_ok()
+        });
+        if let Err(reason) = outcome {
+            panic!(
+                "Spike listener on {addr} did not start: {reason}; {}",
+                self.exit_detail()
+            );
+        }
+    }
+
+    pub async fn wait_for_tcp_async(&mut self, addr: impl Into<SocketAddr>, limit: Duration) {
+        let addr = addr.into();
+        let outcome = self
+            .await_ready_async(&format!("TCP {addr}"), limit, || {
+                TcpStream::connect(addr).is_ok()
+            })
+            .await;
+        if let Err(reason) = outcome {
+            panic!(
+                "Spike listener on {addr} did not start: {reason}; {}",
+                self.exit_detail()
+            );
+        }
     }
 
     #[cfg(unix)]
-    pub fn wait_for_socket(&mut self, path: &Path, timeout: Duration) {
-        wait_for_unix_socket(self.child_mut(), path, timeout);
+    pub fn wait_for_socket(&mut self, path: &Path, limit: Duration) {
+        let outcome = self.await_ready(&format!("socket {}", path.display()), limit, || {
+            UnixStream::connect(path).is_ok()
+        });
+        if let Err(reason) = outcome {
+            panic!(
+                "Unix control API at {} did not start: {reason}; {}",
+                path.display(),
+                self.exit_detail()
+            );
+        }
+    }
+
+    /// Waits for the control API at `base_url` to answer `/spike/status`,
+    /// optionally for the given profile.
+    pub fn wait_for_status(
+        &mut self,
+        base_url: &str,
+        bearer: Option<&str>,
+        expected_profile: Option<&Path>,
+        limit: Duration,
+    ) {
+        let outcome = self.await_ready("status API", limit, || {
+            status_reports(base_url, bearer, expected_profile)
+        });
+        if let Err(reason) = outcome {
+            panic!(
+                "Spike API at {base_url} did not start: {reason}; {}",
+                self.exit_detail()
+            );
+        }
     }
 
     pub fn read_stderr(&mut self) -> String {
@@ -293,32 +488,26 @@ impl ChildGuard {
         logs
     }
 
-    pub fn replace(&mut self, child: Child) {
+    /// Sends `signal` and reaps the child once it exits; a child that outlives
+    /// `limit` is killed and the call panics.
+    #[cfg(unix)]
+    pub fn signal_and_wait(&mut self, signal: libc::c_int, limit: Duration) -> ExitStatus {
+        let child = self.child_mut();
+        // SAFETY: the child is unreaped, so its pid still names this process.
+        let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        assert_eq!(result, 0, "send signal {signal}");
+        if let Some(status) = wait_exit(child, limit) {
+            return status;
+        }
         self.kill_and_wait();
-        self.child = Some(child);
+        panic!("Spike did not exit within {limit:?} of signal {signal}");
     }
 
     #[cfg(unix)]
     pub fn terminate(mut self) {
-        let mut child = self.child.take().expect("child already taken");
-        let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(result, 0, "send SIGTERM");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                let mut detail = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut detail);
-                }
-                assert!(status.success(), "{status}: {detail}");
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Spike did not stop after SIGTERM"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+        let status = self.signal_and_wait(libc::SIGTERM, Duration::from_secs(15));
+        let detail = self.read_stderr();
+        assert!(status.success(), "{status}: {detail}");
     }
 }
 
@@ -326,6 +515,43 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.kill_and_wait();
     }
+}
+
+/// One `/spike/status` request: the API answers successfully and, when given,
+/// reports `expected_profile`.
+pub fn status_reports(
+    base_url: &str,
+    bearer: Option<&str>,
+    expected_profile: Option<&Path>,
+) -> bool {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let mut request = client.get(format!("{base_url}/spike/status"));
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    let Ok(response) = request
+        .send()
+        .and_then(|response| response.error_for_status())
+    else {
+        return false;
+    };
+    let Some(expected) = expected_profile else {
+        return true;
+    };
+    let expected = std::fs::canonicalize(expected).unwrap();
+    response
+        .bytes()
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|status| {
+            status["profile"].as_str().is_some_and(|path| {
+                std::fs::canonicalize(path).is_ok_and(|actual| actual == expected)
+            })
+        })
 }
 
 pub struct TestCa {
@@ -873,187 +1099,116 @@ impl RunningSpike {
     }
 
     pub fn wait_ready(&mut self) {
-        let deadline = Instant::now() + self.timeout;
-        match self.ready_mode.clone() {
+        let limit = self.timeout;
+        let outcome = match self.ready_mode.clone() {
             ReadyMode::ApiTcp => {
                 let addr = self.api_addr.expect("ApiTcp requires api_port");
-                while Instant::now() < deadline {
-                    if TcpStream::connect(addr).is_ok() {
-                        return;
-                    }
-                    if let Some(status) = self.child.try_wait().unwrap() {
-                        panic!(
-                            "Spike exited before control API startup: {status}: {}",
-                            self.early_exit_detail()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                panic!(
-                    "Spike control API on {addr} did not become ready: {}",
-                    self.startup_diagnostic()
-                );
+                self.child
+                    .await_ready(&format!("control API on {addr}"), limit, || {
+                        TcpStream::connect(addr).is_ok()
+                    })
             }
             ReadyMode::ApiAndMixedTcp => {
                 let api = self.api_addr.expect("ApiAndMixedTcp requires api_port");
                 let mixed = self.mixed_addr.expect("ApiAndMixedTcp requires mixed_port");
-                while Instant::now() < deadline {
-                    let ready =
-                        TcpStream::connect(api).is_ok() && TcpStream::connect(mixed).is_ok();
-                    if let Some(status) = self.child.try_wait().unwrap() {
-                        panic!(
-                            "Spike exited before listeners started: {status}: {}",
-                            self.early_exit_detail()
-                        );
-                    }
-                    if ready {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                panic!("Spike listeners on {mixed} and {api} did not become ready");
+                self.child
+                    .await_ready(&format!("listeners on {mixed} and {api}"), limit, || {
+                        TcpStream::connect(api).is_ok() && TcpStream::connect(mixed).is_ok()
+                    })
             }
             ReadyMode::HttpTcp => {
-                let addr = self
-                    .socks_addr
-                    .or(self.http_addr)
-                    .expect("HttpTcp requires http_port or socks_port");
-                while Instant::now() < deadline {
-                    if TcpStream::connect(addr).is_ok() {
-                        return;
-                    }
-                    if let Some(status) = self.child.try_wait().unwrap() {
-                        panic!(
-                            "Spike exited before HTTP listener startup: {status}: {}",
-                            self.early_exit_detail()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                panic!("Spike HTTP listener on {addr} did not become ready");
+                let addr = self.proxy_ready_addr();
+                self.child
+                    .await_ready(&format!("HTTP listener on {addr}"), limit, || {
+                        TcpStream::connect(addr).is_ok()
+                    })
             }
             ReadyMode::StatusHttp {
                 bearer,
                 check_profile,
             } => {
-                let client = reqwest::blocking::Client::builder()
-                    .no_proxy()
-                    .timeout(Duration::from_secs(1))
-                    .build()
-                    .unwrap();
-                let canonical_profile = if check_profile {
-                    Some(std::fs::canonicalize(&self.profile).unwrap())
-                } else {
-                    None
-                };
-                while Instant::now() < deadline {
-                    if let Some(status) = self.child.try_wait().unwrap() {
-                        panic!(
-                            "Spike exited before its API was ready: {status}\n{}",
-                            self.early_exit_detail()
-                        );
-                    }
-                    let mut req = client.get(format!("{}/spike/status", self.base_url));
-                    if let Some(token) = &bearer {
-                        req = req.bearer_auth(token);
-                    }
-                    if let Ok(response) = req.send().and_then(|r| r.error_for_status()) {
-                        if let Some(expected) = &canonical_profile {
-                            if let Ok(bytes) = response.bytes()
-                                && let Ok(status) =
-                                    serde_json::from_slice::<serde_json::Value>(&bytes)
-                                && status["profile"].as_str().is_some_and(|path| {
-                                    std::fs::canonicalize(path)
-                                        .is_ok_and(|actual| actual == *expected)
-                                })
-                            {
-                                return;
-                            }
-                        } else {
-                            return;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                panic!("Spike API at {} did not become ready", self.base_url);
+                let base_url = self.base_url.clone();
+                let profile = check_profile.then(|| self.profile.clone());
+                self.child
+                    .await_ready(&format!("API at {base_url}"), limit, || {
+                        status_reports(&base_url, bearer.as_deref(), profile.as_deref())
+                    })
             }
             #[cfg(unix)]
             ReadyMode::UnixSocket => {
                 let socket = self.socket.clone().expect("UnixSocket requires api_socket");
-                while Instant::now() < deadline {
-                    if UnixStream::connect(&socket).is_ok() {
-                        return;
-                    }
-                    if let Some(status) = self.child.try_wait().unwrap() {
-                        panic!(
-                            "Spike exited before control socket startup: {status}: {}",
-                            self.early_exit_detail()
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                panic!(
-                    "Spike control socket {} did not become ready",
-                    socket.display()
-                );
+                self.child.await_ready(
+                    &format!("control socket {}", socket.display()),
+                    limit,
+                    || UnixStream::connect(&socket).is_ok(),
+                )
             }
+        };
+        if let Err(reason) = outcome {
+            panic!(
+                "Spike did not become ready: {reason}; {}",
+                self.failure_detail()
+            );
         }
     }
 
     pub async fn wait_ready_async(&mut self) {
         let addr = match self.ready_mode {
-            ReadyMode::HttpTcp => self
-                .socks_addr
-                .or(self.http_addr)
-                .expect("HttpTcp requires http_port or socks_port"),
+            ReadyMode::HttpTcp => self.proxy_ready_addr(),
             ReadyMode::ApiTcp => self.api_addr.expect("ApiTcp requires api_port"),
             _ => panic!("wait_ready_async supports HttpTcp and ApiTcp"),
         };
-        wait_for_listener_async(self.child.child_mut(), addr, self.timeout).await;
+        let outcome = self
+            .child
+            .await_ready_async(&format!("listener on {addr}"), self.timeout, || {
+                TcpStream::connect(addr).is_ok()
+            })
+            .await;
+        if let Err(reason) = outcome {
+            panic!(
+                "Spike did not become ready: {reason}; {}",
+                self.failure_detail()
+            );
+        }
     }
 
-    pub fn restart(&mut self) {
+    fn proxy_ready_addr(&self) -> SocketAddr {
+        self.socks_addr
+            .or(self.http_addr)
+            .expect("HttpTcp requires http_port or socks_port")
+    }
+
+    /// Startup output of an exited child; a running one keeps its pipes, so
+    /// only the stderr log is read.
+    fn failure_detail(&mut self) -> String {
+        match self.child.try_wait().unwrap() {
+            Some(status) => format!("exited with {status}: {}", self.early_exit_detail()),
+            None => format!("still running: {}", self.startup_diagnostic()),
+        }
+    }
+
+    fn respawn(&mut self) {
         self.child.kill_and_wait();
         if let Some(log) = &self.stderr_log {
             self.command.stderr(std::fs::File::create(log).unwrap());
         }
-        let child = {
-            let _spawning = spawn_lock();
-            self.command.spawn().unwrap()
-        };
-        self.child.replace(child);
+        self.child.respawn(&mut self.command);
+    }
+
+    pub fn restart(&mut self) {
+        self.respawn();
         self.wait_ready();
     }
 
     pub fn restart_with_status_check(&mut self, bearer: &str) {
-        self.child.kill_and_wait();
-        if let Some(log) = &self.stderr_log {
-            self.command.stderr(std::fs::File::create(log).unwrap());
+        self.respawn();
+        let base_url = self.base_url.clone();
+        let outcome = self.child.await_ready("restarted API", self.timeout, || {
+            status_reports(&base_url, Some(bearer), None)
+        });
+        if let Err(reason) = outcome {
+            panic!("restart failed: {reason}; {}", self.failure_detail());
         }
-        let child = {
-            let _spawning = spawn_lock();
-            self.command.spawn().unwrap()
-        };
-        self.child.replace(child);
-        let deadline = Instant::now() + self.timeout;
-        while Instant::now() < deadline {
-            if self
-                .client()
-                .get(format!("{}/spike/status", self.base_url))
-                .bearer_auth(bearer)
-                .send()
-                .is_ok_and(|response| response.status().is_success())
-            {
-                return;
-            }
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "restart failed: {}",
-                self.startup_diagnostic()
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("restarted daemon did not become ready");
     }
 
     pub fn take_logs(&mut self) -> String {
