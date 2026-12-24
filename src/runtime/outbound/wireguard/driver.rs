@@ -1675,7 +1675,7 @@ pub(super) async fn run_wireguard_driver(
                         return Ok(());
                     };
                     if let Some(inbound) = inbound.as_mut() {
-                        inbound.observe_outgoing(&packet, Instant::now());
+                        inbound.observe_outgoing(&packet, tokio::time::Instant::now());
                     }
                     if let Err(error) = send_inner_packet(
                         packet,
@@ -1817,7 +1817,7 @@ pub(super) async fn run_wireguard_driver(
                                                 Some(inbound) => inbound
                                                     .accept(
                                                         bytes::Bytes::copy_from_slice(decrypted),
-                                                        Instant::now(),
+                                                        tokio::time::Instant::now(),
                                                     )
                                                     .map(|packet| pipe.tx.try_send(&packet)),
                                                 None => Some(pipe.tx.try_send(decrypted)),

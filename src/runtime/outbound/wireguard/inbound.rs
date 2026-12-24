@@ -17,9 +17,11 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+// Flow ages are read from the driver's runtime clock.
+use tokio::time::Instant;
 use ts_netstack_smoltcp::netcore::smoltcp::phy::Medium;
 use ts_netstack_smoltcp::netcore::{Channel, HasChannel, NetstackControl};
 use ts_netstack_smoltcp::netsock::TcpListener;
@@ -610,26 +612,27 @@ mod tests {
         datagram
     }
 
-    fn route_of(flows: &mut TrackedFlows, packet: &[u8]) -> Route {
-        route(&[IpAddr::V4(SELF)], flows, packet, Instant::now())
+    fn route_of(flows: &mut TrackedFlows, packet: &[u8], now: Instant) -> Route {
+        route(&[IpAddr::V4(SELF)], flows, packet, now)
     }
 
-    #[test]
-    fn peer_connections_are_forwarded_and_replies_stay_local() {
+    #[tokio::test(start_paused = true)]
+    async fn peer_connections_are_forwarded_and_replies_stay_local() {
+        let now = Instant::now();
         let mut flows = TrackedFlows::default();
         let opening = ipv4_packet(TCP_PROTOCOL, PEER, REMOTE, &tcp(40_000, 443, TCP_SYN));
         assert_eq!(
-            route_of(&mut flows, &opening),
+            route_of(&mut flows, &opening, now),
             Route::Forward { listen: Some(443) }
         );
         let to_self = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 22, TCP_SYN));
         assert_eq!(
-            route_of(&mut flows, &to_self),
+            route_of(&mut flows, &to_self, now),
             Route::Forward { listen: Some(22) }
         );
         let established = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 22, TCP_ACK));
         assert_eq!(
-            route_of(&mut flows, &established),
+            route_of(&mut flows, &established, now),
             Route::Forward { listen: None }
         );
         let reply = ipv4_packet(
@@ -638,46 +641,48 @@ mod tests {
             SELF,
             &tcp(443, 50_000, TCP_SYN | TCP_ACK),
         );
-        assert_eq!(route_of(&mut flows, &reply), Route::Local);
+        assert_eq!(route_of(&mut flows, &reply, now), Route::Local);
     }
 
-    #[test]
-    fn connections_to_ephemeral_ports_are_tracked() {
+    #[tokio::test(start_paused = true)]
+    async fn connections_to_ephemeral_ports_are_tracked() {
+        let now = Instant::now();
         let mut flows = TrackedFlows::default();
         let opening = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 50_001, TCP_SYN));
         assert_eq!(
-            route_of(&mut flows, &opening),
+            route_of(&mut flows, &opening, now),
             Route::Forward {
                 listen: Some(50_001)
             }
         );
         let established = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_000, 50_001, TCP_ACK));
         assert_eq!(
-            route_of(&mut flows, &established),
+            route_of(&mut flows, &established, now),
             Route::Forward { listen: None }
         );
         let other = ipv4_packet(TCP_PROTOCOL, PEER, SELF, &tcp(40_001, 50_001, TCP_ACK));
-        assert_eq!(route_of(&mut flows, &other), Route::Local);
+        assert_eq!(route_of(&mut flows, &other, now), Route::Local);
     }
 
-    #[test]
-    fn udp_and_other_protocols_are_routed_by_destination() {
+    #[tokio::test(start_paused = true)]
+    async fn udp_and_other_protocols_are_routed_by_destination() {
+        let now = Instant::now();
         let mut flows = TrackedFlows::default();
         let dns = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(53));
-        assert_eq!(route_of(&mut flows, &dns), Route::Udp);
+        assert_eq!(route_of(&mut flows, &dns, now), Route::Udp);
         let forwarded = ipv4_packet(UDP_PROTOCOL, PEER, REMOTE, &udp(51_000));
-        assert_eq!(route_of(&mut flows, &forwarded), Route::Udp);
+        assert_eq!(route_of(&mut flows, &forwarded, now), Route::Udp);
         let service = ipv4_packet(UDP_PROTOCOL, PEER, SELF, &udp(51_000));
-        assert_eq!(route_of(&mut flows, &service), Route::Udp);
+        assert_eq!(route_of(&mut flows, &service, now), Route::Udp);
         let echo = ipv4_packet(1, PEER, SELF, &[8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(route_of(&mut flows, &echo), Route::Local);
+        assert_eq!(route_of(&mut flows, &echo, now), Route::Local);
         let elsewhere = ipv4_packet(1, PEER, REMOTE, &[8, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(route_of(&mut flows, &elsewhere), Route::Drop);
-        assert_eq!(route_of(&mut flows, &[0x45, 0]), Route::Drop);
+        assert_eq!(route_of(&mut flows, &elsewhere, now), Route::Drop);
+        assert_eq!(route_of(&mut flows, &[0x45, 0], now), Route::Drop);
     }
 
-    #[test]
-    fn udp_replies_to_session_sockets_stay_local() {
+    #[tokio::test(start_paused = true)]
+    async fn udp_replies_to_session_sockets_stay_local() {
         let mut inbound = PeerInbound {
             local: vec![IpAddr::V4(SELF)],
             forward: mpsc::channel(1).0,
@@ -703,8 +708,8 @@ mod tests {
         assert_eq!(route_at(51_000, now + TRACKED_FLOW_IDLE), Route::Udp);
     }
 
-    #[test]
-    fn tracked_flows_are_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn tracked_flows_are_bounded() {
         let mut flows = TrackedFlows::default();
         let now = Instant::now();
         let destination = SocketAddr::new(IpAddr::V4(SELF), 50_000);
