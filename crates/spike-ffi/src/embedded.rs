@@ -223,7 +223,6 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-    use std::time::Instant;
 
     fn reserve_port() -> u16 {
         TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -462,18 +461,24 @@ mod tests {
         );
 
         let caller = runtime.clone();
-        let pending = std::thread::spawn(move || {
-            let started = Instant::now();
-            let envelope = caller
-                .request_json(r#"{"command":"query_dns","name":"slow.example.test","qtype":"A"}"#);
-            (parse(&envelope), started.elapsed())
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            answered
+                .send(caller.request_json(
+                    r#"{"command":"query_dns","name":"slow.example.test","qtype":"A"}"#,
+                ))
+                .unwrap();
         });
         resolver.recv_from(&mut [0; 512]).unwrap();
         runtime.shutdown();
-        let (envelope, elapsed) = pending.join().unwrap();
+        // The resolver never replies, so only shutdown can answer the query.
+        let envelope = parse(
+            &answer
+                .recv_timeout(Duration::from_secs(2))
+                .expect("shutdown left the pending query unanswered"),
+        );
         assert_eq!(envelope["ok"], false, "{envelope}");
         assert!(envelope["error"].as_str().unwrap().contains("stopping"));
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         assert!(runtime.wait_stopped(Duration::from_secs(10)));
 
         drop(runtime);

@@ -394,23 +394,15 @@ fn editor_authorization_owner_and_rejection_cross_c_abi() {
     );
     assert_eq!(started["ok"], true, "{started}");
     let id = started["result"]["id"].as_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    settle("authorization rejection", || {
         let query = abi_request(
             &mut runtime,
             json!({"command":"editor_tailscale_authorization","owner":owner,"id":id}),
         );
         assert_eq!(query["ok"], true, "{query}");
         assert!(query["result"]["auth_url"].is_null());
-        if query["result"]["status"] == "failed" {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "authorization rejection did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        (query["result"]["status"] == "failed").then_some(())
+    });
     for command in [
         "editor_tailscale_authorization",
         "cancel_editor_tailscale_authorization",

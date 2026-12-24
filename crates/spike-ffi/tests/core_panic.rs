@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MODE_VARIABLE: &str = "SPIKE_CORE_PANIC_MODE";
 
@@ -70,15 +70,26 @@ fn create(config: &CString) -> *mut SpikeRuntime {
     runtime
 }
 
-fn wait_for(deadline: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < deadline {
-        if done() {
-            return true;
+/// Yields until `done` holds. Progress never waits on the clock; the
+/// watchdog only turns a condition that never holds into a failure.
+fn settle(what: &str, mut done: impl FnMut() -> bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let expired = AtomicBool::new(false);
+    let (settled, watched) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let expired = &expired;
+        scope.spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(Duration::from_secs(5)) {
+                expired.store(true, Ordering::Relaxed);
+            }
+        });
+        while !done() {
+            assert!(!expired.load(Ordering::Relaxed), "{what} did not settle");
+            std::thread::yield_now();
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    false
+        drop(settled);
+    });
 }
 
 fn mode_bits(path: &Path) -> u32 {
@@ -135,9 +146,9 @@ fn scenario(mode: &str) {
     }
     // The poisoned flag is set before the report is written; the first panic
     // is published only once the report is on disk.
-    assert!(wait_for(Duration::from_secs(5), || {
+    settle("first panic report", || {
         panic_guard::first_panic().is_some()
-    }));
+    });
     assert!(panic_guard::is_poisoned());
     let report = assert_report(&root, "panic probe");
 

@@ -1,9 +1,8 @@
 use super::*;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 
-struct ChildFixture {
-    child: Option<Child>,
+struct ScratchFixture {
     root: PathBuf,
 }
 
@@ -16,12 +15,8 @@ fn remove_fixture(root: &std::path::Path) {
     }
 }
 
-impl Drop for ChildFixture {
+impl Drop for ScratchFixture {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
         remove_fixture(&self.root);
     }
 }
@@ -52,9 +47,13 @@ fn authorized_editor_saves_cross_c_abi_in_isolated_processes() {
         .unwrap();
         return;
     }
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     for target in ["inactive", "current"] {
         let root = scratch_root(&format!("spike-ffi-authorized-{target}-"));
-        let mut fixture = ChildFixture { child: None, root };
+        let fixture = ScratchFixture { root };
         let daemon = fixture.root.join("mock-daemon");
         let cli = fixture.root.join("mock-cli");
         std::fs::write(&daemon, "#!/bin/sh\nset -eu\numask 077\ntouch \"$0.started\"\nfor arg in \"$@\"; do case \"$arg\" in --state=*) printf '%s' 'mock-draft-identity' > \"${arg#--state=}\" ;; esac; done\nprintf '%s\\n' 'SOCKS5 listening on 127.0.0.1:43123' >&2\nexec sleep 30\n").unwrap();
@@ -62,37 +61,37 @@ fn authorized_editor_saves_cross_c_abi_in_isolated_processes() {
         for path in [&daemon, &cli] {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        // Process-local overrides avoid global environment races with other tests.
-        fixture.child = Some(Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::editor_save_acceptance::authorized_editor_saves_cross_c_abi_in_isolated_processes", "--nocapture"])
+        let status = executor.block_on(async {
+            // Process-local overrides avoid global environment races with other tests.
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::editor_save_acceptance::authorized_editor_saves_cross_c_abi_in_isolated_processes", "--nocapture"])
                 .env(CHILD, target)
                 .env("SPIKE_MOCK_EDITOR_SAVE_PROOF", fixture.root.join("completed"))
-            .env("SPIKE_TAILSCALED", &daemon)
-            .env("SPIKE_TAILSCALE", &cli)
-            .stdout(Stdio::null())
-            .spawn().unwrap());
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(status) = fixture.child.as_mut().unwrap().try_wait().unwrap() {
-                fixture.child.take();
-                assert!(
-                    status.success(),
-                    "{target} authorized C ABI child failed: {status}; daemon={}, up={}",
-                    fixture.root.join("mock-daemon.started").exists(),
-                    fixture.root.join("mock-cli.up").exists()
-                );
-                assert_eq!(
-                    std::fs::read_to_string(fixture.root.join("completed")).unwrap(),
-                    target
-                );
-                break;
+                .env("SPIKE_TAILSCALED", &daemon)
+                .env("SPIKE_TAILSCALE", &cli)
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            match tokio::time::timeout(Duration::from_secs(60), child.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    // Reap the child before the fixture removes its directory.
+                    child.kill().await.unwrap();
+                    panic!("{target} authorized C ABI child timed out")
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "{target} authorized C ABI child timed out"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        });
+        assert!(
+            status.success(),
+            "{target} authorized C ABI child failed: {status}; daemon={}, up={}",
+            fixture.root.join("mock-daemon.started").exists(),
+            fixture.root.join("mock-cli.up").exists()
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("completed")).unwrap(),
+            target
+        );
     }
 }
 
@@ -196,15 +195,14 @@ fn exercise_save(target: &str) {
     );
     assert_eq!(started["ok"], true, "{started}");
     let id = started["result"]["id"].clone();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    settle("authorized task", || {
         let query = abi_request(
             runtime,
             json!({"command":"editor_tailscale_authorization","owner":owner,"id":id}),
         );
         assert_eq!(query["ok"], true, "{query}");
         if query["result"]["status"] == "authorized" {
-            break;
+            return Some(());
         }
         assert!(
             matches!(
@@ -213,9 +211,8 @@ fn exercise_save(target: &str) {
             ),
             "{query}"
         );
-        assert!(Instant::now() < deadline, "authorized task did not settle");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        None
+    });
     save_request(
         runtime,
         json!({"operation":"stage_identity","owner":owner,"id":id}),
@@ -300,15 +297,14 @@ fn exercise_save(target: &str) {
         status["revision"]
     );
     assert_eq!(save_request(runtime, request)["id"], intent["id"]);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let saved = loop {
+    let saved = settle("saved task retirement", || {
         let saved = abi_request(
             runtime,
             json!({"command":"editor_tailscale_authorization","owner":owner,"id":id}),
         );
         assert_eq!(saved["ok"], true, "{saved}");
         if saved["result"]["status"] == "saved" {
-            break saved;
+            return Some(saved);
         }
         assert!(
             matches!(
@@ -317,9 +313,8 @@ fn exercise_save(target: &str) {
             ),
             "{saved}"
         );
-        assert!(Instant::now() < deadline, "saved task did not retire");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        None
+    });
     assert!(saved["result"]["auth_url"].is_null());
     let after = abi_request(runtime, json!({"command":"status"}))["result"].clone();
     assert_eq!(

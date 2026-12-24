@@ -208,7 +208,6 @@ fn socket_owner_lookup_passes_canonical_source_addresses_in_one_batch() {
     );
 }
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::time::Instant;
 
 /// Creates a private scratch directory whose removal the caller owns.
 pub(crate) fn scratch_root(prefix: &str) -> PathBuf {
@@ -264,21 +263,42 @@ fn abi_request(runtime: &mut SpikeRuntime, request: serde_json::Value) -> serde_
     serde_json::from_str(&text).unwrap()
 }
 
+/// Repeats `probe` until it yields a value. Progress never waits on the
+/// clock; the watchdog only turns a task that never settles into a failure.
+fn settle<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let expired = AtomicBool::new(false);
+    let (settled, watched) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let expired = &expired;
+        scope.spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(Duration::from_secs(10)) {
+                expired.store(true, Ordering::Relaxed);
+            }
+        });
+        loop {
+            if let Some(value) = probe() {
+                drop(settled);
+                return value;
+            }
+            assert!(!expired.load(Ordering::Relaxed), "{what} did not settle");
+            std::thread::yield_now();
+        }
+    })
+}
+
 #[cfg(unix)]
 fn wait_editor_task(runtime: &mut SpikeRuntime, id: &serde_json::Value) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    settle("editor task", || {
         let response = abi_request(runtime, json!({"command":"editor_protocol_test","id":id}));
         assert_eq!(response["ok"], true, "{response}");
-        if !matches!(
+        (!matches!(
             response["result"]["status"].as_str(),
             Some("running" | "cancelling")
-        ) {
-            return response;
-        }
-        assert!(Instant::now() < deadline, "editor task did not settle");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        ))
+        .then_some(response)
+    })
 }
 
 #[test]
@@ -498,17 +518,12 @@ fn run_module_changes(
     runtime
         .request(RuntimeRequest::StartModuleUpdate { request })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    settle("module task", || {
         let task = runtime
             .request(RuntimeRequest::ModuleUpdate { id: id.into() })
             .unwrap();
-        if task["status"] != "running" {
-            return task;
-        }
-        assert!(Instant::now() < deadline, "module task did not settle");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        (task["status"] != "running").then_some(task)
+    })
 }
 
 #[test]
@@ -675,6 +690,9 @@ fn invalid_tun_configuration_preserves_the_callers_descriptor() {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     let (mut supplied, mut peer) = UnixStream::pair().unwrap();
+    // Set before the caller closes its end: macOS rejects socket options
+    // once the peer is gone.
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let invalid = CString::new("not json").unwrap();
     let mut error = ptr::null_mut();
     let runtime = unsafe {
@@ -689,20 +707,12 @@ fn invalid_tun_configuration_preserves_the_callers_descriptor() {
     assert_eq!(byte, *b"x");
     // No leaked duplicate may keep the stream open after the caller closes it.
     drop(supplied);
-    peer.set_nonblocking(true).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    loop {
-        match peer.read(&mut byte) {
-            Ok(0) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "caller FD was retained"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => panic!("expected EOF after caller FD closed, got {result:?}"),
+    match peer.read(&mut byte) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            panic!("caller FD was retained")
         }
+        result => panic!("expected EOF after caller FD closed, got {result:?}"),
     }
 }
 
@@ -997,42 +1007,34 @@ fn custom_url_policy_probes_cross_c_abi_without_changing_profile() {
         abi_request(&mut runtime, json!({"command":"status"}))["result"]["revision"].clone();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
+    let (served, probes) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut seen = 0;
-        while seen < 2 {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    // An accepted stream can inherit the listener's non-blocking mode.
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    let mut byte = [0];
-                    while !request.ends_with(b"\r\n\r\n") {
-                        if stream.read(&mut byte).unwrap() == 0 {
-                            break;
-                        }
-                        request.push(byte[0]);
-                        assert!(request.len() < 8192);
-                    }
-                    assert!(
-                        String::from_utf8(request)
-                            .unwrap()
-                            .starts_with("HEAD /mock?raw=1 ")
-                    );
-                    stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                    seen += 1;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap() == 0 {
+                    break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "mock probes did not arrive");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("mock listener failed: {error}"),
+                request.push(byte[0]);
+                assert!(request.len() < 8192);
             }
+            assert!(
+                String::from_utf8(request)
+                    .unwrap()
+                    .starts_with("HEAD /mock?raw=1 ")
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
         }
+        served.send(()).unwrap();
     });
     let response = abi_request(
         &mut runtime,
@@ -1041,6 +1043,13 @@ fn custom_url_policy_probes_cross_c_abi_without_changing_profile() {
             "url":format!("http://127.0.0.1:{port}/mock?raw=1")
         }),
     );
+    // A server that panicked hangs up and is joined for its message; one
+    // still waiting for probes means they never arrived.
+    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+        probes.recv_timeout(Duration::from_secs(5))
+    {
+        panic!("mock probes did not arrive");
+    }
     server.join().unwrap();
     assert_eq!(response["ok"], true, "{response}");
     let results = response["result"].as_array().unwrap();

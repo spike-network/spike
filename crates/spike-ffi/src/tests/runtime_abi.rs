@@ -799,17 +799,9 @@ fn embedded_script_events_follow_start_reload_and_notifications() {
             .unwrap_or_else(|| json!({}))
     }
     fn wait_value(fixture: &Fixture, key: &str, expected: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if values(&fixture.root)[key] == expected {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "event store did not settle: {key}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        settle(&format!("event store value {key}"), || {
+            (values(&fixture.root)[key] == expected).then_some(())
+        });
     }
     let (runtime, root, _) = start_test_runtime_with_setup(
         "[Script]\nstart = type=event,event-name=engine-started,script-path=started.js\nreload = type=event,event-name=profile-reloaded,script-path=reloaded.js\nnotice = type=event,event-name=notification,script-path=notification.js\n",
@@ -948,25 +940,12 @@ fn embedded_module_tasks_share_catalog_metadata_arguments_and_reload() {
         inventory["modules"][0]["argument_defaults"]["host"],
         "default.example.test"
     );
-    let tasks = runtime.request(RuntimeRequest::ModuleUpdateTasks).unwrap();
-    let request = serde_json::from_value(json!({"id":"configure-module","task_namespace":tasks["task_namespace"],"changes":{"name":"Example","enabled":true,"arguments":{"host":"updated.example.test"}}})).unwrap();
-    runtime
-        .request(RuntimeRequest::StartModuleUpdate { request })
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let task = runtime
-            .request(RuntimeRequest::ModuleUpdate {
-                id: "configure-module".into(),
-            })
-            .unwrap();
-        if task["status"] != "running" {
-            assert_eq!(task["status"], "succeeded", "{task}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "module task did not settle");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let task = run_module_changes(
+        &runtime,
+        "configure-module",
+        json!({"name":"Example","enabled":true,"arguments":{"host":"updated.example.test"}}),
+    );
+    assert_eq!(task["status"], "succeeded", "{task}");
     let modules = runtime.request(RuntimeRequest::Modules).unwrap();
     assert_eq!(
         modules["modules"][0]["arguments"]["host"],
@@ -1033,13 +1012,14 @@ fn embedded_stop_notifies_the_host_without_exiting_core() {
         let response = post_stop(port);
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("\"stopping\":true"), "{response}");
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // Other events may come first; a quiet stream means the stop never
+        // came.
         loop {
-            let event = runtime.next_event(Duration::from_millis(500)).unwrap();
+            let event = runtime.next_event(Duration::from_secs(3)).unwrap();
+            assert!(!event.is_null(), "stop event was not delivered");
             if event["kind"] == "runtime.stop-requested" {
                 break;
             }
-            assert!(Instant::now() < deadline, "stop event was not delivered");
         }
         assert!(runtime.control.control_plane().is_some());
     }
