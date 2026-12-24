@@ -497,25 +497,20 @@ fn observed(
     tokio::sync::mpsc::Receiver<SmartStreamFeedback>,
 ) {
     let (feedback, feedback_rx) = tokio::sync::mpsc::channel(8);
-    let stream = SmartObservedStream {
+    let stream = SmartObservedStream::new(
         inner,
         feedback,
-        group: "mock-group".into(),
-        member: "mock-a".into(),
-        target_host: "example.test".into(),
-        protocol: "TCP",
-        connected_at: Instant::now(),
-        client_wrote: false,
-        first_write_at: None,
-        silent_deadline: None,
-        feedback_reported: false,
-        telemetry: None,
-        transfer: SmartTransferMeter::default(),
-    };
+        "mock-group".into(),
+        "mock-a".into(),
+        "example.test".into(),
+        "TCP",
+        None,
+    );
     (stream, feedback_rx)
 }
 
-#[tokio::test]
+// The writer's pauses are the only time that passes on the paused clock.
+#[tokio::test(start_paused = true)]
 async fn observed_streams_report_the_first_mib_of_a_burst() {
     let (client, mut server) = tokio::io::duplex(4 * MIB);
     let (mut stream, mut feedback_rx) = observed(AnyStream::new(client));
@@ -606,7 +601,7 @@ impl tokio::io::AsyncWrite for FailingStream {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn observed_streams_report_no_transfer_at_eof_or_on_errors() {
     // A burst cut short by EOF is not reported.
     let (client, mut server) = tokio::io::duplex(MIB);

@@ -389,21 +389,15 @@ impl PolicyEngine {
     ) -> AnyStream {
         self.start_smart_feedback_worker();
         let route = stream.outbound_route_parts();
-        let mut observed = AnyStream::new(SmartObservedStream {
-            inner: stream,
-            feedback: self.smart_feedback_tx.clone(),
-            group: group.to_string(),
-            member: member.to_string(),
-            target_host: target_host.to_string(),
+        let mut observed = AnyStream::new(SmartObservedStream::new(
+            stream,
+            self.smart_feedback_tx.clone(),
+            group.to_string(),
+            member.to_string(),
+            target_host.to_string(),
             protocol,
-            connected_at: Instant::now(),
-            client_wrote: false,
-            first_write_at: None,
-            silent_deadline: None,
-            feedback_reported: false,
-            telemetry: Some(telemetry),
-            transfer: SmartTransferMeter::default(),
-        });
+            Some(telemetry),
+        ));
         if let Some((policy_chain, node)) = route {
             observed.set_outbound_route(policy_chain, node);
         }
