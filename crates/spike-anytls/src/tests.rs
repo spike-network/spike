@@ -133,14 +133,15 @@ fn insert_test_stream(
     (rx, close_reason)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn open_stream_sends_socks_addr_before_synack_wait() {
-    // If the client waited for SYNACK before sending the address, this
-    // would hang until the configured timeout. Completing quickly proves order.
+    // If the client waited for SYNACK before sending the address, this would
+    // hang until the configured timeout. The paused clock moves only when every
+    // task waits on a timer, so completing without it moving proves order.
     let (client, server) = tokio::io::duplex(4096);
     tokio::spawn(test_support::run_fake_anytls_server(server));
     let session = open_test_session(tokio::io::BufStream::new(client), "secret").await;
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         try_open_test_stream(&session, "example.com", Duration::from_secs(2)),
@@ -152,18 +153,19 @@ async fn open_stream_sends_socks_addr_before_synack_wait() {
     drop(stream);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn open_stream_uses_caller_synack_timeout_for_v1_servers() {
     let (client, mut server) = tokio::io::duplex(4096);
     tokio::spawn(async move {
         server_accept_handshake(&mut server).await;
         let (_sid, data) = server_accept_stream(&mut server).await;
         assert!(!data.is_empty());
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A v1 server never answers with SYNACK; stay connected and silent.
+        std::future::pending::<()>().await;
     });
 
     let session = open_test_session(client, "secret").await;
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let stream = tokio::time::timeout(
         Duration::from_millis(250),
         try_open_test_stream(&session, "example.com", Duration::from_millis(20)),
@@ -291,7 +293,7 @@ fn frame_roundtrip_shape() {
     assert_eq!(frame[0], CMD_SYN);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn inbound_backpressure_preserves_large_response_and_fin() {
     const FRAME_BYTES: usize = 16 * 1024;
     const FRAME_COUNT: usize = (READ_QUEUE_BYTES_PER_STREAM / FRAME_BYTES) + 8;
@@ -316,7 +318,8 @@ async fn inbound_backpressure_preserves_large_response_and_fin() {
     )
     .await;
 
-    // Let the server outrun the consumer and fill the per-stream byte budget.
+    // The paused clock lets this sleep end only once every task is blocked:
+    // the server has outrun the consumer and filled the per-stream byte budget.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut received = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut received))
@@ -756,7 +759,7 @@ async fn v2_synack_timeout_preserves_sibling_stream_and_live_session() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
     with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(4096);
@@ -777,11 +780,8 @@ async fn unresponsive_session_fails_heartbeat_probe_and_retires() {
         });
 
         let session = open_test_session(client, "mock-secret").await;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !session.peer_v2.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "peer_v2 was never observed");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The paused clock fires the SYNACK timeout only once every task is
+        // idle, after the session has read the settings that mark a v2 peer.
         let err = try_open_test_stream(&session, "example.test", Duration::from_millis(40))
             .await
             .err()
@@ -930,6 +930,7 @@ struct WriteGate {
     parked_count: AtomicUsize,
     write_calls: AtomicUsize,
     flush_calls: AtomicUsize,
+    flushed_notify: Notify,
 }
 
 impl WriteGate {
@@ -941,6 +942,7 @@ impl WriteGate {
             parked_count: AtomicUsize::new(0),
             write_calls: AtomicUsize::new(0),
             flush_calls: AtomicUsize::new(0),
+            flushed_notify: Notify::new(),
         })
     }
 
@@ -960,11 +962,18 @@ impl WriteGate {
     }
 
     async fn wait_for_flush(&self, msg: &str) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while self.flush_calls.load(Ordering::Acquire) == 0 {
-            assert!(Instant::now() < deadline, "{msg}");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        let flushed = async {
+            loop {
+                let notified = self.flushed_notify.notified();
+                if self.flush_calls.load(Ordering::Acquire) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), flushed)
+            .await
+            .expect(msg);
     }
 
     fn resume(&self) {
@@ -1041,6 +1050,7 @@ impl AsyncWrite for CountingStream {
         let poll = Pin::new(&mut self.inner).poll_flush(cx);
         if matches!(poll, Poll::Ready(Ok(()))) {
             self.gate.flush_calls.fetch_add(1, Ordering::AcqRel);
+            self.gate.flushed_notify.notify_waiters();
         }
         poll
     }
@@ -1367,7 +1377,7 @@ async fn dropping_backpressured_stream_unblocks_reader_for_sibling_streams() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
     with_timeout(5, async {
         let (client, mut server) = tokio::io::duplex(256 * 1024);
@@ -1439,6 +1449,7 @@ async fn notify_wakes_multiple_parked_writers_without_lost_wakeups() {
             }));
         }
 
+        // The paused clock ends this sleep only once every writer has parked.
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(
             tasks.iter().all(|task| !task.is_finished()),
