@@ -520,11 +520,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn split_receiver_arms_silent_timeout_when_recv_starts_before_first_send() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::time::Instant;
 
+        // Reports a fixed silent window once something was sent; this test is
+        // about when the receiver arms it, not how much of it remains.
         struct SilentObserver {
             timeout: Duration,
-            first_sent_at: Option<Instant>,
+            sent: bool,
             feedback_reported: bool,
             failures: Arc<AtomicUsize>,
             failure_tx: Option<oneshot::Sender<()>>,
@@ -532,16 +533,11 @@ mod tests {
 
         impl DatagramObserver for SilentObserver {
             fn sent(&mut self) {
-                if self.first_sent_at.is_none() {
-                    self.first_sent_at = Some(Instant::now());
-                }
+                self.sent = true;
             }
 
             fn response_timeout(&self) -> Option<Duration> {
-                (!self.feedback_reported)
-                    .then_some(self.first_sent_at)
-                    .flatten()
-                    .map(|sent_at| self.timeout.saturating_sub(sent_at.elapsed()))
+                (self.sent && !self.feedback_reported).then_some(self.timeout)
             }
 
             fn success(&mut self) -> Option<DatagramFeedback<'_>> {
@@ -550,7 +546,7 @@ mod tests {
             }
 
             fn failure(&mut self) -> Option<DatagramFeedback<'_>> {
-                if self.feedback_reported || self.first_sent_at.is_none() {
+                if self.feedback_reported || !self.sent {
                     return None;
                 }
                 self.feedback_reported = true;
@@ -576,7 +572,7 @@ mod tests {
             let (failure_tx, failure_rx) = oneshot::channel();
             let datagram = datagram.with_observer(Box::new(SilentObserver {
                 timeout: Duration::from_millis(50),
-                first_sent_at: None,
+                sent: false,
                 feedback_reported: false,
                 failures: Arc::clone(&failures),
                 failure_tx: Some(failure_tx),
