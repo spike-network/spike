@@ -307,7 +307,7 @@ mod tests {
         let mut profile =
             crate::profile::parse_str("[Rule]\nFINAL,DIRECT\n", &Default::default()).unwrap();
         catalog
-            .merge_enabled_local_into_profile(&mut profile, &profile_path)
+            .merge_enabled_local(&mut profile, &profile_path)
             .unwrap();
         let sources = crate::profile::resolve_profile_module_sources(
             &profile,

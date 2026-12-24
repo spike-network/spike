@@ -129,10 +129,8 @@ pub(crate) fn prepare_bound_editor_modules(
     let mut source_arguments = Default::default();
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
-        instance_arguments = catalog.instance_arguments()?;
-        source_arguments = catalog.local_arguments()?;
-        catalog.merge_enabled_into_profile(&mut parsed)?;
-        catalog.merge_enabled_local_into_profile(&mut parsed, root)?;
+        (instance_arguments, source_arguments) = catalog.arguments()?;
+        catalog.merge_enabled_into_profile(&mut parsed, root)?;
     }
     let mut sources = crate::profile::resolve_profile_module_sources_with_arguments(
         &parsed,
@@ -502,8 +500,7 @@ pub(super) fn resolved_module_paths(
     let mut discovery = crate::profile::parse_file(root, &document_options())?;
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
-        catalog.merge_enabled_into_profile(&mut discovery)?;
-        catalog.merge_enabled_local_into_profile(&mut discovery, root)?;
+        catalog.merge_enabled_into_profile(&mut discovery, root)?;
     }
     Ok(crate::profile::resolve_profile_module_sources(
         &discovery,

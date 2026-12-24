@@ -668,7 +668,11 @@ impl ControlPlane {
             let arguments = if let Some(module) = &module {
                 module.arguments.clone()
             } else {
-                catalog.local_arguments()?.remove(&path).unwrap_or_default()
+                catalog
+                    .local_instances()?
+                    .remove(&path)
+                    .map(|instance| instance.arguments)
+                    .unwrap_or_default()
             };
             crate::profile::parse_module_source_with_arguments(
                 content,

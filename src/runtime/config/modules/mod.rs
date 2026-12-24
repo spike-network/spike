@@ -152,11 +152,29 @@ impl ModuleCatalog {
         self.store_index(&index)
     }
 
-    pub fn merge_enabled_local_into_profile(
+    /// Add the catalog's enabled installed modules and the enabled local
+    /// module files beside `profile_path` to `profile`.
+    pub fn merge_enabled_into_profile(
         &self,
         profile: &mut Profile,
         profile_path: &Path,
     ) -> Result<()> {
+        self.merge_enabled_installed(profile)?;
+        self.merge_enabled_local(profile, profile_path)
+    }
+
+    /// The argument overrides kept for installed modules, by name, and for
+    /// local module files, by path.
+    pub fn arguments(
+        &self,
+    ) -> Result<(
+        crate::profile::ModuleInstanceArguments,
+        crate::profile::ModuleSourceArguments,
+    )> {
+        Ok((self.instance_arguments()?, self.local_arguments()?))
+    }
+
+    fn merge_enabled_local(&self, profile: &mut Profile, profile_path: &Path) -> Result<()> {
         let root = profile_path
             .parent()
             .context("profile directory is unavailable")?
@@ -231,7 +249,7 @@ impl ModuleCatalog {
         Ok(())
     }
 
-    pub fn local_arguments(&self) -> Result<crate::profile::ModuleSourceArguments> {
+    fn local_arguments(&self) -> Result<crate::profile::ModuleSourceArguments> {
         Ok(self
             .local_instances()?
             .into_iter()
@@ -348,7 +366,7 @@ impl ModuleCatalog {
         crate::profile::inspect_module_source(&text).map_err(|error| anyhow::anyhow!(error))
     }
 
-    pub fn instance_arguments(&self) -> Result<crate::profile::ModuleInstanceArguments> {
+    fn instance_arguments(&self) -> Result<crate::profile::ModuleInstanceArguments> {
         let mut arguments = BTreeMap::new();
         for module in self.list()? {
             crate::profile::validate_module_argument_overrides(&module.arguments)
@@ -358,7 +376,7 @@ impl ModuleCatalog {
         Ok(arguments)
     }
 
-    pub fn merge_enabled_into_profile(&self, profile: &mut Profile) -> Result<()> {
+    fn merge_enabled_installed(&self, profile: &mut Profile) -> Result<()> {
         if !self.root.join(INDEX_NAME).is_file() {
             return Ok(());
         }
@@ -896,7 +914,7 @@ mod tests {
             )
             .unwrap();
         let mut profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
-        catalog.merge_enabled_into_profile(&mut profile).unwrap();
+        catalog.merge_enabled_installed(&mut profile).unwrap();
         let names = crate::profile::profile_module_names(&profile).unwrap();
         assert_eq!(names, vec!["Ads".to_string()]);
         let _ = std::fs::remove_dir_all(dir);

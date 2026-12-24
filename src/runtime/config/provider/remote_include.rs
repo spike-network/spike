@@ -514,12 +514,10 @@ fn apply_loaded_modules_kind(
     let mut source_arguments = Default::default();
     if let Some(dir) = installed_dir {
         let catalog = crate::runtime::modules::ModuleCatalog::at(dir);
-        instance_arguments = catalog.instance_arguments()?;
-        source_arguments = catalog.local_arguments()?;
+        (instance_arguments, source_arguments) = catalog.arguments()?;
         catalog
-            .merge_enabled_into_profile(&mut profile)
-            .with_context(|| format!("apply installed modules for {}", path.display()))?;
-        catalog.merge_enabled_local_into_profile(&mut profile, path)?;
+            .merge_enabled_into_profile(&mut profile, path)
+            .with_context(|| format!("apply enabled modules for {}", path.display()))?;
     }
     let apply = if planned {
         crate::profile::apply_profile_modules_with_planned_sources
