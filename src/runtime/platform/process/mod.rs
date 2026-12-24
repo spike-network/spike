@@ -2,7 +2,9 @@
 //!
 //! Linux reads `/proc/net/tcp{,6}` and `/proc/<pid>/fd`. macOS walks
 //! `proc_listallpids` / `PROC_PIDLISTFDS` / `PROC_PIDFDSOCKETINFO`. Windows
-//! reads the IP Helper owner-PID socket tables. Same-host
+//! reads the IP Helper owner-PID socket tables. Android asks the embedding
+//! host (see [`set_flow_owner_lookup`]), since an app cannot see other
+//! apps' sockets itself. Same-host
 //! explicit inbounds reuse the accepted peer and listener address. Forwarded
 //! and remote clients stay unknown.
 //!
@@ -23,18 +25,43 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 use std::time::Duration;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// How long a lookup waits for a scan to take it, then for that scan.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 const PROCESS_LOOKUP_TIMEOUT: Duration = Duration::from_millis(100);
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 const PROCESS_LOOKUP_CONCURRENCY: usize = 4;
 /// Lookups beyond this many waiting for a scan report `busy` at once.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 const MAX_WAITING_LOOKUPS: usize = 4_096;
 const MAX_METADATA_TEXT_BYTES: usize = 4_096;
 /// How many processes a flow's process may be attributed to on top of its own.
@@ -111,6 +138,40 @@ static SOCKET_OWNER_LOOKUP: std::sync::RwLock<Option<SocketOwnerLookup>> =
 /// runtime may not inspect, such as root daemons.
 pub fn set_socket_owner_lookup(lookup: Option<SocketOwnerLookup>) {
     *SOCKET_OWNER_LOOKUP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = lookup;
+}
+
+/// A flow for [`FlowOwnerLookup`], as its client socket sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowOwnerQuery {
+    pub udp: bool,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+}
+
+/// Who owns a flow, as the embedding host knows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FlowOwner {
+    pub uid: Option<u32>,
+    /// What `PROCESS-NAME` rules match.
+    pub name: Option<String>,
+    /// An absolute path naming the owner, which metered network mode's
+    /// allowlist matches.
+    pub path: Option<String>,
+}
+
+/// Finds the owners of a batch of flows: one entry per query, `None` when
+/// the host does not know the flow's owner.
+pub type FlowOwnerLookup = Box<dyn Fn(&[FlowOwnerQuery]) -> Vec<Option<FlowOwner>> + Send + Sync>;
+
+static FLOW_OWNER_LOOKUP: std::sync::RwLock<Option<FlowOwnerLookup>> = std::sync::RwLock::new(None);
+
+/// Installs or clears the lookup that attributes flows on Android, where
+/// only the host (the app providing the VPN) may ask the system who owns
+/// a connection. Other platforms read the system's sockets themselves.
+pub fn set_flow_owner_lookup(lookup: Option<FlowOwnerLookup>) {
+    *FLOW_OWNER_LOOKUP
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = lookup;
 }
@@ -233,7 +294,12 @@ impl ProcessMetadata {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ProcessMetadataResolver {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     queue: Arc<LookupQueue>,
 }
 
@@ -241,7 +307,12 @@ pub(crate) struct ProcessMetadataResolver {
 impl Default for ProcessMetadataResolver {
     fn default() -> Self {
         Self {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             queue: Arc::new(LookupQueue::new(scan_local_sockets)),
         }
     }
@@ -297,7 +368,12 @@ impl ScanLatch {
 /// Lookups waiting for a scan. A scan only answers lookups queued before it
 /// started, which a scan of its own would have seen too, so sharing one
 /// changes no result.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 #[derive(Debug)]
 struct LookupQueue {
     waiting: std::sync::Mutex<Vec<WaitingLookup>>,
@@ -306,7 +382,12 @@ struct LookupQueue {
     timeout: Duration,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 #[derive(Debug)]
 struct WaitingLookup {
     flow: LookupFlow,
@@ -314,7 +395,12 @@ struct WaitingLookup {
     reply: oneshot::Sender<ProcessMetadata>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 impl LookupQueue {
     fn new(scan: fn(&[LookupFlow]) -> Vec<ProcessMetadata>) -> Self {
         Self::with_timeout(scan, PROCESS_LOOKUP_TIMEOUT)
@@ -489,7 +575,12 @@ impl ProcessMetadataResolver {
     ) -> ProcessMetadata {
         if observed_by_rules
             || scope == GatewayClientScope::Forwarded
-            || cfg!(not(any(target_os = "linux", target_os = "macos", windows)))
+            || cfg!(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            )))
         {
             return self.resolve(protocol, source, destination, scope).await;
         }
@@ -518,12 +609,22 @@ impl ProcessMetadataResolver {
         if scope == GatewayClientScope::Forwarded {
             return ProcessMetadata::unknown("forwarded");
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        )))]
         {
             let _ = (protocol, source, destination);
             ProcessMetadata::unknown("unsupported_platform")
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android",
+            windows
+        ))]
         {
             self.queue
                 .lookup(LookupFlow {
@@ -538,7 +639,12 @@ impl ProcessMetadataResolver {
 
 /// Attribute every flow from one pass over the system's sockets; results
 /// follow the order of `flows`.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn scan_local_sockets(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     #[cfg(target_os = "linux")]
     {
@@ -552,6 +658,46 @@ fn scan_local_sockets(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
     {
         windows::scan(flows)
     }
+    #[cfg(target_os = "android")]
+    {
+        scan_host(flows)
+    }
+}
+
+/// Ask the embedding host who owns each flow.
+#[cfg(any(target_os = "android", test))]
+fn scan_host(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+    let lookup = FLOW_OWNER_LOOKUP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(lookup) = lookup.as_ref() else {
+        return flows
+            .iter()
+            .map(|_| ProcessMetadata::unknown("unsupported_platform"))
+            .collect();
+    };
+    let queries: Vec<_> = flows
+        .iter()
+        .map(|flow| FlowOwnerQuery {
+            udp: flow.protocol == TransportProtocol::Udp,
+            source: flow.source,
+            destination: flow.destination,
+        })
+        .collect();
+    let mut owners = lookup(&queries).into_iter();
+    flows
+        .iter()
+        .map(|_| match owners.next().flatten() {
+            Some(owner) => ProcessMetadata {
+                uid: owner.uid,
+                name: owner.name.as_deref().map(bounded_text),
+                path: owner.path.as_deref().map(bounded_text),
+                lookup: "host".into(),
+                ..ProcessMetadata::default()
+            },
+            None => ProcessMetadata::unknown("not_found"),
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", test))]

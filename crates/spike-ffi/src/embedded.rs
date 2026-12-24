@@ -218,6 +218,16 @@ pub fn profile_editor_request_json(request_json: &str) -> String {
     )
 }
 
+pub use spike_core::runtime::{FlowOwner, FlowOwnerLookup, FlowOwnerQuery};
+
+/// Installs or clears (`None`) the lookup an Android host uses to tell the
+/// runtime which app owns a flow, for `PROCESS-NAME` rules, the
+/// connections' process and metered network mode's allowlist. The lookup
+/// runs on the runtime's blocking threads, a batch of flows at a time.
+pub fn set_flow_owner_lookup(lookup: Option<FlowOwnerLookup>) {
+    spike_core::runtime::set_flow_owner_lookup(lookup);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

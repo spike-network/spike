@@ -88,7 +88,10 @@ use spike_fs::private as private_fs;
 mod process;
 #[path = "platform/process_path.rs"]
 mod process_path;
-pub use process::{SocketOwnerLookup, SocketOwnerQuery, SocketOwners, set_socket_owner_lookup};
+pub use process::{
+    FlowOwner, FlowOwnerLookup, FlowOwnerQuery, SocketOwnerLookup, SocketOwnerQuery, SocketOwners,
+    set_flow_owner_lookup, set_socket_owner_lookup,
+};
 #[path = "config/provider/mod.rs"]
 mod provider;
 #[path = "net/reject.rs"]

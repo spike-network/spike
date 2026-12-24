@@ -762,3 +762,50 @@ fn linux_process_origins_falls_back_to_exe_filename_when_comm_missing() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn the_host_attributes_flows_in_order() {
+    let flows = [
+        flow(
+            TransportProtocol::Tcp,
+            "198.18.0.1:40001",
+            "203.0.113.10:443",
+        ),
+        flow(
+            TransportProtocol::Udp,
+            "198.18.0.1:40002",
+            "203.0.113.11:53",
+        ),
+    ];
+    set_flow_owner_lookup(None);
+    let unknown = scan_host(&flows);
+    assert!(
+        unknown
+            .iter()
+            .all(|found| found.lookup == "unsupported_platform")
+    );
+
+    set_flow_owner_lookup(Some(Box::new(|queries: &[FlowOwnerQuery]| {
+        queries
+            .iter()
+            .map(|query| {
+                (!query.udp).then(|| FlowOwner {
+                    uid: Some(10_123),
+                    name: Some("mock.app".into()),
+                    path: Some(format!(
+                        "/data/user/0/mock.app/{}",
+                        query.destination.port()
+                    )),
+                })
+            })
+            .collect()
+    })));
+    let found = scan_host(&flows);
+    set_flow_owner_lookup(None);
+    assert_eq!(found[0].lookup, "host");
+    assert_eq!(found[0].uid, Some(10_123));
+    assert_eq!(found[0].name.as_deref(), Some("mock.app"));
+    assert_eq!(found[0].path.as_deref(), Some("/data/user/0/mock.app/443"));
+    assert_eq!(found[1].lookup, "not_found");
+    assert_eq!(found[1].name, None);
+}
