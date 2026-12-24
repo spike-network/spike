@@ -1,7 +1,9 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+// Ban times follow the runtime clock, so a paused test runtime controls them.
+use tokio::time::Instant;
 
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const BAN_DURATION: Duration = Duration::from_secs(10 * 60);
@@ -123,8 +125,8 @@ impl SecurityBanTracker {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bans_after_five_failures_and_expires() {
+    #[tokio::test(start_paused = true)]
+    async fn bans_after_five_failures_and_expires() {
         let mut tracker = SecurityBanTracker::default();
         let address = "192.0.2.4".parse().unwrap();
         let now = Instant::now();
@@ -137,8 +139,8 @@ mod tests {
         assert!(!tracker.is_banned(address, now + BAN_DURATION));
     }
 
-    #[test]
-    fn successful_auth_and_clear_remove_failure_state() {
+    #[tokio::test(start_paused = true)]
+    async fn successful_auth_and_clear_remove_failure_state() {
         let mut tracker = SecurityBanTracker::default();
         let address = "192.0.2.5".parse().unwrap();
         let now = Instant::now();
@@ -150,8 +152,8 @@ mod tests {
         assert_eq!(tracker.clear_all(), 1);
     }
 
-    #[test]
-    fn failure_window_and_capacity_are_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn failure_window_and_capacity_are_bounded() {
         let mut tracker = SecurityBanTracker::default();
         let now = Instant::now();
         let address = "192.0.2.6".parse().unwrap();

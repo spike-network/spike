@@ -11,7 +11,7 @@ impl ControlPlane {
                 .security_bans
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .active(Instant::now())
+                .active(tokio::time::Instant::now())
                 .len();
             super::compatible_prometheus_metrics(
                 &metrics,

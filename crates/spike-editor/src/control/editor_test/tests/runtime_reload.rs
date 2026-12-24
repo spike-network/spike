@@ -873,9 +873,10 @@ async fn scripts_read_the_traffic_speed_history() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn compatible_metrics_read_shared_counters_and_only_active_bans() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     let fixture = Fixture::new();
     let plane = fixture.plane().await;

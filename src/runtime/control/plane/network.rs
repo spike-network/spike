@@ -440,7 +440,7 @@ impl ControlPlane {
         self.security_bans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_banned(address, Instant::now())
+            .is_banned(address, tokio::time::Instant::now())
     }
 
     pub(in crate::runtime::control) fn record_control_auth_failure(
@@ -450,7 +450,7 @@ impl ControlPlane {
         self.security_bans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_failure(address, Instant::now())
+            .record_failure(address, tokio::time::Instant::now())
     }
 
     pub(in crate::runtime::control) fn clear_control_source_ban(&self, address: std::net::IpAddr) {
@@ -466,7 +466,7 @@ impl ControlPlane {
         self.security_bans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active(Instant::now())
+            .active(tokio::time::Instant::now())
     }
 
     pub(in crate::runtime::control) fn clear_all_security_bans(&self) -> usize {
