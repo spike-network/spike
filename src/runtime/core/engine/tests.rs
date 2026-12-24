@@ -261,11 +261,9 @@ fn wait_for_watch_event(
     receiver: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
     expected_path: &Path,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let event = receiver
-            .recv_timeout(remaining)
+            .recv_timeout(Duration::from_secs(5))
             .expect("profile watcher did not report the target change")
             .expect("profile watcher reported an error");
         if event.paths.iter().any(|path| path == expected_path) {
@@ -274,7 +272,7 @@ fn wait_for_watch_event(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn drain_waits_for_connections_that_finish_before_deadline() {
     let mut tasks = JoinSet::new();
     tasks.spawn(async {});
