@@ -488,8 +488,10 @@ fn duration_to_ms(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+/// Session times count on the runtime clock, as the driver's keepalive and
+/// idle waits do.
 struct H2SessionActivity {
-    created_at: Instant,
+    created_at: tokio::time::Instant,
     last_activity_ms: AtomicU64,
     idle_ttl_ms: AtomicU64,
 }
@@ -497,7 +499,7 @@ struct H2SessionActivity {
 impl H2SessionActivity {
     fn new(idle_ttl: Duration) -> Self {
         Self {
-            created_at: Instant::now(),
+            created_at: tokio::time::Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             idle_ttl_ms: AtomicU64::new(duration_to_ms(idle_ttl)),
         }

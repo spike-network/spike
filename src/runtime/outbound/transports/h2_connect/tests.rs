@@ -612,7 +612,7 @@ async fn high_bdp_windows_allow_large_in_flight_transfer_before_client_reads() {
     .expect("high-BDP window transfer test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalive_pings_healthy_peer_and_exits_cleanly_when_senders_drop() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -652,7 +652,7 @@ async fn keepalive_pings_healthy_peer_and_exits_cleanly_when_senders_drop() {
     .expect("keepalive healthy + clean exit test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn keepalive_marks_session_dead_on_ping_timeout() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -754,7 +754,7 @@ async fn atomic_pool_counters_track_inserts_pruning_and_scope_clear() {
     .expect("atomic pool metrics test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_session_expires_after_ttl_instead_of_pinging_indefinitely() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -799,7 +799,7 @@ async fn idle_session_expires_after_ttl_instead_of_pinging_indefinitely() {
     .expect("idle TTL driver expiration test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pooled_session_prunes_idle_expired_entry() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let scope = format!("mock-idle-ttl-prune-{}", rand::random::<u64>());
@@ -850,7 +850,7 @@ async fn pooled_session_prunes_idle_expired_entry() {
     .expect("pool idle TTL pruning test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn downlink_traffic_keeps_busy_session_alive_across_delayed_pong_and_stalled_peer_times_out()
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
