@@ -329,7 +329,7 @@ WG = wireguard, section-name=WG
 Proxy = select, Auto, HK 01, JP， 02, WG, DIRECT, include-other-group=sub
 Auto = url-test, HK 01, JP， 02, url=https://example.test/generate_204, interval=300, timeout=3, tolerance=50
 Balance = load-balance, include-other-group=sub, policy-regex-filter=^(?!.*(?:(?:test)))(?=.*(?:(?:HK)|(?:JP)))
-Chain = select, REJECT
+Chain = select, WG, underlying-proxy=HK 01
 sub = select, policy-path=https://example.test/sub.yaml, update-interval=3600, external-policy-name-prefix="[sub] ", hidden=true
 [Rule]
 DOMAIN-SUFFIX,example.test,Proxy
@@ -391,11 +391,6 @@ peer = (public-key=bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x, allowed-ips="0.
                     51,
                     GROUP,
                     "proxy group `Proxy`: the member `Broken` is not available and is left out"
-                ),
-                (
-                    69,
-                    GROUP,
-                    "the proxy group `Chain` rejects: `relay` groups are not supported; use `dialer-proxy` instead"
                 ),
                 (
                     75,
@@ -660,6 +655,113 @@ rules:
     }
 
     #[test]
+    fn converts_relay_groups_to_underlying_chains() {
+        let sample = r#"proxies:
+  - {name: A, type: socks5, server: 192.0.2.1, port: 1080}
+  - {name: B, type: socks5, server: 192.0.2.2, port: 1080, dialer-proxy: A}
+  - {name: C, type: socks5, server: 192.0.2.3, port: 1080}
+  - {name: D, type: socks5, server: 192.0.2.4, port: 1080}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [A, C]}
+  - name: Long
+    type: relay
+    proxies: [Pick, DIRECT, B, C, D]
+    url: https://example.test/generate_204
+    interval: 300
+    hidden: true
+    disable-udp: true
+  - {name: Short, type: relay, proxies: [COMPATIBLE, D]}
+  - {name: Bare, type: relay, proxies: [DIRECT]}
+  - {name: Nested, type: relay, proxies: [A, Pick]}
+  - {name: Twice, type: relay, proxies: [A, A]}
+  - {name: Lost, type: relay, proxies: [A, Missing]}
+  - {name: Drop, type: relay, proxies: [A, REJECT]}
+  - {name: Mixed, type: relay, proxies: [A], use: [sub]}
+  - {name: Every, type: relay, proxies: [A], include-all-proxies: true}
+  - {name: Empty, type: relay}
+  - {name: Long hop 2, type: select, proxies: [A]}
+rules:
+  - MATCH,Long
+"#;
+        let converted = convert_config(sample).unwrap();
+        assert_eq!(
+            converted.text,
+            "[Proxy]\n\
+             A = socks5, 192.0.2.1, 1080\n\
+             B = socks5, 192.0.2.2, 1080, underlying-proxy=A\n\
+             C = socks5, 192.0.2.3, 1080\n\
+             D = socks5, 192.0.2.4, 1080\n\
+             [Proxy Group]\n\
+             Pick = select, A, C\n\
+             Long = select, D, underlying-proxy=Long hop 3, hidden=true\n\
+             Long hop 2 2 = select, B, underlying-proxy=Pick, hidden=true\n\
+             Long hop 3 = select, C, underlying-proxy=Long hop 2 2, hidden=true\n\
+             Short = select, D\n\
+             Bare = select, DIRECT\n\
+             Nested = select, REJECT\n\
+             Twice = select, REJECT\n\
+             Lost = select, REJECT\n\
+             Drop = select, REJECT\n\
+             Mixed = select, REJECT\n\
+             Every = select, REJECT\n\
+             Empty = select, REJECT\n\
+             Long hop 2 = select, A\n\
+             [Rule]\n\
+             FINAL,Long\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    14,
+                    "proxy group `Long`: the `disable-udp` option is not supported and is ignored"
+                ),
+                (
+                    17,
+                    "the proxy group `Nested` rejects: the member `Pick` is a group; only the first hop of a `relay` group can be one"
+                ),
+                (
+                    18,
+                    "the proxy group `Twice` rejects: the member `A` is listed twice"
+                ),
+                (
+                    19,
+                    "the proxy group `Lost` rejects: the member `Missing` is not available"
+                ),
+                (
+                    20,
+                    "the proxy group `Drop` rejects: the member `REJECT` rejects every connection"
+                ),
+                (
+                    21,
+                    "the proxy group `Mixed` rejects: `use` is not supported in a `relay` group"
+                ),
+                (
+                    22,
+                    "the proxy group `Every` rejects: `include-all-proxies` is not supported in a `relay` group"
+                ),
+                (
+                    23,
+                    "the proxy group `Empty` rejects: the group has no members"
+                ),
+            ]
+        );
+
+        let options = crate::profile::ParseOptions {
+            yaml_config: true,
+            ..Default::default()
+        };
+        let profile = crate::profile::parse_str(sample, &options).unwrap();
+        let report = crate::profile::validate(&profile, &Default::default());
+        assert!(report.ok(), "{:?}", report.diagnostics);
+    }
+
+    #[test]
     fn loads_as_a_profile_with_source_lines_and_notes() {
         let options = crate::profile::ParseOptions {
             yaml_config: true,
@@ -695,7 +797,7 @@ rules:
             .iter()
             .filter(|diagnostic| diagnostic.severity == crate::profile::Severity::Warning)
             .count();
-        assert_eq!(warnings, 10);
+        assert_eq!(warnings, 9);
 
         // Editors write profiles back, so they do not read the configuration.
         let error = crate::profile::parse_str(SAMPLE, &Default::default()).unwrap_err();

@@ -115,6 +115,11 @@ impl Names {
         self.provider_proxies.then_some(self.proxies.as_slice())
     }
 
+    /// Whether `profile` names one of the configuration's own proxies.
+    fn is_proxy(&self, profile: &str) -> bool {
+        self.proxies.iter().any(|proxy| proxy == profile)
+    }
+
     /// The hidden groups of every provider that was converted, sorted.
     fn provider_groups(&self) -> Vec<String> {
         let mut groups: Vec<_> = self.providers.values().flatten().cloned().collect();
@@ -320,10 +325,13 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
             .and_then(Node::text)
             .map(str::trim)
             .unwrap_or_default();
-        let body = proxy_group(yaml_name, item, &names, out);
+        let (body, hops) = proxy_group(yaml_name, &name, item, &mut names, out);
         let entry = format!("{name} = {body}");
-        if fits_line(&entry) {
+        if fits_line(&entry) && hops.iter().all(|hop| fits_line(hop)) {
             out.push(GROUP, item.line, entry);
+            for hop in hops {
+                out.push(GROUP, item.line, hop);
+            }
         } else {
             out.note(
                 item.line,
@@ -892,35 +900,45 @@ fn inline_proxies(
     Ok(proxies)
 }
 
-/// The body of a proxy group line; a group that cannot be converted rejects.
-fn proxy_group(name: &str, item: &Node, names: &Names, out: &mut Output) -> String {
-    match proxy_group_params(name, item, names, out) {
-        Ok(params) => params.join(", "),
+/// The parameters of a group line, and the lines of the hidden groups the
+/// group needs.
+type GroupLines = (Vec<String>, Vec<String>);
+
+/// The body of the line of the group named `profile` in the profile, and the
+/// lines of its hidden groups; a group that cannot be converted rejects.
+fn proxy_group(
+    name: &str,
+    profile: &str,
+    item: &Node,
+    names: &mut Names,
+    out: &mut Output,
+) -> (String, Vec<String>) {
+    match proxy_group_params(name, profile, item, names, out) {
+        Ok((params, hops)) => (params.join(", "), hops),
         Err(reason) => {
             out.note(
                 item.line,
                 GROUP,
                 format!("the proxy group `{name}` rejects: {reason}"),
             );
-            "select, REJECT".into()
+            ("select, REJECT".into(), Vec::new())
         }
     }
 }
 
 fn proxy_group_params(
     name: &str,
+    profile: &str,
     item: &Node,
-    names: &Names,
+    names: &mut Names,
     out: &mut Output,
-) -> Result<Vec<String>, String> {
+) -> Result<GroupLines, String> {
     let mut fields = Fields::new(item, "")?;
     fields.ignore(["name"]);
     let kind = fields.require("type")?.trim().to_ascii_lowercase();
     let kind = match kind.as_str() {
         "select" | "url-test" | "fallback" | "load-balance" => kind,
-        "relay" => {
-            return Err("`relay` groups are not supported; use `dialer-proxy` instead".into());
-        }
+        "relay" => return relay(name, profile, fields, names, out),
         other => return Err(format!("the `{other}` type is not supported")),
     };
     let note = |out: &mut Output, message: String| {
@@ -1051,7 +1069,96 @@ fn proxy_group_params(
     for (line, message) in fields.unread() {
         out.note(line, GROUP, format!("proxy group `{name}`: {message}"));
     }
-    Ok(params)
+    Ok((params, Vec::new()))
+}
+
+/// A `relay` group connects through its members in turn, the first one
+/// closest to the client. The profile chains them with `underlying-proxy`:
+/// the group selects the last member over a hidden group per earlier hop,
+/// each selecting its member over the hop before it.
+fn relay(
+    name: &str,
+    profile: &str,
+    mut fields: Fields<'_>,
+    names: &mut Names,
+    out: &mut Output,
+) -> Result<GroupLines, String> {
+    // Other members would be dialed in an order the configuration does not
+    // state.
+    for key in [
+        "include-all",
+        "include-all-proxies",
+        "include-all-providers",
+    ] {
+        if fields.flag(key)? {
+            return Err(format!("`{key}` is not supported in a `relay` group"));
+        }
+    }
+    if !fields.list("use")?.is_empty() {
+        return Err("`use` is not supported in a `relay` group".into());
+    }
+    for key in ["filter", "exclude-filter", "exclude-type"] {
+        if fields.nonempty(key)?.is_some() {
+            return Err(format!("`{key}` is not supported in a `relay` group"));
+        }
+    }
+    let listed = fields.list("proxies")?;
+    if listed.is_empty() {
+        return Err("the group has no members".into());
+    }
+    let mut chain: Vec<String> = Vec::new();
+    for member in listed {
+        let member = member.trim();
+        // The configuration dials these members as no hop at all.
+        if matches!(member, "DIRECT" | "COMPATIBLE") {
+            continue;
+        }
+        let policy = match names.target(member) {
+            Target::Policy(policy) => policy,
+            Target::Pass => return Err("`PASS` cannot be a hop of a `relay` group".into()),
+            Target::Missing => return Err(format!("the member `{member}` is not available")),
+        };
+        if matches!(policy.as_str(), "REJECT" | "REJECT-DROP") {
+            return Err(format!("the member `{member}` rejects every connection"));
+        }
+        if chain.contains(&policy) {
+            return Err(format!("the member `{member}` is listed twice"));
+        }
+        // A group's `underlying-proxy` applies to its proxies only, so a
+        // hop over another one must be a proxy.
+        if !chain.is_empty() && !names.is_proxy(&policy) {
+            return Err(format!(
+                "the member `{member}` is a group; only the first hop of a `relay` group can be one"
+            ));
+        }
+        chain.push(policy);
+    }
+    let mut hops = Vec::new();
+    let mut last = chain.pop().unwrap_or_else(|| "DIRECT".into());
+    if let Some((first, middle)) = chain.split_first() {
+        let mut under = first.clone();
+        for (index, member) in middle.iter().enumerate() {
+            let hop = names.claim(&format!("{profile} hop {}", index + 2));
+            hops.push(format!(
+                "{hop} = select, {member}, underlying-proxy={under}, hidden=true"
+            ));
+            under = hop;
+        }
+        last = format!("{last}, underlying-proxy={under}");
+    }
+    let mut params = vec!["select".to_string(), last];
+    if fields.flag("hidden")? {
+        params.push("hidden=true".into());
+    }
+    if let Some(icon) = fields.nonempty("icon")? {
+        params.push(param("icon-url", icon.trim())?);
+    }
+    // Health checks do not apply to a chain.
+    fields.ignore(["url", "interval", "timeout", "lazy"]);
+    for (line, message) in fields.unread() {
+        out.note(line, GROUP, format!("proxy group `{name}`: {message}"));
+    }
+    Ok((params, hops))
 }
 
 #[cfg(test)]

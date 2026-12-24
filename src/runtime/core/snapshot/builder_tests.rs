@@ -1754,6 +1754,7 @@ proxy-providers:
 proxy-groups:
   - {name: Proxy, type: select, proxies: [Auto, Exit, My Tunnel, DIRECT], use: [nodes]}
   - {name: Auto, type: url-test, proxies: [Exit, Relay], url: "https://example.test/generate_204", interval: 300}
+  - {name: Chain, type: relay, proxies: [Auto, Relay, Exit]}
 rule-providers:
   blocked: {type: file, behavior: domain, path: blocked.yaml}
   pinned:
@@ -1799,6 +1800,15 @@ rules:
         table.find_group("nodes").unwrap().members,
         ["sub | HK Node"]
     );
+    // A relay group dials its members in turn, the first one closest to the
+    // client.
+    assert_eq!(
+        table.find_group("Chain").unwrap().members,
+        ["Exit (via Chain hop 2)"]
+    );
+    let hop = table.find_group("Chain hop 2").unwrap();
+    assert!(hop.hidden);
+    assert_eq!(hop.members, ["Relay (via Auto)"]);
     let rules: Vec<_> = snapshot
         .profile
         .sections
@@ -1838,6 +1848,6 @@ rules:
     assert_eq!(policy("a.one.example.test", 443), "Proxy");
     let notes = &snapshot.profile.conversion_notes;
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].line, Some(38));
+    assert_eq!(notes[0].line, Some(39));
     assert!(notes[0].message.contains("GEOSITE"), "{notes:?}");
 }
