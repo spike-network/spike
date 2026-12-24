@@ -614,7 +614,7 @@ impl Router {
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
-            && notification.claim(std::time::Instant::now())
+            && notification.claim()
         {
             plane.post_rule_notification(&notification.text, &notification.rule);
         }
