@@ -19,13 +19,15 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(test)]
 use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
+// Deadlines bound tokio waits, so they are read from the runtime clock too.
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 const START_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -794,7 +796,7 @@ mod tests {
         .expect("stale bridge skip test timed out");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn send_bridged_stream_times_out_when_queue_is_full() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (tx, _rx) = mpsc::channel(1);
@@ -825,7 +827,7 @@ mod tests {
         .expect("bounded bridge send test timed out");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bridged_plugin_concurrency_limit_is_per_key_releases_on_drop_and_prunes() {
         tokio::time::timeout(Duration::from_secs(5), async {
             assert_eq!(MAX_BRIDGED_PLUGIN_INSTANCES_PER_KEY, 128);
@@ -955,7 +957,7 @@ mod tests {
         assert_eq!(resolve_bridged_limits(Some(""), Some("   ")), (128, 256));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bridged_plugin_global_cap_bounds_across_keys_and_releases_per_key_on_timeout() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let limiter = Arc::new(BridgedPluginLimiter::new(2, 3));
@@ -1075,8 +1077,8 @@ mod tests {
         .expect("bridged plugin global cap test timed out");
     }
 
-    #[test]
-    fn bridged_plugin_saturation_warning_rate_limiter_suppresses_and_reports_count() {
+    #[tokio::test(start_paused = true)]
+    async fn bridged_plugin_saturation_warning_rate_limiter_suppresses_and_reports_count() {
         assert_eq!(SATURATION_WARN_INTERVAL, Duration::from_secs(60));
         let limiter = BridgedPluginLimiter::new(1, 2);
         let key_a = PluginKey {
@@ -1384,7 +1386,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bridged_plugin_saturation_burst_emits_single_warning_per_window() {
         use tracing::instrument::WithSubscriber;
         use tracing_subscriber::layer::SubscriberExt;
