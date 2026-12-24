@@ -430,6 +430,8 @@ impl HostPassthrough {
         }
     }
 
+    /// Forwards like [`Self::forward`] with a fixed host instead of the
+    /// captured routing context.
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn forward_with_host_for_test(
         &self,
@@ -438,21 +440,14 @@ impl HostPassthrough {
         replies: &TunPacketSink,
         host: Option<IpAddr>,
     ) -> bool {
-        let ports = PassthroughPorts::default();
-        match (candidate(packet, local, &ports), self.active()) {
-            (Some(header), Some(active)) => self.forward_ready(
-                PacketRef {
-                    bytes: packet,
-                    header,
-                },
-                &active,
-                host,
-                replies,
-                Instant::now(),
-                Duration::from_secs(60),
-            ),
-            _ => false,
-        }
+        self.forward_with(
+            packet,
+            local,
+            &PassthroughPorts::default(),
+            replies,
+            Duration::from_secs(60),
+            |_, _| Some(host),
+        )
     }
     pub(crate) fn register(
         self: &Arc<Self>,
@@ -495,6 +490,27 @@ impl HostPassthrough {
         replies: &TunPacketSink,
         udp_idle: Duration,
     ) -> bool {
+        self.forward_with(packet, local, ports, replies, udp_idle, |header, active| {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state
+                .context
+                .as_ref()
+                .map(|context| context.host_address(header.key.source.ip(), &active.interface))
+        })
+    }
+
+    /// `lookup` yields `None` while no routing context is known, otherwise
+    /// the host address, if any, that reaches the packet's peer.
+    #[cfg(target_os = "macos")]
+    fn forward_with(
+        &self,
+        packet: &[u8],
+        local: &[IpAddr],
+        ports: &PassthroughPorts,
+        replies: &TunPacketSink,
+        udp_idle: Duration,
+        lookup: impl FnOnce(&Header, &ActiveTun) -> Option<Option<IpAddr>>,
+    ) -> bool {
         let Some(header) = candidate(packet, local, ports) else {
             return false;
         };
@@ -509,13 +525,7 @@ impl HostPassthrough {
             },
             &active,
             ports,
-            || {
-                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                state
-                    .context
-                    .as_ref()
-                    .map(|context| context.host_address(header.key.source.ip(), &active.interface))
-            },
+            || lookup(&header, &active),
             replies,
             now,
             udp_idle,
