@@ -19,11 +19,26 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
-async fn wait_for_listener(runtime: &mut ChildGuard, port: u16) {
-    runtime
-        .wait_for_tcp_async(loopback(port), Duration::from_secs(3))
-        .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+/// Waits until the runtime serves `ports`. With one-connection limits a probe
+/// connection would hold the very permit a test measures, so on Unix the
+/// runtime's readiness notification, sent once every listener is bound, is
+/// trusted on its own.
+async fn wait_for_listeners(runtime: &mut ChildGuard, ports: [u16; 2]) {
+    let serving = || {
+        cfg!(unix)
+            || ports
+                .iter()
+                .all(|port| std::net::TcpStream::connect(loopback(*port)).is_ok())
+    };
+    if let Err(reason) = runtime
+        .await_ready_async("listeners", Duration::from_secs(3), serving)
+        .await
+    {
+        panic!(
+            "Spike listeners did not start: {reason}; {}",
+            runtime.exit_detail()
+        );
+    }
 }
 
 async fn assert_closed(stream: &mut TcpStream) {
@@ -95,11 +110,11 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
         .stderr(Stdio::null());
     let mut runtime = ChildGuard::spawn(&mut command);
 
-    wait_for_listener(&mut runtime, http_port).await;
-    wait_for_listener(&mut runtime, api_port).await;
+    wait_for_listeners(&mut runtime, [http_port, api_port]).await;
 
+    // Each listener accepts in arrival order and takes a permit before the
+    // next accept, so the connection that completed first holds the permit.
     let mut first_data = TcpStream::connect(loopback(http_port)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut excess_data = TcpStream::connect(loopback(http_port)).await.unwrap();
     excess_data.write_all(b"G").await.unwrap();
     assert_closed(&mut excess_data).await;
@@ -115,8 +130,7 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
         "replacement data connection was not admitted"
     );
 
-    let first_control = TcpStream::connect(loopback(api_port)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut first_control = TcpStream::connect(loopback(api_port)).await.unwrap();
     let mut excess_control = TcpStream::connect(loopback(api_port)).await.unwrap();
     let mut response = Vec::new();
     tokio::time::timeout(
@@ -132,8 +146,15 @@ async fn configured_data_control_and_tcp_idle_limits_are_enforced() {
         String::from_utf8_lossy(&response)
     );
 
-    drop(first_control);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // An idle client leaving ends its control connection; the server closes
+    // its side and releases the permit in the same step.
+    first_control.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), first_control.read_to_end(&mut rest))
+        .await
+        .expect("control connection stayed open after the client left")
+        .unwrap();
+    assert!(rest.is_empty(), "idle control connection returned data");
     let mut next_control = TcpStream::connect(loopback(api_port)).await.unwrap();
     next_control
         .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -180,8 +201,7 @@ async fn established_idle_tunnel_finishes_without_a_failed_or_live_record() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let mut runtime = ChildGuard::spawn(&mut command);
-    wait_for_listener(&mut runtime, http_port).await;
-    wait_for_listener(&mut runtime, api_port).await;
+    wait_for_listeners(&mut runtime, [http_port, api_port]).await;
 
     let mut tunnel = TcpStream::connect(loopback(http_port)).await.unwrap();
     tunnel
