@@ -145,7 +145,7 @@ pub fn preview_general_proxy_remote_access_with_overrides_for_editor(
         Some(Reason::LegacyDeclarations)
     } else if !has_canonical {
         Some(Reason::DerivedListener)
-    } else if plan.wifi_http_port.is_some() || plan.wifi_socks_port.is_some() {
+    } else if plan.has_wifi_listeners() {
         Some(Reason::LanSharing)
     } else {
         None

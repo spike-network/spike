@@ -513,6 +513,11 @@ impl ListenPlan {
         self.api_password.is_some()
     }
 
+    /// Whether `allow-wifi-access` adds LAN listeners.
+    pub fn has_wifi_listeners(&self) -> bool {
+        self.wifi_http_port.is_some() || self.wifi_socks_port.is_some()
+    }
+
     pub fn has_wifi_http_auth(&self) -> bool {
         self.wifi_http_auth.is_some()
     }
