@@ -792,14 +792,15 @@ pub(crate) use session::{
 
 #[derive(Debug)]
 struct SessionActivity {
-    last_used: Mutex<Instant>,
+    /// Read on the runtime clock that paces the idle reaper.
+    last_used: Mutex<tokio::time::Instant>,
     active: AtomicUsize,
 }
 
 impl SessionActivity {
     fn new() -> Self {
         Self {
-            last_used: Mutex::new(Instant::now()),
+            last_used: Mutex::new(tokio::time::Instant::now()),
             active: AtomicUsize::new(0),
         }
     }
@@ -808,7 +809,7 @@ impl SessionActivity {
         *self
             .last_used
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
     }
 
     fn idle_for(&self) -> Duration {
@@ -1167,9 +1168,11 @@ impl TailscaleSession {
     }
 
     fn try_reap_if_idle(&self, idle_keepalive: Duration) -> bool {
-        if !self.activity.is_idle_for(idle_keepalive) {
-            return false;
-        }
+        self.activity.is_idle_for(idle_keepalive) && self.reap_if_still_idle(idle_keepalive)
+    }
+
+    /// Stops the daemon unless a lease arrived while waiting for `child`.
+    fn reap_if_still_idle(&self, idle_keepalive: Duration) -> bool {
         let Ok(mut child) = self.child.lock() else {
             return true;
         };

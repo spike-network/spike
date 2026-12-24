@@ -1366,17 +1366,17 @@ async fn connect_splits_budget_across_dead_and_live_candidates() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_reaper_rechecks_activity_under_child_lock_before_stopping() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let session = mock_tailscale_session(listener.local_addr().unwrap(), Vec::new());
         let keepalive = Duration::from_millis(50);
 
-        // Force idle state past keepalive, then hold `child` lock on a helper
-        // thread while the reaper enters `try_reap_if_idle` and a lease races in.
-        *session.activity.last_used.lock().unwrap() =
-            Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        // Idle past keepalive, then hold `child` on a helper thread while the
+        // reaper waits for it and a lease races in.
+        tokio::time::advance(keepalive * 2).await;
+        assert!(session.activity.is_idle_for(keepalive));
         let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let holder_session = Arc::clone(&session);
@@ -1388,8 +1388,9 @@ async fn idle_reaper_rechecks_activity_under_child_lock_before_stopping() {
         locked_rx.await.unwrap();
         let reaper_session = Arc::clone(&session);
         let reaper =
-            tokio::task::spawn_blocking(move || reaper_session.try_reap_if_idle(keepalive));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::spawn_blocking(move || reaper_session.reap_if_still_idle(keepalive));
+        // The reaper cannot recheck before `child` is released, which happens
+        // only after the lease is taken.
         let lease = session.activity.acquire_lease();
         release_tx.send(()).unwrap();
         holder.await.unwrap();
@@ -1405,12 +1406,11 @@ async fn idle_reaper_rechecks_activity_under_child_lock_before_stopping() {
 
         // Dropping the lease updates `last_used` before clearing `active`.
         drop(lease);
-        assert!(!session.try_reap_if_idle(Duration::from_secs(5)));
+        assert!(!session.try_reap_if_idle(keepalive));
         assert!(!session.is_closed());
 
         // Once genuinely idle with zero active leases, reaper shuts it down.
-        *session.activity.last_used.lock().unwrap() =
-            Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        tokio::time::advance(keepalive).await;
         assert!(session.try_reap_if_idle(keepalive));
         assert!(session.is_closed());
     })
