@@ -10,10 +10,10 @@ use runtime::{
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct TestRoot(TempRoot);
 
@@ -75,7 +75,7 @@ impl RunningSpike {
         Self(ChildGuard::spawn(command))
     }
 
-    fn wait_for_tcp(&mut self, address: (Ipv4Addr, u16)) {
+    fn wait_for_tcp(&mut self, address: impl Into<SocketAddr>) {
         self.0.wait_for_tcp(address, Duration::from_secs(10));
     }
 }
@@ -131,17 +131,8 @@ fn protocol_specific_hosts_start_separate_listeners_on_the_same_port() {
         let mut command = root.command(&profile);
         let mut runtime = RunningSpike::spawn(&mut command);
         runtime.wait_for_tcp((Ipv4Addr::LOCALHOST, port));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut socks_stream = loop {
-            if let Ok(stream) = TcpStream::connect((Ipv6Addr::LOCALHOST, port)) {
-                break stream;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "SOCKS5 IPv6 listener did not start"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        };
+        runtime.wait_for_tcp((Ipv6Addr::LOCALHOST, port));
+        let mut socks_stream = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
         socks_stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
