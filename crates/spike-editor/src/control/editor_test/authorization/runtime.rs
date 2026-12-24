@@ -315,8 +315,7 @@ impl EditorTailscaleAuthorizationSession {
                 && candidate.engine.policy_path_content_binding() == draft.policy_path_binding
                 && candidate.ruleset_content_binding == draft.ruleset_binding
                 && candidate.geoip.editor_source_binding() == Some(draft.geoip_binding)
-                && candidate.http_inspect.map_local.editor_content_binding()?
-                    == draft.map_local_binding,
+                && candidate.http_inspect.map_local_content_binding()? == draft.map_local_binding,
             "Candidate runtime namespace or dependencies changed"
         );
         self.verify_candidate_files()?;

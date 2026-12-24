@@ -586,7 +586,7 @@ impl DraftControl<'_> {
             "Editor geodata sources changed; reload the sources"
         );
         ensure!(
-            snapshot.http_inspect.map_local.editor_content_binding()? == map_local_binding,
+            snapshot.http_inspect.map_local_content_binding()? == map_local_binding,
             "Editor mapping sources changed; reload the sources"
         );
         self.verify_editor_test_inputs(&inputs).await?;

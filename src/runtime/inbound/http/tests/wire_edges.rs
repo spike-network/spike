@@ -120,8 +120,9 @@ async fn synthetic_and_error_responses_flush_buffered_writers() {
         )
         .unwrap();
         let mut inspect = (*base_ctx.http_inspect).clone();
-        inspect.map_local =
-            MapLocalRules::from_profile(&map_local_profile, std::path::Path::new(".")).unwrap();
+        inspect.set_map_local(
+            MapLocalRules::from_profile(&map_local_profile, std::path::Path::new(".")).unwrap(),
+        );
         let mut ctx = (*base_ctx).clone();
         ctx.http_inspect = Arc::new(inspect);
 

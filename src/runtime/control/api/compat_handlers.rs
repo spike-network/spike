@@ -17,7 +17,7 @@ pub(super) fn spike_feature_enabled(state: &ControlApiState, name: &str) -> Opti
             !snap.http_inspect.rewrite.url.is_empty()
                 || !snap.http_inspect.rewrite.headers.is_empty()
                 || !snap.http_inspect.body.is_empty()
-                || !snap.http_inspect.map_local.is_empty(),
+                || snap.http_inspect.has_map_local(),
         ),
         "scripting" => Some(snap.scripts.has_configured_scripts()),
         "capture" => state

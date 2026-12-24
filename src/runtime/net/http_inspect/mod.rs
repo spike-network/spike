@@ -38,7 +38,7 @@ pub use rewrite::{RewriteRules, UrlRewriteOutcome};
 pub struct HttpInspectConfig {
     pub rewrite: RewriteRules,
     pub body: BodyRewriteRules,
-    pub map_local: MapLocalRules,
+    map_local: MapLocalRules,
     pub mitm: Option<Arc<MitmRuntime>>,
     mitm_enabled: Arc<AtomicBool>,
 }
@@ -105,6 +105,30 @@ impl HttpInspectConfig {
                 .await?;
         }
         Ok(Arc::new(config))
+    }
+
+    pub fn has_map_local(&self) -> bool {
+        !self.map_local.is_empty()
+    }
+
+    /// The local response mapped to `url`, if a `[Map Local]` rule matches it.
+    pub async fn resolve_map_local(&self, url: &str) -> Result<Option<map_local::MappedResponse>> {
+        self.map_local.resolve(url).await
+    }
+
+    pub(crate) fn map_local_resources(
+        &self,
+    ) -> Vec<crate::runtime::provider::refresh::MapLocalResource> {
+        self.map_local.remote_resources()
+    }
+
+    pub fn map_local_content_binding(&self) -> Result<blake3::Hash> {
+        self.map_local.editor_content_binding()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_map_local(&mut self, rules: MapLocalRules) {
+        self.map_local = rules;
     }
 
     pub(crate) fn mitm_available(&self) -> bool {

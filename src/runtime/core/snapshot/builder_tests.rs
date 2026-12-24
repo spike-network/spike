@@ -491,8 +491,7 @@ async fn editor_snapshot_serves_mitm_http_with_draft_ca_and_preserves_active_tru
         assert_eq!(action, InspectAction::MitmTls { host: host.into() });
         let mapped = ctx
             .http_inspect
-            .map_local
-            .resolve(&format!("https://{host}/test"))
+            .resolve_map_local(&format!("https://{host}/test"))
             .await
             .unwrap()
             .unwrap();
@@ -796,8 +795,7 @@ async fn editor_snapshot_applies_http_drafts_without_changing_active_state() {
         assert_eq!(body, format!("{value}\n").as_bytes());
         let mapped = snapshot
             .http_inspect
-            .map_local
-            .resolve(url)
+            .resolve_map_local(url)
             .await
             .unwrap()
             .unwrap();
@@ -862,7 +860,7 @@ async fn editor_snapshot_applies_http_drafts_without_changing_active_state() {
     assert!(disabled.http_inspect.rewrite.url.is_empty());
     assert!(disabled.http_inspect.rewrite.headers.is_empty());
     assert!(disabled.http_inspect.body.is_empty());
-    assert!(disabled.http_inspect.map_local.is_empty());
+    assert!(!disabled.http_inspect.has_map_local());
     drop(disabled);
     assert_http(&active, "old", 200, b"old\0response").await;
     assert_http(&candidate, "draft", 201, b"draft\0response").await;

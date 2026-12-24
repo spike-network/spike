@@ -292,7 +292,7 @@ pub(super) async fn handle_h2_stream(
             return Err(error);
         }
     }
-    if let Some(mapped) = ctx.http_inspect.map_local.resolve(&request_url).await? {
+    if let Some(mapped) = ctx.http_inspect.resolve_map_local(&request_url).await? {
         mark_exchange_modified(&ctx.activity);
         let capture_id = ctx
             .http_capture

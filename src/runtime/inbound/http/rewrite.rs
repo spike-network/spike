@@ -491,7 +491,7 @@ pub(super) async fn write_map_local_response<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(mapped) = ctx.http_inspect.map_local.resolve(url).await? else {
+    let Some(mapped) = ctx.http_inspect.resolve_map_local(url).await? else {
         return Ok(false);
     };
     mark_exchange_modified(&ctx.activity);

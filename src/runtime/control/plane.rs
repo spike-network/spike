@@ -1079,7 +1079,7 @@ impl ControlPlane {
         let rewrite_available = !snap.http_inspect.rewrite.url.is_empty()
             || !snap.http_inspect.rewrite.headers.is_empty()
             || !snap.http_inspect.body.is_empty()
-            || !snap.http_inspect.map_local.is_empty();
+            || snap.http_inspect.has_map_local();
         vec![
             feature_state(
                 "mitm",
@@ -1201,7 +1201,7 @@ impl ControlPlane {
             &snap.ruleset_source_references,
         );
         providers.extend(crate::runtime::provider::refresh::list_map_local_providers(
-            &snap.http_inspect.map_local.remote_resources(),
+            &snap.http_inspect.map_local_resources(),
             &self.directories.cache_dir,
         ));
         providers.extend(crate::runtime::provider::refresh::list_geodata_providers(

@@ -1200,8 +1200,7 @@ async fn saved_rewrite_edits_replace_execution_and_failed_reload_keeps_prior_sna
             assert_eq!(body, version.as_bytes());
         }
         let mapped = inspect
-            .map_local
-            .resolve("http://probe.example.test/local")
+            .resolve_map_local("http://probe.example.test/local")
             .await
             .unwrap()
             .unwrap();
@@ -1558,12 +1557,11 @@ async fn editor_draft_binds_local_and_cached_mapping_contents_and_keeps_response
         .verify_editor_draft_configuration(&draft)
         .await
         .unwrap();
-    assert!(plane.current().http_inspect.map_local.is_empty());
+    assert!(!plane.current().http_inspect.has_map_local());
     let captured = draft
         .snapshot
         .http_inspect
-        .map_local
-        .editor_content_binding()
+        .map_local_content_binding()
         .unwrap();
     for (path, body, target) in [
         (&local, local_body.as_slice(), "local"),
@@ -1579,8 +1577,7 @@ async fn editor_draft_binds_local_and_cached_mapping_contents_and_keeps_response
         let response = draft
             .snapshot
             .http_inspect
-            .map_local
-            .resolve(&format!("http://mock.example.test/{target}"))
+            .resolve_map_local(&format!("http://mock.example.test/{target}"))
             .await
             .unwrap()
             .unwrap();
@@ -1589,8 +1586,7 @@ async fn editor_draft_binds_local_and_cached_mapping_contents_and_keeps_response
             draft
                 .snapshot
                 .http_inspect
-                .map_local
-                .editor_content_binding()
+                .map_local_content_binding()
                 .unwrap(),
             captured
         );

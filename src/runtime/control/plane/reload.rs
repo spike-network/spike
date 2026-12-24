@@ -747,10 +747,7 @@ impl ControlPlane {
             )
             .with_remote_includes(&prepared.remote_include_resources, cache_view)
             .with_scripts(&prepared.scripts.script_resources(), cache_view)
-            .with_map_local(
-                &prepared.http_inspect.map_local.remote_resources(),
-                cache_view,
-            );
+            .with_map_local(&prepared.http_inspect.map_local_resources(), cache_view);
         }
         let candidate_gateway = snap.gateway.as_ref();
         let mut routes_applied = false;
