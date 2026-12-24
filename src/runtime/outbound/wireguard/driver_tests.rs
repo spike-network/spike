@@ -1584,14 +1584,12 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
         // 2. When a waiting connect_ip blocks on a full budget and an active stream drops before
         //    the connect timeout, the waiting connect_ip succeeds immediately after the drop.
         let waiting_session = Arc::clone(&session);
-        let waiter = tokio::spawn(async move {
-            waiting_session
-                .connect_ip("192.0.2.1:8083".parse().unwrap(), Duration::from_secs(2))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let waiter =
+            waiting_session.connect_ip("192.0.2.1:8083".parse().unwrap(), Duration::from_secs(2));
+        tokio::pin!(waiter);
+        // The first poll queues the waiter on the budget semaphore.
         assert!(
-            !waiter.is_finished(),
+            futures_util::poll!(waiter.as_mut()).is_pending(),
             "waiting connect_ip must remain blocked while all budget permits are held"
         );
         assert_eq!(
@@ -1608,7 +1606,6 @@ async fn wireguard_outbound_tcp_connect_waits_for_budget_slot_and_times_out_clea
         drop(stream_1);
         let stream_3 = waiter
             .await
-            .unwrap()
             .expect("waiting connect_ip must succeed once an active stream drops");
         assert!(
             dropped_at.elapsed() < Duration::from_secs(1),
@@ -1936,13 +1933,11 @@ async fn wireguard_connect_acquires_single_budget_permit_across_multi_address_fa
 
         // Queue Caller B on the saturated outbound semaphore before candidate 1 fails with RST.
         let session_b = Arc::clone(&session);
-        let caller_b = tokio::spawn(async move {
-            session_b
-                .connect_ip("192.0.2.11:9090".parse().unwrap(), Duration::from_secs(2))
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert!(!caller_b.is_finished());
+        let caller_b =
+            session_b.connect_ip("192.0.2.11:9090".parse().unwrap(), Duration::from_secs(2));
+        tokio::pin!(caller_b);
+        // The first poll queues Caller B on the budget semaphore.
+        assert!(futures_util::poll!(caller_b.as_mut()).is_pending());
 
         // Candidate 1 fails with RST -> Caller A falls back to candidate 2 (192.0.2.11) keeping
         // the same permit without losing its FIFO slot to Caller B.
@@ -1951,14 +1946,13 @@ async fn wireguard_connect_acquires_single_budget_permit_across_multi_address_fa
             .await
             .unwrap()
             .expect("multi-address fallback must succeed without re-queuing its permit");
-        assert!(!caller_b.is_finished());
+        assert!(futures_util::poll!(caller_b.as_mut()).is_pending());
         assert_eq!(budget.outbound_available_permits(), 0);
 
         // Dropping Caller A's stream unblocks Caller B.
         drop(stream_a);
         let stream_b = caller_b
             .await
-            .unwrap()
             .expect("queued caller must proceed once Caller A drops its stream");
         drop(stream_b);
         assert_eq!(budget.outbound_available_permits(), 256);
