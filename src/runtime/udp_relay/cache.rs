@@ -198,7 +198,7 @@ impl DirectAddressCache {
                     .filter(|address| opts.ip_version.allows(*address, opts.ipv6))
                     .map(|address| SocketAddr::new(address, port))
                     .collect::<Vec<_>>();
-                Ok((addresses, expires_at))
+                Ok((addresses, expires_at.map(tokio::time::Instant::into_std)))
             } else {
                 crate::runtime::outbound::resolve_addresses(host, port, opts)
                     .await

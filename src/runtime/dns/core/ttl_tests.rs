@@ -115,22 +115,37 @@ async fn fresh_answers_use_short_and_long_upstream_ttls() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+// The upstream answers from a blocking task. While it is alive the paused
+// clock cannot advance on its own, so only the explicit latency below passes.
+#[tokio::test(start_paused = true)]
 async fn upstream_query_latency_does_not_consume_the_returned_ttl() {
-    let upstream = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
+    let upstream = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let resolver = resolver(vec![upstream.local_addr().unwrap()], false);
-    let server = tokio::spawn(async move {
+    let (query_seen, seen) = tokio::sync::oneshot::channel();
+    let (reply, replied) = std::sync::mpsc::channel::<()>();
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let server = tokio::task::spawn_blocking(move || {
         let mut request = [0; 512];
-        let (size, client) = upstream.recv_from(&mut request).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let (size, client) = upstream.recv_from(&mut request).unwrap();
+        query_seen.send(()).unwrap();
+        replied.recv().unwrap();
         upstream
             .send_to(&response(&request[..size], 2), client)
-            .await
             .unwrap();
+        let _ = finished.recv();
     });
-    assert_eq!(answer_ttl(&resolver, "delayed.example.test").await, 1);
+    let latency = async {
+        seen.await.unwrap();
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        reply.send(()).unwrap();
+    };
+    let (ttl, ()) = tokio::join!(answer_ttl(&resolver, "delayed.example.test"), latency);
+    // Counted from the answer's arrival, the full lifetime is still left.
+    assert_eq!(ttl, 2);
+    done.send(()).unwrap();
     server.await.unwrap();
 }
 
