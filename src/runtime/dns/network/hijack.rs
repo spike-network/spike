@@ -888,39 +888,43 @@ pub(crate) fn truncate_dns_response(response: &[u8]) -> Result<Vec<u8>> {
 mod udp_resend_tests {
     use super::*;
 
-    #[tokio::test]
+    // A blocking task keeps the paused clock from advancing on its own, so
+    // the resend timers fire only when the test moves the clock.
+    #[tokio::test(start_paused = true)]
     async fn unanswered_udp_queries_are_resent_until_one_is_answered() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = upstream.local_addr().unwrap();
         let query = build_query("resend.example.test", 1).unwrap();
-        let expected = query.clone();
-        let peer = tokio::spawn(async move {
-            let mut buffer = [0_u8; 512];
-            let mut arrivals = Vec::new();
-            // Drop the first two copies and answer the resend at two seconds.
-            for _ in 0..3 {
-                let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(&buffer[..length], expected.as_slice());
-                arrivals.push((tokio::time::Instant::now(), source));
-            }
-            let question = parse_dns_question(&expected).unwrap();
-            let response = address_response(&expected, &question, [192, 0, 2, 20]).unwrap();
-            upstream.send_to(&response, arrivals[2].1).await.unwrap();
-            arrivals
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
         });
-        let response = udp_exchange_message(server, &query, None).await.unwrap();
-        let arrivals = peer.await.unwrap();
+        let exchange = tokio::spawn({
+            let query = query.clone();
+            async move { udp_exchange_message(server, &query, None).await }
+        });
+        let mut buffer = [0_u8; 512];
+        let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..length], query.as_slice());
+        // Drop the first two copies; each resend leaves one second after the
+        // previous copy, and not before.
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(999)).await;
+            assert!(upstream.try_recv_from(&mut buffer).is_err(), "resent early");
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let (length, resent_from) = upstream.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..length], query.as_slice());
+            assert_eq!(resent_from, source);
+        }
+        let question = parse_dns_question(&query).unwrap();
+        let response = address_response(&query, &question, [192, 0, 2, 20]).unwrap();
+        upstream.send_to(&response, source).await.unwrap();
+        let response = exchange.await.unwrap().unwrap();
         assert_eq!(
             parse_answers(&response, 1).unwrap().ips,
             vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
         );
-        let first = arrivals[0].0;
-        let offsets: Vec<_> = arrivals
-            .iter()
-            .map(|(at, _)| at.duration_since(first))
-            .collect();
-        assert!(offsets[1] >= Duration::from_millis(900), "{offsets:?}");
-        assert!(offsets[2] >= Duration::from_millis(1900), "{offsets:?}");
-        assert!(offsets[2] < Duration::from_millis(3500), "{offsets:?}");
+        release.send(()).unwrap();
+        hold.await.unwrap();
     }
 }

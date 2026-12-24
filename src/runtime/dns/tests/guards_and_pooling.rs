@@ -110,7 +110,7 @@ async fn dual_stack_query_returns_partial_answer_after_family_grace() {
     assert_eq!(result.ttl, Some(Duration::from_secs(60)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dual_stack_query_keeps_success_when_other_family_fails() {
     let result = query_address_families(async { Err(anyhow::anyhow!("A lookup failed")) }, async {
         tokio::time::sleep(Duration::from_millis(10)).await;

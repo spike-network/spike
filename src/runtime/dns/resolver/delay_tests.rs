@@ -15,12 +15,18 @@ async fn delay_without_an_upstream_is_an_error() {
     assert_eq!(dns.metrics().await.cache_entries, 0);
 }
 
-#[tokio::test]
+// A blocking task keeps the paused clock from advancing on its own, so the
+// only latency is the one the upstream injects before its negative answer.
+#[tokio::test(start_paused = true)]
 async fn delay_measures_a_negative_response_without_using_the_address_cache() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = config();
     cfg.servers.push(upstream.local_addr().unwrap());
     let dns = DnsResolver::new(cfg);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
     let server = tokio::spawn(async move {
         let mut buffer = [0; 512];
         for rcode in [0, 3] {
@@ -33,7 +39,7 @@ async fn delay_measures_a_negative_response_without_using_the_address_cache() {
             let response = if rcode == 0 {
                 address_response(&buffer[..length], &question, [192, 0, 2, 10]).unwrap()
             } else {
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::advance(Duration::from_millis(30)).await;
                 dns_error_response(&buffer[..length], &question, rcode).unwrap()
             };
             upstream.send_to(&response, peer).await.unwrap();
@@ -48,9 +54,11 @@ async fn delay_measures_a_negative_response_without_using_the_address_cache() {
         .await
         .unwrap()
         .unwrap();
-    assert!(delay >= 20);
+    assert_eq!(delay, 30);
     server.await.unwrap();
     assert_eq!(dns.metrics().await.cache_entries, 1);
+    release.send(()).unwrap();
+    hold.await.unwrap();
 }
 
 #[tokio::test]
