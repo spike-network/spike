@@ -992,8 +992,8 @@ mod tests {
             // Aging past COUNTER_CACHE_TTL triggers a single lazy refresh.
             let second = Arc::new(PhysicalTrafficCounters::default());
             observer.set_resolution(CounterResolution::Resolved(Arc::clone(&second)));
-            stream.cached.as_mut().unwrap().resolved_at =
-                Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
+            stream.cached.as_mut().unwrap().resolved_at -=
+                COUNTER_CACHE_TTL + Duration::from_millis(10);
 
             stream.write_all(b"xy").await.unwrap();
             let mut two = [0; 2];
@@ -1103,8 +1103,8 @@ mod tests {
             );
 
             // Aging past COUNTER_CACHE_TTL retries resolution; still Unresolved caches again.
-            stream.cached.as_mut().unwrap().resolved_at =
-                Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
+            stream.cached.as_mut().unwrap().resolved_at -=
+                COUNTER_CACHE_TTL + Duration::from_millis(10);
             stream.write_all(b"gh").await.unwrap();
             let mut two = [0; 2];
             peer.read_exact(&mut two).await.unwrap();
@@ -1120,8 +1120,8 @@ mod tests {
             // After another TTL expiry, transitioning to Resolved starts counting directly.
             let recovered = Arc::new(PhysicalTrafficCounters::default());
             observer.set_resolution(CounterResolution::Resolved(Arc::clone(&recovered)));
-            stream.cached.as_mut().unwrap().resolved_at =
-                Instant::now() - COUNTER_CACHE_TTL - Duration::from_millis(10);
+            stream.cached.as_mut().unwrap().resolved_at -=
+                COUNTER_CACHE_TTL + Duration::from_millis(10);
 
             stream.write_all(b"klm").await.unwrap();
             let mut three = [0; 3];
