@@ -950,7 +950,6 @@ mod tests {
         let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
         conn.write_all(&payload).await.unwrap();
         let mut got = vec![0u8; payload.len()];
-        tokio::time::sleep(Duration::from_millis(300)).await;
         tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut got))
             .await
             .expect("read echo timeout")
