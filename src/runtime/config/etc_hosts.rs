@@ -11,7 +11,8 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+// Hosts checks are stamped with the runtime clock.
+use tokio::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -382,7 +383,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hot_snapshot_does_not_start_loader() {
         let cache = Arc::new(HostsCacheStore::default());
         let started = Instant::now();
@@ -406,7 +407,7 @@ mod tests {
         assert_eq!(loads.load(Ordering::Relaxed), 0);
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_initial_lookup_is_async_and_single_flight() {
         let cache = Arc::new(HostsCacheStore::default());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -423,25 +424,22 @@ mod tests {
         ));
         started_rx.await.unwrap();
 
-        let follower_cache = Arc::clone(&cache);
-        let follower = tokio::spawn(snapshot_with_loader(follower_cache, Instant::now(), || {
-            panic!("concurrent initial lookup started a second loader")
-        }));
-        let tick_started = Instant::now();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            tick_started.elapsed() < Duration::from_millis(250),
-            "initial follower blocked the single-thread runtime"
-        );
-        assert!(!follower.is_finished());
+        // A follower that blocked the single-thread runtime would never
+        // return from its first poll.
+        let mut follower = Box::pin(snapshot_with_loader(
+            Arc::clone(&cache),
+            Instant::now(),
+            || panic!("concurrent initial lookup started a second loader"),
+        ));
+        assert!(futures_util::poll!(follower.as_mut()).is_pending());
 
         release_tx.send(()).unwrap();
         let first = leader.await.unwrap();
-        let concurrent = follower.await.unwrap();
+        let concurrent = follower.await;
         assert!(Arc::ptr_eq(&first, &concurrent));
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_initial_caller_does_not_cancel_the_load() {
         let cache = Arc::new(HostsCacheStore::default());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -475,7 +473,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn aborted_unpolled_initial_task_resets_state_and_wakes_waiters() {
         let cache = Arc::new(HostsCacheStore::default());
         let initialized = Arc::new(Notify::new());
@@ -523,6 +521,7 @@ mod tests {
             .unwrap();
 
         runtime.block_on(async {
+            tokio::time::pause();
             let task =
                 spawn_initial_load(Arc::clone(&cache), Instant::now(), initialized, move || {
                     started_tx.send(()).unwrap();
@@ -543,16 +542,20 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let recovered = next_runtime.block_on(snapshot_with_loader(cache, Instant::now(), || {
-            Ok("192.0.2.2 next-runtime.test\n".into())
-        }));
+        let recovered = next_runtime.block_on(async {
+            tokio::time::pause();
+            snapshot_with_loader(cache, Instant::now(), || {
+                Ok("192.0.2.2 next-runtime.test\n".into())
+            })
+            .await
+        });
         assert_eq!(
             recovered.get("next-runtime.test").unwrap(),
             &vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn panicked_initial_loader_publishes_empty_snapshot_and_wakes_followers() {
         let cache = Arc::new(HostsCacheStore::default());
         let loads = Arc::new(AtomicUsize::new(0));
@@ -597,7 +600,7 @@ mod tests {
         assert!(!cache_status(&cache).1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn expired_leader_waits_for_fresh_while_followers_use_stale() {
         let cache = Arc::new(HostsCacheStore::default());
         let started = Instant::now();
@@ -644,7 +647,7 @@ mod tests {
         assert!(Arc::ptr_eq(&refreshed, &cached));
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn cancelled_refresh_leader_does_not_cancel_the_load() {
         let cache = Arc::new(HostsCacheStore::default());
         let first = snapshot_with_loader(Arc::clone(&cache), Instant::now(), || {
@@ -687,7 +690,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn aborted_unpolled_refresh_clears_only_its_token() {
         let cache = Arc::new(HostsCacheStore::default());
         let first = snapshot_with_loader(Arc::clone(&cache), Instant::now(), || {
@@ -727,7 +730,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refresh_failure_keeps_last_good_snapshot_and_backs_off() {
         let cache = Arc::new(HostsCacheStore::default());
         let started = Instant::now();
@@ -759,7 +762,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn panicked_refresh_keeps_last_good_snapshot_and_backs_off() {
         let cache = Arc::new(HostsCacheStore::default());
         let started = Instant::now();
