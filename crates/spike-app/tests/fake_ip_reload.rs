@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct RunningSpike {
     inner: SharedRunningSpike,
@@ -141,19 +141,20 @@ fn fake_ip_failed_persistence_handoff_keeps_the_previous_runtime_usable() {
     );
     std::fs::remove_file(staged).unwrap();
     let first = runtime.addresses("first.example.test");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while runtime.state_files().is_empty() {
-        assert!(Instant::now() < deadline, "first state was not persisted");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let original_files = runtime.state_files();
+    // Retiring a store settles its deferred writer, and activating a store
+    // writes its state before the switch returns. After the directory is
+    // cleared, the next switch therefore leaves only profile b's file.
     assert_eq!(runtime.switch("b")["ok"], true);
-    let b_file = runtime
-        .state_files()
-        .difference(&original_files)
-        .next()
-        .unwrap()
-        .clone();
+    assert_eq!(runtime.switch("a")["ok"], true);
+    for file in runtime.state_files() {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert_eq!(runtime.switch("b")["ok"], true);
+    let files: Vec<_> = runtime.state_files().into_iter().collect();
+    let [b_file] = files.as_slice() else {
+        panic!("activating profile b must write one state file: {files:?}");
+    };
+    let b_file = b_file.clone();
     assert_eq!(runtime.switch("a")["ok"], true);
     let revision = runtime.status()["revision"].clone();
     std::fs::remove_file(&b_file).unwrap();
