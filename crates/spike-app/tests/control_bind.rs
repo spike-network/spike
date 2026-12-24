@@ -6,7 +6,7 @@ mod runtime;
 
 use runtime::{ChildGuard, TempRoot, reserve_port, spike_command_in};
 use std::net::{Ipv4Addr, TcpListener};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
 fn busy_control_api_port_fails_startup() {
@@ -30,16 +30,10 @@ fn busy_control_api_port_fails_startup() {
     ]);
     let mut child = ChildGuard::spawn_piped_stderr(&mut command);
 
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            panic!("Spike kept running although its control API port was busy");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    };
+    let status = child.expect_exit(
+        "Spike must stop when its control API port is busy",
+        Duration::from_secs(20),
+    );
     let stderr = child.read_stderr();
     drop(held);
     assert!(!status.success());

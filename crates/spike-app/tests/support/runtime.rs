@@ -390,6 +390,19 @@ impl ChildGuard {
         }
     }
 
+    /// Reaps the child once it exits on its own; a child that outlives
+    /// `limit` fails the test with `what`.
+    pub fn expect_exit(&mut self, what: &str, limit: Duration) -> ExitStatus {
+        #[cfg(unix)]
+        let status = wait_exit(self.child_mut(), limit);
+        #[cfg(not(unix))]
+        let status = {
+            let child = self.child_mut();
+            Some(settle(what, limit, || child.try_wait().unwrap()))
+        };
+        status.unwrap_or_else(|| panic!("{what} within {limit:?}"))
+    }
+
     /// Stderr of an exited child, or a note that it is still running.
     pub fn exit_detail(&mut self) -> String {
         match self.child_mut().try_wait().unwrap() {

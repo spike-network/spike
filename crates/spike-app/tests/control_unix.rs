@@ -5,7 +5,7 @@ mod runtime;
 
 use runtime::{
     ChildGuard, TempRoot, reserve_port, spawn_child as spawn, spawn_lock, spike_command_in,
-    spike_output as output,
+    spike_output as output, wait_exit,
 };
 use serde_json::Value;
 use std::io::Read;
@@ -100,18 +100,11 @@ fn stop_command_returns_before_graceful_runtime_exit() {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["stopping"], true);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = runtime.child.try_wait().unwrap() {
-            assert!(status.success(), "{status}: {}", runtime.stderr());
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Spike did not stop after the API request"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let status = runtime.child.expect_exit(
+        "Spike must stop after the API request",
+        Duration::from_secs(15),
+    );
+    assert!(status.success(), "{status}: {}", runtime.stderr());
 }
 
 #[test]
@@ -333,25 +326,17 @@ fn assert_status_retry(args: &[&str]) {
 }
 
 fn wait_for_failure(mut child: Child) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success());
-            let mut stderr = String::new();
-            child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
-            return stderr;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Spike did not report startup failure"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let status = wait_exit(&mut child, Duration::from_secs(10))
+        .expect("Spike did not report startup failure");
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    stderr
 }
 
 #[test]
