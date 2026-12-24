@@ -1404,22 +1404,25 @@ async fn direct_peer_survives_transient_udp_connection_refused() {
             DialOptions::default(),
         ));
 
-        for _ in 0..3 {
-            send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
+        // The worker records the refusal of the first probe on the peer status.
+        while runtime.lock().unwrap().peers[0].error.is_none() {
+            tokio::task::yield_now().await;
         }
         assert!(
             !worker.is_finished(),
             "transient ICMP/UDP error must not terminate direct peer worker"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(80), received.recv())
-                .await
-                .is_err(),
-            "transient UDP error must not emit fatal PeerEvent::Error"
-        );
+        for _ in 0..2 {
+            send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
+        }
+        // Queued probes are sent before the worker sees the closed channel.
         drop(send);
         worker.await.unwrap();
+        assert!(
+            received.recv().await.is_none(),
+            "transient UDP error must not emit fatal PeerEvent::Error"
+        );
     })
     .await
     .unwrap();
