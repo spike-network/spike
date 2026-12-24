@@ -13,6 +13,33 @@ pub struct Fixture {
     pub root: TempDir,
 }
 
+/// Repeats `probe` until it yields a value. Progress never waits on the
+/// clock; the watchdog only turns a state that never arrives into a failure.
+pub fn settle<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    let expired = AtomicBool::new(false);
+    let (settled, watched) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let expired = &expired;
+        scope.spawn(move || {
+            if let Err(RecvTimeoutError::Timeout) =
+                watched.recv_timeout(std::time::Duration::from_secs(8))
+            {
+                expired.store(true, Ordering::Relaxed);
+            }
+        });
+        loop {
+            if let Some(value) = probe() {
+                drop(settled);
+                return value;
+            }
+            assert!(!expired.load(Ordering::Relaxed), "{what} did not settle");
+            std::thread::yield_now();
+        }
+    })
+}
+
 impl Fixture {
     pub fn new() -> Self {
         let fixture = Self {
@@ -32,18 +59,10 @@ impl Fixture {
     }
 
     pub fn wait(&self, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
+        settle("worker phase", || {
             let state = self.reply(&["status", id], 0);
-            if ready(&state) {
-                return state;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "worker did not reach requested phase: {state}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+            ready(&state).then_some(state)
+        })
     }
 
     pub fn terminal(&self, id: &str) -> Value {

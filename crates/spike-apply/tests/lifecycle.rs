@@ -394,19 +394,17 @@ fn worker_signals_settle_and_release_the_lease_with_the_signal_exit_code() {
             .unwrap();
         // This fixture enters through legacy claim rather than submit's inherited
         // lease. Do not contend for the kernel lock by querying status before claim.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        loop {
+        common::settle("awaiting_uci phase", || {
             let current: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
             if current["phase"] == "awaiting_uci" {
-                break;
+                return Some(());
             }
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "worker exited: {current}"
             );
-            assert!(std::time::Instant::now() < deadline, "{current}");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+            None
+        });
         // SAFETY: child is the dedicated worker started by this fixture.
         assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
         assert_eq!(child.wait().unwrap().code(), Some(128 + signal));

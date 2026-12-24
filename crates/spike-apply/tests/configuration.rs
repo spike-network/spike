@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs::{self, File};
+use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -801,19 +802,22 @@ fn configuration_recovery_rejects_invalid_evidence_without_mutation() {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while status.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                status.kill().unwrap();
-                status.wait().unwrap();
-                panic!("status blocked on {kind} completion evidence");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let output = status.wait_with_output().unwrap();
-        assert!(output.status.success());
+        // The reply ends when status exits, so a blocked open never sends it.
+        let mut stdout = status.stdout.take().unwrap();
+        let (sent, reply) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            let _ = sent.send(bytes);
+        });
+        let Ok(stdout) = reply.recv_timeout(std::time::Duration::from_secs(3)) else {
+            status.kill().unwrap();
+            status.wait().unwrap();
+            panic!("status blocked on {kind} completion evidence");
+        };
+        assert!(status.wait().unwrap().success());
         assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap()["phase"],
+            serde_json::from_slice::<Value>(&stdout).unwrap()["phase"],
             "interrupted"
         );
         assert_unchanged();

@@ -316,15 +316,19 @@ mod tests {
         assert!(!status.success());
         assert_eq!(busy, Some(io::ErrorKind::WouldBlock));
         assert!(live);
-        // Another test can be between fork and exec with a transient copy.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while owns_live_lease(run, "100-1") {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "lease remained held after child exit"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // Another test can be between fork and exec with a transient copy;
+        // a shared lock is granted once every copy has closed.
+        let probe = File::open(run.join("lifecycle.lock")).unwrap();
+        let (released, release) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            probe.lock_shared().unwrap();
+            drop(probe);
+            released.send(()).unwrap();
+        });
+        release
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("lease remained held after child exit");
+        assert!(!owns_live_lease(run, "100-1"));
         let next = Lease::acquire(run, "100-2").unwrap();
         assert!(owns_live_lease(run, "100-2"));
         drop(next);
