@@ -363,18 +363,16 @@ async fn refused_peer_port_fails_right_away() {
     let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
         .await
         .unwrap();
-    let started = tokio::time::Instant::now();
-    let error = session
-        .connect("192.0.2.1", 19_080, Duration::from_secs(10))
-        .await
-        .err()
-        .expect("a refused port must fail");
-    let elapsed = started.elapsed();
+    // The reset arrives long before the connect timeout would.
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        session.connect("192.0.2.1", 19_080, Duration::from_secs(10)),
+    )
+    .await
+    .expect("a refusal must not wait for the connect timeout")
+    .err()
+    .expect("a refused port must fail");
     peer.abort();
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "refusal took {elapsed:?}: {error:#}"
-    );
     assert!(
         format!("{error:#}").contains("Connection refused"),
         "{error:#}"
