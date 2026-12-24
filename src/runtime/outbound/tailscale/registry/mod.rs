@@ -902,13 +902,11 @@ pub(crate) mod tests {
         command.arg("30").kill_on_drop(true);
         writer.inherit_in(&mut command);
         drop(writer);
+        // Spawning returns after the child's exec, so from here on only the
+        // child can hold the lock.
         let mut child = command.spawn().unwrap();
         drop(command);
-        let mut retained = true;
-        for _ in 0..20 {
-            retained &= identity.acquire_writer().is_err();
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let retained = identity.acquire_writer().is_err();
         let alive = child.try_wait().unwrap().is_none();
         child.kill().await.unwrap();
         child.wait().await.unwrap();
@@ -945,19 +943,31 @@ pub(crate) mod tests {
         drop(writer);
         // Concurrent tests can fork while our descriptor is still open. Those
         // children retain it until exec; they must not keep it for their lifetime.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        let competing = loop {
-            let result = identity.acquire_writer();
-            if result.is_ok() || tokio::time::Instant::now() >= deadline {
-                break result;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
+        // A blocking lock on a fresh descriptor waits for exactly those holders.
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).write(true);
+        let lock = identity.anchors[4]
+            .dir
+            .open_with("spike-writer.lock", &options)
+            .unwrap()
+            .into_std();
+        let (locked, released) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+            drop(lock);
+            let _ = locked.send(result);
+        });
+        let released = tokio::time::timeout(std::time::Duration::from_secs(2), released).await;
+        let competing = identity.acquire_writer();
         let alive = child.try_wait().unwrap().is_none();
         child.kill().await.unwrap();
         child.wait().await.unwrap();
         assert!(alive);
-        assert!(competing.is_ok(), "unrelated child inherited the host lock");
+        assert!(
+            matches!(released, Ok(Ok(0))),
+            "unrelated child inherited the host lock"
+        );
+        assert!(competing.is_ok());
     }
 
     #[test]
