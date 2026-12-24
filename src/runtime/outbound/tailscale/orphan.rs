@@ -160,6 +160,33 @@ mod tests {
         unsafe { libc::kill(pid, 0) == 0 }
     }
 
+    /// Waits until `pid` runs `executable`. The shell that started it returns
+    /// before its background child has exec'd.
+    fn wait_for_exec(pid: i32, executable: &Path) {
+        let queue = unsafe { libc::kqueue() };
+        assert!(queue >= 0);
+        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+        change.ident = pid as usize;
+        change.filter = libc::EVFILT_PROC;
+        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        change.fflags = libc::NOTE_EXEC;
+        let registered =
+            unsafe { libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        assert_eq!(registered, 0, "orphan {pid} is gone");
+        // An exec before the registration leaves no note but shows in the path.
+        if super::executable_path(pid).as_deref() != Some(executable) {
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let bound = libc::timespec {
+                tv_sec: 5,
+                tv_nsec: 0,
+            };
+            let ready = unsafe { libc::kevent(queue, std::ptr::null(), 0, &mut event, 1, &bound) };
+            assert_eq!(ready, 1, "orphan {pid} did not exec");
+        }
+        unsafe { libc::close(queue) };
+        assert_eq!(super::executable_path(pid).as_deref(), Some(executable));
+    }
+
     #[tokio::test]
     async fn stops_only_orphans_of_the_configured_daemon_on_abandoned_state() {
         let fixture = Fixture::new();
@@ -172,7 +199,10 @@ mod tests {
         let target = orphan(&daemon, &state).await;
         let draft = orphan(&daemon, &draft_state).await;
         let unrelated = orphan(&daemon, &other).await;
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let executable = daemon.canonicalize().unwrap();
+        for pid in [target, draft, unrelated] {
+            wait_for_exec(pid, &executable);
+        }
         assert!(alive(target) && alive(draft) && alive(unrelated));
 
         let abandoned = |directory: &Path| {
