@@ -194,7 +194,7 @@ async fn zero_ttl_refresh_removes_an_older_stale_answer() {
     assert_eq!(answer_ttl(&resolver, host).await, 0);
     tokio::time::timeout(Duration::from_secs(2), async {
         while resolver.cache.read().await.contains_key(host) {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

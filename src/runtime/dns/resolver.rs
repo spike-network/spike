@@ -233,17 +233,12 @@ mod inflight_limit_tests {
             .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
             .await
             .expect("semaphore remains open");
-        let task = tokio::spawn({
-            let resolver = Arc::clone(&resolver);
-            async move { resolver.resolve_singleflight("bounded.example").await }
-        });
+        let mut waiter = Box::pin(resolver.resolve_singleflight("bounded.example"));
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(!task.is_finished());
+        assert!(futures_util::poll!(waiter.as_mut()).is_pending());
         assert!(resolver.inflight.lock().await.is_empty());
 
-        task.abort();
-        let _ = task.await;
+        drop(waiter);
         drop(permits);
         assert_eq!(
             resolver.inflight_permits.available_permits(),

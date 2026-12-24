@@ -398,11 +398,13 @@ async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
     let upstream_address = upstream.local_addr().unwrap();
     let queries = Arc::new(AtomicU64::new(0));
     let server_queries = Arc::clone(&queries);
+    // The refresh stays unanswered until both stale reads have returned.
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let mut request = [0_u8; 512];
         let (length, peer) = upstream.recv_from(&mut request).await.unwrap();
         server_queries.fetch_add(1, Ordering::Relaxed);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        released.await.unwrap();
         let response = a_response_with_ttl(&request[..length], Ipv4Addr::new(203, 0, 113, 22), 30);
         upstream.send_to(&response, peer).await.unwrap();
     });
@@ -430,6 +432,7 @@ async fn stale_dns_cache_returns_immediately_and_refreshes_once() {
         );
     }
     assert_eq!(resolver.metrics().await.refreshing_entries, 1);
+    release.send(()).unwrap();
     server.await.unwrap();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -1081,16 +1084,23 @@ async fn concurrent_same_name_misses_share_one_upstream_flight() {
     let dns_address = dns.local_addr().unwrap();
     let counter = Arc::new(AtomicU64::new(0));
     let server_counter = Arc::clone(&counter);
+    let (query_seen, seen) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
+        let mut query_seen = Some(query_seen);
+        let mut released = Some(released);
         let mut query = [0u8; 512];
         loop {
             let Ok((length, peer)) = dns.recv_from(&mut query).await else {
                 break;
             };
             server_counter.fetch_add(1, Ordering::Relaxed);
-            // Hold the flight open long enough for all concurrent resolvers
-            // to join the single in-flight resolution.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            // Hold the first flight open until every concurrent resolver
+            // has joined it.
+            if let (Some(seen), Some(released)) = (query_seen.take(), released.take()) {
+                let _ = seen.send(());
+                let _ = released.await;
+            }
             let response = a_response(&query[..length], Ipv4Addr::new(203, 0, 113, 9));
             dns.send_to(&response, peer).await.unwrap();
         }
@@ -1100,18 +1110,25 @@ async fn concurrent_same_name_misses_share_one_upstream_flight() {
         .domain_servers
         .insert("shared.test".into(), vec![dns_address]);
     let resolver = DnsResolver::new(config);
-    let mut tasks = Vec::new();
-    for _ in 0..8 {
+    let leader = tokio::spawn({
         let resolver = Arc::clone(&resolver);
-        tasks.push(tokio::spawn(async move {
-            resolver.resolve("shared.test").await
-        }));
+        async move { resolver.resolve("shared.test").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), seen)
+        .await
+        .expect("the leader reaches the upstream")
+        .unwrap();
+    let mut joiners = Vec::new();
+    for _ in 0..7 {
+        let mut joiner = Box::pin(resolver.resolve("shared.test"));
+        assert!(futures_util::poll!(joiner.as_mut()).is_pending());
+        joiners.push(joiner);
     }
-    for task in tasks {
-        assert_eq!(
-            task.await.unwrap(),
-            vec!["203.0.113.9".parse::<IpAddr>().unwrap()]
-        );
+    release.send(()).unwrap();
+    let expected = vec!["203.0.113.9".parse::<IpAddr>().unwrap()];
+    assert_eq!(leader.await.unwrap(), expected);
+    for joiner in joiners {
+        assert_eq!(joiner.await, expected);
     }
     assert_eq!(counter.load(Ordering::Relaxed), 1);
     drop(resolver);
@@ -1130,17 +1147,22 @@ async fn cancelled_singleflight_leader_frees_its_inflight_entry() {
         .insert("leak.test".into(), vec![dns_address]);
     let resolver = DnsResolver::new(config);
 
-    let query = resolver.resolve("leak.test");
+    let mut query = Box::pin(resolver.resolve("leak.test"));
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), query)
-            .await
-            .is_err(),
+        futures_util::poll!(query.as_mut()).is_pending(),
         "the silent upstream must keep the flight in progress"
     );
+    assert!(resolver.inflight.lock().await.contains_key("leak.test"));
+    drop(query);
     // The drop guard cleans up asynchronously; a later query must be
     // able to start a fresh flight instead of joining a dead one.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(resolver.inflight.lock().await.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !resolver.inflight.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled leader frees its in-flight entry");
     drop(resolver);
     drop(dns);
 }
@@ -1162,28 +1184,23 @@ async fn closed_singleflight_joiner_retries_under_flight_limit() {
         .acquire_many_owned(MAX_DISTINCT_UPSTREAM_FLIGHTS as u32)
         .await
         .unwrap();
-    let task_resolver = Arc::clone(&resolver);
-    let task = tokio::spawn(async move {
-        task_resolver
-            .resolve_singleflight("closed-flight.test")
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut joiner = Box::pin(resolver.resolve_singleflight("closed-flight.test"));
     assert!(
-        !task.is_finished(),
+        futures_util::poll!(joiner.as_mut()).is_pending(),
         "a joiner recovering from a closed flight must reacquire a permit"
     );
     assert!(resolver.inflight.lock().await.is_empty());
 
     drop(permits);
-    let (_, joined) = tokio::time::timeout(Duration::from_secs(1), task)
+    let (_, joined) = tokio::time::timeout(Duration::from_secs(1), joiner)
         .await
-        .expect("recovered flight should finish after admission")
-        .unwrap();
+        .expect("recovered flight should finish after admission");
     assert!(!joined);
 }
 
-#[tokio::test]
+// Cleanups run on spawned tasks; a paused clock only advances once they
+// have all settled, so each sleep below waits for exactly that.
+#[tokio::test(start_paused = true)]
 async fn stale_singleflight_cleanup_does_not_remove_a_successor_entry() {
     let resolver = DnsResolver::new(test_dns_config());
     // A successor flight has already taken over the entry (id 7).
