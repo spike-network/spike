@@ -839,9 +839,6 @@ async fn editor_script_dns_api_flushes_only_private_cache_and_mappings() {
                     .await
                     .unwrap()
                     .unwrap();
-            if last == 3 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
             upstream
                 .send_to(
                     &crate::runtime::dns::a_response_with_ttl(
