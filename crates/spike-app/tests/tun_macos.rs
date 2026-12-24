@@ -2,9 +2,12 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "support/loopback.rs"]
+mod loopback;
 #[path = "support/tun.rs"]
 mod tun;
 
+use loopback::LoopbackServer;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::process::{Command, Output};
@@ -156,49 +159,23 @@ impl Drop for RouteGuard {
 
 struct TcpEchoServer {
     address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    _server: LoopbackServer,
 }
 
 impl TcpEchoServer {
     fn start(address: SocketAddr) -> Self {
         let listener = TcpListener::bind(address).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(accepted) => accepted,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(error) => panic!("TCP echo accept failed: {error}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut payload = Vec::new();
-                stream.read_to_end(&mut payload).unwrap();
-                stream.write_all(&payload).unwrap();
-            }
+        let server = LoopbackServer::serve_on(listener, |mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut payload = Vec::new();
+            stream.read_to_end(&mut payload).unwrap();
+            stream.write_all(&payload).unwrap();
         });
         Self {
-            address,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for TcpEchoServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            join_server_thread(thread);
+            address: server.address(),
+            _server: server,
         }
     }
 }

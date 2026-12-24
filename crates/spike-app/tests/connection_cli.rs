@@ -3,48 +3,35 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::loopback::LoopbackServer;
 use runtime::{DirMode, ReadyMode, RunningSpike, spike_command, stderr};
 use serde_json::Value;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::process::Output;
-use std::thread::JoinHandle;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
+/// Echoes one tunnelled exchange and reports when the tunnel closed.
 struct EchoServer {
     address: SocketAddr,
-    thread: Option<JoinHandle<bool>>,
+    closed: Receiver<()>,
+    server: LoopbackServer,
 }
 
 impl EchoServer {
     fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let thread = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return false;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("echo accept failed: {error}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
+        let (sender, closed) = mpsc::channel();
+        let server = LoopbackServer::serve(move |mut stream| {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             loop {
                 let mut bytes = [0u8; 1024];
                 match stream.read(&mut bytes) {
-                    Ok(0) => return true,
+                    Ok(0) => break,
                     Ok(read) => stream.write_all(&bytes[..read]).unwrap(),
                     Err(error)
                         if matches!(
@@ -52,28 +39,24 @@ impl EchoServer {
                             ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
                         ) =>
                     {
-                        return true;
+                        break;
                     }
                     Err(error) => panic!("echo read failed: {error}"),
                 }
             }
+            let _ = sender.send(());
         });
         Self {
-            address,
-            thread: Some(thread),
+            address: server.address(),
+            closed,
+            server,
         }
     }
 
-    fn finish(mut self) {
-        assert!(self.thread.take().unwrap().join().unwrap());
-    }
-}
-
-impl Drop for EchoServer {
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    fn finish(self) {
+        let closed = self.closed.recv_timeout(Duration::from_secs(5));
+        self.server.stop();
+        closed.expect("echo server never saw the tunnel close");
     }
 }
 

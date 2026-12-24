@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[path = "loopback.rs"]
+pub mod loopback;
 #[path = "spike_binary.rs"]
 pub mod spike_binary;
 #[path = "temp.rs"]

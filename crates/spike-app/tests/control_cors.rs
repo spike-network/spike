@@ -11,6 +11,7 @@
 mod runtime;
 
 use axum::http::header::HeaderValue;
+use runtime::loopback::{LoopbackServer, accept_within};
 use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -150,37 +151,27 @@ fn per_network_dns_is_applied_at_startup_reload_and_retained_after_failed_reload
             }
         }
     });
-    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    tcp.set_nonblocking(true).unwrap();
-    let tcp_address = tcp.local_addr().unwrap();
     let tcp_requests = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&tcp_requests);
-    let _tcp_peer = Peer::spawn(move |stop| {
-        while !stop.load(Ordering::Relaxed) {
-            match tcp.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_millis(100)))
-                        .unwrap();
-                    let mut length = [0; 2];
-                    stream.read_exact(&mut length).unwrap();
-                    let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
-                    stream.read_exact(&mut query).unwrap();
-                    let response = answer(&query, 21);
-                    count.fetch_add(1, Ordering::Relaxed);
-                    stream
-                        .write_all(&(response.len() as u16).to_be_bytes())
-                        .unwrap();
-                    stream.write_all(&response).unwrap();
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(error) => panic!("DNS fixture accept: {error}"),
-            }
+    // A connection that hangs up before a whole query is simply dropped.
+    let tcp_peer = LoopbackServer::serve(move |mut stream| {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut length = [0; 2];
+        if stream.read_exact(&mut length).is_err() {
+            return;
         }
+        let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+        if stream.read_exact(&mut query).is_err() {
+            return;
+        }
+        let response = answer(&query, 21);
+        count.fetch_add(1, Ordering::Relaxed);
+        let _ = stream.write_all(&(response.len() as u16).to_be_bytes());
+        let _ = stream.write_all(&response);
     });
+    let tcp_address = tcp_peer.address();
     let mut runtime = RunningSpike::start();
     let profile = runtime.root.join("profile.conf");
     let original = std::fs::read_to_string(&profile).unwrap();
@@ -475,7 +466,6 @@ fn concurrent_panel_refreshes_do_not_duplicate_scripts_or_publish_into_a_new_rev
     let runtime = RunningSpike::start();
     let client = runtime.client();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     std::fs::write(runtime.root.join("panel.js"), format!(
         "$httpClient.get('http://{address}/panel',function(error,response,data){{if(error)throw new Error(error);$done({{title:'Updated',content:data}});}});"
@@ -500,20 +490,7 @@ fn concurrent_panel_refreshes_do_not_duplicate_scripts_or_publish_into_a_new_rev
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let server = scope.spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(error) => panic!("panel fixture accept: {error}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
+            let mut stream = accept_within(&listener, Duration::from_secs(5), "panel fixture");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -530,6 +507,7 @@ fn concurrent_panel_refreshes_do_not_duplicate_scripts_or_publish_into_a_new_rev
                     b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
                 )
                 .unwrap();
+            listener.set_nonblocking(true).unwrap();
             assert!(listener.accept().is_err(), "duplicate panel execution");
         });
         let refresh = || {
@@ -658,7 +636,6 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         || serde_json::from_str::<serde_json::Value>(&get("/spike/metrics.json")).unwrap();
     assert_eq!(metrics()["policy_traffic_totals"], serde_json::json!([]));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let mut tunnel = TcpStream::connect(runtime.mixed_address).unwrap();
     tunnel
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -669,21 +646,7 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         listener.local_addr().unwrap()
     );
     tunnel.write_all(request.as_bytes()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut remote = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    Instant::now() < deadline,
-                    "proxy did not connect to echo listener"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("echo accept failed: {error}"),
-        }
-    };
-    remote.set_nonblocking(false).unwrap();
+    let mut remote = accept_within(&listener, Duration::from_secs(5), "echo listener");
     remote
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -1291,15 +1254,7 @@ fn ip_rewrite_does_not_intercept_explicit_proxy_and_metrics_decode_without_new_f
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            if let Ok((stream, _)) = listener.accept() {
-                break stream;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let mut stream = accept_within(&listener, Duration::from_secs(5), "origin");
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

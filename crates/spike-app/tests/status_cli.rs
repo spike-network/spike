@@ -305,7 +305,7 @@ fn status_exit_codes_distinguish_auth_unavailable_and_api_errors() {
 
 #[test]
 fn status_timeout_is_reported_as_unavailable() {
-    let server = MockApi::start_single_delayed("200 OK", STATUS_BODY, Duration::from_millis(1_250));
+    let server = MockApi::start_unanswered();
     let output = spike(&["status", "--url", &server.url, "--timeout", "1"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(

@@ -3,83 +3,66 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::loopback::LoopbackServer;
 use runtime::{DirMode, RunningSpike as SharedRunningSpike, stderr};
 use serde_json::Value;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::io::{Read, Write};
 use std::process::Output;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
+/// Answers HEAD probes with 204 and counts them.
 struct ProbeServer {
     url: String,
     expected_requests: usize,
-    thread: Option<JoinHandle<usize>>,
+    served: Arc<AtomicUsize>,
+    server: LoopbackServer,
 }
 
 impl ProbeServer {
     fn start(expected_requests: usize) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let thread = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut served = 0;
-            while served < expected_requests && Instant::now() < deadline {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(connection) => connection,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(error) => panic!("probe accept failed: {error}"),
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 1024];
-                    let read = stream.read(&mut chunk).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&served);
+        let server = LoopbackServer::serve(move |mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
                 }
-                assert!(request.starts_with(b"HEAD /generate_204 HTTP/1.1\r\n"));
-                stream
-                    .write_all(
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-                served += 1;
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
             }
-            served
+            assert!(request.starts_with(b"HEAD /generate_204 HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
         });
         Self {
-            url: format!("http://{address}/generate_204"),
+            url: format!("http://{}/generate_204", server.address()),
             expected_requests,
-            thread: Some(thread),
+            served,
+            server,
         }
     }
 
-    fn finish(mut self) {
-        let served = self.thread.take().unwrap().join().unwrap();
-        assert_eq!(served, self.expected_requests);
-    }
-}
-
-impl Drop for ProbeServer {
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    /// Every probe was awaited by a CLI call, so stopping the server (which
+    /// joins its handler) leaves nothing in flight to count.
+    fn finish(self) {
+        self.server.stop();
+        assert_eq!(self.served.load(Ordering::Relaxed), self.expected_requests);
     }
 }
 

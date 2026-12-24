@@ -3,16 +3,15 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::loopback::LoopbackServer;
 use runtime::{ChildGuard, TempRoot as SharedTempRoot, reserve_port, spike_binary};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, UNIX_EPOCH};
 
 struct TempRoot(SharedTempRoot);
@@ -30,62 +29,27 @@ impl TempRoot {
 }
 
 struct IncludeServer {
-    address: SocketAddr,
     routes: Arc<Mutex<HashMap<String, String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    server: LoopbackServer,
 }
 
 impl IncludeServer {
     fn start(routes: &[(&str, &str)]) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
         let routes = Arc::new(Mutex::new(
             routes
                 .iter()
                 .map(|(path, body)| ((*path).to_string(), (*body).to_string()))
                 .collect(),
         ));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread_routes = Arc::clone(&routes);
-        let thread = std::thread::spawn(move || {
-            let mut workers = Vec::new();
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let routes = Arc::clone(&thread_routes);
-                        workers.push(std::thread::spawn(move || serve(&mut stream, &routes)));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("include server accept failed: {error}"),
-                }
-                let mut index = 0;
-                while index < workers.len() {
-                    if workers[index].is_finished() {
-                        workers.swap_remove(index).join().unwrap();
-                    } else {
-                        index += 1;
-                    }
-                }
-            }
-            for worker in workers {
-                worker.join().unwrap();
-            }
+        let served_routes = Arc::clone(&routes);
+        let server = LoopbackServer::serve_concurrently(move |mut stream| {
+            serve(&mut stream, &served_routes)
         });
-        Self {
-            address,
-            routes,
-            stop,
-            thread: Some(thread),
-        }
+        Self { routes, server }
     }
 
     fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.address)
+        format!("http://{}{path}", self.server.address())
     }
 
     fn set_body(&self, path: &str, body: &str) {
@@ -96,18 +60,7 @@ impl IncludeServer {
     }
 }
 
-impl Drop for IncludeServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.address);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
-}
-
 fn serve(stream: &mut TcpStream, routes: &Mutex<HashMap<String, String>>) {
-    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

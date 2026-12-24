@@ -62,7 +62,7 @@ fn module_script_resources_keep_ownership_without_extra_downloads() {
     assert_eq!(row["source"], url);
     assert_eq!(row["update_interval_seconds"], 3600);
     assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
-    let requests = server.script_requests.load(Ordering::Relaxed);
+    let requests = server.script_requests.get();
     assert_eq!(requests, 1);
     assert!(
         runtime
@@ -70,7 +70,7 @@ fn module_script_resources_keep_ownership_without_extra_downloads() {
             .status()
             .is_success()
     );
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+    assert_eq!(server.script_requests.get(), requests + 1);
     std::fs::write(
         runtime.root.join("profile.conf"),
         profile.replace("Alpha=feature.sgmodule,alias=Alpha,interval=3600\n", ""),
@@ -85,10 +85,10 @@ fn module_script_resources_keep_ownership_without_extra_downloads() {
     assert_origins(&runtime.providers(), &expected, &included);
     assert_eq!(runtime.provider("script")["id"], id);
     assert_eq!(runtime.provider("script")["update_interval_seconds"], 7200);
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+    assert_eq!(server.script_requests.get(), requests + 1);
     runtime.restart();
     assert_origins(&runtime.providers(), &expected, &included);
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), requests + 1);
+    assert_eq!(server.script_requests.get(), requests + 1);
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn remote_map_local_files_are_refreshable_providers() {
          ^http://map\\.example\\.test/b data-type=file data=\"{url}\" update-interval=600\n\
          [Rule]\nFINAL,DIRECT\n"
     ));
-    assert_eq!(server.map_local_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.map_local_requests.get(), 1);
     let row = runtime.provider("map-local");
     assert_eq!(row["source"], url);
     assert_eq!(row["source_kind"], "remote");
@@ -130,7 +130,7 @@ fn remote_map_local_files_are_refreshable_providers() {
         "{}",
         refreshed.text().unwrap()
     );
-    assert_eq!(server.map_local_requests.load(Ordering::Relaxed), 2);
+    assert_eq!(server.map_local_requests.get(), 2);
     assert_eq!(
         runtime.cached_resource("map-local"),
         [0xfe, b'n', b'e', b'w']
@@ -174,9 +174,9 @@ fn script_refresh_is_targeted_and_preserves_last_good_cache() {
     assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
     assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
     let id = runtime.provider_id("script");
-    let policy_requests = server.policy_requests.load(Ordering::Relaxed);
-    let rules_requests = server.rules_requests.load(Ordering::Relaxed);
-    let script_requests = server.script_requests.load(Ordering::Relaxed);
+    let policy_requests = server.policy_requests.get();
+    let rules_requests = server.rules_requests.get();
+    let script_requests = server.script_requests.get();
     server.response.lock().unwrap().script_body = b"false\n".to_vec();
     let refreshed = runtime.force_refresh_target(Some(&id));
     assert!(
@@ -184,18 +184,9 @@ fn script_refresh_is_targeted_and_preserves_last_good_cache() {
         "{}",
         refreshed.text().unwrap()
     );
-    assert_eq!(
-        server.script_requests.load(Ordering::Relaxed),
-        script_requests + 1
-    );
-    assert_eq!(
-        server.policy_requests.load(Ordering::Relaxed),
-        policy_requests
-    );
-    assert_eq!(
-        server.rules_requests.load(Ordering::Relaxed),
-        rules_requests
-    );
+    assert_eq!(server.script_requests.get(), script_requests + 1);
+    assert_eq!(server.policy_requests.get(), policy_requests);
+    assert_eq!(server.rules_requests.get(), rules_requests);
     assert_eq!(runtime.provider_id("script"), id);
     assert_eq!(runtime.cached_resource("scripts"), b"false\n");
     assert_eq!(runtime.matched_policy("gate.example.test"), "DIRECT");
@@ -257,13 +248,10 @@ fn full_refresh_keeps_failed_scripts_and_activates_successful_resources() {
 
     server.serve_invalid_policy();
     server.response.lock().unwrap().script_body = b"false\n".to_vec();
-    let script_requests = server.script_requests.load(Ordering::Relaxed);
+    let script_requests = server.script_requests.get();
     let failed = runtime.force_refresh();
     assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        server.script_requests.load(Ordering::Relaxed),
-        script_requests + 1
-    );
+    assert_eq!(server.script_requests.get(), script_requests + 1);
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(runtime.matched_policy("gate.example.test"), "DIRECT");
     assert_eq!(runtime.cached_resource("scripts"), b"false\n");
@@ -291,7 +279,7 @@ fn script_only_profile_refreshes_on_its_declared_interval() {
     server.response.lock().unwrap().script_body = b"false\n".to_vec();
     for _ in 0..240 {
         if runtime.matched_policy("gate.example.test") == "DIRECT" {
-            assert!(server.script_requests.load(Ordering::Relaxed) >= 2);
+            assert!(server.script_requests.get() >= 2);
             assert!(runtime.status()["revision"].as_u64().unwrap() > 1);
             assert_eq!(runtime.cached_resource("scripts"), b"false\n");
             return;
@@ -351,7 +339,7 @@ fn listener_activation_failure_keeps_the_published_provider_cache() {
     wait_for_member(&mut runtime, &server, "Node-A");
     let before = runtime.cached_resource("policy-path");
     let revision = runtime.status()["revision"].clone();
-    let requests = server.policy_requests.load(Ordering::Relaxed);
+    let requests = server.policy_requests.get();
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let profile_path = runtime.root.join("profile.conf");
     let profile = std::fs::read_to_string(&profile_path).unwrap();
@@ -368,7 +356,7 @@ fn listener_activation_failure_keeps_the_published_provider_cache() {
     assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
     let error = failed.text().unwrap();
     assert!(error.contains("listener"), "{error}");
-    assert!(server.policy_requests.load(Ordering::Relaxed) > requests);
+    assert!(server.policy_requests.get() > requests);
     assert_eq!(runtime.status()["revision"], revision);
     assert_eq!(runtime.cached_resource("policy-path"), before);
     assert_eq!(selected_members(&runtime.groups()), ["Node-A"]);
@@ -549,7 +537,7 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
         "successful independent policy and ruleset refreshes",
     );
     assert!(refreshed["revision"].as_u64().unwrap() >= 2);
-    assert!(server.policy_requests.load(Ordering::Relaxed) >= 2);
+    assert!(server.policy_requests.get() >= 2);
     assert_eq!(runtime.matched_policy("blocked.example"), "Remote");
     assert_eq!(runtime.matched_policy("refreshed.example"), "REJECT");
     assert_eq!(runtime.dns_addresses("refreshed.example"), ["192.0.2.44"]);
@@ -607,7 +595,8 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
         "[General]\nloglevel=error\nhttp-api={CONTROL_PASSWORD}@127.0.0.1:1\n\
          geoip-maxmind-url=http://{}/country.mmdb\nasn-maxmind-url=http://{}/asn.mmdb\n\
          disable-geoip-db-auto-update=true\n[Rule]\n",
-        server.address, server.address,
+        server.address(),
+        server.address(),
     );
     for index in 0..9 {
         profile.push_str(&format!(
@@ -626,8 +615,6 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     let task_id = started["id"].as_u64().unwrap();
 
     server.wait_for_requests(10);
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(server.requests.load(Ordering::Relaxed), 10);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
 
     let rows = runtime.compatible_resources();
@@ -648,6 +635,9 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
             .iter()
             .all(|item| item["joined"] == true)
     );
+    // Both control round trips above ran while ten downloads were held, so
+    // an eleventh download would have started by now without the limit.
+    assert_eq!(server.requests.get(), 10);
     server.release();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -659,7 +649,7 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
         assert!(Instant::now() < deadline, "provider refresh task timed out");
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(server.requests.load(Ordering::Relaxed), 11);
+    assert_eq!(server.requests.get(), 11);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "ready");
@@ -669,7 +659,7 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
-        server.requests.load(Ordering::Relaxed),
+        server.requests.get(),
         11,
         "joined request must not fetch again"
     );
@@ -695,9 +685,16 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
         serde_json::from_str::<Value>(&response).unwrap()
     });
     server.wait_for_requests(10);
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(server.requests.load(Ordering::Relaxed), 10);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
+    // The control round trip runs while ten downloads are held, which gives
+    // an eleventh download the chance to start if the limit were missing.
+    assert!(
+        runtime
+            .compatible_resources()
+            .iter()
+            .all(|row| row["updating"] == true)
+    );
+    assert_eq!(server.requests.get(), 10);
     server.release();
     let updated = update.join().unwrap();
     assert_eq!(updated.as_object().unwrap().len(), 11);
@@ -708,7 +705,7 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
             .values()
             .all(|value| value == "success")
     );
-    assert_eq!(server.requests.load(Ordering::Relaxed), 11);
+    assert_eq!(server.requests.get(), 11);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
 }
 
@@ -750,7 +747,7 @@ fn ordinary_reload_activates_stale_rules_before_background_refresh() {
     assert_eq!(runtime.matched_policy("blocked.example"), "REJECT");
 
     runtime.expire_ruleset_cache();
-    let previous_requests = server.rules_requests.load(Ordering::Relaxed);
+    let previous_requests = server.rules_requests.get();
     server.set_rules_fetch_blocked(true);
     let started = Instant::now();
     let reloaded = runtime.reload();
@@ -799,14 +796,8 @@ fn reinstalling_a_module_by_url_redownloads_its_remote_resources() {
         );
         assert_eq!(installed["ok"], true, "{installed}");
     };
-    let wait = |counter: &AtomicU64, at_least: u64, what: &str| {
-        for _ in 0..240 {
-            if counter.load(Ordering::Relaxed) >= at_least {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("timed out waiting for {what}");
+    let wait = |counter: &Tally, at_least: u64, what: &str| {
+        counter.wait_for(at_least, Duration::from_secs(6), what);
     };
 
     install();
@@ -814,11 +805,11 @@ fn reinstalling_a_module_by_url_redownloads_its_remote_resources() {
     wait(&server.script_requests, 1, "the script download");
     // A first install downloads while it activates and adds no refresh.
     std::thread::sleep(Duration::from_millis(300));
-    let rules = server.rules_requests.load(Ordering::Relaxed);
-    let scripts = server.script_requests.load(Ordering::Relaxed);
+    let rules = server.rules_requests.get();
+    let scripts = server.script_requests.get();
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), rules);
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), scripts);
+    assert_eq!(server.rules_requests.get(), rules);
+    assert_eq!(server.script_requests.get(), scripts);
 
     // Cache timestamps have one-second resolution.
     std::thread::sleep(Duration::from_millis(1100));

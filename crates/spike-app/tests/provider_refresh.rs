@@ -5,15 +5,15 @@ mod runtime;
 #[path = "provider_refresh/scripts_and_lifecycle.rs"]
 mod scripts_and_lifecycle;
 
+use runtime::loopback::{Gate, LoopbackServer, Tally};
 use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode, stderr};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 const CONTROL_PASSWORD: &str = "control-secret";
@@ -36,28 +36,38 @@ struct ProviderResponse {
     map_local_body: Vec<u8>,
 }
 
+/// Request counters and fetch gates shared with the accept thread.
+#[derive(Default)]
+struct ProviderTraffic {
+    policy_requests: Tally,
+    rules_requests: Tally,
+    include_requests: Tally,
+    script_requests: Tally,
+    map_local_requests: Tally,
+    country_requests: Tally,
+    asn_requests: Tally,
+    policy_fetches: Gate,
+    rules_fetches: Gate,
+    request_log: Mutex<Vec<String>>,
+}
+
 struct ProviderServer {
     address: SocketAddr,
     response: Arc<Mutex<ProviderResponse>>,
-    policy_requests: Arc<AtomicU64>,
-    rules_requests: Arc<AtomicU64>,
-    include_requests: Arc<AtomicU64>,
-    script_requests: Arc<AtomicU64>,
-    map_local_requests: Arc<AtomicU64>,
-    country_requests: Arc<AtomicU64>,
-    asn_requests: Arc<AtomicU64>,
-    block_policy_fetches: Arc<AtomicBool>,
-    block_rules_fetches: Arc<AtomicBool>,
-    request_log: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    traffic: Arc<ProviderTraffic>,
+    server: Option<LoopbackServer>,
+}
+
+impl std::ops::Deref for ProviderServer {
+    type Target = ProviderTraffic;
+
+    fn deref(&self) -> &ProviderTraffic {
+        &self.traffic
+    }
 }
 
 impl ProviderServer {
     fn start(policy_name: &str) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
         let response = Arc::new(Mutex::new(ProviderResponse {
             policy_body: policy_body(policy_name).into_bytes(),
             rules_body: b"DOMAIN,blocked.example\n".to_vec(),
@@ -68,140 +78,17 @@ impl ProviderServer {
             module_body: Vec::new(),
             map_local_body: vec![0, 0xff, b'm', b'a', b'p'],
         }));
-        let policy_requests = Arc::new(AtomicU64::new(0));
-        let rules_requests = Arc::new(AtomicU64::new(0));
-        let include_requests = Arc::new(AtomicU64::new(0));
-        let script_requests = Arc::new(AtomicU64::new(0));
-        let map_local_requests = Arc::new(AtomicU64::new(0));
-        let country_requests = Arc::new(AtomicU64::new(0));
-        let asn_requests = Arc::new(AtomicU64::new(0));
-        let block_policy_fetches = Arc::new(AtomicBool::new(false));
-        let block_rules_fetches = Arc::new(AtomicBool::new(false));
-        let request_log = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_response = Arc::clone(&response);
-        let thread_requests = Arc::clone(&policy_requests);
-        let thread_rules_requests = Arc::clone(&rules_requests);
-        let thread_include_requests = Arc::clone(&include_requests);
-        let thread_script_requests = Arc::clone(&script_requests);
-        let thread_map_local_requests = Arc::clone(&map_local_requests);
-        let thread_country_requests = Arc::clone(&country_requests);
-        let thread_asn_requests = Arc::clone(&asn_requests);
-        let thread_block_policy_fetches = Arc::clone(&block_policy_fetches);
-        let thread_block_rules_fetches = Arc::clone(&block_rules_fetches);
-        let thread_request_log = Arc::clone(&request_log);
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        // macOS accepts inherit the listener's non-blocking
-                        // mode; reads would fail with EAGAIN before request
-                        // data arrives.
-                        stream.set_nonblocking(false).unwrap();
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut bytes = Vec::new();
-                        let mut buffer = [0_u8; 1024];
-                        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                            match stream.read(&mut buffer) {
-                                Ok(0) => break,
-                                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-                                Err(_) => break,
-                            }
-                        }
-                        let request = String::from_utf8_lossy(&bytes);
-                        let first_line = request.lines().next().unwrap_or("<empty>");
-                        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-                        thread_request_log
-                            .lock()
-                            .unwrap()
-                            .push(format!("bytes={} first_line={first_line:?}", bytes.len()));
-                        let (status, body) = if path == "/policies" {
-                            thread_requests.fetch_add(1, Ordering::Relaxed);
-                            while thread_block_policy_fetches.load(Ordering::Relaxed)
-                                && !thread_stop.load(Ordering::Relaxed)
-                            {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            let response = thread_response.lock().unwrap();
-                            ("200 OK", response.policy_body.clone())
-                        } else if path == "/rules" {
-                            thread_rules_requests.fetch_add(1, Ordering::Relaxed);
-                            while thread_block_rules_fetches.load(Ordering::Relaxed)
-                                && !thread_stop.load(Ordering::Relaxed)
-                            {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            let response = thread_response.lock().unwrap();
-                            ("200 OK", response.rules_body.clone())
-                        } else if path == "/include.conf" {
-                            thread_include_requests.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "200 OK",
-                                b"[Host]\nincluded.example.test = 192.0.2.33\n".to_vec(),
-                            )
-                        } else if path == "/script.js" {
-                            thread_script_requests.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "200 OK",
-                                thread_response.lock().unwrap().script_body.clone(),
-                            )
-                        } else if path == "/map.bin" {
-                            thread_map_local_requests.fetch_add(1, Ordering::Relaxed);
-                            let body = thread_response.lock().unwrap().map_local_body.clone();
-                            if body.is_empty() {
-                                ("503 Service Unavailable", b"unavailable".to_vec())
-                            } else {
-                                ("200 OK", body)
-                            }
-                        } else if path == "/country.mmdb" {
-                            thread_country_requests.fetch_add(1, Ordering::Relaxed);
-                            (
-                                "200 OK",
-                                thread_response.lock().unwrap().country_body.clone(),
-                            )
-                        } else if path == "/module.sgmodule" {
-                            (
-                                "200 OK",
-                                thread_response.lock().unwrap().module_body.clone(),
-                            )
-                        } else if path == "/asn.mmdb" {
-                            thread_asn_requests.fetch_add(1, Ordering::Relaxed);
-                            ("200 OK", thread_response.lock().unwrap().asn_body.clone())
-                        } else {
-                            ("404 Not Found", b"not found".to_vec())
-                        };
-                        let reply = format!(
-                            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(reply.as_bytes());
-                        let _ = stream.write_all(&body);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("provider server accept failed: {error}"),
-                }
-            }
+        let traffic = Arc::new(ProviderTraffic::default());
+        let served_response = Arc::clone(&response);
+        let served_traffic = Arc::clone(&traffic);
+        let server = LoopbackServer::serve(move |mut stream| {
+            serve_provider(&mut stream, &served_response, &served_traffic);
         });
         Self {
-            address,
+            address: server.address(),
             response,
-            policy_requests,
-            rules_requests,
-            include_requests,
-            script_requests,
-            map_local_requests,
-            country_requests,
-            asn_requests,
-            block_policy_fetches,
-            block_rules_fetches,
-            request_log,
-            stop,
-            thread: Some(thread),
+            traffic,
+            server: Some(server),
         }
     }
 
@@ -226,170 +113,210 @@ impl ProviderServer {
     }
 
     fn set_policy_fetch_blocked(&self, blocked: bool) {
-        self.block_policy_fetches.store(blocked, Ordering::Relaxed);
+        self.policy_fetches.set_closed(blocked);
     }
 
     fn set_rules_fetch_blocked(&self, blocked: bool) {
-        self.block_rules_fetches.store(blocked, Ordering::Relaxed);
+        self.rules_fetches.set_closed(blocked);
     }
 
     fn wait_for_policy_request(&self) {
-        for _ in 0..240 {
-            if self.policy_requests.load(Ordering::Relaxed) > 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("timed out waiting for a policy provider request");
+        self.policy_requests
+            .wait_for(1, Duration::from_secs(6), "a policy provider request");
     }
 
     fn wait_for_rules_request_after(&self, previous: u64) {
-        for _ in 0..240 {
-            if self.rules_requests.load(Ordering::Relaxed) > previous {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("timed out waiting for a ruleset provider request");
+        self.rules_requests.wait_for(
+            previous + 1,
+            Duration::from_secs(6),
+            "a ruleset provider request",
+        );
     }
 }
 
 impl Drop for ProviderServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.address);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        // A held fetch would keep the accept thread from seeing the stop.
+        self.policy_fetches.open();
+        self.rules_fetches.open();
+        drop(self.server.take());
     }
 }
 
+fn serve_provider(
+    stream: &mut TcpStream,
+    response: &Mutex<ProviderResponse>,
+    traffic: &ProviderTraffic,
+) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            Err(_) => break,
+        }
+    }
+    let request = String::from_utf8_lossy(&bytes);
+    let first_line = request.lines().next().unwrap_or("<empty>");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    traffic
+        .request_log
+        .lock()
+        .unwrap()
+        .push(format!("bytes={} first_line={first_line:?}", bytes.len()));
+    let (status, body) = match path {
+        "/policies" => {
+            traffic.policy_requests.add();
+            traffic.policy_fetches.pass();
+            ("200 OK", response.lock().unwrap().policy_body.clone())
+        }
+        "/rules" => {
+            traffic.rules_requests.add();
+            traffic.rules_fetches.pass();
+            ("200 OK", response.lock().unwrap().rules_body.clone())
+        }
+        "/include.conf" => {
+            traffic.include_requests.add();
+            (
+                "200 OK",
+                b"[Host]\nincluded.example.test = 192.0.2.33\n".to_vec(),
+            )
+        }
+        "/script.js" => {
+            traffic.script_requests.add();
+            ("200 OK", response.lock().unwrap().script_body.clone())
+        }
+        "/map.bin" => {
+            traffic.map_local_requests.add();
+            let body = response.lock().unwrap().map_local_body.clone();
+            if body.is_empty() {
+                ("503 Service Unavailable", b"unavailable".to_vec())
+            } else {
+                ("200 OK", body)
+            }
+        }
+        "/country.mmdb" => {
+            traffic.country_requests.add();
+            ("200 OK", response.lock().unwrap().country_body.clone())
+        }
+        "/module.sgmodule" => ("200 OK", response.lock().unwrap().module_body.clone()),
+        "/asn.mmdb" => {
+            traffic.asn_requests.add();
+            ("200 OK", response.lock().unwrap().asn_body.clone())
+        }
+        _ => ("404 Not Found", b"not found".to_vec()),
+    };
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.write_all(&body);
+}
+
+/// Measures how many ruleset downloads overlap while their replies are held.
+#[derive(Default)]
+struct ConcurrencyProbe {
+    active: AtomicU64,
+    peak: AtomicU64,
+    requests: Tally,
+    replies: Gate,
+}
+
 struct ConcurrentProviderServer {
-    address: SocketAddr,
-    active: Arc<AtomicU64>,
-    peak: Arc<AtomicU64>,
-    requests: Arc<AtomicU64>,
-    blocked: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    probe: Arc<ConcurrencyProbe>,
+    server: Option<LoopbackServer>,
+}
+
+impl std::ops::Deref for ConcurrentProviderServer {
+    type Target = ConcurrencyProbe;
+
+    fn deref(&self) -> &ConcurrencyProbe {
+        &self.probe
+    }
 }
 
 impl ConcurrentProviderServer {
     fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let active = Arc::new(AtomicU64::new(0));
-        let peak = Arc::new(AtomicU64::new(0));
-        let requests = Arc::new(AtomicU64::new(0));
-        let blocked = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_active = Arc::clone(&active);
-        let thread_peak = Arc::clone(&peak);
-        let thread_requests = Arc::clone(&requests);
-        let thread_blocked = Arc::clone(&blocked);
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let active = Arc::clone(&thread_active);
-                        let peak = Arc::clone(&thread_peak);
-                        let requests = Arc::clone(&thread_requests);
-                        let blocked = Arc::clone(&thread_blocked);
-                        let stop = Arc::clone(&thread_stop);
-                        std::thread::spawn(move || {
-                            stream.set_nonblocking(false).unwrap();
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            let mut bytes = Vec::new();
-                            let mut buffer = [0_u8; 1024];
-                            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                                match stream.read(&mut buffer) {
-                                    Ok(0) => break,
-                                    Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-                                    Err(_) => break,
-                                }
-                            }
-                            requests.fetch_add(1, Ordering::Relaxed);
-                            let current = active.fetch_add(1, Ordering::Relaxed) + 1;
-                            peak.fetch_max(current, Ordering::Relaxed);
-                            while blocked.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
-                            let request = String::from_utf8_lossy(&bytes);
-                            let path = request.split_whitespace().nth(1).unwrap_or("/");
-                            let body: &[u8] = match path {
-                                "/country.mmdb" => include_bytes!(
-                                    "../../../testdata/fixtures/GeoLite2-Country-Test.mmdb"
-                                ),
-                                "/asn.mmdb" => include_bytes!(
-                                    "../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb"
-                                ),
-                                _ => b"DOMAIN,parallel.example\n",
-                            };
-                            let reply = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(reply.as_bytes());
-                            let _ = stream.write_all(body);
-                            active.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("concurrent provider server accept failed: {error}"),
+        let probe = Arc::new(ConcurrencyProbe::default());
+        let served = Arc::clone(&probe);
+        let server = LoopbackServer::serve_concurrently(move |mut stream| {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+                    Err(_) => break,
                 }
             }
+            let current = served.active.fetch_add(1, Ordering::Relaxed) + 1;
+            served.peak.fetch_max(current, Ordering::Relaxed);
+            served.requests.add();
+            served.replies.pass();
+            let request = String::from_utf8_lossy(&bytes);
+            let path = request.split_whitespace().nth(1).unwrap_or("/");
+            let body: &[u8] = match path {
+                "/country.mmdb" => {
+                    include_bytes!("../../../testdata/fixtures/GeoLite2-Country-Test.mmdb")
+                }
+                "/asn.mmdb" => include_bytes!("../../../testdata/fixtures/GeoLite2-ASN-Test.mmdb"),
+                _ => b"DOMAIN,parallel.example\n",
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.write_all(body);
+            served.active.fetch_sub(1, Ordering::Relaxed);
         });
         Self {
-            address,
-            active,
-            peak,
-            requests,
-            blocked,
-            stop,
-            thread: Some(thread),
+            probe,
+            server: Some(server),
         }
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.server.as_ref().unwrap().address()
     }
 
     fn url(&self, index: usize) -> String {
-        format!("http://{}/rules/{index}", self.address)
+        format!("http://{}/rules/{index}", self.address())
     }
 
     fn begin_measurement(&self) {
-        self.active.store(0, Ordering::Relaxed);
-        self.peak.store(0, Ordering::Relaxed);
-        self.requests.store(0, Ordering::Relaxed);
-        self.blocked.store(true, Ordering::Relaxed);
+        self.probe.active.store(0, Ordering::Relaxed);
+        self.probe.peak.store(0, Ordering::Relaxed);
+        self.probe.requests.reset();
+        self.probe.replies.close();
     }
 
     fn wait_for_requests(&self, expected: u64) {
-        for _ in 0..240 {
-            if self.requests.load(Ordering::Relaxed) >= expected {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!("timed out waiting for {expected} concurrent provider requests");
+        self.probe.requests.wait_for(
+            expected,
+            Duration::from_secs(6),
+            &format!("{expected} concurrent provider requests"),
+        );
     }
 
     fn release(&self) {
-        self.blocked.store(false, Ordering::Relaxed);
+        self.probe.replies.open();
     }
 }
 
 impl Drop for ConcurrentProviderServer {
     fn drop(&mut self) {
-        self.blocked.store(false, Ordering::Relaxed);
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.address);
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        // Held replies would keep the handler threads from being joined.
+        self.probe.replies.open();
+        drop(self.server.take());
     }
 }
 
@@ -824,10 +751,10 @@ fn failed_provider_refresh_preserves_cache_across_reload_and_offline_restart() {
                 server.serve_invalid_policy();
             }
             let id = runtime.provider_id("policy-group");
-            let requests = server.policy_requests.load(Ordering::Relaxed);
+            let requests = server.policy_requests.get();
             let failed = runtime.force_refresh_target(targeted.then_some(&id));
             assert_eq!(failed.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(server.policy_requests.load(Ordering::Relaxed) > requests);
+            assert!(server.policy_requests.get() > requests);
             // A full refresh still activates the rule set that downloaded.
             if targeted {
                 assert_eq!(runtime.status()["revision"], revision);
@@ -864,7 +791,7 @@ fn single_provider_refresh_publishes_only_the_target_without_fetching_other_sour
     let mut runtime = RunningSpike::start_with_interval(&server, 3600);
     wait_for_member(&mut runtime, &server, "Node-A");
     let rules = runtime.cached_resource("ruleset");
-    let requests = server.rules_requests.load(Ordering::Relaxed);
+    let requests = server.rules_requests.get();
     server.serve_policy("Node-B");
     server.response.lock().unwrap().rules_body = vec![0xff, 0xfe];
     let refreshed = runtime.force_refresh_target(Some(&runtime.provider_id("policy-group")));
@@ -873,7 +800,7 @@ fn single_provider_refresh_publishes_only_the_target_without_fetching_other_sour
         "{}",
         refreshed.text().unwrap()
     );
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+    assert_eq!(server.rules_requests.get(), requests);
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
     assert_eq!(
         runtime.cached_resource("policy-path"),
@@ -990,8 +917,8 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
         server.url("/asn.mmdb"),
         server.url("/rules"),
     ));
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.country_requests.get(), 0);
+    assert_eq!(server.asn_requests.get(), 0);
     for kind in ["geoip", "asn"] {
         let row = runtime.provider(kind);
         assert_eq!(row["source_kind"], "remote");
@@ -1000,15 +927,12 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
     }
     let country = runtime.provider("geoip");
     let country_id = country["id"].as_str().unwrap();
-    let rules_requests = server.rules_requests.load(Ordering::Relaxed);
+    let rules_requests = server.rules_requests.get();
     let updated = runtime.force_refresh_target(Some(country_id));
     assert!(updated.status().is_success(), "{}", updated.text().unwrap());
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        server.rules_requests.load(Ordering::Relaxed),
-        rules_requests
-    );
+    assert_eq!(server.country_requests.get(), 1);
+    assert_eq!(server.asn_requests.get(), 0);
+    assert_eq!(server.rules_requests.get(), rules_requests);
     assert_eq!(runtime.provider("geoip")["id"], country["id"]);
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "missing");
@@ -1059,24 +983,18 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
     assert_eq!(runtime.provider("asn")["status"], "ready");
     assert_ne!(runtime.status()["revision"], revision);
     assert_eq!(std::fs::read(&cache).unwrap(), saved_bytes);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        server.rules_requests.load(Ordering::Relaxed),
-        rules_requests + 1
-    );
+    assert_eq!(server.asn_requests.get(), 1);
+    assert_eq!(server.rules_requests.get(), rules_requests + 1);
     server.response.lock().unwrap().country_body = saved_bytes;
     let updated = runtime.force_refresh();
     assert!(updated.status().is_success(), "{}", updated.text().unwrap());
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "ready");
-    let country_requests = server.country_requests.load(Ordering::Relaxed);
-    let asn_requests = server.asn_requests.load(Ordering::Relaxed);
+    let country_requests = server.country_requests.get();
+    let asn_requests = server.asn_requests.get();
     runtime.reload();
-    assert_eq!(
-        server.country_requests.load(Ordering::Relaxed),
-        country_requests
-    );
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), asn_requests);
+    assert_eq!(server.country_requests.get(), country_requests);
+    assert_eq!(server.asn_requests.get(), asn_requests);
 }
 
 #[cfg(feature = "scripting")]
@@ -1207,19 +1125,19 @@ fn compatible_resources_list_all_kinds_and_update_only_remote_sources() {
         .unwrap()["id"]
         .as_str()
         .unwrap();
-    let previous = server.rules_requests.load(Ordering::Relaxed);
+    let previous = server.rules_requests.get();
     let updated: Value = runtime.compatible_json(
         reqwest::Method::POST,
         "/v1/external_resources/update",
         serde_json::json!({"key": rules_id}),
     );
     assert_eq!(updated, serde_json::json!({rules_id: "success"}));
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 1);
-    assert_eq!(server.policy_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.include_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.rules_requests.get(), previous + 1);
+    assert_eq!(server.policy_requests.get(), 1);
+    assert_eq!(server.include_requests.get(), 1);
+    assert_eq!(server.script_requests.get(), 1);
+    assert_eq!(server.country_requests.get(), 0);
+    assert_eq!(server.asn_requests.get(), 0);
     let script: Value = runtime.compatible_json(
         reqwest::Method::POST,
         "/v1/scripting/evaluate",
@@ -1230,7 +1148,7 @@ fn compatible_resources_list_all_kinds_and_update_only_remote_sources() {
     );
     assert_eq!(script["ok"], true, "{script}");
     assert_eq!(script["result"], serde_json::json!({rules_id: "success"}));
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 2);
+    assert_eq!(server.rules_requests.get(), previous + 2);
     server.serve_policy("Node-B");
     server.serve_rules("updated.example.test");
     server.response.lock().unwrap().country_body = b"invalid database".to_vec();
@@ -1252,11 +1170,11 @@ fn compatible_resources_list_all_kinds_and_update_only_remote_sources() {
         }
     }
     assert_eq!(runtime.matched_policy("updated.example.test"), "REJECT");
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), previous + 3);
-    assert_eq!(server.include_requests.load(Ordering::Relaxed), 2);
-    assert_eq!(server.script_requests.load(Ordering::Relaxed), 2);
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.rules_requests.get(), previous + 3);
+    assert_eq!(server.include_requests.get(), 2);
+    assert_eq!(server.script_requests.get(), 2);
+    assert_eq!(server.country_requests.get(), 1);
+    assert_eq!(server.asn_requests.get(), 1);
     let rows = runtime.compatible_resources();
     let failed = rows.iter().find(|row| row["key"] == country_id).unwrap();
     assert_eq!(failed["ready"], false);
@@ -1359,8 +1277,8 @@ fn database_resource_origins_follow_module_precedence_on_reload() {
         }
     };
     assert_origins(&initial, Some("Beta"));
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 0);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 0);
+    assert_eq!(server.country_requests.get(), 0);
+    assert_eq!(server.asn_requests.get(), 0);
     for kind in ["geoip", "asn"] {
         let row = runtime.provider(kind);
         assert_eq!(row["status"], "missing");
@@ -1368,8 +1286,8 @@ fn database_resource_origins_follow_module_precedence_on_reload() {
         assert!(updated.status().is_success(), "{}", updated.text().unwrap());
         assert_eq!(runtime.provider(kind)["status"], "ready");
     }
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.country_requests.get(), 1);
+    assert_eq!(server.asn_requests.get(), 1);
     let without_beta = profile.replace("Beta=feature.sgmodule\n", "");
     for (contents, module) in [
         (without_beta.clone(), Some("Alpha")),
@@ -1381,13 +1299,13 @@ fn database_resource_origins_follow_module_precedence_on_reload() {
         for kind in ["geoip", "asn"] {
             assert_eq!(runtime.provider(kind)["status"], "ready");
         }
-        assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
-        assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+        assert_eq!(server.country_requests.get(), 1);
+        assert_eq!(server.asn_requests.get(), 1);
     }
     runtime.restart();
     assert_origins(&runtime.providers(), None);
-    assert_eq!(server.country_requests.load(Ordering::Relaxed), 1);
-    assert_eq!(server.asn_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(server.country_requests.get(), 1);
+    assert_eq!(server.asn_requests.get(), 1);
 }
 
 #[test]
@@ -1481,7 +1399,7 @@ fn remote_rule_resource_types_are_additive_without_changing_ids_or_download_coun
         ),
     )
     .unwrap();
-    let requests = server.rules_requests.load(Ordering::Relaxed);
+    let requests = server.rules_requests.get();
     assert_eq!(runtime.reload()["ok"], true);
     let providers = runtime.providers();
     assert_eq!(providers.len(), 1);
@@ -1490,7 +1408,7 @@ fn remote_rule_resource_types_are_additive_without_changing_ids_or_download_coun
         providers[0]["ruleset_types"],
         serde_json::json!(["DOMAIN-SET", "RULE-SET"])
     );
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+    assert_eq!(server.rules_requests.get(), requests);
 }
 
 #[test]
@@ -1545,7 +1463,7 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
             {"type": "domainset", "from_module": "Beta"},
         ])
     );
-    let requests = server.rules_requests.load(Ordering::Relaxed);
+    let requests = server.rules_requests.get();
     assert_eq!(requests, 1);
     let rows = runtime.compatible_resources();
     let references = rows
@@ -1570,8 +1488,8 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
             .status()
             .is_success()
     );
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests + 1);
-    let requests = server.rules_requests.load(Ordering::Relaxed);
+    assert_eq!(server.rules_requests.get(), requests + 1);
+    let requests = server.rules_requests.get();
     std::fs::write(
         runtime.root.join("profile.conf"),
         profile.replace("Beta=feature.sgmodule,kind=DOMAIN-SET\n", ""),
@@ -1584,7 +1502,7 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
     ]);
     assert_eq!(runtime.provider("ruleset")["id"], id);
     assert_eq!(runtime.provider("ruleset")["references"], expected);
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+    assert_eq!(server.rules_requests.get(), requests);
     runtime.restart();
     assert_eq!(runtime.provider("ruleset")["references"], expected);
     assert!(
@@ -1593,5 +1511,5 @@ fn module_rule_references_share_downloads_and_rebuild_ownership_on_reload() {
             .iter()
             .all(|row| row["fromModule"] != "Beta")
     );
-    assert_eq!(server.rules_requests.load(Ordering::Relaxed), requests);
+    assert_eq!(server.rules_requests.get(), requests);
 }

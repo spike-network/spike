@@ -3,6 +3,7 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::loopback::LoopbackServer;
 use runtime::{ChildGuard, TempRoot, spike_command};
 use serde_json::Value;
 use spike_control_client::ControlApiClient;
@@ -12,11 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
-};
-use std::thread::JoinHandle;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
@@ -31,41 +28,17 @@ fn serial_runtime() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+/// Answers the first proxied request with `ok` and hands it to the test.
 struct OriginServer {
     address: SocketAddr,
     request: Receiver<String>,
-    thread: Option<JoinHandle<()>>,
-    stop: Arc<AtomicBool>,
+    server: LoopbackServer,
 }
 
 impl OriginServer {
     fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
         let (sender, request) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            // Allow all three bounded runtime startup attempts before the request.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            let mut stream = loop {
-                if thread_stop.load(Ordering::Acquire) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "origin did not receive a connection"
-                        );
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("origin accept failed: {error}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
+        let server = LoopbackServer::serve(move |mut stream| {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
@@ -81,34 +54,22 @@ impl OriginServer {
                     break;
                 }
             }
-            sender
-                .send(String::from_utf8(request_bytes).unwrap())
-                .unwrap();
+            let _ = sender.send(String::from_utf8(request_bytes).unwrap());
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .unwrap();
         });
         Self {
-            address,
+            address: server.address(),
             request,
-            thread: Some(thread),
-            stop,
+            server,
         }
     }
 
-    fn finish(mut self) -> String {
-        let request = self.request.recv_timeout(Duration::from_secs(5)).unwrap();
-        self.thread.take().unwrap().join().unwrap();
-        request
-    }
-}
-
-impl Drop for OriginServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+    fn finish(self) -> String {
+        let request = self.request.recv_timeout(Duration::from_secs(5));
+        self.server.stop();
+        request.expect("origin did not receive a request")
     }
 }
 
