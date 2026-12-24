@@ -888,17 +888,13 @@ pub(crate) fn truncate_dns_response(response: &[u8]) -> Result<Vec<u8>> {
 mod udp_resend_tests {
     use super::*;
 
-    // A blocking task keeps the paused clock from advancing on its own, so
-    // the resend timers fire only when the test moves the clock.
+    // The held clock fires the resend timers only when the test moves it.
     #[tokio::test(start_paused = true)]
     async fn unanswered_udp_queries_are_resent_until_one_is_answered() {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = upstream.local_addr().unwrap();
         let query = build_query("resend.example.test", 1).unwrap();
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let hold = tokio::task::spawn_blocking(move || {
-            let _ = held.recv();
-        });
+        let _clock = crate::runtime::test_harness::hold_paused_clock();
         let exchange = tokio::spawn({
             let query = query.clone();
             async move { udp_exchange_message(server, &query, None).await }
@@ -924,7 +920,5 @@ mod udp_resend_tests {
             parse_answers(&response, 1).unwrap().ips,
             vec!["192.0.2.20".parse::<IpAddr>().unwrap()]
         );
-        release.send(()).unwrap();
-        hold.await.unwrap();
     }
 }

@@ -501,12 +501,9 @@ mod tests {
         use std::path::PathBuf;
         use std::time::Duration;
 
-        // Real loopback sockets carry the datagrams; a parked blocking task
-        // keeps the paused clock from auto-advancing, so only `advance` moves it.
-        let (release_clock, clock_held) = std::sync::mpsc::channel::<()>();
-        let clock_hold = tokio::task::spawn_blocking(move || {
-            let _ = clock_held.recv();
-        });
+        // Real loopback sockets carry the datagrams, so only `advance` may
+        // move the paused clock.
+        let _clock = crate::runtime::test_harness::hold_paused_clock();
 
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
         let general = Arc::new(GeneralSettings::from_profile(&profile));
@@ -666,7 +663,5 @@ mod tests {
             .unwrap()
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), origin_task).await;
-        release_clock.send(()).unwrap();
-        clock_hold.await.unwrap();
     }
 }
