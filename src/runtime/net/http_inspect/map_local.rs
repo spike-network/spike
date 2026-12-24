@@ -992,12 +992,11 @@ mod tests {
             crate::runtime::provider::remote_cache::cache_file(&cache_dir, "map-local", url);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
         std::fs::write(&cache, b"cached").unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60);
         std::fs::File::options()
             .write(true)
             .open(&cache)
             .unwrap()
-            .set_modified(old)
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         let opts = crate::runtime::provider::remote_cache::RemoteCacheOptions {
             cache_dir: cache_dir.clone(),
@@ -1055,7 +1054,8 @@ mod tests {
             "spike-map-local-shared-{:032x}",
             rand::random::<u128>()
         ));
-        // Stale for the 600 s rule but fresh for the 3600 s rule declared first.
+        // Stale for the 600 s rule; the rule declared first disables updates and
+        // would keep this cache if it judged the shared URL on its own.
         let cache =
             crate::runtime::provider::remote_cache::cache_file(&cache_dir, "map-local", &url);
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
@@ -1064,10 +1064,10 @@ mod tests {
             .write(true)
             .open(&cache)
             .unwrap()
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(1200))
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
         let rules = || MapLocalRules {
-            rules: ["a update-interval=3600", "b update-interval=600"]
+            rules: ["a update-interval=-1", "b update-interval=600"]
                 .iter()
                 .map(|rule| {
                     let (path, interval) = rule.split_once(' ').unwrap();

@@ -219,7 +219,8 @@ mod managed_profile_candidate_tests {
             .write(true)
             .open(&stale)
             .unwrap()
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400))
+            // Older than any staleness threshold; the fresh candidate keeps its write time.
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
 
         super::recover_interrupted_managed_update(&profile, &cache)

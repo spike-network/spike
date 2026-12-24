@@ -1186,7 +1186,8 @@ mod tests {
             .write(true)
             .open(&cache)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(120))
+            // Older than the 60 s interval, whenever the test runs.
+            .set_modified(SystemTime::UNIX_EPOCH)
             .unwrap();
         let expired = ProviderRefreshPlan::default().with_scripts(&scripts, &root);
         assert_eq!(expired.next_refresh_after, Some(Duration::ZERO));
@@ -1291,7 +1292,7 @@ mod tests {
             .write(true)
             .open(&cached)
             .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(400 * 24 * 60 * 60))
+            .set_modified(SystemTime::UNIX_EPOCH)
             .unwrap();
         let plan = ProviderRefreshPlan::default().with_map_local(&resources, &root);
         assert_eq!(plan.interval, Some(Duration::from_secs(60)));

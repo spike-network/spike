@@ -896,7 +896,7 @@ async fn refreshed_snapshot_plans_from_the_published_cache() {
     let fixture = Fixture::new();
     let url = format!("http://{address}/good");
     let interval = std::time::Duration::from_secs(3_600);
-    seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", 2 * interval);
+    seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", Cached::Stale);
     std::fs::write(
         &fixture.active,
         format!(
@@ -932,18 +932,13 @@ async fn due_refresh_activates_successes_and_retries_only_stale_failures() {
     let (address, requests, server) = serve_rule_sets().await;
     let fixture = Fixture::new();
     let url = |name: &str| format!("http://{address}/{name}");
-    let stale = std::time::Duration::from_secs(2 * 60 * 60);
-    for (name, cached, age) in [
-        ("good", "DOMAIN,old.example.test\n", stale),
-        ("bad", "DOMAIN,kept.example.test\n", stale),
-        (
-            "fresh",
-            "DOMAIN,fresh.example.test\n",
-            std::time::Duration::ZERO,
-        ),
-        ("manual", "DOMAIN,manual.example.test\n", stale),
+    for (name, text, cached) in [
+        ("good", "DOMAIN,old.example.test\n", Cached::Stale),
+        ("bad", "DOMAIN,kept.example.test\n", Cached::Stale),
+        ("fresh", "DOMAIN,fresh.example.test\n", Cached::Fresh),
+        ("manual", "DOMAIN,manual.example.test\n", Cached::Stale),
     ] {
-        seed_rule_set_cache(&fixture, &url(name), cached, age);
+        seed_rule_set_cache(&fixture, &url(name), text, cached);
     }
     std::fs::write(
         &fixture.active,
@@ -1057,8 +1052,7 @@ async fn reload_does_not_wait_for_an_in_flight_due_refresh() {
     });
     let fixture = Fixture::new();
     let url = format!("http://{address}/slow");
-    let interval = std::time::Duration::from_secs(3_600);
-    seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", 2 * interval);
+    seed_rule_set_cache(&fixture, &url, "DOMAIN,old.example.test\n", Cached::Stale);
     std::fs::write(
         &fixture.active,
         format!(
@@ -1107,7 +1101,7 @@ async fn synchronous_full_refresh_activates_successes_and_reports_failures() {
             &fixture,
             &url(name),
             "DOMAIN,old.example.test\n",
-            std::time::Duration::ZERO,
+            Cached::Fresh,
         );
     }
     std::fs::write(

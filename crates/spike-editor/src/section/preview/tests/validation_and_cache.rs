@@ -1125,7 +1125,7 @@ async fn managed_linked_initialization_seeds_missing_cache_and_preserves_existin
         .write(true)
         .open(&original)
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1800))
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
         .unwrap();
     let original_modified = fs::metadata(&original).unwrap().modified().unwrap();
     let checked = initialize_managed_linked_document(

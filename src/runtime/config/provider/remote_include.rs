@@ -754,9 +754,8 @@ mod tests {
             .write(true)
             .open(&cache_file)
             .unwrap()
-            .set_times(
-                std::fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(61)),
-            )
+            // Older than the 60 s interval the cached document declares.
+            .set_modified(SystemTime::UNIX_EPOCH)
             .unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();

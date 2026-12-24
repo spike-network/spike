@@ -304,7 +304,14 @@ async fn serve_rule_sets() -> (
     (address, requests, server)
 }
 
-fn seed_rule_set_cache(fixture: &Fixture, url: &str, text: &str, age: std::time::Duration) {
+/// Whether a seeded rule-set cache is due under any update interval.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cached {
+    Fresh,
+    Stale,
+}
+
+fn seed_rule_set_cache(fixture: &Fixture, url: &str, text: &str, cached: Cached) {
     let path = crate::runtime::provider::remote_cache::cache_file(
         &fixture.directories.cache_dir,
         "ruleset",
@@ -312,12 +319,14 @@ fn seed_rule_set_cache(fixture: &Fixture, url: &str, text: &str, age: std::time:
     );
     crate::runtime::directories::ensure_private_directory(path.parent().unwrap()).unwrap();
     crate::runtime::provider::remote_cache::write_cache_atomic(&path, text.as_bytes()).unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - age)
-        .unwrap();
+    if cached == Cached::Stale {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
 }
 
 async fn serve_independent_rules(
@@ -385,7 +394,7 @@ async fn independent_plane(
             fixture,
             &url,
             &format!("DOMAIN,old-{index}.example.test\n"),
-            std::time::Duration::from_secs(7200),
+            Cached::Stale,
         );
         rules.push_str(&format!("RULE-SET,{url},REJECT,update-interval=3600\n"));
     }
