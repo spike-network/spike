@@ -1,6 +1,6 @@
 # systemd 部署
 
-Spike 提供面向普通显式代理的 hardened system service。默认 unit 以前台进程运行 `/usr/local/bin/spike`，使用固定的非登录 `spike` system user，并由 systemd 创建私有 cache、state 与 runtime 目录。`Type=notify` 只在 runtime snapshot、listeners 和 capture tasks 全部 ready 后完成启动；shutdown 会在撤销 capture hook 前发送 `STOPPING=1`。它不需要 root、Linux capability、TUN 设备或 route/nft 修改权限。
+Spike 提供面向普通显式代理的 hardened system service。默认 unit 以前台进程运行 `/usr/local/bin/spike`，使用固定的非登录 `spike` system user，并由 systemd 创建私有 cache、state 与 runtime 目录。`Type=notify` 只在 runtime snapshot、listeners 和 capture tasks 全部 ready 后完成启动；shutdown 会在撤销 capture hook 前发送 `STOPPING=1`。其他 Unix 平台上的 supervisor 只要把 `NOTIFY_SOCKET` 指向文件系统 datagram socket，也会收到同样的通知；抽象 `@` 地址只在 Linux 上可用。它不需要 root、Linux capability、TUN 设备或 route/nft 修改权限。
 
 该 unit 以 systemd 247 及以上为基线，并在 Ubuntu 24.04 CI 中执行真实的 start、reload、restart、异常恢复和 stop 测试。桌面 user service、TUN/TPROXY 与网关不属于默认 unit 的合同，必须使用下方显式 drop-in。
 
