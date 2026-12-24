@@ -444,6 +444,7 @@ mod tests {
             "DEST-PORT,>=49152,DIRECT",
             "FINAL,DIRECT,dns-failed",
             "PROCESS-NAME,MockApp,DIRECT,include-children",
+            "SUB-RULE,(AND,((DOMAIN-SUFFIX,example.test),(DEST-PORT,443))),media",
         ] {
             let definition = parse_rule_definition(body).unwrap();
             let encoded = serialize_rule_definition(&definition).unwrap();
@@ -463,6 +464,10 @@ mod tests {
         definition.value = Some("example.test\n[Proxy]".into());
         assert!(serialize_rule_definition(&definition).is_err());
         definition.value = Some("example.test #!MACOS-ONLY".into());
+        assert!(serialize_rule_definition(&definition).is_err());
+        let mut definition =
+            parse_rule_definition("SUB-RULE,(DOMAIN,a.example.test),media").unwrap();
+        definition.value = Some("DOMAIN,a.example.test".into());
         assert!(serialize_rule_definition(&definition).is_err());
     }
 

@@ -1208,3 +1208,164 @@ fn payload_format_applies_to_files_and_downloads_alone() {
             .any(|rule| rule.rule.value.as_deref() == Some("example.test"))
     );
 }
+
+fn guarded_rules(report: &ExpandReport) -> Vec<(String, Vec<String>)> {
+    report
+        .rules
+        .iter()
+        .map(|expanded| {
+            (
+                expanded.rule.raw.clone(),
+                expanded
+                    .guard
+                    .as_ref()
+                    .map(|guard| guard.conditions.clone())
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn sub_rule_lists_expand_in_place_under_their_conditions() {
+    let profile = crate::profile::parse_physical_str(
+        "[Ruleset Video]\n\
+         DOMAIN-SUFFIX,video.example.test\n\
+         [Sub Rule media]\n\
+         RULE-SET,Video,Proxy\n\
+         SUB-RULE,(DEST-PORT,443),secure\n\
+         DOMAIN,plain.example.test,DIRECT\n\
+         [sub rule SECURE]\n\
+         IP-CIDR,192.0.2.0/24,Proxy,no-resolve\n\
+         FINAL,REJECT\n\
+         [Rule]\n\
+         DOMAIN,first.example.test,DIRECT\n\
+         SUB-RULE,(DOMAIN-SUFFIX,example.test),media\n\
+         FINAL,DIRECT\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(&profile, &ExpandOptions::default());
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    let media = "(DOMAIN-SUFFIX,example.test)".to_string();
+    let secure = "(DEST-PORT,443)".to_string();
+    assert_eq!(
+        guarded_rules(&report),
+        [
+            ("DOMAIN,first.example.test,DIRECT".to_string(), vec![]),
+            (
+                "DOMAIN-SUFFIX,video.example.test,Proxy".to_string(),
+                vec![media.clone()]
+            ),
+            (
+                "IP-CIDR,192.0.2.0/24,Proxy,no-resolve".to_string(),
+                vec![media.clone(), secure.clone()]
+            ),
+            (
+                "FINAL,REJECT".to_string(),
+                vec![media.clone(), secure.clone()]
+            ),
+            // A matching nested condition ends the outer list as well.
+            (
+                "DOMAIN,plain.example.test,DIRECT".to_string(),
+                vec![media, "(NOT,((DEST-PORT,443)))".to_string()]
+            ),
+            ("FINAL,DIRECT".to_string(), vec![]),
+        ]
+    );
+    assert_eq!(report.rules[4].guard.as_ref().unwrap().list, "media");
+    assert_eq!(report.rules[2].guard.as_ref().unwrap().list, "secure");
+    // The declaration owns everything its list produced.
+    assert_eq!(report.declarations[1].rules, 1..5);
+}
+
+#[test]
+fn sub_rule_references_that_cannot_be_entered_are_errors() {
+    let profile = crate::profile::parse_physical_str(
+        "[Sub Rule loop-a]\n\
+         SUB-RULE,(DOMAIN,a.example.test),loop-b\n\
+         DOMAIN,kept.example.test,DIRECT\n\
+         [Sub Rule loop-b]\n\
+         SUB-RULE,(DOMAIN,b.example.test),loop-a\n\
+         [Ruleset Members]\n\
+         SUB-RULE,(DOMAIN,c.example.test),loop-a\n\
+         [Rule]\n\
+         SUB-RULE,(DOMAIN-SUFFIX,example.test),loop-a\n\
+         SUB-RULE,(DOMAIN-SUFFIX,example.test),missing\n\
+         SUB-RULE,DOMAIN-SUFFIX,example.test\n\
+         SUB-RULE,(RULE-SET,Members),loop-a\n\
+         RULE-SET,Members,DIRECT\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            ..Default::default()
+        },
+    );
+    let messages: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.severity,
+                diagnostic.line,
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    assert_eq!(
+        messages[0],
+        (
+            Severity::Error,
+            Some(5),
+            "sub-rule list `loop-a` enters itself through SUB-RULE"
+        )
+    );
+    assert_eq!(
+        messages[1],
+        (
+            Severity::Error,
+            Some(10),
+            "sub-rule list `missing` is not defined"
+        )
+    );
+    assert!(messages[2].2.contains("must be one rule in parentheses"));
+    assert_eq!(
+        messages[3].2,
+        "SUB-RULE condition cannot be a RULE-SET rule"
+    );
+    assert_eq!(
+        messages[4],
+        (
+            Severity::Warning,
+            Some(7),
+            "SUB-RULE is not supported in a rule set; the set item is left out"
+        )
+    );
+    assert_eq!(
+        guarded_rules(&report),
+        [(
+            "DOMAIN,kept.example.test,DIRECT".to_string(),
+            vec![
+                "(DOMAIN-SUFFIX,example.test)".to_string(),
+                "(NOT,((DOMAIN,a.example.test)))".to_string()
+            ]
+        )]
+    );
+}
+
+#[test]
+fn remote_inventory_includes_sets_in_sub_rule_lists() {
+    let profile = crate::profile::parse_physical_str(
+        "[Sub Rule media]\n\
+         RULE-SET,https://example.test/media.list,Proxy\n\
+         [Rule]\n\
+         SUB-RULE,(DOMAIN-SUFFIX,example.test),media\n",
+    )
+    .unwrap();
+    let resources = collect_remote_rulesets(&profile, DEFAULT_RULESET_UPDATE_INTERVAL);
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0].url, "https://example.test/media.list");
+}

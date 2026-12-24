@@ -39,6 +39,11 @@ const SECTION_SPECS: &[CapabilitySpec] = &[
         "inline rulesets are expanded when referenced by a rule; wildcard detached includes import named sections with physical origins and reject duplicate names",
     ),
     spec(
+        &["sub rule"],
+        Active,
+        "named rule lists entered by SUB-RULE; list items match in order only while the SUB-RULE condition matches, and a list that matches nothing falls through to the next rule",
+    ),
+    spec(
         &["script"],
         Active,
         "JavaScript runs in a bounded QuickJS-NG sandbox with network-changed, engine-started, profile-reloaded and notification events; file-backed scripts support individual, batch and scheduled resource refreshes; notification handlers cannot post notifications; $httpAPI invokes the in-process Surge-compatible control surface without network credentials; the Apple-only engine choice is parsed and a single engine runs on every platform",
@@ -430,6 +435,11 @@ pub(super) const RULE_SPECS: &[CapabilitySpec] = &[
         ],
         Active,
         "matched by the current ordered router",
+    ),
+    spec(
+        &["SUB-RULE"],
+        Active,
+        "enters a [Sub Rule NAME] list when its single parenthesized condition matches; RULE-SET and DOMAIN-SET conditions, set items and temporary rules are rejected",
     ),
     spec(
         &["GEOIP", "IP-ASN"],

@@ -26,6 +26,7 @@ Runtime matcher: `src/runtime/router.rs`.
 | SUBNET | SSID (env `SPIKE_SSID` / macOS networksetup), TYPE:WIFI/WIRED, CIDR of local IFs |
 | SCRIPT | named `[Script]`; bodies: `true`/`false`, `$done(true)`, `spike-eval:host=*.x` |
 | AND / OR / NOT | nested `((TYPE,val),…)`；按分支短路，只有无法用现有元数据决定结果时才解析目标 IP |
+| SUB-RULE | `SUB-RULE,(CONDITION),LIST` enters `[Sub Rule LIST]` while the single parenthesized condition matches; the list is expanded in place with every enclosing condition attached, and a list that matches nothing falls through to the next rule. A nested SUB-RULE whose condition matches ends its outer list. The rule and its conditions short-circuit, so DNS is resolved only when neither has already failed; these rules are never indexed. RULE-SET / DOMAIN-SET conditions, set items and temporary rules are rejected |
 | FINAL | 最后一个启用项兜底；DNS 求值失败会停止普通扫描，可选 `dns-failed` 允许有效 FINAL policy 接管 |
 
 ## Inbound request metadata

@@ -96,6 +96,8 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema::new("AND", RuleArity::Logical, &[]),
     RuleTypeSchema::new("OR", RuleArity::Logical, &[]),
     RuleTypeSchema::new("NOT", RuleArity::Logical, &[]),
+    // SUB-RULE,(CONDITION),LIST — the policy field names a `[Sub Rule LIST]`.
+    RuleTypeSchema::new("SUB-RULE", RuleArity::Logical, &[]),
     RuleTypeSchema::new("FINAL", RuleArity::Final, &["dns-failed"]),
 ];
 
@@ -315,6 +317,7 @@ pub fn validate_rule_line(raw: &str, policies: &BTreeSet<String>) -> Result<Pars
             line: 0,
             file: &None,
         },
+        "Rule",
         policies,
         true,
         SchemaStrictness {
@@ -339,7 +342,8 @@ fn policy_exists(policies: &BTreeSet<String>, name: &str) -> bool {
     policies.contains(name)
 }
 
-/// Validate all `[Rule]` entries.
+/// Validate all `[Rule]` and `[Sub Rule NAME]` entries. Only a `[Rule]`
+/// FINAL counts as the profile's final rule.
 pub fn validate_rules(
     profile: &Profile,
     policies: &BTreeSet<String>,
@@ -363,6 +367,7 @@ pub fn validate_rules(
                         validate_parsed_rule(
                             &rule,
                             DiagnosticSite { line: *line, file },
+                            "Rule",
                             policies,
                             check_policies,
                             SchemaStrictness {
@@ -400,12 +405,114 @@ pub fn validate_rules(
         }
     }
 
+    let strictness = SchemaStrictness {
+        unknown_type_as_error,
+        schema_as_error,
+    };
+    validate_sub_rule_sections(profile, policies, check_policies, strictness, &mut diags);
+
     (diags, saw_final)
+}
+
+/// Validate the rules of every `[Sub Rule NAME]` list. A list is only entered
+/// through `SUB-RULE`, so its rules cannot run before DNS resolution.
+fn validate_sub_rule_sections(
+    profile: &Profile,
+    policies: &BTreeSet<String>,
+    check_policies: bool,
+    strictness: SchemaStrictness,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut names = BTreeSet::new();
+    for section in profile.sections_named("Sub Rule") {
+        let name = section.arg.as_deref().unwrap_or("").trim();
+        if name.is_empty() {
+            diags.push(Diagnostic::error(
+                "[Sub Rule] section requires a list name, as in [Sub Rule NAME]",
+                Some(section.line),
+                section.file.clone(),
+                Some("Sub Rule"),
+            ));
+        } else if !names.insert(name.to_ascii_lowercase()) {
+            diags.push(Diagnostic::error(
+                format!("sub-rule list `{name}` is declared more than once"),
+                Some(section.line),
+                section.file.clone(),
+                Some("Sub Rule"),
+            ));
+        }
+        for entry in &section.entries {
+            let Entry::List {
+                value, line, file, ..
+            } = entry
+            else {
+                continue;
+            };
+            let site = DiagnosticSite { line: *line, file };
+            let rule = match parse_rule_line(value) {
+                Ok(rule) => rule,
+                Err(msg) => {
+                    diags.push(site.diag(
+                        Severity::Error,
+                        "Sub Rule",
+                        format!("invalid rule: {msg} ({value})"),
+                    ));
+                    continue;
+                }
+            };
+            if rule
+                .flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("pre-matching"))
+            {
+                diags.push(site.diag(
+                    Severity::Error,
+                    "Sub Rule",
+                    "`pre-matching` is not supported in sub-rule lists",
+                ));
+            }
+            validate_parsed_rule(
+                &rule,
+                site,
+                "Sub Rule",
+                policies,
+                check_policies,
+                strictness,
+                diags,
+            );
+        }
+    }
+}
+
+/// The condition of a `SUB-RULE` line, parsed as a rule, or why it is not
+/// one parenthesized rule that can be evaluated on its own.
+pub(crate) fn sub_rule_condition(rule: &ParsedRule) -> Result<ParsedRule, String> {
+    let value = rule.value.as_deref().unwrap_or("").trim();
+    let inner = strip_logical_outer_parens(value);
+    if inner.len() == value.len() || inner.is_empty() {
+        return Err(format!(
+            "SUB-RULE condition `{value}` must be one rule in parentheses, as in (DOMAIN-SUFFIX,example.test)"
+        ));
+    }
+    let parts = split_rule_csv(inner)?;
+    let kind = parts.first().copied().unwrap_or_default();
+    if matches!(
+        kind.to_ascii_uppercase().as_str(),
+        "RULE-SET" | "DOMAIN-SET" | "FINAL" | "MATCH" | "SUB-RULE"
+    ) {
+        return Err(format!("SUB-RULE condition cannot be a {kind} rule"));
+    }
+    // A condition has no policy of its own; give it one so it parses as a rule.
+    let mut condition = parse_rule_line(&format!("{inner},DIRECT"))?;
+    condition.policy = None;
+    condition.raw = inner.to_string();
+    Ok(condition)
 }
 
 fn validate_parsed_rule(
     rule: &ParsedRule,
     site: DiagnosticSite<'_>,
+    section: &str,
     policies: &BTreeSet<String>,
     check_policies: bool,
     strictness: SchemaStrictness,
@@ -417,7 +524,7 @@ fn validate_parsed_rule(
     } = strictness;
     let schema_sev = SchemaStrictness::severity(schema_as_error);
     let push = |diags: &mut Vec<Diagnostic>, severity: Severity, message: String| {
-        diags.push(site.diag(severity, "Rule", message));
+        diags.push(site.diag(severity, section, message));
     };
 
     let Some(schema) = lookup_rule_type(&rule.rtype) else {
@@ -438,6 +545,11 @@ fn validate_parsed_rule(
         }
         return;
     };
+
+    if schema.name == "SUB-RULE" {
+        validate_sub_rule_line(rule, site, section, policies, strictness, diags);
+        return;
+    }
 
     // Required fields
     match schema.arity {
@@ -696,6 +808,54 @@ fn validate_parsed_rule(
             Severity::Error,
             format!("rule references undefined policy `{p}`"),
         );
+    }
+}
+
+/// Check a `SUB-RULE` line: its condition is validated as a rule without a
+/// policy, and its policy field names a list rather than a policy.
+fn validate_sub_rule_line(
+    rule: &ParsedRule,
+    site: DiagnosticSite<'_>,
+    section: &str,
+    policies: &BTreeSet<String>,
+    strictness: SchemaStrictness,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let schema_sev = SchemaStrictness::severity(strictness.schema_as_error);
+    if rule
+        .policy
+        .as_deref()
+        .is_none_or(|name| name.trim().is_empty())
+    {
+        diags.push(site.diag(
+            schema_sev,
+            section,
+            "SUB-RULE requires the name of a [Sub Rule NAME] list",
+        ));
+    }
+    for flag in &rule.flags {
+        diags.push(site.diag(
+            Severity::Warning,
+            section,
+            format!("SUB-RULE does not take modifier `{flag}`; it is ignored"),
+        ));
+    }
+    for (key, _) in &rule.params {
+        diags.push(site.diag(
+            Severity::Warning,
+            section,
+            format!("unrecognized rule parameter `{key}=...`"),
+        ));
+    }
+    match sub_rule_condition(rule) {
+        Ok(mut condition) => {
+            // A condition has no policy; a placeholder keeps the arity check quiet.
+            condition.policy = Some("DIRECT".into());
+            validate_parsed_rule(
+                &condition, site, section, policies, false, strictness, diags,
+            );
+        }
+        Err(message) => diags.push(site.diag(Severity::Error, section, message)),
     }
 }
 
@@ -1369,6 +1529,7 @@ mod tests {
                 line: 1,
                 file: &None,
             },
+            "Rule",
             &policies,
             true,
             SchemaStrictness {
@@ -1452,5 +1613,99 @@ mod tests {
                     .message
                     .contains("not supported on rule type `PROTOCOL`")
         }));
+    }
+
+    #[test]
+    fn sub_rule_lines_and_lists_are_validated() {
+        let profile = crate::profile::parse_physical_str(
+            "[Proxy]\n\
+             Proxy = direct\n\
+             [Sub Rule media]\n\
+             DOMAIN,a.example.test,Missing\n\
+             DOMAIN,b.example.test,REJECT,pre-matching\n\
+             FINAL,Proxy\n\
+             [Sub Rule]\n\
+             DOMAIN,c.example.test,Proxy\n\
+             [Sub Rule MEDIA]\n\
+             [Rule]\n\
+             SUB-RULE,(AND,((DOMAIN-SUFFIX,example.test),(DEST-PORT,443))),media\n\
+             SUB-RULE,(IP-CIDR,192.0.2.0/24,no-resolve),media\n\
+             SUB-RULE,(DEST-PORT,not-a-port),media\n\
+             SUB-RULE,(SUB-RULE,(DOMAIN,d.example.test),media),media\n\
+             SUB-RULE,(DOMAIN,e.example.test)\n\
+             SUB-RULE,(DOMAIN,f.example.test),media,no-resolve\n",
+        )
+        .unwrap();
+        let policies = profile.all_policy_names();
+        let (diagnostics, saw_final) = validate_rules(&profile, &policies, true, true, true);
+        // Only a [Rule] FINAL ends the profile's rules.
+        assert!(!saw_final);
+        let found: Vec<_> = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.line,
+                    diagnostic.section.as_deref(),
+                    diagnostic.message.as_str(),
+                )
+            })
+            .collect();
+        let expected = [
+            (
+                Some(13),
+                Some("Rule"),
+                "DEST-PORT value `not-a-port` is not a valid port expression",
+            ),
+            (
+                Some(14),
+                Some("Rule"),
+                "SUB-RULE condition cannot be a SUB-RULE rule",
+            ),
+            (
+                Some(15),
+                Some("Rule"),
+                "SUB-RULE requires the name of a [Sub Rule NAME] list",
+            ),
+            (
+                Some(16),
+                Some("Rule"),
+                "SUB-RULE does not take modifier `no-resolve`; it is ignored",
+            ),
+            (
+                Some(4),
+                Some("Sub Rule"),
+                "rule references undefined policy `Missing`",
+            ),
+            (
+                Some(5),
+                Some("Sub Rule"),
+                "`pre-matching` is not supported in sub-rule lists",
+            ),
+            (
+                Some(7),
+                Some("Sub Rule"),
+                "[Sub Rule] section requires a list name, as in [Sub Rule NAME]",
+            ),
+            (
+                Some(9),
+                Some("Sub Rule"),
+                "sub-rule list `MEDIA` is declared more than once",
+            ),
+        ];
+        for item in expected {
+            assert!(found.contains(&item), "missing {item:?} in {found:?}");
+        }
+        assert!(
+            !found
+                .iter()
+                .any(|(line, _, _)| matches!(line, Some(11 | 12))),
+            "{found:?}"
+        );
+        // A single line can only be checked on its own; the list is
+        // resolved when the profile's rules are expanded.
+        assert!(
+            validate_rule_line("SUB-RULE,(DOMAIN,a.example.test),media", &BTreeSet::new()).is_ok()
+        );
+        assert!(validate_rule_line("SUB-RULE,(RULE-SET,Example),media", &BTreeSet::new()).is_err());
     }
 }

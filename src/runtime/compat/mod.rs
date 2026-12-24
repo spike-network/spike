@@ -314,7 +314,7 @@ pub fn capability_registry(profile: &Profile) -> Vec<CapabilityFinding> {
                 "general" => scan_general_entry(&mut findings, entry),
                 "proxy" => scan_proxy_entry(&mut findings, entry, profile),
                 "proxy group" => scan_group_entry(&mut findings, entry),
-                "rule" => scan_rule_entry(&mut findings, entry),
+                "rule" | "sub rule" => scan_rule_entry(&mut findings, entry),
                 _ => {}
             }
         }

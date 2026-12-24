@@ -486,6 +486,7 @@ pub(super) fn dispatch(request: Request) -> Result<SectionDispatch> {
         Request::RulesetSchema {} => {
             let types: Vec<_> = spike_core::profile::RULE_TYPES.iter().filter(|schema|
                 !matches!(schema.arity, spike_core::profile::RuleArity::Final | spike_core::profile::RuleArity::PolicyOnly)
+                    && schema.name != "SUB-RULE"
             ).map(|schema| json!({ "name": schema.name, "requires_value": true,
                 "logical": matches!(schema.arity, spike_core::profile::RuleArity::Logical),
                 "modifiers": schema.modifiers.iter().filter(|flag| !flag.eq_ignore_ascii_case("pre-matching")).collect::<Vec<_>>() })).collect();

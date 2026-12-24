@@ -1,6 +1,8 @@
 //! The profile text a YAML configuration converts to, written section by
 //! section with the YAML line of each line, and the notes on what changed.
 
+use std::collections::HashSet;
+
 use super::yaml::{Node, YamlError};
 use crate::profile::comment::strip_inline_comment;
 
@@ -24,10 +26,13 @@ pub(super) const GENERAL: &str = "General";
 pub(super) const PROXY: &str = "Proxy";
 pub(super) const GROUP: &str = "Proxy Group";
 pub(super) const RULE: &str = "Rule";
+pub(super) const SUB_RULE: &str = "Sub Rule";
 pub(super) const HOST: &str = "Host";
 
 struct Section {
     name: String,
+    /// The YAML line of a section written even when it has no lines.
+    header: Option<usize>,
     lines: Vec<(usize, String)>,
 }
 
@@ -43,6 +48,7 @@ impl Output {
             sections: [GENERAL, PROXY, GROUP, RULE, HOST]
                 .map(|name| Section {
                     name: name.into(),
+                    header: None,
                     lines: Vec::new(),
                 })
                 .into(),
@@ -56,7 +62,20 @@ impl Output {
             Some(known) => known.lines.push((line, text)),
             None => self.sections.push(Section {
                 name: section.into(),
+                header: None,
                 lines: vec![(line, text)],
+            }),
+        }
+    }
+
+    /// Adds a section that is written even if no line is added to it.
+    pub(super) fn open(&mut self, section: &str, line: usize) {
+        match self.sections.iter_mut().find(|known| known.name == section) {
+            Some(known) => known.header = Some(known.header.unwrap_or(line)),
+            None => self.sections.push(Section {
+                name: section.into(),
+                header: Some(line),
+                lines: Vec::new(),
             }),
         }
     }
@@ -73,7 +92,10 @@ impl Output {
         let mut text = String::new();
         let mut lines = Vec::new();
         for section in self.sections {
-            let Some(&(first, _)) = section.lines.first() else {
+            let Some(first) = section
+                .header
+                .or_else(|| section.lines.first().map(|&(line, _)| line))
+            else {
                 continue;
             };
             text.push('[');
@@ -90,6 +112,42 @@ impl Output {
         notes.sort_by_key(|note| note.line);
         Converted { text, lines, notes }
     }
+}
+
+/// A section argument made from a YAML name: letters, digits, `-` and `_`,
+/// distinct, ignoring case, from `reserved` and the names already `taken`.
+pub(super) fn section_name(
+    name: &str,
+    fallback: &str,
+    reserved: &[&str],
+    taken: &mut HashSet<String>,
+) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base = match cleaned.trim_matches('-') {
+        "" => fallback.to_string(),
+        base => base.to_string(),
+    };
+    let mut candidate = base.clone();
+    let mut count = 2;
+    while taken.contains(&candidate.to_lowercase())
+        || reserved
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base}-{count}");
+        count += 1;
+    }
+    taken.insert(candidate.to_lowercase());
+    candidate
 }
 
 /// Whether a profile line keeps all of `text`: it is a single line and no

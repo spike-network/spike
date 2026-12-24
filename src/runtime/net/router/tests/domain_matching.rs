@@ -876,6 +876,7 @@ fn domain_keyword_index_handles_empty_keywords() {
         origin: "test".into(),
         line: None,
         file: None,
+        guard: None,
     };
     let make_final = |policy: &str| ExpandedRule {
         rule: ParsedRule {
@@ -889,6 +890,7 @@ fn domain_keyword_index_handles_empty_keywords() {
         origin: "test".into(),
         line: None,
         file: None,
+        guard: None,
     };
 
     // Only empty keyword rules (including duplicate empty keyword).

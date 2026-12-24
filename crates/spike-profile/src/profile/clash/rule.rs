@@ -1,8 +1,10 @@
-//! Converts the `rules` of a YAML configuration.
+//! Converts the `rules` and `sub-rules` of a YAML configuration.
+
+use std::collections::{HashMap, HashSet};
 
 use super::fields::Fields;
 use super::group::{Names, Target};
-use super::output::{Output, RULE, fits_line, line_of};
+use super::output::{Output, RULE, SUB_RULE, fits_line, line_of, section_name};
 use super::yaml::{Node, YamlError};
 use crate::profile::rule_schema::domain_regex_error;
 
@@ -41,65 +43,169 @@ pub(super) fn convert(
     rule_sets: SetLookup<'_>,
     out: &mut Output,
 ) -> Result<(), YamlError> {
-    let rules = match top.get("rules") {
+    let lists = sub_rule_lists(top, out)?;
+    let context = Context {
+        names,
+        rule_sets,
+        lists: &lists.names,
+    };
+    for (name, section, items) in &lists.lists {
+        let target = List {
+            section: &format!("{SUB_RULE} {section}"),
+            notes: SUB_RULE,
+            prefix: &format!("sub-rule list `{name}`: "),
+        };
+        rules(items, &target, &context, out);
+    }
+    let items = match top.get("rules") {
         None => &[][..],
         Some(node) => node.items().ok_or_else(|| YamlError {
             line: node.line,
             message: format!("`rules` must be a list, not {}", node.kind_name()),
         })?,
     };
-    let mut matched = false;
-    for item in rules.iter().filter(|item| !item.is_null()) {
-        if matched {
-            out.note(
-                item.line,
-                RULE,
-                "rules after `MATCH` never apply and are left out",
-            );
-            break;
+    let target = List {
+        section: RULE,
+        notes: RULE,
+        prefix: "",
+    };
+    if !rules(items, &target, &context, out) {
+        // Connections that match no rule go direct.
+        out.push(RULE, line_of(root, "rules"), "FINAL,DIRECT".into());
+    }
+    Ok(())
+}
+
+/// What a rule refers to while it is converted.
+struct Context<'a> {
+    names: &'a Names,
+    rule_sets: SetLookup<'a>,
+    /// The `[Sub Rule]` name of each YAML sub-rule list.
+    lists: &'a HashMap<String, String>,
+}
+
+/// Where converted rules are written.
+struct List<'a> {
+    section: &'a str,
+    /// The section notes belong to.
+    notes: &'static str,
+    /// What each note starts with.
+    prefix: &'a str,
+}
+
+/// Converts a list of rules and reports whether it ends with `MATCH`.
+fn rules(items: &[Node], list: &List<'_>, context: &Context<'_>, out: &mut Output) -> bool {
+    let List {
+        section,
+        notes,
+        prefix,
+    } = *list;
+    for (index, item) in items.iter().enumerate() {
+        if item.is_null() {
+            continue;
         }
         let Some(text) = item.text() else {
             out.note(
                 item.line,
-                RULE,
+                notes,
                 format!(
-                    "a rule must be a string, not {}; it is left out",
+                    "{prefix}a rule must be a string, not {}; it is left out",
                     item.kind_name()
                 ),
             );
             continue;
         };
-        match rule(text.trim(), names, rule_sets) {
+        match rule(text.trim(), context) {
             Ok(Converted::Rule { line, note }) => {
                 if let Some(note) = note {
-                    out.note(item.line, RULE, format!("rule `{text}`: {note}"));
+                    out.note(item.line, notes, format!("{prefix}rule `{text}`: {note}"));
                 }
-                if fits_line(&line) {
-                    matched = line.starts_with("FINAL,");
-                    out.push(RULE, item.line, line);
-                } else {
+                if !fits_line(&line) {
                     out.note(
                         item.line,
-                        RULE,
+                        notes,
                         format!(
-                            "the rule `{text}` cannot be written to a profile line and is left out"
+                            "{prefix}the rule `{text}` cannot be written to a profile line and is left out"
                         ),
                     );
+                    continue;
+                }
+                let matched = line.starts_with("FINAL,");
+                out.push(section, item.line, line);
+                if matched {
+                    if let Some(next) = items[index + 1..].iter().find(|next| !next.is_null()) {
+                        out.note(
+                            next.line,
+                            notes,
+                            format!("{prefix}rules after `MATCH` never apply and are left out"),
+                        );
+                    }
+                    return true;
                 }
             }
             Ok(Converted::Never) => {}
             Err(reason) => out.note(
                 item.line,
-                RULE,
-                format!("the rule `{text}` is left out: {reason}"),
+                notes,
+                format!("{prefix}the rule `{text}` is left out: {reason}"),
             ),
         }
     }
-    if !matched {
-        // Connections that match no rule go direct.
-        out.push(RULE, line_of(root, "rules"), "FINAL,DIRECT".into());
+    false
+}
+
+/// The YAML sub-rule lists, each with its `[Sub Rule]` name.
+#[derive(Default)]
+struct SubRuleLists<'a> {
+    names: HashMap<String, String>,
+    lists: Vec<(&'a str, String, &'a [Node])>,
+}
+
+/// Reads `sub-rules` and opens a `[Sub Rule]` section for each list, so a
+/// list whose rules are all left out still exists.
+fn sub_rule_lists<'a>(
+    top: &mut Fields<'a>,
+    out: &mut Output,
+) -> Result<SubRuleLists<'a>, YamlError> {
+    let entries = match top.get("sub-rules") {
+        None => &[][..],
+        Some(node) => node.entries().ok_or_else(|| YamlError {
+            line: node.line,
+            message: format!("`sub-rules` must be a mapping, not {}", node.kind_name()),
+        })?,
+    };
+    let mut lists = SubRuleLists::default();
+    let mut taken = HashSet::new();
+    for (key, value) in entries {
+        let Some(name) = key.text().map(str::trim).filter(|name| !name.is_empty()) else {
+            out.note(
+                key.line,
+                SUB_RULE,
+                "a sub-rule list without a name is left out",
+            );
+            continue;
+        };
+        let items = if value.is_null() {
+            &[][..]
+        } else if let Some(items) = value.items() {
+            items
+        } else {
+            out.note(
+                key.line,
+                SUB_RULE,
+                format!(
+                    "the sub-rule list `{name}` must be a list, not {}; it is left out",
+                    value.kind_name()
+                ),
+            );
+            continue;
+        };
+        let section = section_name(name, "sub-rule", &[], &mut taken);
+        out.open(&format!("{SUB_RULE} {section}"), key.line);
+        lists.names.insert(name.to_string(), section.clone());
+        lists.lists.push((name, section, items));
     }
-    Ok(())
+    Ok(lists)
 }
 
 enum Converted {
@@ -113,9 +219,12 @@ enum Converted {
     Never,
 }
 
-fn rule(text: &str, names: &Names, rule_sets: SetLookup<'_>) -> Result<Converted, String> {
+fn rule(text: &str, context: &Context<'_>) -> Result<Converted, String> {
     let fields = split(text);
     let kind = fields[0].trim().to_ascii_uppercase();
+    if kind == "SUB-RULE" {
+        return sub_rule(&fields, context.lists);
+    }
     let (matcher, target, options) = match kind.as_str() {
         "MATCH" => {
             let target = fields.get(1).ok_or("the target is missing")?;
@@ -133,7 +242,7 @@ fn rule(text: &str, names: &Names, rule_sets: SetLookup<'_>) -> Result<Converted
         }
     };
     let no_resolve = no_resolve(options)?;
-    let (policy, note) = match names.target(target) {
+    let (policy, note) = match context.names.target(target) {
         Target::Policy(policy) => (policy, None),
         Target::Pass => return Ok(Converted::Never),
         Target::Missing => (
@@ -154,7 +263,7 @@ fn rule(text: &str, names: &Names, rule_sets: SetLookup<'_>) -> Result<Converted
         // Private and local addresses, as the configuration's `LAN` means.
         ("RULE-SET,LAN".to_string(), String::new())
     } else if kind == "RULE-SET" {
-        match rule_sets(payload)? {
+        match (context.rule_sets)(payload)? {
             SetUse::Rule { condition, params } => (condition, params),
             SetUse::Never => return Ok(Converted::Never),
         }
@@ -168,6 +277,28 @@ fn rule(text: &str, names: &Names, rule_sets: SetLookup<'_>) -> Result<Converted
         format!("{condition},{policy}{params}")
     };
     Ok(Converted::Rule { line, note })
+}
+
+/// `SUB-RULE,(CONDITION),LIST`: the list's rules apply to connections the
+/// condition matches.
+fn sub_rule(fields: &[&str], lists: &HashMap<String, String>) -> Result<Converted, String> {
+    let [_, payload, name, options @ ..] = fields else {
+        return Err("the sub-rule list is missing".into());
+    };
+    no_resolve(options)?;
+    let name = name.trim();
+    let list = lists
+        .get(name)
+        .ok_or_else(|| format!("the sub-rule list `{name}` is not defined"))?;
+    let condition = payload
+        .trim()
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or("the condition must be in parentheses")?;
+    Ok(Converted::Rule {
+        line: format!("SUB-RULE,({}),{list}", nested(condition)?),
+        note: None,
+    })
 }
 
 /// Whether a rule's options ask for `no-resolve`; any other option but an
@@ -282,25 +413,29 @@ fn logical(kind: &str, payload: &str) -> Result<String, String> {
             .strip_prefix('(')
             .and_then(|rest| rest.strip_suffix(')'))
             .ok_or("each rule must be in parentheses")?;
-        let fields = split(part);
-        let sub_kind = fields[0].trim().to_ascii_uppercase();
-        let payload = fields.get(1).map_or("", |payload| payload.trim());
-        let mut condition = condition(&sub_kind, payload)?;
-        for option in &fields[2.min(fields.len())..] {
-            match option.trim().to_ascii_lowercase().as_str() {
-                "no-resolve" if RESOLVING.contains(&sub_kind.as_str()) => {
-                    condition.push_str(",no-resolve")
-                }
-                "no-resolve" | "" => {}
-                other => return Err(format!("the `{other}` option is not supported")),
-            }
-        }
-        parts.push(format!("({condition})"));
+        parts.push(format!("({})", nested(part)?));
     }
     if parts.is_empty() || (kind == "NOT" && parts.len() != 1) {
         return Err(format!("`{kind}` has the wrong number of rules"));
     }
     Ok(format!("{kind},({})", parts.join(",")))
+}
+
+/// A rule without its target inside a logical rule or a `SUB-RULE`
+/// condition, written without its parentheses.
+fn nested(part: &str) -> Result<String, String> {
+    let fields = split(part);
+    let kind = fields[0].trim().to_ascii_uppercase();
+    let payload = fields.get(1).map_or("", |payload| payload.trim());
+    let mut condition = condition(&kind, payload)?;
+    for option in &fields[2.min(fields.len())..] {
+        match option.trim().to_ascii_lowercase().as_str() {
+            "no-resolve" if RESOLVING.contains(&kind.as_str()) => condition.push_str(",no-resolve"),
+            "no-resolve" | "" => {}
+            other => return Err(format!("the `{other}` option is not supported")),
+        }
+    }
+    Ok(condition)
 }
 
 /// Splits on commas outside parentheses.

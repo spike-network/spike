@@ -242,6 +242,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "AND,",
         "OR,",
         "NOT,",
+        "SUB-RULE,",
         "FINAL,",
     ];
     let up = s.to_ascii_uppercase();

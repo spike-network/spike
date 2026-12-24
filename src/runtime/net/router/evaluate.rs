@@ -2,7 +2,7 @@
 
 use super::compiled::{
     CompiledMatchRule, CompiledRules, MatchCond, MatchRule, logical_child_texts,
-    rule_depends_on_destination_ip, rule_policy, rule_type_name,
+    rule_depends_on_destination_ip, rule_policy, rule_type_name, unguarded,
 };
 use super::{MatchDetail, OutboundMode, RequestMeta, Router, TemporaryRuleState};
 use crate::runtime::dns::DnsResolver;
@@ -609,6 +609,15 @@ impl<'a> MatchCtx<'a> {
                 MatchState::NotMatched => MatchState::Matched,
                 MatchState::NeedsResolve => MatchState::NeedsResolve,
             },
+            // Either side failing decides the rule, so resolution is only
+            // requested when neither has failed without it.
+            MatchRule::Guarded { guards, inner } => match self.rule_state(inner) {
+                MatchState::NotMatched => MatchState::NotMatched,
+                inner => match self.and_state(guards) {
+                    MatchState::Matched => inner,
+                    guards => guards,
+                },
+            },
             _ => MatchState::from_bool(self.rule_without_deferred_resolution(r)),
         }
     }
@@ -759,8 +768,11 @@ impl<'a> MatchCtx<'a> {
                 name,
                 self.meta,
             ),
-            MatchRule::And { .. } | MatchRule::Or { .. } | MatchRule::Not { .. } => {
-                unreachable!("logical rules are evaluated by rule_state")
+            MatchRule::And { .. }
+            | MatchRule::Or { .. }
+            | MatchRule::Not { .. }
+            | MatchRule::Guarded { .. } => {
+                unreachable!("logical and guarded rules are evaluated by rule_state")
             }
             MatchRule::Final {
                 accepts_dns_failure,
@@ -1287,9 +1299,9 @@ impl Router {
             return None;
         }
         let policy = rule_policy(rule)?.to_owned();
-        let matched_sub_rules = match (rule, compiled.value.as_deref()) {
-            (MatchRule::And { .. } | MatchRule::Or { .. }, Some(value)) => {
-                ctx.matched_sub_rules(rule, value)
+        let matched_sub_rules = match (unguarded(rule), compiled.value.as_deref()) {
+            (inner @ (MatchRule::And { .. } | MatchRule::Or { .. }), Some(value)) => {
+                ctx.matched_sub_rules(inner, value)
             }
             _ => Vec::new(),
         };

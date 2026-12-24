@@ -162,7 +162,7 @@ pub(in crate::profile) fn rename_policy_source(
                 }
                 Entry::List {
                     value, requirement, ..
-                } if section.name == "Rule" => {
+                } if matches!(section.name.as_str(), "Rule" | "Sub Rule") => {
                     if let Some(value_update) = rename_rule_reference(value, old, name)? {
                         result.references_changed += 1;
                         replace_line_value(
@@ -221,7 +221,9 @@ pub(in crate::profile) fn has_external_references(profile: &Profile) -> bool {
                             .any(|key| key.eq_ignore_ascii_case("policy-path"))
                     })
                 }
-                Entry::List { value, .. } if section.name == "Rule" => {
+                Entry::List { value, .. }
+                    if matches!(section.name.as_str(), "Rule" | "Sub Rule") =>
+                {
                     crate::profile::parse_rule_line(value).is_ok_and(|rule| {
                         matches!(
                             rule.rtype.to_ascii_uppercase().as_str(),
@@ -356,7 +358,10 @@ fn reserve_replacement(bytes: &mut usize, old: usize, new: usize) -> Result<(), 
 
 fn rename_rule_reference(value: &str, old: &str, name: &str) -> Result<Option<String>, String> {
     let parsed = crate::profile::parse_rule_line(value)?;
-    if !parsed.policy.as_deref().is_some_and(|policy| policy == old) {
+    // The last field of SUB-RULE names a list, not a policy.
+    if parsed.rtype.eq_ignore_ascii_case("SUB-RULE")
+        || !parsed.policy.as_deref().is_some_and(|policy| policy == old)
+    {
         return Ok(None);
     }
     let encoded = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
@@ -562,6 +567,17 @@ mod tests {
         assert_eq!(same.source, source);
         let case = rename_policy_profile_entries(source, 2, "Old = direct\n", "OLD").unwrap();
         assert!(case.source.contains("OLD = direct\n"));
+    }
+
+    #[test]
+    fn rename_updates_sub_rule_lists_but_not_list_names() {
+        let source = "[Proxy]\nOld = direct\n[Sub Rule Old]\nDOMAIN,a.example.test,Old\nFINAL,Old\n[Rule]\nSUB-RULE,(DOMAIN-SUFFIX,example.test),Old\nFINAL,Old\n";
+        let result = rename_policy_profile_entries(source, 2, "Old = direct\n", "New").unwrap();
+        assert_eq!(
+            result.source,
+            "[Proxy]\nNew = direct\n[Sub Rule Old]\nDOMAIN,a.example.test,\"New\"\nFINAL,\"New\"\n[Rule]\nSUB-RULE,(DOMAIN-SUFFIX,example.test),Old\nFINAL,\"New\"\n"
+        );
+        assert_eq!(result.references_changed, 3);
     }
 
     #[test]

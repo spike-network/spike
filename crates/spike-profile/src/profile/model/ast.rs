@@ -373,7 +373,9 @@ pub fn classify_section(name: &str) -> SectionKind {
         "proxy" | "proxy group" | "host" | "script" | "scripting" | "panel" | "keystore"
         | "device" | "module" => SectionKind::Named,
         "rule" | "url rewrite" | "header rewrite" | "body rewrite" | "map local"
-        | "ssid setting" | "ruleset" | "port forwarding" | "ip rewrite" => SectionKind::Ordered,
+        | "ssid setting" | "ruleset" | "sub rule" | "port forwarding" | "ip rewrite" => {
+            SectionKind::Ordered
+        }
         "wireguard" | "tailscale" => SectionKind::KeyValue,
         _ => SectionKind::Unknown,
     }
@@ -409,6 +411,7 @@ pub fn normalize_section_name(name: &str) -> String {
         "testing" => "Testing".into(),
         "dhcp" => "DHCP".into(),
         "ruleset" => "Ruleset".into(),
+        "sub rule" => "Sub Rule".into(),
         _ => name.trim().to_string(),
     }
 }
@@ -427,6 +430,7 @@ pub fn split_section_header(raw: &str) -> (String, Option<String>) {
         "SSID Setting",
         "Port Forwarding",
         "Snell Server",
+        "Sub Rule",
     ];
     for m in multi {
         if raw.eq_ignore_ascii_case(m) {
@@ -534,5 +538,17 @@ mod split_section_header_tests {
 
         assert_eq!(name, raw);
         assert_eq!(argument, None);
+    }
+
+    #[test]
+    fn sub_rule_headers_keep_the_list_name() {
+        assert_eq!(
+            split_section_header("sub rule  streaming "),
+            ("Sub Rule".to_string(), Some("streaming".to_string()))
+        );
+        assert_eq!(
+            super::classify_section("Sub Rule"),
+            super::SectionKind::Ordered
+        );
     }
 }

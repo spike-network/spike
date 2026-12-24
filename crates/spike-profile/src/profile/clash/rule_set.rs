@@ -3,7 +3,7 @@
 //! section for the items written inline.
 
 use super::fields::Fields;
-use super::output::{Output, RULE, fits_line};
+use super::output::{self, Output, RULE, fits_line};
 use super::payload;
 use super::rule::SetUse;
 use super::yaml::{Node, YamlError};
@@ -208,35 +208,10 @@ fn provider(
     Ok(set)
 }
 
-/// A `[Ruleset]` name for an inline provider: letters, digits, `-` and `_`,
-/// distinct from the built-in sets and the other inline ones.
+/// A `[Ruleset]` name for an inline provider, distinct from the built-in
+/// sets and the other inline ones.
 fn section_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let base = match cleaned.trim_matches('-') {
-        "" => "ruleset".to_string(),
-        base => base.to_string(),
-    };
-    let mut candidate = base.clone();
-    let mut count = 2;
-    while taken.contains(&candidate.to_lowercase())
-        || BUILTIN
-            .iter()
-            .any(|set| set.eq_ignore_ascii_case(&candidate))
-    {
-        candidate = format!("{base}-{count}");
-        count += 1;
-    }
-    taken.insert(candidate.to_lowercase());
-    candidate
+    output::section_name(name, "ruleset", BUILTIN, taken)
 }
 
 #[cfg(test)]

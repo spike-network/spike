@@ -60,7 +60,7 @@ fn shape(section: &str, entry: &Entry) -> Result<LineShape> {
                 add(FileReferenceKind::Include, path, format!("/paths/{index}"));
             }
         }
-        Entry::List { value: body, .. } if matches!(section, "Rule" | "Ruleset") => {
+        Entry::List { value: body, .. } if matches!(section, "Rule" | "Sub Rule" | "Ruleset") => {
             let rule = profile::parse_rule_line(body)
                 .map_err(|_| anyhow!("Cannot inspect rule file references"))?;
             if matches!(

@@ -847,6 +847,116 @@ rules:
     }
 
     #[test]
+    fn converts_sub_rule_lists() {
+        let sample = r#"proxies:
+  - {name: Proxy, type: socks5, server: 192.0.2.1, port: 1080}
+sub-rules:
+  media list:
+    - DOMAIN-SUFFIX,video.example.test,Proxy
+    - SUB-RULE,(DST-PORT,443),secure
+    - GEOSITE,example,Proxy
+    - MATCH,DIRECT
+    - DOMAIN,late.example.test,Proxy
+  secure:
+    - IP-CIDR,192.0.2.0/24,Proxy,no-resolve
+  empty:
+    - GEOSITE,example,Proxy
+  broken: text
+rules:
+  - SUB-RULE,(AND,((DOMAIN-SUFFIX,example.test),(NETWORK,TCP))),media list
+  - SUB-RULE,(NETWORK,UDP),empty
+  - SUB-RULE,(NETWORK,UDP),missing
+  - SUB-RULE,(RULE-SET,ads),secure
+  - MATCH,Proxy
+"#;
+        let converted = convert_config(sample).unwrap();
+        let rules = converted
+            .text
+            .split_once("[Rule]\n")
+            .map(|(_, rules)| rules)
+            .unwrap();
+        assert_eq!(
+            rules,
+            "SUB-RULE,(AND,((DOMAIN-SUFFIX,example.test),(PROTOCOL,TCP))),media-list\n\
+             SUB-RULE,(PROTOCOL,UDP),empty\n\
+             FINAL,Proxy\n\
+             [Sub Rule media-list]\n\
+             DOMAIN-SUFFIX,video.example.test,Proxy\n\
+             SUB-RULE,(DEST-PORT,443),secure\n\
+             FINAL,DIRECT\n\
+             [Sub Rule secure]\n\
+             IP-CIDR,192.0.2.0/24,Proxy,no-resolve\n\
+             [Sub Rule empty]\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.section, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    7,
+                    "Sub Rule",
+                    "sub-rule list `media list`: the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                ),
+                (
+                    9,
+                    "Sub Rule",
+                    "sub-rule list `media list`: rules after `MATCH` never apply and are left out"
+                ),
+                (
+                    13,
+                    "Sub Rule",
+                    "sub-rule list `empty`: the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                ),
+                (
+                    14,
+                    "Sub Rule",
+                    "the sub-rule list `broken` must be a list, not a scalar; it is left out"
+                ),
+                (
+                    18,
+                    "Rule",
+                    "the rule `SUB-RULE,(NETWORK,UDP),missing` is left out: the sub-rule list `missing` is not defined"
+                ),
+                (
+                    19,
+                    "Rule",
+                    "the rule `SUB-RULE,(RULE-SET,ads),secure` is left out: `RULE-SET` is supported only as a rule of its own"
+                ),
+            ]
+        );
+
+        let options = crate::profile::ParseOptions {
+            yaml_config: true,
+            ..Default::default()
+        };
+        let profile = crate::profile::parse_str(sample, &options).unwrap();
+        let report = crate::profile::validate(&profile, &Default::default());
+        assert!(report.ok(), "{:?}", report.diagnostics);
+        let expanded = crate::profile::expand_profile_rules(&profile, &Default::default());
+        let guards: Vec<_> = expanded
+            .rules
+            .iter()
+            .map(|rule| {
+                (
+                    rule.line,
+                    rule.guard
+                        .as_ref()
+                        .map_or(0, |guard| guard.conditions.len()),
+                )
+            })
+            .collect();
+        // Rules keep their YAML lines; the nested list adds a condition.
+        assert_eq!(
+            guards,
+            [(Some(5), 1), (Some(11), 2), (Some(8), 2), (Some(20), 0)]
+        );
+    }
+
+    #[test]
     fn loads_as_a_profile_with_source_lines_and_notes() {
         let options = crate::profile::ParseOptions {
             yaml_config: true,

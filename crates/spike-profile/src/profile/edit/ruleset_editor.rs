@@ -62,7 +62,8 @@ pub fn parse_ruleset_definition(body: &str) -> Result<RulesetDefinition, String>
         .map_err(|_| "invalid ruleset member; edit unknown declarations as text")?;
     let schema =
         crate::profile::lookup_rule_type(&rule.rule_type).ok_or("unknown ruleset rule type")?;
-    if matches!(schema.arity, RuleArity::Final | RuleArity::PolicyOnly) {
+    if matches!(schema.arity, RuleArity::Final | RuleArity::PolicyOnly) || schema.name == "SUB-RULE"
+    {
         return Err("this rule type is not allowed inside a ruleset".into());
     }
     if rule.policy.is_some() {
@@ -585,6 +586,7 @@ mod tests {
         )
         .unwrap();
         assert!(validate_ruleset_source_edit(source, &candidate, "first").is_err());
+        assert!(parse_ruleset_definition("SUB-RULE,(DOMAIN,example.test)").is_err());
     }
 
     #[test]

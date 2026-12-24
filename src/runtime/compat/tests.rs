@@ -1242,6 +1242,36 @@ fn builtin_rulesets_report_their_runtime_limits() {
     assert!(rulesets[1].reason.contains("same-host metadata"));
 }
 
+#[test]
+fn sub_rule_lists_are_active_and_their_rules_are_scanned() {
+    let profile = parse_str(
+        "[Rule]\nSUB-RULE,(DEST-PORT,443),media\nFINAL,DIRECT\n\
+         [Sub Rule media]\nUNKNOWN-TYPE,example.test,DIRECT\nFINAL,DIRECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let findings = capability_registry(&profile);
+
+    assert_finding_status(
+        &findings,
+        CapabilityCategory::Section,
+        "Sub Rule",
+        CapabilityStatus::Active,
+    );
+    assert_finding_status(
+        &findings,
+        CapabilityCategory::Rule,
+        "SUB-RULE",
+        CapabilityStatus::Active,
+    );
+    assert_finding_status(
+        &findings,
+        CapabilityCategory::Rule,
+        "UNKNOWN-TYPE",
+        CapabilityStatus::Unsupported,
+    );
+}
+
 fn assert_finding_status(
     findings: &[CapabilityFinding],
     category: CapabilityCategory,

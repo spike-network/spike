@@ -279,8 +279,8 @@ pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_MAX_EXPANDED_RULE_BYTES, DEFAULT_MAX_RULESET_SOURCE_BYTES,
     DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES, DEFAULT_RULESET_UPDATE_INTERVAL, ExpandOptions,
     ExpandReport, ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, RemoteRuleset,
-    RulesetSourceReference, RulesetSourceReferences, RulesetSourceTypes, builtin_ruleset,
-    collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
+    RuleGuard, RulesetSourceReference, RulesetSourceReferences, RulesetSourceTypes,
+    builtin_ruleset, collect_remote_ruleset_urls, collect_remote_rulesets, expand_profile_rules,
     expand_set_reference, expand_set_reference_from_entry, merge_remote_ruleset,
     resolve_ruleset_local_path, validate_rulesets,
 };

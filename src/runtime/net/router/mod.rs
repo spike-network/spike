@@ -710,11 +710,16 @@ impl Router {
                     ),
                     "temporary set-reference rules are not supported"
                 );
+                anyhow::ensure!(
+                    !parsed.rtype.eq_ignore_ascii_case("SUB-RULE"),
+                    "temporary SUB-RULE rules are not supported"
+                );
                 Ok(ExpandedRule {
                     rule: parsed,
                     origin: format!("temporary rule {}", entry.id),
                     line: None,
                     file: None,
+                    guard: None,
                 })
             })
             .collect::<Result<Vec<_>>>()?;

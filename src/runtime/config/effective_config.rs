@@ -701,7 +701,10 @@ fn effective_rule_providers(profile: &Profile) -> Vec<EffectiveRuleProvider> {
         .map(|name| name.to_ascii_lowercase())
         .collect();
     let mut providers = Vec::new();
-    for section in profile.sections_named("Rule") {
+    let rule_sections = profile
+        .sections_named("Rule")
+        .chain(profile.sections_named("Sub Rule"));
+    for section in rule_sections {
         for entry in &section.entries {
             let Entry::List { value, .. } = entry else {
                 continue;

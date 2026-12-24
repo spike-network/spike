@@ -2,8 +2,8 @@
 //! No resource loading, DNS lookup, or script execution happens here.
 
 use crate::profile::{
-    ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, ParsedRule, parse_rule_line,
-    split_rule_csv,
+    ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, ParsedRule, RuleGuard,
+    parse_rule_line, split_rule_csv,
 };
 use crate::runtime::domain_pattern::DomainWildcardPattern;
 use crate::runtime::network::NetworkExpression;
@@ -105,9 +105,11 @@ impl CompiledRules {
         expanded: Vec<ExpandedRule>,
         scripts: HashMap<String, String>,
     ) -> Self {
-        let effective_final = expanded
-            .iter()
-            .rposition(|expanded| expanded.rule.rtype.eq_ignore_ascii_case("FINAL"));
+        // A FINAL in a sub-rule list only ends that list.
+        let effective_final = expanded.iter().rposition(|expanded| {
+            expanded.guard.is_none() && expanded.rule.rtype.eq_ignore_ascii_case("FINAL")
+        });
+        let mut guards = GuardCache::default();
         let rules: Vec<_> = expanded
             .into_iter()
             .enumerate()
@@ -115,30 +117,43 @@ impl CompiledRules {
                 |(
                     idx,
                     ExpandedRule {
-                        rule, origin, line, ..
+                        rule,
+                        origin,
+                        line,
+                        guard,
+                        ..
                     },
-                )| CompiledMatchRule {
-                    rule_type: rule.rtype.clone(),
-                    raw: rule.raw.clone(),
-                    origin,
-                    line: line.and_then(|line| u32::try_from(line).ok()),
-                    value: rule.value.clone(),
-                    pre_matching: has_flag(&rule.flags, "pre-matching"),
-                    always_capture: rule
-                        .params
-                        .iter()
-                        .find(|(name, value)| {
-                            name.eq_ignore_ascii_case("always-capture") && !value.trim().is_empty()
-                        })
-                        .map(|(_, value)| value.trim().to_string()),
-                    notification: super::notification::RuleNotification::from_rule(&rule),
-                    matcher: if rule.rtype.eq_ignore_ascii_case("FINAL")
+                )| {
+                    let matcher = if guard.is_none()
+                        && rule.rtype.eq_ignore_ascii_case("FINAL")
                         && Some(idx) != effective_final
                     {
                         MatchRule::Skip
                     } else {
                         compile_rule(&rule)
-                    },
+                    };
+                    CompiledMatchRule {
+                        rule_type: rule.rtype.clone(),
+                        raw: rule.raw.clone(),
+                        origin,
+                        line: line.and_then(|line| u32::try_from(line).ok()),
+                        value: rule.value.clone(),
+                        // Validation rejects `pre-matching` in sub-rule lists.
+                        pre_matching: guard.is_none() && has_flag(&rule.flags, "pre-matching"),
+                        always_capture: rule
+                            .params
+                            .iter()
+                            .find(|(name, value)| {
+                                name.eq_ignore_ascii_case("always-capture")
+                                    && !value.trim().is_empty()
+                            })
+                            .map(|(_, value)| value.trim().to_string()),
+                        notification: super::notification::RuleNotification::from_rule(&rule),
+                        matcher: match guard {
+                            Some(guard) => guards.wrap(matcher, guard),
+                            None => matcher,
+                        },
+                    }
                 },
             )
             .collect();
@@ -787,7 +802,54 @@ pub(super) enum MatchRule {
         policy: String,
         accepts_dns_failure: bool,
     },
+    /// A rule from a sub-rule list, which matches only while every
+    /// condition leading to it matches too.
+    Guarded {
+        guards: Arc<[MatchCond]>,
+        inner: Box<MatchRule>,
+    },
     Skip,
+}
+
+/// Compiles each sub-rule guard once. Rules sharing a guard are expanded
+/// together, so the last guard is the only one worth remembering.
+#[derive(Default)]
+struct GuardCache {
+    last: Option<(Arc<RuleGuard>, Arc<[MatchCond]>)>,
+}
+
+impl GuardCache {
+    fn wrap(&mut self, inner: MatchRule, guard: Arc<RuleGuard>) -> MatchRule {
+        if matches!(inner, MatchRule::Skip) {
+            return MatchRule::Skip;
+        }
+        let guards = match &self.last {
+            Some((last, guards)) if Arc::ptr_eq(last, &guard) => Arc::clone(guards),
+            _ => {
+                let guards: Arc<[MatchCond]> = guard
+                    .conditions
+                    .iter()
+                    .map(|condition| {
+                        compile_cond_from_text(condition, InheritedModifiers::default())
+                    })
+                    .collect();
+                self.last = Some((guard, Arc::clone(&guards)));
+                guards
+            }
+        };
+        MatchRule::Guarded {
+            guards,
+            inner: Box::new(inner),
+        }
+    }
+}
+
+/// The rule a sub-rule guard wraps, or the rule itself.
+pub(super) fn unguarded(rule: &MatchRule) -> &MatchRule {
+    match rule {
+        MatchRule::Guarded { inner, .. } => inner,
+        rule => rule,
+    }
 }
 
 /// Condition without policy (logical sub-rules).
@@ -1461,6 +1523,10 @@ pub(super) fn rule_depends_on_destination_ip(rule: &MatchRule) -> bool {
             children.iter().any(cond_depends_on_destination_ip)
         }
         MatchRule::Not { child, .. } => cond_depends_on_destination_ip(child),
+        MatchRule::Guarded { guards, inner } => {
+            rule_depends_on_destination_ip(inner)
+                || guards.iter().any(cond_depends_on_destination_ip)
+        }
         _ => false,
     }
 }
@@ -1491,6 +1557,9 @@ fn rule_observes_process(rule: &MatchRule) -> bool {
             children.iter().any(cond_observes_process)
         }
         MatchRule::Not { child, .. } => cond_observes_process(child),
+        MatchRule::Guarded { guards, inner } => {
+            rule_observes_process(inner) || guards.iter().any(cond_observes_process)
+        }
         _ => false,
     }
 }
@@ -1512,7 +1581,10 @@ fn cond_observes_process(cond: &MatchCond) -> bool {
 pub(super) fn rule_script_names(rule: &MatchRule) -> Vec<&str> {
     let mut names = Vec::new();
     let mut pending = Vec::new();
-    match rule {
+    if let MatchRule::Guarded { guards, .. } = rule {
+        pending.extend(guards.iter());
+    }
+    match unguarded(rule) {
         MatchRule::Script { name, .. } => names.push(name.as_str()),
         MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
             pending.extend(children)
@@ -1564,6 +1636,7 @@ pub(super) fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::Or { policy, .. }
         | MatchRule::Not { policy, .. }
         | MatchRule::Final { policy, .. } => Some(policy),
+        MatchRule::Guarded { inner, .. } => rule_policy(inner),
         MatchRule::Skip => None,
     }
 }
@@ -1599,6 +1672,7 @@ pub(super) fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::Or { .. } => "OR",
         MatchRule::Not { .. } => "NOT",
         MatchRule::Final { .. } => "FINAL",
+        MatchRule::Guarded { inner, .. } => rule_type_name(inner),
         MatchRule::Skip => "SKIP",
     }
 }

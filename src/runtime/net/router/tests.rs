@@ -508,6 +508,7 @@ fn compilation_preserves_expanded_indices_without_runtime_services() {
         origin: "prepared fixture".into(),
         line: Some(100 + index),
         file: Some(PathBuf::from("unavailable-source.list")),
+        guard: None,
     })
     .collect();
     let compiled = CompiledRules::from_expanded_rules(expanded, HashMap::new());
@@ -1301,3 +1302,4 @@ async fn disabled_skip_proxy_preserves_ordered_rules() {
 
 mod domain_matching;
 mod extra;
+mod sub_rule;

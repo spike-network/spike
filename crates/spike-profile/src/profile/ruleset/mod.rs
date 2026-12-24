@@ -10,7 +10,7 @@ use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
-    ParsedRule, invalid_patterns, parse_rule_line, split_rule_csv,
+    ParsedRule, invalid_patterns, parse_rule_line, split_rule_csv, sub_rule_condition,
     validate_expanded_pre_matching_rule,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -152,6 +152,19 @@ pub struct ExpandedRule {
     pub origin: String,
     pub line: Option<usize>,
     pub file: Option<PathBuf>,
+    /// Conditions the rule matches under when it comes from a sub-rule list;
+    /// rules expanded together share one guard.
+    pub guard: Option<Arc<RuleGuard>>,
+}
+
+/// The `SUB-RULE` conditions that lead to a rule in a `[Sub Rule NAME]` list,
+/// outermost first. The rule applies only while all of them match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleGuard {
+    /// The list the rule is written in.
+    pub list: String,
+    /// Rule expressions in parentheses, such as `(DOMAIN-SUFFIX,example.test)`.
+    pub conditions: Vec<String>,
 }
 
 /// One `[Rule]` declaration and the contiguous concrete rules it produced.
@@ -212,6 +225,8 @@ struct ExpansionState {
     source_bytes: usize,
     expanded_rule_bytes: usize,
     budget_exhausted: bool,
+    /// Guard for rules expanded from the sub-rule list being entered.
+    guard: Option<Arc<RuleGuard>>,
 }
 
 /// Expand one RULE-SET / DOMAIN-SET reference outside `[Rule]` while reusing
@@ -372,6 +387,10 @@ fn expand_one(
     if state.budget_exhausted {
         return;
     }
+    if rule.rtype.eq_ignore_ascii_case("SUB-RULE") {
+        expand_sub_rule(profile, rule, site, options, depth, report, state);
+        return;
+    }
     let RuleSite { line, file, module } = site;
     let rule = rule.clone();
 
@@ -409,6 +428,7 @@ fn expand_one(
                     .unwrap_or_else(|| "<profile>".into()),
                 line: Some(line),
                 file: file.map(|p| p.to_path_buf()),
+                guard: None,
             },
         );
         return;
@@ -465,6 +485,7 @@ fn expand_one(
                             origin: origin.clone(),
                             line: Some(index + 1),
                             file: None,
+                            guard: None,
                         },
                     );
                 }
@@ -625,6 +646,7 @@ fn expand_one(
                 origin: format!("remote:{ref_name}"),
                 line: Some(line),
                 file: file.map(|p| p.to_path_buf()),
+                guard: None,
             },
         );
         return;
@@ -640,6 +662,7 @@ fn expand_one(
                 origin: ref_name,
                 line: Some(line),
                 file: file.map(|p| p.to_path_buf()),
+                guard: None,
             },
         );
         return;
@@ -934,11 +957,12 @@ fn push_expanded_rule(
     report: &mut ExpandReport,
     state: &mut ExpansionState,
     options: &ExpandOptions,
-    expanded: ExpandedRule,
+    mut expanded: ExpandedRule,
 ) {
     if state.budget_exhausted {
         return;
     }
+    expanded.guard.clone_from(&state.guard);
     let bytes = expanded_rule_bytes(&expanded);
     let next_bytes = state.expanded_rule_bytes.saturating_add(bytes);
     if next_bytes > options.max_expanded_rule_bytes {
@@ -1085,6 +1109,153 @@ fn expand_set_body_line(
             });
         }
     }
+}
+
+/// Expand the list a `SUB-RULE` enters, in place, with each rule guarded by
+/// the conditions that lead to it. A list whose rules all fail to match lets
+/// matching continue after the `SUB-RULE`.
+fn expand_sub_rule(
+    profile: &Profile,
+    rule: &ParsedRule,
+    site: RuleSite<'_>,
+    options: &ExpandOptions,
+    depth: usize,
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+) {
+    let RuleSite { line, file, .. } = site;
+    let section = if state.guard.is_some() {
+        "Sub Rule"
+    } else {
+        "Rule"
+    };
+    let diagnostic = |severity, message| Diagnostic {
+        severity,
+        message,
+        line: Some(line),
+        file: file.map(Path::to_path_buf),
+        section: Some(section.into()),
+    };
+    if depth > 0 {
+        report.diagnostics.push(diagnostic(
+            Severity::Warning,
+            "SUB-RULE is not supported in a rule set; the set item is left out".into(),
+        ));
+        return;
+    }
+    if let Err(message) = sub_rule_condition(rule) {
+        report
+            .diagnostics
+            .push(diagnostic(Severity::Error, message));
+        return;
+    }
+    let condition = rule.value.as_deref().unwrap_or_default().trim();
+    let Some(name) = rule
+        .policy
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        report.diagnostics.push(diagnostic(
+            Severity::Error,
+            "SUB-RULE requires the name of a [Sub Rule NAME] list".into(),
+        ));
+        return;
+    };
+    let Some(entries) = find_sub_rule(profile, name) else {
+        report.diagnostics.push(diagnostic(
+            Severity::Error,
+            format!("sub-rule list `{name}` is not defined"),
+        ));
+        return;
+    };
+    let key = format!("sub-rule:{}", name.to_ascii_lowercase());
+    if !state.stack.insert(key.clone()) {
+        report.diagnostics.push(diagnostic(
+            Severity::Error,
+            format!("sub-rule list `{name}` enters itself through SUB-RULE"),
+        ));
+        return;
+    }
+
+    let outer = state.guard.clone();
+    let mut conditions = outer
+        .as_ref()
+        .map(|guard| guard.conditions.clone())
+        .unwrap_or_default();
+    conditions.push(condition.to_string());
+    let mut guard = Arc::new(RuleGuard {
+        list: name.to_string(),
+        conditions,
+    });
+    for entry in entries {
+        if state.budget_exhausted {
+            break;
+        }
+        let Entry::List {
+            value,
+            line: item_line,
+            file: item_file,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        let item = match parse_rule_line(value) {
+            Ok(item) => item,
+            Err(message) => {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: format!("invalid rule: {message}"),
+                    line: Some(*item_line),
+                    file: item_file.clone(),
+                    section: Some("Sub Rule".into()),
+                });
+                continue;
+            }
+        };
+        state.guard = Some(Arc::clone(&guard));
+        expand_one(
+            profile,
+            &item,
+            RuleSite {
+                line: *item_line,
+                file: item_file.as_deref(),
+                module: entry.module(),
+            },
+            options,
+            0,
+            report,
+            state,
+        );
+        // Once a nested condition matches, its list decides: when none of its
+        // rules match, the rest of this list is skipped as well.
+        if item.rtype.eq_ignore_ascii_case("SUB-RULE")
+            && sub_rule_condition(&item).is_ok()
+            && let Some(nested) = item.value.as_deref()
+        {
+            let mut conditions = guard.conditions.clone();
+            conditions.push(format!("(NOT,({}))", nested.trim()));
+            guard = Arc::new(RuleGuard {
+                list: guard.list.clone(),
+                conditions,
+            });
+        }
+    }
+    state.guard = outer;
+    state.stack.remove(&key);
+}
+
+fn find_sub_rule<'a>(profile: &'a Profile, name: &str) -> Option<&'a [Entry]> {
+    profile
+        .sections_named("Sub Rule")
+        .find(|section| {
+            section
+                .arg
+                .as_deref()
+                .is_some_and(|arg| arg.trim().eq_ignore_ascii_case(name))
+        })
+        .map(|section| section.entries.as_slice())
 }
 
 /// How a `RULE-SET` source is written as a payload list.
@@ -1347,7 +1518,10 @@ pub fn collect_remote_rulesets(
     default_interval: Duration,
 ) -> Vec<RemoteRuleset> {
     let mut resources = Vec::new();
-    for section in profile.sections_named("Rule") {
+    let rule_sections = profile
+        .sections_named("Rule")
+        .chain(profile.sections_named("Sub Rule"));
+    for section in rule_sections {
         for entry in &section.entries {
             let Entry::List { value, .. } = entry else {
                 continue;
