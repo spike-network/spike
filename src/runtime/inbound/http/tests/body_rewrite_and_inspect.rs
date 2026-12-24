@@ -594,6 +594,116 @@ async fn inspected_http_dial_failure_returns_error_page() {
 }
 
 #[tokio::test]
+async fn inspect_session_closes_the_client_so_a_queued_answer_is_sent() {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
+
+    /// Like a captured TUN flow: writes wait in a queue that only a shutdown
+    /// sends, and dropping the stream discards them.
+    struct QueuedUntilShutdown {
+        inner: tokio::io::DuplexStream,
+        queued: Vec<u8>,
+    }
+
+    impl AsyncRead for QueuedUntilShutdown {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for QueuedUntilShutdown {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.queued.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            while !self.queued.is_empty() {
+                let this = &mut *self;
+                let written =
+                    std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.queued))?;
+                this.queued.drain(..written);
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let harness = TestSnapshotHarness::load(
+        "spike-inspect-close-answer",
+        "[General]\ndns-server=192.0.2.53\n[Rule]\nFINAL,DIRECT\n",
+    )
+    .await;
+    let snapshot = &harness.snapshot;
+    let ctx = harness.http_inbound_ctx();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    let origin_task = tokio::spawn(async move {
+        let (mut stream, _) = origin.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap() == 0 {
+                return;
+            }
+            request.push(byte[0]);
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let server = QueuedUntilShutdown {
+        inner: server,
+        queued: Vec::new(),
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        inspect_plaintext_http_session(
+            &ctx,
+            &snapshot.engine,
+            server,
+            &[],
+            "127.0.0.1:1000".parse().unwrap(),
+            "127.0.0.1",
+            origin_port,
+        ),
+    )
+    .await
+    .expect("the session ends after a closing response");
+    result.unwrap();
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response:?}");
+    assert!(response.ends_with("\r\n\r\nok"), "{response:?}");
+    origin_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn inspect_session_redials_after_a_body_sent_with_a_304() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

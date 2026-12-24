@@ -1217,6 +1217,27 @@ pub(super) async fn inspect_origin_http_requests<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut client = BufferedStream::new(client, &[]);
+    let served =
+        serve_origin_http_requests(ctx, engine, &mut client, peer, host, port, origin_tls).await;
+    // Close the write half before dropping the client: a captured TUN flow
+    // dropped without it is reset, losing an answer still queued to send.
+    let _ = client.shutdown().await;
+    served
+}
+
+async fn serve_origin_http_requests<S>(
+    ctx: &InboundCtx,
+    engine: &Arc<PolicyEngine>,
+    client: &mut BufferedStream<S>,
+    peer: SocketAddr,
+    host: &str,
+    port: u16,
+    origin_tls: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let skip = ctx
         .http_inspect
         .mitm
@@ -1224,7 +1245,6 @@ where
         .is_some_and(|mitm| mitm.skip_server_cert_verify);
     let scheme = if origin_tls { "https" } else { "http" };
     let protocol = if origin_tls { "HTTPS" } else { "HTTP" };
-    let mut client = BufferedStream::new(client, &[]);
     let mut first_request = true;
     // The kept-alive origin, its key and the network path generation it was dialed under.
     let mut reusable_origin: Option<(InspectOriginKey, u64, InspectOriginStream)> = None;
@@ -1246,7 +1266,7 @@ where
         let request_line = lines.next().unwrap_or("");
         let (method, target, version) = parse_request_line(request_line)?;
         if method.eq_ignore_ascii_case("CONNECT") {
-            write_empty_response(&mut client, 400, "Bad Request").await?;
+            write_empty_response(&mut *client, 400, "Bad Request").await?;
             return Ok(());
         }
         let mut headers = parse_request_headers(&lines.collect::<Vec<_>>())?;
@@ -1282,7 +1302,7 @@ where
         }
         let original_request_body = headers.body;
         let mut request_body =
-            take_rewritten_request_body(ctx, &request_url, &mut client, &mut headers).await?;
+            take_rewritten_request_body(ctx, &request_url, &mut *client, &mut headers).await?;
         let original_request_body_consumed =
             request_body.is_some() || !original_request_body.has_body();
         match apply_request_script(
@@ -1329,7 +1349,7 @@ where
         }
         if write_map_local_response(
             ctx,
-            &mut client,
+            &mut *client,
             &method,
             &headers,
             &request_url,
@@ -1413,7 +1433,7 @@ where
                 // report the failure for the connection log.
                 if let Some(policy) = crate::runtime::reject::policy_from_error(&error) {
                     if let Some(response) =
-                        finish_http_reject(&mut client, ctx, &dest_host, &route.policy, policy)
+                        finish_http_reject(&mut *client, ctx, &dest_host, &route.policy, policy)
                             .await?
                     {
                         complete_generated_capture(capture_id, &ctx.http_capture, &response).await;
@@ -1423,7 +1443,7 @@ where
                     let detail = format_error_chain(&error);
                     warn!(error = %detail, policy = %route.policy, "HTTP dial failed");
                     let response = write_error_response(
-                        &mut client,
+                        &mut *client,
                         502,
                         "Bad Gateway",
                         ctx.general.show_error_page,
@@ -1456,7 +1476,7 @@ where
             client.flush().await?;
         }
         if let Err(error) = write_or_forward_request_body(
-            &mut client,
+            &mut *client,
             &mut remote,
             &headers,
             original_request_body,
@@ -1473,7 +1493,7 @@ where
         }
         let response = forward_http_response(
             &mut remote,
-            &mut client,
+            &mut *client,
             &method,
             &version,
             &headers,
@@ -1496,7 +1516,7 @@ where
         };
         match response {
             HttpResponseOutcome::Upgrade => {
-                tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
+                tokio::io::copy_bidirectional(&mut *client, &mut remote).await?;
                 return Ok(());
             }
             HttpResponseOutcome::Complete {
