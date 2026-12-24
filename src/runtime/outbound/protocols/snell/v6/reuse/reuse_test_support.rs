@@ -6,7 +6,7 @@
 
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CHILD_TEST_ENV: &str = "SPIKE_SNELL_REUSE_CHILD_TEST";
 const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,30 +49,24 @@ pub(super) fn in_isolated_process(module: &str, name: &str) -> bool {
     );
     let mut stdout = child.0.stdout.take().expect("capture child output");
     // Drain concurrently so a failure with verbose output cannot fill the
-    // pipe and look like a pool deadlock.
-    let output = std::thread::spawn(move || {
+    // pipe and look like a pool deadlock. The pipe closes when the child exits.
+    let (sent, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut text = String::new();
-        stdout.read_to_string(&mut text).map(|_| text)
+        let _ = sent.send(stdout.read_to_string(&mut text).map(|_| text));
     });
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.0.try_wait().expect("poll isolated reuse test") {
-            break status;
-        }
-        if started.elapsed() >= CHILD_TIMEOUT {
+    let output = match output.recv_timeout(CHILD_TIMEOUT) {
+        Ok(output) => output.expect("read child output"),
+        Err(_) => {
             drop(child);
             let output = output
-                .join()
+                .recv()
                 .expect("join child output reader")
                 .expect("read child output");
             panic!("isolated test {test_name} timed out after {CHILD_TIMEOUT:?}\n{output}");
         }
-        std::thread::sleep(Duration::from_millis(10));
     };
-    let output = output
-        .join()
-        .expect("join child output reader")
-        .expect("read child output");
+    let status = child.0.wait().expect("wait for isolated reuse test");
     assert!(
         status.success(),
         "isolated test {test_name} failed\n{output}"
