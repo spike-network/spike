@@ -1,6 +1,7 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::events::AsyncEventStream;
 use runtime::{ChildGuard, TempRoot, reserve_ports, spike_binary};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -96,25 +97,26 @@ async fn start_throughput_task(api_port: u16, body: &str) -> serde_json::Value {
     serde_json::from_slice(response_body(&response)).unwrap()
 }
 
-async fn wait_for_throughput_task(api_port: u16, id: u64) -> serde_json::Value {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+async fn control_events(api_port: u16, limit: Duration) -> AsyncEventStream {
+    AsyncEventStream::open(&format!("http://127.0.0.1:{api_port}"), None, limit).await
+}
+
+/// The final state of throughput task `id`, as its last event reports it.
+async fn finished_throughput_task(events: &mut AsyncEventStream, id: u64) -> serde_json::Value {
     loop {
-        let request =
-            format!("GET /spike/throughput-tests/{id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let response = raw_control_request(api_port, request.as_bytes()).await;
-        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
-        if matches!(
-            task["status"].as_str(),
-            Some("completed" | "cancelled" | "failed")
-        ) {
-            return task;
+        let event = events.next_event().await;
+        if event["data"]["id"] == id
+            && matches!(
+                event["kind"].as_str(),
+                Some(
+                    "throughput-test.completed"
+                        | "throughput-test.cancelled"
+                        | "throughput-test.failed"
+                )
+            )
+        {
+            return event["data"].clone();
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "throughput task did not finish: {task}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -416,12 +418,14 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
 
     let stalled = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let stalled_port = stalled.local_addr().unwrap().port();
+    let (stalled_accepted, stalled_transfers) = tokio::sync::oneshot::channel();
     let stalled_task = tokio::spawn(async move {
         let mut sockets = Vec::new();
         for _ in 0..2 {
             let (socket, _) = stalled.accept().await.unwrap();
             sockets.push(socket);
         }
+        stalled_accepted.send(()).unwrap();
         std::future::pending::<()>().await;
         drop(sockets);
     });
@@ -504,10 +508,11 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
         .stderr(Stdio::null());
     let mut child = ChildGuard::spawn(&mut command);
     wait_for_listener(&mut child, api_port).await;
+    let mut events = control_events(api_port, Duration::from_secs(15)).await;
 
     let download =
         start_throughput_task(api_port, r#"{"direction":"download","policy":"DIRECT"}"#).await;
-    let download = wait_for_throughput_task(api_port, download["id"].as_u64().unwrap()).await;
+    let download = finished_throughput_task(&mut events, download["id"].as_u64().unwrap()).await;
     assert_eq!(download["status"], "completed");
     assert_eq!(download["bytes"], 2 * 128 * 1024);
     assert!(download["bytes_per_second"].as_u64().unwrap() > 0);
@@ -515,19 +520,21 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
 
     let upload =
         start_throughput_task(api_port, r#"{"direction":"upload","policy":"DIRECT"}"#).await;
-    let upload = wait_for_throughput_task(api_port, upload["id"].as_u64().unwrap()).await;
+    let upload = finished_throughput_task(&mut events, upload["id"].as_u64().unwrap()).await;
     assert_eq!(upload["status"], "completed");
     assert_eq!(upload["bytes"], 64 * 1024);
 
     let limited_body = format!(
         r#"{{"direction":"download","policy":"DIRECT","url":"http://127.0.0.1:{limited_port}/limited","concurrency":2,"duration_ms":60000,"byte_limit":65536}}"#
     );
-    let started = tokio::time::Instant::now();
+    // The byte limit, not the 60 s duration, must end the task: its events
+    // stream gives up after a few seconds.
+    let mut limited_events = control_events(api_port, Duration::from_secs(5)).await;
     let limited = start_throughput_task(api_port, &limited_body).await;
-    let limited = wait_for_throughput_task(api_port, limited["id"].as_u64().unwrap()).await;
+    let limited =
+        finished_throughput_task(&mut limited_events, limited["id"].as_u64().unwrap()).await;
     assert_eq!(limited["status"], "completed");
     assert_eq!(limited["bytes"], 64 * 1024);
-    assert!(started.elapsed() < Duration::from_secs(5));
     limited_task.await.unwrap();
 
     let cancel_body = format!(
@@ -535,12 +542,15 @@ async fn throughput_tasks_use_profile_limits_policy_progress_and_cancellation() 
     );
     let cancelled = start_throughput_task(api_port, &cancel_body).await;
     let cancel_id = cancelled["id"].as_u64().unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), stalled_transfers)
+        .await
+        .expect("both stalled transfers must connect")
+        .unwrap();
     let cancel_request =
         format!("DELETE /spike/throughput-tests/{cancel_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let cancel = raw_control_request(api_port, cancel_request.as_bytes()).await;
     assert!(cancel.starts_with(b"HTTP/1.1 200 OK\r\n"));
-    let cancelled = wait_for_throughput_task(api_port, cancel_id).await;
+    let cancelled = finished_throughput_task(&mut events, cancel_id).await;
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["cancel_requested"], true);
 
@@ -711,6 +721,7 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
         test_body.len(),
         String::from_utf8_lossy(test_body)
     );
+    let mut group_events = control_events(api_port, Duration::from_secs(3)).await;
     let started = raw_control_request(api_port, start_test.as_bytes()).await;
     assert!(started.starts_with(b"HTTP/1.1 202 Accepted\r\n"));
     let started: serde_json::Value = serde_json::from_slice(response_body(&started)).unwrap();
@@ -725,22 +736,10 @@ async fn runtime_enforces_inbound_and_control_boundaries() {
     assert_eq!(started["requested_member"], "REJECT");
     assert_eq!(started["targets"][0], "REJECT");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let completed = loop {
-        let request =
-            format!("GET /spike/group-tests/{task_id} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        let response = raw_control_request(api_port, request.as_bytes()).await;
-        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
-        let task: serde_json::Value = serde_json::from_slice(response_body(&response)).unwrap();
-        if task["status"] == "completed" {
-            break task;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "group test task did not complete: {task}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    let completed = group_events
+        .next_of("group-test.completed", |task| task["id"] == task_id)
+        .await;
+    assert_eq!(completed["status"], "completed");
     assert_eq!(completed["total"], 1);
     assert_eq!(completed["completed"], 1);
     assert_eq!(completed["result_ok"], false);

@@ -4,6 +4,7 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::events::AsyncSse;
 use runtime::{ChildGuard, TempRoot, spike_command};
 use serde_json::Value;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -55,70 +56,35 @@ async fn control_json(port: u16, path: &str) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
-/// Reads `refresh` events from `GET /spike/refresh/stream`.
+/// `refresh` announcements from `GET /spike/refresh/stream`.
 struct RefreshStream {
-    stream: TcpStream,
-    buffer: String,
+    sse: AsyncSse,
+    /// The newest connections revision announced so far.
+    announced: u64,
 }
 
 impl RefreshStream {
     async fn open(port: u16) -> Self {
-        let mut stream = TcpStream::connect(loopback(port)).await.unwrap();
-        stream
-            .write_all(
-                b"GET /spike/refresh/stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        Self {
-            stream,
-            buffer: String::new(),
-        }
+        let url = format!("http://127.0.0.1:{port}/spike/refresh/stream");
+        let sse = AsyncSse::open(&url, None, Duration::from_secs(10)).await;
+        Self { sse, announced: 0 }
     }
 
-    /// The data of the next `refresh` event, or `None` after `wait`.
-    async fn next(&mut self, wait: Duration) -> Option<Value> {
-        let deadline = tokio::time::Instant::now() + wait;
-        loop {
-            if self.buffer.starts_with("HTTP/1.1") {
-                if let Some(end) = self.buffer.find("\r\n\r\n") {
-                    let head: String = self.buffer.drain(..end + 4).collect();
-                    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-                    continue;
-                }
-            } else if let Some(end) = self.buffer.find("\n\n") {
-                let block: String = self.buffer.drain(..end + 2).collect();
-                if let Some(data) = block
-                    .lines()
-                    .find_map(|line| line.strip_prefix("data:"))
-                    .filter(|_| block.contains("event: refresh"))
-                {
-                    return Some(serde_json::from_str(data.trim()).unwrap());
-                }
-                continue;
-            }
-            let mut chunk = [0u8; 1024];
-            let read = tokio::time::timeout_at(deadline, self.stream.read(&mut chunk))
-                .await
-                .ok()?
-                .unwrap();
-            if read == 0 {
-                return None;
-            }
-            self.buffer
-                .push_str(&String::from_utf8_lossy(&chunk[..read]));
-        }
+    /// The revisions of the next announcement.
+    async fn next(&mut self) -> Value {
+        let revisions = self.sse.next_data("refresh").await;
+        let connections = revisions["connections"].as_u64().unwrap();
+        self.announced = self.announced.max(connections);
+        revisions
     }
-}
 
-async fn eventually(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    for _ in 0..100 {
-        if check().await {
-            return;
+    /// Re-evaluates `check` after every announcement until it holds. The
+    /// first evaluation covers a change announced before the call.
+    async fn until(&mut self, mut check: impl AsyncFnMut() -> bool) {
+        while !check().await {
+            self.next().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("timed out waiting for {what}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -167,7 +133,7 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     assert!(summary["http_capture"]["cursor"].as_str().is_some());
     let event_sequence = summary["event_sequence"].as_u64().unwrap();
     let mut refresh = RefreshStream::open(api_port).await;
-    let current = refresh.next(Duration::from_secs(5)).await.unwrap();
+    let current = refresh.next().await;
     assert!(current["connections"].is_u64() && current["http_capture"].is_u64());
     let info = control_json(api_port, "/spike/api").await;
     assert_eq!(info["features"]["refresh_model"], 1);
@@ -198,23 +164,24 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     assert!(established.starts_with(b"HTTP/1.1 200"));
 
     let mut id = 0;
-    eventually("the live connection in the feed", async || {
-        let delta = control_json(
-            api_port,
-            &format!("/spike/connections/changes?since={cursor}"),
-        )
+    refresh
+        .until(async || {
+            let delta = control_json(
+                api_port,
+                &format!("/spike/connections/changes?since={cursor}"),
+            )
+            .await;
+            let live = delta["live"].as_array().unwrap();
+            if live.len() == 1 {
+                assert_eq!(delta["reset"], false);
+                assert_eq!(live[0]["host"], "127.0.0.1");
+                id = live[0]["id"].as_u64().unwrap();
+                true
+            } else {
+                false
+            }
+        })
         .await;
-        let live = delta["live"].as_array().unwrap();
-        if live.len() == 1 {
-            assert_eq!(delta["reset"], false);
-            assert_eq!(live[0]["host"], "127.0.0.1");
-            id = live[0]["id"].as_u64().unwrap();
-            true
-        } else {
-            false
-        }
-    })
-    .await;
     let live_summary = control_json(api_port, "/spike/connections/summary").await;
     assert_eq!(live_summary["live"], 1);
     // The legacy list still reports the same connection.
@@ -229,30 +196,31 @@ async fn summaries_and_the_connection_change_feed_follow_a_live_connection() {
     let mid_cursor = mid["cursor"].as_str().unwrap().to_owned();
     drop(client);
     let _ = release.send(());
-    eventually("the connection to leave live", async || {
-        let delta = control_json(
-            api_port,
-            &format!("/spike/connections/changes?since={mid_cursor}"),
-        )
+    refresh
+        .until(async || {
+            let delta = control_json(
+                api_port,
+                &format!("/spike/connections/changes?since={mid_cursor}"),
+            )
+            .await;
+            if delta["removed_live_ids"].as_array().unwrap().is_empty() {
+                return false;
+            }
+            assert_eq!(delta["removed_live_ids"][0], id);
+            assert_eq!(delta["recent"][0]["id"], id);
+            assert_eq!(delta["recent_ids"][0], id);
+            true
+        })
         .await;
-        if delta["removed_live_ids"].as_array().unwrap().is_empty() {
-            return false;
-        }
-        assert_eq!(delta["removed_live_ids"][0], id);
-        assert_eq!(delta["recent"][0]["id"], id);
-        assert_eq!(delta["recent_ids"][0], id);
-        true
-    })
-    .await;
     origin_task.await.unwrap();
     // The start and the removal were announced on the refresh stream, with
     // a revision at least as new as the feed's cursor.
-    let mut announced = current["connections"].as_u64().unwrap();
-    while let Some(update) = refresh.next(Duration::from_secs(2)).await {
-        announced = announced.max(update["connections"].as_u64().unwrap());
-    }
     let summary = control_json(api_port, "/spike/refresh/summary").await;
-    assert_eq!(announced, summary["connections"]["revision"]);
+    let revision = summary["connections"]["revision"].as_u64().unwrap();
+    while refresh.announced < revision {
+        refresh.next().await;
+    }
+    assert_eq!(refresh.announced, revision);
     // The notifications stay out of the event journal.
     assert!(summary["event_sequence"].as_u64().unwrap() >= event_sequence);
     let events = control_json(api_port, "/spike/events?limit=500").await;

@@ -3,6 +3,7 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use runtime::events::EventStream;
 use runtime::loopback::LoopbackServer;
 use runtime::{DirMode, ReadyMode, RunningSpike, spike_command, stderr};
 use serde_json::Value;
@@ -10,7 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Output;
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 
@@ -161,6 +162,11 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
     assert_eq!(polls.len(), 2);
     assert!(polls.iter().all(|poll| poll["live"][0]["id"] == id));
 
+    let mut events = EventStream::open(
+        runtime.base_url(),
+        Some(CONTROL_PASSWORD),
+        Duration::from_secs(5),
+    );
     let left_url = runtime.base_url().to_string();
     let right_url = runtime.base_url().to_string();
     let left_id = id.to_string();
@@ -193,36 +199,33 @@ fn connection_watch_and_concurrent_kill_enforce_auth_and_close_the_flow() {
         result => panic!("killed tunnel remained readable: {result:?}"),
     }
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let snapshot = connection_snapshot(runtime.base_url());
-        if snapshot["recent"]
+    let finished = events.next_of("connection.finished", |record| record["id"] == id);
+    // The runtime publishes the event after it moves the record to recent.
+    let snapshot = connection_snapshot(runtime.base_url());
+    assert!(
+        snapshot["live"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|record| record["id"] == id)
-        {
-            let record = snapshot["recent"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|record| record["id"] == id)
-                .unwrap();
-            assert_eq!(record["ok"], false);
-            assert_eq!(record["kill_requested"], true);
-            assert!(record["upload_bytes"].as_u64().unwrap() >= 10);
-            assert!(record["download_bytes"].as_u64().unwrap() >= 10);
-            assert!(
-                record["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("killed by control API")
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "killed connection stayed live");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+            .all(|record| record["id"] != id)
+    );
+    let record = snapshot["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .expect("finished connection is listed as recent");
+    assert_eq!(record["ok"], false);
+    assert_eq!(record["kill_requested"], true);
+    assert_eq!(record["upload_bytes"], finished["upload_bytes"]);
+    assert!(record["upload_bytes"].as_u64().unwrap() >= 10);
+    assert!(record["download_bytes"].as_u64().unwrap() >= 10);
+    assert!(
+        record["error"]
+            .as_str()
+            .unwrap()
+            .contains("killed by control API")
+    );
 
     drop(tunnel);
     echo.finish();

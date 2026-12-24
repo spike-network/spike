@@ -11,12 +11,13 @@
 mod runtime;
 
 use axum::http::header::HeaderValue;
+use runtime::events::EventStream;
 use runtime::loopback::{LoopbackServer, accept_within};
 use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CONTROL_PASSWORD: &str = "control-secret";
 const TEST_ORIGIN: &str = "http://127.0.0.1:5173";
@@ -67,6 +68,10 @@ impl RunningSpike {
 
     fn client(&self) -> reqwest::blocking::Client {
         self.inner.client()
+    }
+
+    fn events(&self, limit: Duration) -> EventStream {
+        EventStream::open(&self.base_url, Some(CONTROL_PASSWORD), limit)
     }
 
     fn restart(&mut self) {
@@ -555,7 +560,8 @@ fn rule_notifications_follow_proxy_requests_and_reach_notification_scripts() {
     let client = runtime.client();
     std::fs::write(runtime.root.join("notify.js"),
         "var data = JSON.parse($persistentStore.read('notification-data') || '[]');\n\
-         data.push($event.data); $persistentStore.write(JSON.stringify(data), 'notification-data'); $done();\n",
+         data.push($event.data); $persistentStore.write(JSON.stringify(data), 'notification-data');\n\
+         console.log('notification stored'); $done();\n",
     ).unwrap();
     let profile = runtime.root.join("profile.conf");
     let source = std::fs::read_to_string(&profile).unwrap().replace(
@@ -572,6 +578,7 @@ fn rule_notifications_follow_proxy_requests_and_reach_notification_scripts() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let mut script_events = runtime.events(Duration::from_secs(5));
     for _ in 0..2 {
         let mut stream = TcpStream::connect(runtime.mixed_address).unwrap();
         stream
@@ -599,22 +606,20 @@ fn rule_notifications_follow_proxy_requests_and_reach_notification_scripts() {
     let data = events["events"][0]["data"].clone();
     assert_eq!(data["body"], "Final matched");
     assert!(data["rule"].as_str().unwrap().starts_with("FINAL,REJECT"));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let response: serde_json::Value = serde_json::from_str(&client
-            .post(format!("{}/v1/scripting/evaluate", runtime.base_url))
-            .bearer_auth(CONTROL_PASSWORD).header("content-type", "application/json")
-            .body(r#"{"script_text":"$done(JSON.parse($persistentStore.read('notification-data') || '[]'));"}"#)
-            .send().unwrap().text().unwrap()).unwrap();
-        if response["result"] == serde_json::json!([data]) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "notification script did not receive expected data: {response}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The script logs only after it has stored what it received.
+    script_events.next_of("script.log", |entry| {
+        entry["script"] == "Notify" && entry["content"] == "notification stored"
+    });
+    let response: serde_json::Value = serde_json::from_str(&client
+        .post(format!("{}/v1/scripting/evaluate", runtime.base_url))
+        .bearer_auth(CONTROL_PASSWORD).header("content-type", "application/json")
+        .body(r#"{"script_text":"$done(JSON.parse($persistentStore.read('notification-data') || '[]'));"}"#)
+        .send().unwrap().text().unwrap()).unwrap();
+    assert_eq!(
+        response["result"],
+        serde_json::json!([data]),
+        "notification script did not receive expected data"
+    );
 }
 
 #[test]
@@ -724,18 +729,13 @@ fn policy_metrics_count_live_bytes_survive_reload_and_reset_on_restart() {
         "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
         download + 4
     )));
+    let mut events = runtime.events(Duration::from_secs(5));
     drop(tunnel);
     drop(remote);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let current = metrics();
-        assert_eq!(current["policy_traffic_totals"], expected);
-        if current["connections"]["live"] == 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    events.next_of("connection.finished", |_| true);
+    let current = metrics();
+    assert_eq!(current["policy_traffic_totals"], expected);
+    assert_eq!(current["connections"]["live"], 0);
     runtime.restart();
     let response = runtime
         .client()
@@ -958,27 +958,40 @@ fn socks_udp_interface_metrics_count_both_transports_survive_reload_and_reset_on
     foreign_packet.extend_from_slice(b"foreign");
     foreign.send_to(&foreign_packet, relay).unwrap();
     ingress_bytes += foreign_packet.len();
-    let expected = format!(
-        "surge_interface_in_bytes_total{{interface=\"lo0\"}} {}\n",
-        13 + received + ingress_bytes
-    );
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let text = get(&runtime);
-        if text.contains(&expected) {
-            assert!(text.contains(&format!(
-                "surge_interface_out_bytes_total{{interface=\"lo0\"}} {}\n",
-                12 + sent + egress_bytes
-            )));
-            for (direction, bytes) in [("upload", sent), ("download", received)] {
-                assert!(text.contains(&format!(
-                    "spike_policy_{direction}_bytes_total{{policy=\"DIRECT\"}} {bytes}\n"
-                )));
-            }
-            break;
-        }
-        assert!(Instant::now() < deadline, "{text}");
-        std::thread::sleep(Duration::from_millis(10));
+    // The relay reads its socket in order, so once a later datagram makes the
+    // round trip it has counted every rejected one. A forwarded rejected
+    // datagram would reach the peer before this one.
+    let mut request = header.clone();
+    request.extend_from_slice(b"third");
+    sender.send_to(&request, relay).unwrap();
+    ingress_bytes += request.len();
+    let (bytes, source) = peer.recv_from(&mut buffer).unwrap();
+    assert_eq!(&buffer[..bytes], b"third");
+    peer.send_to(b"reply", source).unwrap();
+    let (bytes, _) = sender.recv_from(&mut buffer).unwrap();
+    assert_eq!(&buffer[10..bytes], b"reply");
+    egress_bytes += bytes;
+    sent += 5;
+    received += 5;
+    let text = get(&runtime);
+    for (direction, bytes) in [
+        ("in", 13 + received + ingress_bytes),
+        ("out", 12 + sent + egress_bytes),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "surge_interface_{direction}_bytes_total{{interface=\"lo0\"}} {bytes}\n"
+            )),
+            "{text}"
+        );
+    }
+    for (direction, bytes) in [("upload", sent), ("download", received)] {
+        assert!(
+            text.contains(&format!(
+                "spike_policy_{direction}_bytes_total{{policy=\"DIRECT\"}} {bytes}\n"
+            )),
+            "{text}"
+        );
     }
     assert_eq!(get_connections(), connections_before);
     peer.set_read_timeout(Some(Duration::from_millis(50)))
