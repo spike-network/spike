@@ -363,6 +363,7 @@ async fn macos_tcp_fast_open_handles_backpressure_cancelled_read_and_metering() 
     );
     let (mut peer, _) = listener.accept().await.unwrap();
     let payload = vec![0x5a; 1024 * 1024];
+    let (backpressured, wait_backpressure) = tokio::sync::oneshot::channel();
     let exchange = async {
         let client = async {
             let first = stream
@@ -374,14 +375,20 @@ async fn macos_tcp_fast_open_handles_backpressure_cancelled_read_and_metering() 
                 .await
                 .unwrap();
             assert!((1..=4).contains(&first));
-            stream.write_all(&payload[first..]).await.unwrap();
+            {
+                // The peer reads nothing yet, so the rest cannot fit in the socket buffers.
+                let mut rest = std::pin::pin!(stream.write_all(&payload[first..]));
+                assert!(futures_util::poll!(rest.as_mut()).is_pending());
+                backpressured.send(()).unwrap();
+                rest.await.unwrap();
+            }
             stream.shutdown().await.unwrap();
             let mut reply = Vec::new();
             stream.read_to_end(&mut reply).await.unwrap();
             assert_eq!(reply, b"reply");
         };
         let server = async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            wait_backpressure.await.unwrap();
             let mut received = Vec::new();
             peer.read_to_end(&mut received).await.unwrap();
             assert_eq!(received, payload);
