@@ -59,13 +59,13 @@ pub fn asn_db_path(cache_root: &Path) -> PathBuf {
     absolute_override("SPIKE_ASN_DB").unwrap_or_else(|| cache_root.join("GeoLite2-ASN.mmdb"))
 }
 
-pub(crate) fn cache_refresh_after(path: &Path, interval: Duration) -> Duration {
+/// Time left at `now` until the file at `path` is older than `interval`.
+/// A missing file is due immediately.
+pub(crate) fn cache_refresh_after(path: &Path, interval: Duration, now: SystemTime) -> Duration {
     let Ok(modified) = path.metadata().and_then(|metadata| metadata.modified()) else {
         return Duration::ZERO;
     };
-    let age = SystemTime::now()
-        .duration_since(modified)
-        .unwrap_or_default();
+    let age = now.duration_since(modified).unwrap_or_default();
     interval.saturating_sub(age)
 }
 
@@ -297,7 +297,7 @@ pub(crate) fn geodata_refresh_after<'a>(
     .filter_map(|(database, (url, loaded), path)| {
         let url = url.filter(|url| !url.is_empty())?;
         let remaining = if loaded {
-            cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL)
+            cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL, SystemTime::now())
         } else {
             Duration::ZERO
         };

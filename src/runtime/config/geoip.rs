@@ -10,6 +10,7 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tracing::{info, warn};
 
 pub(crate) use crate::runtime::provider::refresh::{
@@ -441,8 +442,8 @@ pub(crate) async fn load_geoip_with_bundled(
         }
     };
 
-    let refresh_due =
-        cached.is_none() || cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL).is_zero();
+    let refresh_due = cached.is_none()
+        || cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL, SystemTime::now()).is_zero();
     if refresh_if_due
         && !disable_auto_update
         && let Some(url) = maxmind_url.filter(|url| !url.is_empty())
@@ -460,7 +461,8 @@ pub(crate) async fn load_geoip_with_bundled(
     if refresh_if_due
         && !disable_auto_update
         && let Some(url) = asn_url.filter(|url| !url.is_empty())
-        && (force_refresh || cache_refresh_after(&asn_path, GEOIP_REFRESH_INTERVAL).is_zero())
+        && (force_refresh
+            || cache_refresh_after(&asn_path, GEOIP_REFRESH_INTERVAL, SystemTime::now()).is_zero())
         && let Err(error) = download_db(url, &asn_path, "GeoLite2-ASN.mmdb", fetch_policy).await
     {
         warn!(%error, url = %crate::runtime::provider::remote_cache::display_remote_resource(url), "ASN database download failed");
@@ -766,20 +768,19 @@ mod tests {
             rand::random::<u128>()
         ));
         let file = std::fs::File::create(&path).unwrap();
-        let now = std::time::SystemTime::now();
+        let now = std::time::UNIX_EPOCH + day * 365;
         let remaining: Vec<_> = [2, 7, 8]
             .into_iter()
             .map(|days| {
                 file.set_modified(now - day * days).unwrap();
-                cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL)
+                cache_refresh_after(&path, GEOIP_REFRESH_INTERVAL, now)
             })
             .collect();
         drop(file);
         std::fs::remove_file(path).unwrap();
 
         assert_eq!(GEOIP_REFRESH_INTERVAL, day * 7);
-        assert!(remaining[0] > day * 4);
-        assert!(remaining[0] <= day * 5);
+        assert_eq!(remaining[0], day * 5);
         assert_eq!(remaining[1], std::time::Duration::ZERO);
         assert_eq!(remaining[2], std::time::Duration::ZERO);
     }
