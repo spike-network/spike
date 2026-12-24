@@ -396,9 +396,17 @@ impl ControlPlane {
             cache_writes: false,
             ..Default::default()
         };
-        if provider.type_name == "map-local" {
-            // Mapped responses may be binary and use their own size bound.
-            opts.max_bytes = crate::runtime::http_inspect::map_local::MAX_MAP_LOCAL_BYTES;
+        let geosite = provider.type_name == "ruleset"
+            && provider
+                .ruleset_types
+                .iter()
+                .any(|rtype| rtype == "GEOSITE");
+        if provider.type_name == "map-local" || geosite {
+            // Mapped responses and domain databases may be binary; mapped
+            // responses use their own size bound.
+            if provider.type_name == "map-local" {
+                opts.max_bytes = crate::runtime::http_inspect::map_local::MAX_MAP_LOCAL_BYTES;
+            }
             let (body, _) = crate::runtime::provider::remote_cache::load_bytes_with_policy(
                 &provider.source,
                 &base_dir,
@@ -419,6 +427,17 @@ impl ControlPlane {
                     )
                 )
             })?;
+            if geosite {
+                crate::profile::GeoSiteDatabase::decode(body.as_slice()).map_err(|error| {
+                    anyhow::anyhow!(
+                        "provider {} returned an invalid GEOSITE database from {}: {error}",
+                        provider.id,
+                        crate::runtime::provider::remote_cache::display_remote_resource(
+                            &provider.source
+                        )
+                    )
+                })?;
+            }
             fetched.body = Some(body);
             return Ok(fetched);
         }

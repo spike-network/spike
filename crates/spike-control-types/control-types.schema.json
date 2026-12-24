@@ -5291,14 +5291,14 @@
       "type": "object"
     },
     "ControlRuleSetMatch": {
-      "description": "The entry that matched inside one RULE-SET or DOMAIN-SET.",
+      "description": "The entry that matched inside one RULE-SET, DOMAIN-SET or GEOSITE category.",
       "properties": {
         "entry": {
           "description": "The set line as written, without the inherited policy.",
           "type": "string"
         },
         "line": {
-          "description": "Line of `entry` inside the set.",
+          "description": "Line of `entry` inside the set; absent for a GEOSITE database entry.",
           "format": "uint",
           "minimum": 0,
           "type": [
@@ -5307,11 +5307,11 @@
           ]
         },
         "source": {
-          "description": "Set reference: built-in name, URL, inline `[Ruleset]` name, or path.",
+          "description": "Set reference: built-in name, URL, inline `[Ruleset]` name, or path;\nfor `GEOSITE`, the category as written.",
           "type": "string"
         },
         "type": {
-          "description": "`RULE-SET` or `DOMAIN-SET`.",
+          "description": "`RULE-SET`, `DOMAIN-SET` or `GEOSITE`.",
           "type": "string"
         }
       },

@@ -117,6 +117,8 @@ pub static GENERAL_KEYS: &[GeneralKeySpec] = &[
     // --- GeoIP ---
     GeneralKeySpec::all("geoip-maxmind-url", GeneralValueKind::String),
     GeneralKeySpec::all("asn-maxmind-url", GeneralValueKind::String),
+    // Spike extension: the domain database GEOSITE rules expand from.
+    GeneralKeySpec::all("geosite-url", GeneralValueKind::String),
     GeneralKeySpec::all("disable-geoip-db-auto-update", GeneralValueKind::Bool),
     // --- UDP / QUIC / ICMP ---
     GeneralKeySpec::all(

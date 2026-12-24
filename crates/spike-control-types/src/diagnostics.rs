@@ -185,16 +185,17 @@ pub struct ControlRuleSource {
     pub sets: Vec<ControlRuleSetMatch>,
 }
 
-/// The entry that matched inside one RULE-SET or DOMAIN-SET.
+/// The entry that matched inside one RULE-SET, DOMAIN-SET or GEOSITE category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ControlRuleSetMatch {
-    /// `RULE-SET` or `DOMAIN-SET`.
+    /// `RULE-SET`, `DOMAIN-SET` or `GEOSITE`.
     #[serde(rename = "type")]
     pub set_type: String,
-    /// Set reference: built-in name, URL, inline `[Ruleset]` name, or path.
+    /// Set reference: built-in name, URL, inline `[Ruleset]` name, or path;
+    /// for `GEOSITE`, the category as written.
     pub source: String,
-    /// Line of `entry` inside the set.
+    /// Line of `entry` inside the set; absent for a GEOSITE database entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
     /// The set line as written, without the inherited policy.

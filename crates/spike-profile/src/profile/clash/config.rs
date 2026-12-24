@@ -10,6 +10,11 @@ use super::yaml::{self, Node, YamlError};
 use super::{dns, group, rule, rule_set};
 use std::net::IpAddr;
 
+/// The domain database YAML configurations read `GEOSITE` rules from when
+/// `geox-url.geosite` is not set.
+const DEFAULT_GEOSITE_URL: &str =
+    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat";
+
 /// Whether `text` is a YAML configuration rather than a profile.
 ///
 /// Its first line that is not blank, a comment or a document marker starts
@@ -62,7 +67,7 @@ pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
         ),
     })?;
     let mut out = Output::new();
-    general(&mut top, &root, &mut out)?;
+    let geosite_set = general(&mut top, &root, &mut out)?;
     dns::convert(&mut top, &root, &mut out)?;
     let names = group::convert(&mut top, &mut out)?;
     let rule_sets = rule_set::convert(&mut top, &mut out)?;
@@ -73,14 +78,26 @@ pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
         &|name| rule_sets.rule(name),
         &mut out,
     )?;
+    if let Some(line) = out.geosite().filter(|_| !geosite_set) {
+        out.push(
+            GENERAL,
+            line,
+            format!("geosite-url = {DEFAULT_GEOSITE_URL}"),
+        );
+        out.note(
+            line,
+            GENERAL,
+            "`geox-url.geosite` is not set; `GEOSITE` rules read the default database",
+        );
+    }
     for (line, message) in top.unread() {
         out.note(line, GENERAL, message);
     }
     Ok(out.finish())
 }
 
-/// Listeners, logging and databases.
-fn general(top: &mut Fields<'_>, root: &Node, out: &mut Output) -> Result<(), YamlError> {
+/// Listeners, logging and databases; whether `geox-url.geosite` is set.
+fn general(top: &mut Fields<'_>, root: &Node, out: &mut Output) -> Result<bool, YamlError> {
     let allow_lan = top
         .flag("allow-lan")
         .map_err(field_error(root, "allow-lan"))?;
@@ -194,16 +211,22 @@ fn general(top: &mut Fields<'_>, root: &Node, out: &mut Output) -> Result<(), Ya
         );
     }
     let geox = root.get("geox-url");
+    let mut geosite_set = false;
     if let Some(mut urls) = top
         .map("geox-url", "geox-url.")
         .map_err(field_error(root, "geox-url"))?
     {
-        for (key, setting) in [("mmdb", "geoip-maxmind-url"), ("asn", "asn-maxmind-url")] {
+        for (key, setting) in [
+            ("mmdb", "geoip-maxmind-url"),
+            ("asn", "asn-maxmind-url"),
+            ("geosite", "geosite-url"),
+        ] {
             let url = urls.nonempty(key).map_err(|message| YamlError {
                 line: geox.map_or(1, |node| line_of(node, key)),
                 message,
             })?;
             if let Some(url) = url {
+                geosite_set |= key == "geosite";
                 let line = geox.map_or(1, |node| line_of(node, key));
                 let entry = format!("{setting} = {}", url.trim());
                 if fits_line(&entry) {
@@ -221,7 +244,7 @@ fn general(top: &mut Fields<'_>, root: &Node, out: &mut Output) -> Result<(), Ya
             out.note(line, GENERAL, message);
         }
     }
-    Ok(())
+    Ok(geosite_set)
 }
 
 #[cfg(test)]
@@ -321,6 +344,7 @@ ipv6 = true
 dns-server = 192.0.2.53
 encrypted-dns-server = https://dns.example.test/dns-query, tls://192.0.2.54:853
 always-real-ip = *.lan, example.test, *.example.test
+geosite-url = https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
 [Proxy]
 HK 01 = ss, 203.0.113.1, 8388, encrypt-method=aes-128-gcm, password=mock-pass, udp-relay=true
 JP， 02 = trojan, 203.0.113.2, 443, password=mock-secret, sni=example.test, underlying-proxy=HK 01
@@ -334,6 +358,7 @@ sub = select, policy-path=https://example.test/sub.yaml, update-interval=3600, e
 [Rule]
 DOMAIN-SUFFIX,example.test,Proxy
 DOMAIN,direct.example.test,DIRECT
+GEOSITE,example,Proxy
 IP-CIDR,192.0.2.0/24,Auto,no-resolve
 RULE-SET,LAN,DIRECT
 OR,((DEST-PORT,22),(DEST-PORT,2222)),REJECT
@@ -394,8 +419,8 @@ peer = (public-key=bW9jay1wdWJsaWMta2V5LW1vY2stcHVibGljLWtleS0x, allowed-ips="0.
                 ),
                 (
                     75,
-                    RULE,
-                    "the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                    GENERAL,
+                    "`geox-url.geosite` is not set; `GEOSITE` rules read the default database"
                 ),
                 (
                     80,
@@ -473,7 +498,9 @@ rules:
         let converted = convert_config(sample).unwrap();
         assert_eq!(
             converted.text,
-            "[Rule]\n\
+            "[General]\n\
+             geosite-url = https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat\n\
+             [Rule]\n\
              RULE-SET,\"https://rules.example.test/ads,list.yaml\",REJECT,update-interval=86400\n\
              RULE-SET,./ruleset/lan.yaml,DIRECT,no-resolve\n\
              RULE-SET,./LAN,DIRECT\n\
@@ -483,7 +510,8 @@ rules:
              FINAL,DIRECT\n\
              [Ruleset inline-list]\n\
              DOMAIN-SUFFIX,example.test\n\
-             DEST-PORT,8080\n"
+             DEST-PORT,8080\n\
+             GEOSITE,mock\n"
         );
         let notes: Vec<_> = converted
             .notes
@@ -499,7 +527,7 @@ rules:
                 ),
                 (
                     23,
-                    "rule provider `inline list`: the item is left out: `GEOSITE` rules are not supported"
+                    "`geox-url.geosite` is not set; `GEOSITE` rules read the default database"
                 ),
                 (
                     28,
@@ -854,13 +882,13 @@ sub-rules:
   media list:
     - DOMAIN-SUFFIX,video.example.test,Proxy
     - SUB-RULE,(DST-PORT,443),secure
-    - GEOSITE,example,Proxy
+    - IN-TYPE,HTTP,Proxy
     - MATCH,DIRECT
     - DOMAIN,late.example.test,Proxy
   secure:
     - IP-CIDR,192.0.2.0/24,Proxy,no-resolve
   empty:
-    - GEOSITE,example,Proxy
+    - IN-TYPE,HTTP,Proxy
   broken: text
 rules:
   - SUB-RULE,(AND,((DOMAIN-SUFFIX,example.test),(NETWORK,TCP))),media list
@@ -899,7 +927,7 @@ rules:
                 (
                     7,
                     "Sub Rule",
-                    "sub-rule list `media list`: the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                    "sub-rule list `media list`: the rule `IN-TYPE,HTTP,Proxy` is left out: `IN-TYPE` rules are not supported"
                 ),
                 (
                     9,
@@ -909,7 +937,7 @@ rules:
                 (
                     13,
                     "Sub Rule",
-                    "sub-rule list `empty`: the rule `GEOSITE,example,Proxy` is left out: `GEOSITE` rules are not supported"
+                    "sub-rule list `empty`: the rule `IN-TYPE,HTTP,Proxy` is left out: `IN-TYPE` rules are not supported"
                 ),
                 (
                     14,
@@ -953,6 +981,127 @@ rules:
         assert_eq!(
             guards,
             [(Some(5), 1), (Some(11), 2), (Some(8), 2), (Some(20), 0)]
+        );
+    }
+
+    #[test]
+    fn converts_geosite_rules() {
+        use crate::profile::{ExpandOptions, GeoSiteDatabase, GeoSiteKind, encode_geosite_list};
+        let sample = r#"geox-url:
+  geosite: https://rules.example.test/geosite.dat
+sub-rules:
+  media:
+    - GEOSITE,video@ads,REJECT
+rule-providers:
+  inline:
+    type: inline
+    behavior: classical
+    payload:
+      - GEOSITE,mock
+rules:
+  - GEOSITE,Example,DIRECT
+  - GEOSITE,!example,DIRECT
+  - GEOSITE,,DIRECT
+  - AND,((GEOSITE,example),(NETWORK,UDP)),REJECT
+  - SUB-RULE,(GEOSITE,example),media
+  - SUB-RULE,(NETWORK,TCP),media
+  - RULE-SET,inline,DIRECT
+  - MATCH,DIRECT
+"#;
+        let converted = convert_config(sample).unwrap();
+        assert_eq!(
+            converted.text,
+            "[General]\n\
+             geosite-url = https://rules.example.test/geosite.dat\n\
+             [Rule]\n\
+             GEOSITE,Example,DIRECT\n\
+             SUB-RULE,(PROTOCOL,TCP),media\n\
+             RULE-SET,inline,DIRECT\n\
+             FINAL,DIRECT\n\
+             [Ruleset inline]\n\
+             GEOSITE,mock\n\
+             [Sub Rule media]\n\
+             GEOSITE,video@ads,REJECT\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    14,
+                    "the rule `GEOSITE,!example,DIRECT` is left out: negated `GEOSITE` categories are not supported"
+                ),
+                (
+                    15,
+                    "the rule `GEOSITE,,DIRECT` is left out: GEOSITE `` has no category"
+                ),
+                (
+                    16,
+                    "the rule `AND,((GEOSITE,example),(NETWORK,UDP)),REJECT` is left out: `GEOSITE` is supported only as a rule of its own"
+                ),
+                (
+                    17,
+                    "the rule `SUB-RULE,(GEOSITE,example),media` is left out: `GEOSITE` is supported only as a rule of its own"
+                ),
+            ]
+        );
+
+        // The converted rules read the categories of the configured database.
+        let profile = crate::profile::parse_str(
+            sample,
+            &crate::profile::ParseOptions {
+                yaml_config: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report = crate::profile::validate(&profile, &Default::default());
+        assert!(report.ok(), "{:?}", report.diagnostics);
+        let database = encode_geosite_list(&[
+            ("EXAMPLE", &[(GeoSiteKind::Suffix, "example.test", &[])]),
+            (
+                "video",
+                &[
+                    (GeoSiteKind::Full, "ads.video.example.test", &["ads"]),
+                    (GeoSiteKind::Full, "video.example.test", &[]),
+                ],
+            ),
+            ("mock", &[(GeoSiteKind::Keyword, "mock", &[])]),
+        ]);
+        let options = ExpandOptions {
+            geosite: [(
+                "https://rules.example.test/geosite.dat".to_string(),
+                GeoSiteDatabase::decode(database).unwrap(),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let expanded = crate::profile::expand_profile_rules(&profile, &options);
+        assert!(
+            expanded
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.severity != crate::profile::Severity::Error),
+            "{:?}",
+            expanded.diagnostics
+        );
+        let rules: Vec<_> = expanded
+            .rules
+            .iter()
+            .map(|rule| (rule.line, rule.rule.raw.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                (Some(13), "DOMAIN-SUFFIX,example.test,DIRECT"),
+                (Some(5), "DOMAIN,ads.video.example.test,REJECT"),
+                (Some(11), "DOMAIN-KEYWORD,mock,DIRECT"),
+                (Some(20), "FINAL,DIRECT"),
+            ]
         );
     }
 

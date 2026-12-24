@@ -5,18 +5,23 @@
 //! - Inline: `[Ruleset Name]` referenced as `RULE-SET,Name,POLICY`
 //! - Built-ins: `SYSTEM`, `LAN` (not expanded from disk)
 //! - Remote `http(s)://` URLs: fetched when `remote_texts` is provided (runtime)
+//! - `GEOSITE,CATEGORY,POLICY`: the category's domains in the `geosite-url`
+//!   database, when the runtime provides it in `geosite`
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
-    ParsedRule, invalid_patterns, parse_rule_line, split_rule_csv, sub_rule_condition,
-    validate_expanded_pre_matching_rule,
+    ParsedRule, geosite_category, invalid_patterns, parse_rule_line, quote_rule_value,
+    split_rule_csv, sub_rule_condition, validate_expanded_pre_matching_rule,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod geosite;
+pub use geosite::{GeoSiteDatabase, GeoSiteDomain, GeoSiteEntry, GeoSiteKind, encode_geosite_list};
 
 /// Built-in ruleset names that do not map to files.
 pub const BUILTIN_RULESETS: &[&str] = &["SYSTEM", "LAN"];
@@ -124,6 +129,9 @@ pub struct ExpandOptions {
     pub max_total_source_bytes: usize,
     /// Maximum aggregate bytes retained in emitted rule text and origins.
     pub max_expanded_rule_bytes: usize,
+    /// Loaded `geosite-url` databases keyed by source: the URL as written or
+    /// the canonical local path.
+    pub geosite: HashMap<String, GeoSiteDatabase>,
 }
 
 impl Default for ExpandOptions {
@@ -140,6 +148,7 @@ impl Default for ExpandOptions {
             max_source_bytes: DEFAULT_MAX_RULESET_SOURCE_BYTES,
             max_total_source_bytes: DEFAULT_MAX_TOTAL_RULESET_SOURCE_BYTES,
             max_expanded_rule_bytes: DEFAULT_MAX_EXPANDED_RULE_BYTES,
+            geosite: HashMap::new(),
         }
     }
 }
@@ -178,13 +187,14 @@ pub struct ExpandedRuleDeclaration {
     pub rules: std::ops::Range<usize>,
 }
 
-/// One expanded RULE-SET / DOMAIN-SET reference and the contiguous concrete
-/// rules it produced, nested references included.
+/// One expanded RULE-SET / DOMAIN-SET / GEOSITE reference and the contiguous
+/// concrete rules it produced, nested references included.
 #[derive(Debug, Clone)]
 pub struct ExpandedSetScope {
-    /// `RULE-SET` or `DOMAIN-SET`, as written.
+    /// `RULE-SET` or `DOMAIN-SET` as written, or `GEOSITE`.
     pub rtype: String,
-    /// Reference value: built-in name, URL, inline name, or local path.
+    /// Reference value: built-in name, URL, inline name, local path, or
+    /// GEOSITE category as written.
     pub source: String,
     /// Line of the reference: in the profile for top-level references,
     /// otherwise inside the enclosing set.
@@ -214,6 +224,9 @@ pub struct ExpandReport {
     pub loaded_files: Vec<PathBuf>,
     /// Actual local UTF-8 contents read during this expansion, keyed by canonical path.
     pub loaded_local_texts: HashMap<PathBuf, Arc<str>>,
+    /// `geosite-url` databases GEOSITE rules need, keyed like
+    /// [`ExpandOptions::geosite`]. Remote ones are also in `remote_rulesets`.
+    pub geosite_sources: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -227,6 +240,8 @@ struct ExpansionState {
     budget_exhausted: bool,
     /// Guard for rules expanded from the sub-rule list being entered.
     guard: Option<Arc<RuleGuard>>,
+    /// The `geosite-url` source, once looked up.
+    geosite_source: Option<Option<String>>,
 }
 
 /// Expand one RULE-SET / DOMAIN-SET reference outside `[Rule]` while reusing
@@ -389,6 +404,10 @@ fn expand_one(
     }
     if rule.rtype.eq_ignore_ascii_case("SUB-RULE") {
         expand_sub_rule(profile, rule, site, options, depth, report, state);
+        return;
+    }
+    if rule.rtype.eq_ignore_ascii_case("GEOSITE") {
+        expand_geosite(profile, rule, site, options, depth, report, state);
         return;
     }
     let RuleSite { line, file, module } = site;
@@ -1111,6 +1130,174 @@ fn expand_set_body_line(
     }
 }
 
+/// The `geosite-url` database GEOSITE rules read: the last `[General]`
+/// setting, as a URL or a canonical local path.
+fn geosite_source(profile: &Profile, base_dir: &Path) -> Option<String> {
+    let entry = profile
+        .sections_named("General")
+        .flat_map(|section| &section.entries)
+        .filter(|entry| {
+            entry.kv_or_named().is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("geosite-url") && !value.trim().is_empty()
+            })
+        })
+        .last()?;
+    let (_, value) = entry.kv_or_named()?;
+    let value = value.trim();
+    let source = if looks_like_url(value) {
+        value.to_owned()
+    } else {
+        let path = resolve_path(base_dir, entry.file().map(PathBuf::as_path), value);
+        path.canonicalize()
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(source)
+}
+
+/// Expand `GEOSITE,CATEGORY[@ATTRIBUTE...],POLICY` into the domain rules of
+/// the category: exact names become `DOMAIN`, domains `DOMAIN-SUFFIX`,
+/// keywords `DOMAIN-KEYWORD` and patterns `DOMAIN-REGEX`. Until the runtime
+/// provides the database the rule is kept as written.
+fn expand_geosite(
+    profile: &Profile,
+    rule: &ParsedRule,
+    site: RuleSite<'_>,
+    options: &ExpandOptions,
+    depth: usize,
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+) {
+    let RuleSite { line, file, module } = site;
+    let diagnostic = |severity, message: String| Diagnostic {
+        severity,
+        message,
+        line: Some(line),
+        file: file.map(Path::to_path_buf),
+        section: Some("Rule".into()),
+    };
+    // Profile rules report problems as errors; a set item that cannot be
+    // expanded is left out with a warning.
+    let fail = |report: &mut ExpandReport, message: String| {
+        report.diagnostics.push(if depth > 0 {
+            diagnostic(
+                Severity::Warning,
+                format!("{message}; the set item is left out"),
+            )
+        } else {
+            diagnostic(Severity::Error, message)
+        });
+    };
+    let spec = rule.value.as_deref().unwrap_or_default();
+    let (category, attributes) = match geosite_category(spec) {
+        Ok(parsed) => parsed,
+        // Rule validation reports a profile rule's invalid value.
+        Err(message) if depth > 0 => return fail(report, message),
+        Err(_) => return,
+    };
+    let Some(policy) = rule.policy.clone() else {
+        return fail(report, format!("GEOSITE `{spec}` missing policy"));
+    };
+    let source = state
+        .geosite_source
+        .get_or_insert_with(|| geosite_source(profile, &options.base_dir))
+        .clone();
+    let Some(source) = source else {
+        return fail(
+            report,
+            format!("GEOSITE `{spec}` needs a `geosite-url` database in [General]"),
+        );
+    };
+    record_source_reference(report, source.clone(), "GEOSITE", module);
+    report.geosite_sources.insert(source.clone());
+    if looks_like_url(&source) {
+        merge_remote_ruleset(
+            &mut report.remote_rulesets,
+            &source,
+            Some(options.remote_update_interval),
+        );
+    }
+    let Some(database) = options.geosite.get(&source) else {
+        report.diagnostics.push(diagnostic(
+            Severity::Info,
+            format!("GEOSITE database not loaded: {source}"),
+        ));
+        push_expanded_rule(
+            report,
+            state,
+            options,
+            ExpandedRule {
+                rule: rule.clone(),
+                origin: format!("geosite:{category}"),
+                line: Some(line),
+                file: file.map(Path::to_path_buf),
+                guard: None,
+            },
+        );
+        return;
+    };
+    let domains = match database.domains(&category, &attributes) {
+        None => {
+            return fail(
+                report,
+                format!("GEOSITE category `{category}` is not in the database"),
+            );
+        }
+        Some(Err(message)) => {
+            report.failed_sources.insert(source);
+            report.diagnostics.push(diagnostic(
+                Severity::Error,
+                format!("GEOSITE database cannot be read: {message}"),
+            ));
+            return;
+        }
+        Some(Ok(domains)) => domains,
+    };
+    if domains.is_empty() {
+        report.diagnostics.push(diagnostic(
+            Severity::Warning,
+            format!("GEOSITE `{spec}` matches no database entries"),
+        ));
+    }
+    let start = report.rules.len();
+    let origin = format!("geosite:{category}");
+    for domain in domains {
+        if state.budget_exhausted {
+            break;
+        }
+        let rtype = domain.kind.rule_type();
+        let child = ParsedRule {
+            rtype: rtype.to_owned(),
+            raw: format!("{rtype},{},{policy}", quote_rule_value(&domain.value)),
+            value: Some(domain.value),
+            policy: Some(policy.clone()),
+            flags: rule.flags.clone(),
+            params: Vec::new(),
+        };
+        if let Some(message) = invalid_patterns(&child).into_iter().next() {
+            report.diagnostics.push(diagnostic(
+                Severity::Warning,
+                format!("GEOSITE `{spec}`: {message}; the entry is left out"),
+            ));
+            continue;
+        }
+        push_expanded_rule(
+            report,
+            state,
+            options,
+            ExpandedRule {
+                rule: child,
+                origin: origin.clone(),
+                line: Some(line),
+                file: file.map(Path::to_path_buf),
+                guard: None,
+            },
+        );
+    }
+    record_set_scope(report, "GEOSITE", spec, line, depth, start);
+}
+
 /// Expand the list a `SUB-RULE` enters, in place, with each rule guarded by
 /// the conditions that lead to it. A list whose rules all fail to match lets
 /// matching continue after the `SUB-RULE`.
@@ -1512,12 +1699,14 @@ pub fn validate_rulesets(profile: &Profile, options: &ExpandOptions) -> Vec<Diag
     diagnostics
 }
 
-/// Collect remote RULE-SET / DOMAIN-SET resources and their effective refresh interval.
+/// Collect remote RULE-SET / DOMAIN-SET resources and their effective refresh
+/// interval, and the remote `geosite-url` database when a rule uses GEOSITE.
 pub fn collect_remote_rulesets(
     profile: &Profile,
     default_interval: Duration,
 ) -> Vec<RemoteRuleset> {
     let mut resources = Vec::new();
+    let mut uses_geosite = false;
     let rule_sections = profile
         .sections_named("Rule")
         .chain(profile.sections_named("Sub Rule"));
@@ -1529,6 +1718,14 @@ pub fn collect_remote_rulesets(
             let Ok(parsed) = parse_rule_line(value) else {
                 continue;
             };
+            if parsed.rtype.eq_ignore_ascii_case("GEOSITE") && !uses_geosite {
+                uses_geosite = true;
+                if let Some(url) =
+                    geosite_source(profile, Path::new(".")).filter(|source| looks_like_url(source))
+                {
+                    merge_remote_ruleset(&mut resources, &url, Some(default_interval));
+                }
+            }
             if !parsed.rtype.eq_ignore_ascii_case("RULE-SET")
                 && !parsed.rtype.eq_ignore_ascii_case("DOMAIN-SET")
             {

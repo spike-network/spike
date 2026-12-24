@@ -1730,8 +1730,17 @@ async fn snapshot_loads_a_yaml_configuration_with_its_providers() {
     )
     .unwrap();
     std::fs::write(
+        fixture.0.join("geosite.dat"),
+        crate::profile::encode_geosite_list(&[(
+            "example",
+            &[(crate::profile::GeoSiteKind::Suffix, "geo.test", &[])],
+        )]),
+    )
+    .unwrap();
+    std::fs::write(
         &path,
         r#"mixed-port: 7890
+geox-url: {geosite: geosite.dat}
 dns:
   nameserver: [192.0.2.53]
   fake-ip-filter: ["+.example.test"]
@@ -1830,6 +1839,7 @@ rules:
             "DOMAIN-SUFFIX,example.test,Proxy",
             "RULE-SET,LAN,DIRECT",
             "OR,((DEST-PORT,25),(DEST-PORT,465)),REJECT",
+            "GEOSITE,example,DIRECT",
             "FINAL,Proxy",
         ]
     );
@@ -1850,8 +1860,8 @@ rules:
     assert_eq!(policy("a.one.example.test", 443), "Proxy");
     assert_eq!(policy("img12.example.test", 443), "DIRECT");
     assert_eq!(policy("img.example.test", 443), "Proxy");
+    assert_eq!(policy("a.geo.test", 443), "DIRECT");
+    assert_eq!(policy("other.test", 443), "Proxy");
     let notes = &snapshot.profile.conversion_notes;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].line, Some(40));
-    assert!(notes[0].message.contains("GEOSITE"), "{notes:?}");
+    assert!(notes.is_empty(), "{notes:?}");
 }

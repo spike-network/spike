@@ -1302,4 +1302,5 @@ async fn disabled_skip_proxy_preserves_ordered_rules() {
 
 mod domain_matching;
 mod extra;
+mod geosite;
 mod sub_rule;

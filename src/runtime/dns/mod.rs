@@ -94,7 +94,8 @@ use self::tproxy_socket::TproxyUdpReplyPool;
 #[cfg(target_os = "linux")]
 use self::tproxy_socket::{recv_tproxy_udp, send_udp_reply_from, set_bool_socket_option};
 use crate::profile::{
-    Entry, ExpandOptions, Profile, Severity, expand_set_reference, host_set_reference,
+    Entry, ExpandOptions, GeoSiteDatabase, Profile, Severity, expand_set_reference,
+    host_set_reference,
 };
 use crate::runtime::DEFAULT_UDP_SESSION_IDLE_TIMEOUT;
 use crate::runtime::domain_pattern::DomainWildcardPattern;

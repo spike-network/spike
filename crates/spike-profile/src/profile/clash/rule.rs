@@ -6,7 +6,7 @@ use super::fields::Fields;
 use super::group::{Names, Target};
 use super::output::{Output, RULE, SUB_RULE, fits_line, line_of, section_name};
 use super::yaml::{Node, YamlError};
-use crate::profile::rule_schema::domain_regex_error;
+use crate::profile::rule_schema::{domain_regex_error, geosite_category, quote_rule_value};
 
 /// Rule types whose condition reads the same in a profile.
 const SAME: &[&str] = &[
@@ -267,6 +267,8 @@ fn rule(text: &str, context: &Context<'_>) -> Result<Converted, String> {
             SetUse::Rule { condition, params } => (condition, params),
             SetUse::Never => return Ok(Converted::Never),
         }
+    } else if kind == "GEOSITE" {
+        (geosite(payload)?, String::new())
     } else {
         (condition(kind, payload)?, String::new())
     };
@@ -323,12 +325,25 @@ pub(super) fn member(text: &str) -> Result<String, String> {
     let kind = fields[0].trim().to_ascii_uppercase();
     let payload = fields.get(1).map_or("", |payload| payload.trim());
     let no_resolve = no_resolve(fields.get(2..).unwrap_or_default())?;
+    if kind == "GEOSITE" {
+        return geosite(payload);
+    }
     let condition = condition(&kind, payload)?;
     Ok(if no_resolve && RESOLVING.contains(&kind.as_str()) {
         format!("{condition},no-resolve")
     } else {
         condition
     })
+}
+
+/// `GEOSITE,CATEGORY[@ATTRIBUTE...]` reads the same in a profile, as a rule or
+/// a rule set item of its own; a profile cannot negate a category.
+fn geosite(payload: &str) -> Result<String, String> {
+    if payload.starts_with('!') {
+        return Err("negated `GEOSITE` categories are not supported".into());
+    }
+    geosite_category(payload)?;
+    Ok(format!("GEOSITE,{payload}"))
 }
 
 /// The profile condition of one rule, without its target.
@@ -354,7 +369,7 @@ fn condition(kind: &str, payload: &str) -> Result<String, String> {
         },
         "DOMAIN-REGEX" => domain_regex(payload),
         "AND" | "OR" | "NOT" => logical(kind, payload),
-        "RULE-SET" => Err("`RULE-SET` is supported only as a rule of its own".into()),
+        "RULE-SET" | "GEOSITE" => Err(format!("`{kind}` is supported only as a rule of its own")),
         other => Err(format!("`{other}` rules are not supported")),
     }
 }
@@ -365,15 +380,7 @@ fn domain_regex(pattern: &str) -> Result<String, String> {
     if let Some(error) = domain_regex_error(pattern) {
         return Err(error);
     }
-    let pattern = if !pattern.contains([',', '(', ')', '=', '"', '\'']) {
-        pattern.to_owned()
-    } else if !pattern.contains('\'') {
-        format!("'{pattern}'")
-    } else {
-        let escaped = pattern.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    };
-    Ok(format!("DOMAIN-REGEX,{pattern}"))
+    Ok(format!("DOMAIN-REGEX,{}", quote_rule_value(pattern)))
 }
 
 /// Port lists separated by `/`; each item is a port or a range.

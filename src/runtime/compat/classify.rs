@@ -260,6 +260,11 @@ pub(super) const GENERAL_SPECS: &[CapabilitySpec] = &[
         "configures the opt-in control API at process start, including native and compatible active-database GeoIP lookups",
     ),
     spec(
+        &["geosite-url"],
+        Active,
+        "names the domain database GEOSITE rules expand from; remote databases are cached and refreshed like rule sets",
+    ),
+    spec(
         &["proxy-restricted-to-lan"],
         Active,
         "restricts explicit proxy clients to loopback and private networks",
@@ -440,6 +445,11 @@ pub(super) const RULE_SPECS: &[CapabilitySpec] = &[
         &["SUB-RULE"],
         Active,
         "enters a [Sub Rule NAME] list when its single parenthesized condition matches; RULE-SET and DOMAIN-SET conditions, set items and temporary rules are rejected",
+    ),
+    spec(
+        &["GEOSITE"],
+        Active,
+        "expands a category of the [General] geosite-url domain database into DOMAIN, DOMAIN-SUFFIX, DOMAIN-KEYWORD and DOMAIN-REGEX rules; @attribute filters are supported, negated categories, logical nesting, SUB-RULE conditions and temporary rules are rejected",
     ),
     spec(
         &["GEOIP", "IP-ASN"],
@@ -1566,6 +1576,7 @@ pub(super) fn rule_modifier_classification(rule_type: &str, name: &str) -> Class
                     | "DOMAIN-KEYWORD"
                     | "DOMAIN-WILDCARD"
                     | "DOMAIN-REGEX"
+                    | "GEOSITE"
                     | "URL-REGEX"
             ) =>
         {
@@ -1581,6 +1592,7 @@ pub(super) fn rule_modifier_classification(rule_type: &str, name: &str) -> Class
                     | "DOMAIN-KEYWORD"
                     | "DOMAIN-WILDCARD"
                     | "DOMAIN-REGEX"
+                    | "GEOSITE"
                     | "IP-CIDR"
                     | "IP-CIDR6"
                     | "GEOIP"

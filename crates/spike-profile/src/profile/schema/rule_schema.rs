@@ -62,6 +62,9 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema::value_policy("DOMAIN-KEYWORD", &["extended-matching"]),
     RuleTypeSchema::value_policy("DOMAIN-WILDCARD", &["extended-matching"]),
     RuleTypeSchema::value_policy("DOMAIN-REGEX", &["extended-matching"]),
+    // GEOSITE,CATEGORY[@ATTRIBUTE...],POLICY — a category of the
+    // `geosite-url` database, expanded into domain rules.
+    RuleTypeSchema::value_policy("GEOSITE", &["extended-matching"]),
     RuleTypeSchema::new(
         "DOMAIN-SET",
         RuleArity::SetRef,
@@ -124,6 +127,7 @@ const PRE_MATCHING_RULE_TYPES: &[&str] = &[
     "DOMAIN-KEYWORD",
     "DOMAIN-WILDCARD",
     "DOMAIN-REGEX",
+    "GEOSITE",
     "DOMAIN-SET",
     "IP-CIDR",
     "IP-CIDR6",
@@ -498,7 +502,7 @@ pub(crate) fn sub_rule_condition(rule: &ParsedRule) -> Result<ParsedRule, String
     let kind = parts.first().copied().unwrap_or_default();
     if matches!(
         kind.to_ascii_uppercase().as_str(),
-        "RULE-SET" | "DOMAIN-SET" | "FINAL" | "MATCH" | "SUB-RULE"
+        "RULE-SET" | "DOMAIN-SET" | "GEOSITE" | "FINAL" | "MATCH" | "SUB-RULE"
     ) {
         return Err(format!("SUB-RULE condition cannot be a {kind} rule"));
     }
@@ -939,6 +943,40 @@ pub fn domain_regex_error(pattern: &str) -> Option<String> {
     ))
 }
 
+/// The category and attributes of a `GEOSITE` value written as
+/// `CATEGORY[@ATTRIBUTE...]`, lowercased. Empty attributes are dropped.
+pub fn geosite_category(value: &str) -> Result<(String, Vec<String>), String> {
+    let value = value.trim();
+    if value.starts_with('!') {
+        return Err(format!(
+            "GEOSITE `{value}`: negated categories are not supported"
+        ));
+    }
+    let mut parts = value.split('@');
+    let category = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    if category.is_empty() {
+        return Err(format!("GEOSITE `{value}` has no category"));
+    }
+    let attributes = parts
+        .map(|attribute| attribute.trim().to_ascii_lowercase())
+        .filter(|attribute| !attribute.is_empty())
+        .collect();
+    Ok((category, attributes))
+}
+
+/// A rule value as written in a rule line: quoted when it holds a character
+/// that would split it into fields or read as a parameter.
+pub fn quote_rule_value(value: &str) -> String {
+    if !value.contains([',', '(', ')', '=', '"', '\'']) {
+        value.to_owned()
+    } else if !value.contains('\'') {
+        format!("'{value}'")
+    } else {
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+}
+
 /// Patterns in a rule, including the rules nested in `AND`, `OR` and `NOT`,
 /// that cannot be compiled and would never match.
 pub fn invalid_patterns(rule: &ParsedRule) -> Vec<String> {
@@ -959,6 +997,14 @@ fn collect_invalid_patterns(
     let rule_type = rule_type.to_ascii_uppercase();
     if rule_type == "DOMAIN-REGEX" {
         messages.extend(domain_regex_error(value));
+        return;
+    }
+    if rule_type == "GEOSITE" {
+        if depth > 0 {
+            messages.push("GEOSITE cannot be used inside AND, OR or NOT".into());
+        } else if let Err(message) = geosite_category(value) {
+            messages.push(message);
+        }
         return;
     }
     if depth >= 16 || !matches!(rule_type.as_str(), "AND" | "OR" | "NOT") {

@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(members[9], ok(11, "IP-CIDR,203.0.113.0/24,no-resolve"));
         assert_eq!(members[10], ok(12, "OR,((DEST-PORT,80),(DEST-PORT,443))"));
         assert!(members[11].1.is_err());
-        assert!(members[12].1.is_err());
+        assert_eq!(members[12], ok(14, "GEOSITE,mock"));
         assert_eq!(members[13].0, 15);
         assert!(members[13].1.is_err());
         assert_eq!(

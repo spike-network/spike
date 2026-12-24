@@ -2,7 +2,7 @@
 
 use super::LoadedRulesetSources;
 use crate::profile::{
-    Entry, ExpandOptions, ExpandReport, Profile, Severity, expand_profile_rules,
+    Entry, ExpandOptions, ExpandReport, GeoSiteDatabase, Profile, Severity, expand_profile_rules,
     expand_set_reference_from_entry, host_set_reference, merge_remote_ruleset,
 };
 use crate::runtime::provider::refresh::{
@@ -81,6 +81,7 @@ fn expand_resources(
             report.diagnostics.extend(host.diagnostics);
             report.failed_sources.extend(host.failed_sources);
             report.remote_refs.extend(host.remote_refs);
+            report.geosite_sources.extend(host.geosite_sources);
             for (source, types) in host.source_types {
                 report.source_types.entry(source).or_default().extend(types);
             }
@@ -194,13 +195,30 @@ async fn load_inner(
         {
             break report;
         }
+        ensure_geosite_sources_are_not_rule_sets(&report)?;
         let pending: Vec<_> = report
             .remote_rulesets
             .iter()
-            .filter(|resource| !options.remote_texts.contains_key(&resource.url))
+            .filter(|resource| {
+                !options.remote_texts.contains_key(&resource.url)
+                    && !report.geosite_sources.contains(&resource.url)
+            })
             .cloned()
             .collect();
-        if pending.is_empty() {
+        let pending_geosite: Vec<_> = report
+            .geosite_sources
+            .iter()
+            .filter(|source| !options.geosite.contains_key(*source))
+            .map(|source| {
+                let interval = report
+                    .remote_rulesets
+                    .iter()
+                    .find(|resource| resource.url == *source)
+                    .and_then(|resource| resource.update_interval);
+                (source.clone(), interval)
+            })
+            .collect();
+        if pending.is_empty() && pending_geosite.is_empty() {
             break report;
         }
         if options.remote_texts.len().saturating_add(pending.len()) > MAX_REMOTE_RULESET_DOCUMENTS {
@@ -223,22 +241,11 @@ async fn load_inner(
                 )
                 .await;
                 if let Some(progress) = progress {
-                    progress(ControlProviderRefreshItem {
-                        joined: false,
-                        provider_id: provider_id("ruleset", "", &url),
-                        status: if result.is_ok() {
-                            ControlProviderRefreshItemStatus::Succeeded
-                        } else {
-                            ControlProviderRefreshItemStatus::Failed
-                        },
-                        error: result.as_ref().err().map(|error| {
-                            bounded_provider_refresh_item_error(format!("{safe_url}: {error:#}"))
-                        }),
-                        error_code: result
-                            .as_ref()
-                            .err()
-                            .and_then(crate::runtime::user_error::status_error_code),
-                    });
+                    progress(ruleset_progress_item(
+                        &url,
+                        &safe_url,
+                        result.as_ref().err(),
+                    ));
                 }
                 (url, safe_url, result)
             }
@@ -260,6 +267,54 @@ async fn load_inner(
                 Err(e) => {
                     tracing::error!(url = %safe_url, error = %e, "ruleset load failed");
                     load_errors.push(format!("{safe_url}: {e:#}"));
+                }
+            }
+        }
+        for (source, interval) in pending_geosite {
+            let safe_source = remote_cache::display_remote_resource(&source);
+            let result = remote_cache::load_bytes_with_policy(
+                &source,
+                &base_dir,
+                "ruleset",
+                "ruleset",
+                interval.unwrap_or(Duration::MAX),
+                &remote_opts,
+                fetch_policy,
+            )
+            .await
+            .and_then(|(bytes, path)| {
+                let database = GeoSiteDatabase::decode(bytes)
+                    .map_err(|error| anyhow::anyhow!("invalid GEOSITE database: {error}"))?;
+                Ok((database, path))
+            });
+            let remote = remote_cache::looks_like_url(&source);
+            if remote && let Some(progress) = progress {
+                progress(ruleset_progress_item(
+                    &source,
+                    &safe_source,
+                    result.as_ref().err(),
+                ));
+            }
+            match result {
+                Ok((database, path)) => {
+                    info!(
+                        url = %safe_source,
+                        path = %path.display(),
+                        categories = database.category_count(),
+                        "GEOSITE database loaded"
+                    );
+                    total_bytes = total_bytes.saturating_add(database.bytes().len());
+                    if total_bytes > MAX_REMOTE_RULESET_BYTES {
+                        bail!(
+                            "remote ruleset source byte limit exceeded ({MAX_REMOTE_RULESET_BYTES})"
+                        );
+                    }
+                    options.geosite.insert(source, database);
+                    loaded += usize::from(remote);
+                }
+                Err(e) => {
+                    tracing::error!(url = %safe_source, error = %e, "GEOSITE database load failed");
+                    load_errors.push(format!("{safe_source}: {e:#}"));
                 }
             }
         }
@@ -346,8 +401,44 @@ async fn load_inner(
         resources: report.remote_rulesets.clone(),
         source_references: report.source_references.clone(),
         local_texts: report.loaded_local_texts.clone(),
+        geosite: options.geosite,
     };
     Ok((report, sources, loaded))
+}
+
+fn ruleset_progress_item(
+    url: &str,
+    safe_url: &str,
+    error: Option<&anyhow::Error>,
+) -> ControlProviderRefreshItem {
+    ControlProviderRefreshItem {
+        joined: false,
+        provider_id: provider_id("ruleset", "", url),
+        status: if error.is_none() {
+            ControlProviderRefreshItemStatus::Succeeded
+        } else {
+            ControlProviderRefreshItemStatus::Failed
+        },
+        error: error
+            .map(|error| bounded_provider_refresh_item_error(format!("{safe_url}: {error:#}"))),
+        error_code: error.and_then(crate::runtime::user_error::status_error_code),
+    }
+}
+
+/// A database is binary and cannot also be read as a rule set.
+fn ensure_geosite_sources_are_not_rule_sets(report: &ExpandReport) -> Result<()> {
+    for source in &report.geosite_sources {
+        let Some(types) = report.source_types.get(source) else {
+            continue;
+        };
+        if let Some(other) = types.iter().find(|rtype| *rtype != "GEOSITE") {
+            bail!(
+                "{} is the geosite-url database and cannot also be a {other} source",
+                remote_cache::display_remote_resource(source)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Left-out rule set items logged one by one; the rest are counted.

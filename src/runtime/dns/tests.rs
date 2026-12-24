@@ -702,7 +702,13 @@ fn editor_host_sets_use_loaded_contents_and_reject_unknown_local_sources() {
         Arc::<str>::from("frozen.example.test\n"),
     )]);
     let config = DnsConfig::from_profile(&profile, false, false, None)
-        .with_loaded_host_set_mappings(&profile, fixture.0.clone(), &HashMap::new(), &local)
+        .with_loaded_host_set_mappings(
+            &profile,
+            fixture.0.clone(),
+            &HashMap::new(),
+            &local,
+            &HashMap::new(),
+        )
         .unwrap();
     assert_eq!(config.host_mappings.len(), 1);
     assert_eq!(config.host_mappings[0].pattern, "frozen.example.test");
@@ -712,12 +718,18 @@ fn editor_host_sets_use_loaded_contents_and_reject_unknown_local_sources() {
                 &profile,
                 fixture.0.clone(),
                 &HashMap::new(),
-                &HashMap::new()
+                &HashMap::new(),
+                &HashMap::new(),
             )
             .is_err()
     );
     let ordinary = DnsConfig::from_profile(&profile, false, false, None)
-        .with_host_set_mappings(&profile, fixture.0.clone(), &HashMap::new())
+        .with_host_set_mappings(
+            &profile,
+            fixture.0.clone(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
         .unwrap();
     assert_eq!(ordinary.host_mappings[0].pattern, "changed.example.test");
     assert_eq!(
@@ -763,7 +775,12 @@ fn host_sets_expand_domain_rules_in_declaration_order() {
     );
     let resolver = DnsResolver::new(
         DnsConfig::from_profile(&profile, false, false, None)
-            .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new())
+            .with_host_set_mappings(
+                &profile,
+                std::env::temp_dir(),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
             .unwrap(),
     );
     assert!(matches!(
@@ -778,6 +795,69 @@ fn host_sets_expand_domain_rules_in_declaration_order() {
         resolver.host_lookup("child.exact.set.test"),
         HostLookup::None { .. }
     ));
+}
+
+#[test]
+fn host_sets_expand_geosite_categories_into_domain_patterns() {
+    use crate::profile::{GeoSiteDatabase, GeoSiteKind, encode_geosite_list};
+    let profile = parse_str(
+        "[General]\n\
+         geosite-url = https://geo.example.test/geosite.dat\n\
+         [Ruleset Local]\n\
+         GEOSITE,mock\n\
+         [Host]\n\
+         RULE-SET:Local = 192.0.2.9\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let database = encode_geosite_list(&[(
+        "mock",
+        &[
+            (GeoSiteKind::Full, "exact.geo.test", &[]),
+            (GeoSiteKind::Suffix, "suffix.geo.test", &[]),
+            (GeoSiteKind::Keyword, "needle", &[]),
+            // Host patterns cannot hold a regular expression.
+            (GeoSiteKind::Regex, r"^cdn\d+\.geo\.test$", &[]),
+        ],
+    )]);
+    let geosite = HashMap::from([(
+        "https://geo.example.test/geosite.dat".to_string(),
+        GeoSiteDatabase::decode(database).unwrap(),
+    )]);
+    let config = DnsConfig::from_profile(&profile, false, false, None)
+        .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new(), &geosite)
+        .unwrap();
+    assert_eq!(
+        config
+            .host_mappings
+            .iter()
+            .map(|mapping| mapping.pattern.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "exact.geo.test",
+            "suffix.geo.test",
+            "*.suffix.geo.test",
+            "*needle*"
+        ]
+    );
+    // Without the database the set cannot be expanded, which fails visibly.
+    let error = DnsConfig::from_profile(&profile, false, false, None)
+        .with_host_set_mappings(
+            &profile,
+            std::env::temp_dir(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("GEOSITE database is unavailable"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1369,7 +1449,12 @@ async fn host_set_alias_maps_every_set_domain_like_a_single_alias() {
     )
     .unwrap();
     let mut config = DnsConfig::from_profile(&profile, false, false, None)
-        .with_host_set_mappings(&profile, std::env::temp_dir(), &HashMap::new())
+        .with_host_set_mappings(
+            &profile,
+            std::env::temp_dir(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
         .unwrap();
     config.servers = vec![upstream_address];
     config.use_system_resolvers = false;

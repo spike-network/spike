@@ -1369,3 +1369,350 @@ fn remote_inventory_includes_sets_in_sub_rule_lists() {
     assert_eq!(resources.len(), 1);
     assert_eq!(resources[0].url, "https://example.test/media.list");
 }
+
+const GEOSITE_URL: &str = "https://geo.example.test/geosite.dat";
+
+fn geosite_database() -> GeoSiteDatabase {
+    GeoSiteDatabase::decode(encode_geosite_list(&[
+        (
+            "MOCK",
+            &[
+                (GeoSiteKind::Full, "a.example.test", &[]),
+                (GeoSiteKind::Suffix, "example.test", &["ads"]),
+                (GeoSiteKind::Keyword, "mock", &["ads", "cn"]),
+                (GeoSiteKind::Regex, r"^ad\d{1,3}\.example\.test$", &[]),
+                (GeoSiteKind::Regex, "(?=lookahead)", &[]),
+            ],
+        ),
+        ("empty", &[]),
+    ]))
+    .unwrap()
+}
+
+fn geosite_options() -> ExpandOptions {
+    ExpandOptions {
+        geosite: HashMap::from([(GEOSITE_URL.to_string(), geosite_database())]),
+        ..Default::default()
+    }
+}
+
+fn diagnostic_messages(report: &ExpandReport) -> Vec<(Severity, Option<usize>, &str)> {
+    report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.severity,
+                diagnostic.line,
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn geosite_categories_expand_into_domain_rules_in_place() {
+    let profile = crate::profile::parse_physical_str(&format!(
+        "[General]\ngeosite-url = {GEOSITE_URL}\n\
+         [Rule]\n\
+         DOMAIN,first.example.test,DIRECT\n\
+         GEOSITE,Mock,Proxy,extended-matching\n\
+         GEOSITE,mock@ADS@cn,REJECT\n\
+         FINAL,DIRECT\n"
+    ))
+    .unwrap();
+    let report = expand_profile_rules(&profile, &geosite_options());
+    let rules: Vec<_> = report
+        .rules
+        .iter()
+        .map(|rule| (rule.line, rule.origin.as_str(), rule.rule.raw.as_str()))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            (Some(4), "<string>", "DOMAIN,first.example.test,DIRECT"),
+            (Some(5), "geosite:mock", "DOMAIN,a.example.test,Proxy"),
+            (Some(5), "geosite:mock", "DOMAIN-SUFFIX,example.test,Proxy"),
+            (Some(5), "geosite:mock", "DOMAIN-KEYWORD,mock,Proxy"),
+            (
+                Some(5),
+                "geosite:mock",
+                r"DOMAIN-REGEX,'^ad\d{1,3}\.example\.test$',Proxy"
+            ),
+            (Some(6), "geosite:mock", "DOMAIN-KEYWORD,mock,REJECT"),
+            (Some(7), "<string>", "FINAL,DIRECT"),
+        ]
+    );
+    let regex = &report.rules[4].rule;
+    assert_eq!(regex.value.as_deref(), Some(r"^ad\d{1,3}\.example\.test$"));
+    assert_eq!(regex.policy.as_deref(), Some("Proxy"));
+    assert_eq!(regex.flags, ["extended-matching"]);
+    assert!(report.rules[5].rule.flags.is_empty());
+    // The entry a domain rule cannot hold is left out with a warning.
+    assert_eq!(
+        diagnostic_messages(&report)
+            .into_iter()
+            .filter(|(severity, ..)| *severity != Severity::Info)
+            .collect::<Vec<_>>(),
+        [(
+            Severity::Warning,
+            Some(5),
+            "GEOSITE `Mock`: DOMAIN-REGEX pattern `(?=lookahead)` is not a valid regular \
+             expression: look-around, including look-ahead and look-behind, is not supported; the entry is left out"
+        )]
+    );
+    let scopes: Vec<_> = report
+        .set_scopes
+        .iter()
+        .map(|scope| {
+            (
+                scope.rtype.as_str(),
+                scope.source.as_str(),
+                scope.line,
+                scope.rules.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            ("GEOSITE", "Mock", 5, 1..5),
+            ("GEOSITE", "mock@ADS@cn", 6, 5..6)
+        ]
+    );
+    assert_eq!(report.geosite_sources, BTreeSet::from([GEOSITE_URL.into()]));
+    assert_eq!(report.remote_rulesets.len(), 1);
+    assert_eq!(report.remote_rulesets[0].url, GEOSITE_URL);
+    assert!(report.remote_refs.is_empty());
+    assert!(report.source_references.contains_key(GEOSITE_URL));
+}
+
+#[test]
+fn geosite_rules_wait_for_the_database_like_unfetched_sets() {
+    let profile = crate::profile::parse_physical_str(&format!(
+        "[General]\ngeosite-url = {GEOSITE_URL}\n[Rule]\nGEOSITE,mock,Proxy\nFINAL,DIRECT\n"
+    ))
+    .unwrap();
+    let report = expand_profile_rules(&profile, &ExpandOptions::default());
+    assert_eq!(
+        diagnostic_messages(&report),
+        [(
+            Severity::Info,
+            Some(4),
+            "GEOSITE database not loaded: https://geo.example.test/geosite.dat"
+        )]
+    );
+    let raws: Vec<_> = report
+        .rules
+        .iter()
+        .map(|rule| rule.rule.raw.as_str())
+        .collect();
+    assert_eq!(raws, ["GEOSITE,mock,Proxy", "FINAL,DIRECT"]);
+    assert_eq!(
+        collect_remote_rulesets(&profile, Duration::from_secs(300)),
+        [RemoteRuleset {
+            url: GEOSITE_URL.into(),
+            update_interval: Some(Duration::from_secs(300)),
+        }]
+    );
+    // A database that no rule uses is not downloaded.
+    let unused = crate::profile::parse_physical_str(&format!(
+        "[General]\ngeosite-url = {GEOSITE_URL}\n[Rule]\nFINAL,DIRECT\n"
+    ))
+    .unwrap();
+    assert!(collect_remote_rulesets(&unused, Duration::from_secs(300)).is_empty());
+}
+
+#[test]
+fn geosite_problems_are_errors_in_the_profile_and_warnings_in_sets() {
+    let profile = crate::profile::parse_physical_str(&format!(
+        "[General]\ngeosite-url = {GEOSITE_URL}\n\
+         [Ruleset Members]\n\
+         GEOSITE,missing\n\
+         GEOSITE,!mock\n\
+         GEOSITE,mock\n\
+         [Rule]\n\
+         GEOSITE,missing,Proxy\n\
+         GEOSITE,mock@nothing,Proxy\n\
+         RULE-SET,Members,DIRECT\n"
+    ))
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            ..geosite_options()
+        },
+    );
+    let messages: Vec<_> = diagnostic_messages(&report)
+        .into_iter()
+        .filter(|(severity, ..)| *severity != Severity::Info)
+        .filter(|(.., message)| !message.contains("look-around"))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (
+                Severity::Error,
+                Some(8),
+                "GEOSITE category `missing` is not in the database"
+            ),
+            (
+                Severity::Warning,
+                Some(9),
+                "GEOSITE `mock@nothing` matches no database entries"
+            ),
+            (
+                Severity::Warning,
+                Some(4),
+                "GEOSITE category `missing` is not in the database; the set item is left out"
+            ),
+            (
+                Severity::Warning,
+                Some(5),
+                "GEOSITE `!mock`: negated categories are not supported; the set item is left out"
+            ),
+        ]
+    );
+    // The set's usable category still expands, with the set's policy.
+    assert_eq!(
+        report
+            .rules
+            .iter()
+            .map(|rule| rule.rule.raw.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "DOMAIN,a.example.test,DIRECT",
+            "DOMAIN-SUFFIX,example.test,DIRECT",
+            "DOMAIN-KEYWORD,mock,DIRECT",
+            r"DOMAIN-REGEX,'^ad\d{1,3}\.example\.test$',DIRECT",
+        ]
+    );
+
+    let without_database = crate::profile::parse_physical_str(
+        "[Ruleset Members]\nGEOSITE,mock\n[Rule]\nGEOSITE,mock,Proxy\nRULE-SET,Members,DIRECT\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &without_database,
+        &ExpandOptions {
+            expand_local: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        diagnostic_messages(&report),
+        [
+            (
+                Severity::Error,
+                Some(4),
+                "GEOSITE `mock` needs a `geosite-url` database in [General]"
+            ),
+            (
+                Severity::Warning,
+                Some(2),
+                "GEOSITE `mock` needs a `geosite-url` database in [General]; the set item is left out"
+            ),
+        ]
+    );
+    assert!(report.rules.is_empty());
+}
+
+#[test]
+fn geosite_rules_cannot_be_negated_nested_or_used_as_conditions() {
+    let profile = crate::profile::parse_physical_str(&format!(
+        "[General]\ngeosite-url = {GEOSITE_URL}\n\
+         [Sub Rule media]\n\
+         GEOSITE,mock,Proxy\n\
+         [Rule]\n\
+         GEOSITE,!mock,Proxy\n\
+         GEOSITE,@ads,Proxy\n\
+         AND,((GEOSITE,mock),(PROTOCOL,UDP)),REJECT\n\
+         SUB-RULE,(GEOSITE,mock),media\n\
+         SUB-RULE,(PROTOCOL,TCP),media\n\
+         FINAL,DIRECT\n"
+    ))
+    .unwrap();
+    let validation = crate::profile::validate(&profile, &Default::default());
+    let errors: Vec<_> = validation
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert!(
+        errors.contains(&(
+            Some(6),
+            "GEOSITE `!mock`: negated categories are not supported"
+        )),
+        "{errors:?}"
+    );
+    assert!(
+        errors.contains(&(Some(7), "GEOSITE `@ads` has no category")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|(line, message)| *line == Some(8)
+            && message.contains("GEOSITE cannot be used inside AND, OR or NOT")),
+        "{errors:?}"
+    );
+
+    let report = expand_profile_rules(&profile, &geosite_options());
+    assert!(
+        diagnostic_messages(&report).contains(&(
+            Severity::Error,
+            Some(9),
+            "SUB-RULE condition cannot be a GEOSITE rule"
+        )),
+        "{:?}",
+        report.diagnostics
+    );
+    // The categories in a sub-rule list expand under its condition; the
+    // invalid rules stay for validation to reject.
+    assert_eq!(
+        guarded_rules(&report)
+            .into_iter()
+            .map(|(raw, guards)| (raw, guards.len()))
+            .collect::<Vec<_>>(),
+        [
+            ("AND,((GEOSITE,mock),(PROTOCOL,UDP)),REJECT".to_string(), 0),
+            ("DOMAIN,a.example.test,Proxy".to_string(), 1),
+            ("DOMAIN-SUFFIX,example.test,Proxy".to_string(), 1),
+            ("DOMAIN-KEYWORD,mock,Proxy".to_string(), 1),
+            (
+                r"DOMAIN-REGEX,'^ad\d{1,3}\.example\.test$',Proxy".to_string(),
+                1
+            ),
+            ("FINAL,DIRECT".to_string(), 0),
+        ]
+    );
+}
+
+#[test]
+fn geosite_url_can_name_a_local_database() {
+    let root = crate::profile::TestDir::new("mock-geosite");
+    fs::write(root.path().join("geosite.dat"), b"").unwrap();
+    let profile = crate::profile::parse_physical_str(
+        "[General]\ngeosite-url = geosite.dat\n[Rule]\nGEOSITE,mock,Proxy\n",
+    )
+    .unwrap();
+    let path = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("geosite.dat")
+        .to_string_lossy()
+        .into_owned();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            base_dir: root.path().to_path_buf(),
+            geosite: HashMap::from([(path.clone(), geosite_database())]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.geosite_sources, BTreeSet::from([path]));
+    assert!(report.remote_rulesets.is_empty());
+    assert_eq!(report.rules.len(), 4);
+    assert!(collect_remote_rulesets(&profile, Duration::from_secs(300)).is_empty());
+}

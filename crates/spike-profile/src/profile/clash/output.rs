@@ -40,6 +40,8 @@ struct Section {
 pub(super) struct Output {
     sections: Vec<Section>,
     notes: Vec<Note>,
+    /// The YAML line of the first `GEOSITE` rule or rule set item.
+    geosite: Option<usize>,
 }
 
 impl Output {
@@ -53,11 +55,15 @@ impl Output {
                 })
                 .into(),
             notes: Vec::new(),
+            geosite: None,
         }
     }
 
     /// Adds a line to a section; a section not seen before follows the others.
     pub(super) fn push(&mut self, section: &str, line: usize, text: String) {
+        if section != GENERAL && text.starts_with("GEOSITE,") {
+            self.geosite.get_or_insert(line);
+        }
         match self.sections.iter_mut().find(|known| known.name == section) {
             Some(known) => known.lines.push((line, text)),
             None => self.sections.push(Section {
@@ -78,6 +84,11 @@ impl Output {
                 lines: Vec::new(),
             }),
         }
+    }
+
+    /// The YAML line of the first `GEOSITE` rule or rule set item written.
+    pub(super) fn geosite(&self) -> Option<usize> {
+        self.geosite
     }
 
     pub(super) fn note(&mut self, line: usize, section: &'static str, message: impl Into<String>) {

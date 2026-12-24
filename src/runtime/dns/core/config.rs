@@ -195,9 +195,15 @@ impl DnsConfig {
         profile: &Profile,
         base_dir: std::path::PathBuf,
         remote_texts: &HashMap<String, String>,
+        geosite: &HashMap<String, GeoSiteDatabase>,
     ) -> Result<Self> {
-        let mappings = expand_host_set_mappings(profile, base_dir, remote_texts)?;
-        self.host_mappings = mappings;
+        self.host_mappings = expand_host_set_mappings_inner(
+            profile,
+            ExpandOptions {
+                geosite: geosite.clone(),
+                ..host_set_options(base_dir, remote_texts)
+            },
+        )?;
         Ok(self)
     }
 
@@ -207,6 +213,7 @@ impl DnsConfig {
         base_dir: std::path::PathBuf,
         remote_texts: &HashMap<String, String>,
         local_texts: &HashMap<std::path::PathBuf, std::sync::Arc<str>>,
+        geosite: &HashMap<String, GeoSiteDatabase>,
     ) -> Result<Self> {
         self.host_mappings = expand_host_set_mappings_inner(
             profile,
@@ -218,6 +225,7 @@ impl DnsConfig {
                     .map(|(path, text)| (path.clone(), text.to_string()))
                     .collect(),
                 local_texts_only: true,
+                geosite: geosite.clone(),
                 ..Default::default()
             },
         )?;
@@ -934,19 +942,26 @@ fn collect_host_set_bindings(profile: &Profile) -> Vec<HostSetBinding> {
     bindings
 }
 
-pub(super) fn expand_host_set_mappings(
-    profile: &Profile,
+fn host_set_options(
     base_dir: std::path::PathBuf,
     remote_texts: &HashMap<String, String>,
-) -> Result<Vec<HostMapping>> {
-    let options = ExpandOptions {
+) -> ExpandOptions {
+    ExpandOptions {
         base_dir,
         expand_local: true,
         max_depth: 16,
         remote_texts: remote_texts.clone(),
         ..Default::default()
-    };
-    expand_host_set_mappings_inner(profile, options)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn expand_host_set_mappings(
+    profile: &Profile,
+    base_dir: std::path::PathBuf,
+    remote_texts: &HashMap<String, String>,
+) -> Result<Vec<HostMapping>> {
+    expand_host_set_mappings_inner(profile, host_set_options(base_dir, remote_texts))
 }
 
 fn expand_host_set_mappings_inner(
@@ -994,6 +1009,16 @@ fn expand_host_set_mappings_inner(
             .any(|reference| !options.remote_texts.contains_key(reference))
         {
             bail!("[Host] {} remote source is unavailable", binding.set_type);
+        }
+        if report
+            .geosite_sources
+            .iter()
+            .any(|source| !options.geosite.contains_key(source))
+        {
+            bail!(
+                "[Host] {} GEOSITE database is unavailable",
+                binding.set_type
+            );
         }
         let mut set_mappings = Vec::new();
         for expanded in report.rules {

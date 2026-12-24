@@ -720,6 +720,7 @@ async fn load_snapshot_inner(
     let ruleset_texts = ruleset_sources.texts;
     let ruleset_resources = ruleset_sources.resources;
     let ruleset_source_references = ruleset_sources.source_references;
+    let geosite_databases = ruleset_sources.geosite;
     let router = router.into_arc_with_network(network_context.clone());
     info!(rulesets_loaded, "remote ruleset load finished");
     let testing = crate::profile::TestingConfig::from_profile(&profile)
@@ -773,9 +774,10 @@ async fn load_snapshot_inner(
             base_dir,
             &ruleset_texts,
             &local_ruleset_texts,
+            &geosite_databases,
         )
     } else {
-        dns_cfg.with_host_set_mappings(&profile, base_dir, &ruleset_texts)
+        dns_cfg.with_host_set_mappings(&profile, base_dir, &ruleset_texts, &geosite_databases)
     }
     .context("load [Host] rule-set bindings")?;
     dns_cfg.network_context = network_context.clone();

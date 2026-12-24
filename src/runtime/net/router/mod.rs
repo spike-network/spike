@@ -20,6 +20,8 @@ pub(crate) struct LoadedRulesetSources {
     pub(crate) resources: Vec<crate::profile::RemoteRuleset>,
     pub(crate) source_references: crate::profile::RulesetSourceReferences,
     pub(crate) local_texts: HashMap<PathBuf, Arc<str>>,
+    /// `geosite-url` databases keyed by source.
+    pub(crate) geosite: HashMap<String, crate::profile::GeoSiteDatabase>,
 }
 
 impl LoadedRulesetSources {
@@ -39,6 +41,11 @@ impl LoadedRulesetSources {
             hash.update(&[1]);
             field(&mut hash, url.as_bytes());
             field(&mut hash, text.as_bytes());
+        }
+        for (source, database) in self.geosite.iter().collect::<BTreeMap<_, _>>() {
+            hash.update(&[2]);
+            field(&mut hash, source.as_bytes());
+            field(&mut hash, database.bytes());
         }
         hash.finalize()
     }
@@ -93,6 +100,7 @@ impl std::fmt::Debug for LoadedRulesetSources {
             .field("documents", &self.texts.len())
             .field("resources", &self.resources.len())
             .field("local_documents", &self.local_texts.len())
+            .field("geosite_databases", &self.geosite.len())
             .finish()
     }
 }
@@ -539,6 +547,10 @@ impl Router {
             .enumerate()
             .map(|(position, scope)| {
                 let (line, entry) = match position.checked_sub(1).map(|inner| scopes[inner]) {
+                    // A database entry has no line of its own.
+                    None if scope.rtype == "GEOSITE" => {
+                        (None, set_entry_text(&scope.rtype, &rule.raw, policy))
+                    }
                     None => (
                         rule.line.map(|line| line as usize),
                         set_entry_text(&scope.rtype, &rule.raw, policy),
@@ -713,6 +725,10 @@ impl Router {
                 anyhow::ensure!(
                     !parsed.rtype.eq_ignore_ascii_case("SUB-RULE"),
                     "temporary SUB-RULE rules are not supported"
+                );
+                anyhow::ensure!(
+                    !parsed.rtype.eq_ignore_ascii_case("GEOSITE"),
+                    "temporary GEOSITE rules are not supported"
                 );
                 Ok(ExpandedRule {
                     rule: parsed,

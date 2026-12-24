@@ -8,6 +8,7 @@ Runtime matcher: `src/runtime/router.rs`.
 |------|--------|
 | DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD | wildcard supports `*`, `?`, and character classes; `extended-matching` tests the requested host plus available TLS SNI and HTTP Host/`:authority` without changing each rule's own matching semantics |
 | DOMAIN-REGEX | Spike extension; Rust `regex` on the lowercased hostname without its trailing dot, unanchored unless the pattern anchors it; not indexed; supports `extended-matching` and `pre-matching`; a pattern that does not compile fails validation, or is left out with a warning inside a RULE-SET |
+| GEOSITE | Spike extension; `GEOSITE,CATEGORY[@ATTR...],POLICY` expands, in place, the category of the `[General] geosite-url` database (a `GeoSiteList` protobuf file, URL or local path) into DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-REGEX rules that carry its policy and modifiers; attributes keep only entries that have all of them. Hits count on the GEOSITE line. A missing database or category fails validation, or leaves the item out with a warning inside a RULE-SET; negation, logical nesting, SUB-RULE conditions and temporary rules are rejected |
 | IP-CIDR / IP-CIDR6 | `no-resolve`; DNS resolve when needed |
 | GEOIP | MaxMind country MMDB |
 | IP-ASN | MaxMind ASN MMDB (`GeoDb::asn`) |

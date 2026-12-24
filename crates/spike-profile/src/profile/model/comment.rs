@@ -218,6 +218,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "DOMAIN-WILDCARD,",
         "DOMAIN-REGEX,",
         "DOMAIN-SET,",
+        "GEOSITE,",
         "DOMAIN,",
         "IP-CIDR6,",
         "IP-CIDR,",
