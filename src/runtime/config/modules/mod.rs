@@ -865,15 +865,9 @@ mod tests {
 
     #[test]
     fn installs_toggles_and_uninstalls_a_module() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-modules-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let catalog = ModuleCatalog::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let catalog = ModuleCatalog::open(dir).unwrap();
         let installed = catalog
             .install(
                 "Router",
@@ -892,20 +886,13 @@ mod tests {
         assert!(!catalog.list().unwrap()[0].enabled);
         catalog.uninstall("Router").unwrap();
         assert!(catalog.list().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn enabled_catalog_modules_are_injected_into_the_profile() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-modules-inject-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let catalog = ModuleCatalog::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let catalog = ModuleCatalog::open(dir).unwrap();
         catalog
             .install(
                 "Ads",
@@ -917,20 +904,13 @@ mod tests {
         catalog.merge_enabled_installed(&mut profile).unwrap();
         let names = crate::profile::profile_module_names(&profile).unwrap();
         assert_eq!(names, vec!["Ads".to_string()]);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn staged_catalog_is_invisible_and_rollback_restores_previous_content() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-modules-transaction-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let catalog = ModuleCatalog::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let catalog = ModuleCatalog::open(dir).unwrap();
         let original = catalog
             .install(
                 "Router",
@@ -966,20 +946,13 @@ mod tests {
             std::fs::read(catalog.root().join(&original.file)).unwrap(),
             b"[Rule]\nDOMAIN,original.example.test,REJECT\n"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn staged_commit_failure_restores_every_previous_body() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-modules-partial-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let catalog = ModuleCatalog::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let catalog = ModuleCatalog::open(dir).unwrap();
         for name in ["First", "Second"] {
             catalog
                 .install(
@@ -1018,6 +991,5 @@ mod tests {
         for (file, body) in previous_bodies {
             assert_eq!(std::fs::read(catalog.root().join(file)).unwrap(), body);
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

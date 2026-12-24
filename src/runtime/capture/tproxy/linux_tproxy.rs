@@ -926,7 +926,6 @@ mod tests {
     use crate::profile::{ParseOptions, parse_str};
     use crate::runtime::capture::gateway::{GatewayConfig, GatewayPlan};
     use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Failure {
@@ -1036,17 +1035,6 @@ mod tests {
         GatewayPlan::compile(profile, &GatewayConfig::default()).unwrap()
     }
 
-    fn temp_root(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "spike-linux-tproxy-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
-
     fn test_manager(root: &Path, profile: &Profile, ops: FakeOps) -> Result<LinuxTproxyManager> {
         let profile_path = root.join("Profile.conf");
         std::fs::create_dir_all(root)?;
@@ -1083,10 +1071,11 @@ mod tests {
 
     #[test]
     fn partial_initial_apply_is_rolled_back_in_capture_order() {
-        let root = temp_root("initial-failure");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let ops = FakeOps::default();
         ops.0.lock().unwrap().failure = Some(Failure::Table);
-        let result = test_manager(&root, &profile(""), ops.clone());
+        let result = test_manager(root, &profile(""), ops.clone());
         assert!(result.is_err());
         let state = ops.0.lock().unwrap();
         assert!(state.route.is_none());
@@ -1096,14 +1085,14 @@ mod tests {
         drop(state);
         let state_dir = root.join("state/linux-tproxy");
         assert!(!state_dir.exists() || std::fs::read_dir(state_dir).unwrap().next().is_none());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn reload_replaces_only_the_owned_table_atomically() {
-        let root = temp_root("reload");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let ops = FakeOps::default();
-        let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
+        let mut manager = test_manager(root, &profile(""), ops.clone()).unwrap();
         let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
         manager.reconcile(&reloaded, &gateway(&reloaded)).unwrap();
         let state = ops.0.lock().unwrap();
@@ -1119,14 +1108,14 @@ mod tests {
         assert!(state.deletes.is_empty());
         drop(state);
         manager.rollback().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn failed_atomic_reload_keeps_the_previous_plan() {
-        let root = temp_root("reload-failure");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let ops = FakeOps::default();
-        let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
+        let mut manager = test_manager(root, &profile(""), ops.clone()).unwrap();
         let previous = ops.0.lock().unwrap().table.clone();
         ops.0.lock().unwrap().failure = Some(Failure::Replace);
         let reloaded = profile("tun-excluded-routes = 10.0.0.0/8");
@@ -1137,32 +1126,32 @@ mod tests {
         assert_eq!(ops.0.lock().unwrap().table, previous);
         ops.0.lock().unwrap().failure = None;
         manager.rollback().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn stale_journal_is_cleaned_before_idempotent_reapply() {
-        let root = temp_root("recovery");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let ops = FakeOps::default();
-        let mut first = test_manager(&root, &profile(""), ops.clone()).unwrap();
+        let mut first = test_manager(root, &profile(""), ops.clone()).unwrap();
         first.current.take().unwrap();
         drop(first);
 
-        let mut recovered = test_manager(&root, &profile(""), ops.clone()).unwrap();
+        let mut recovered = test_manager(root, &profile(""), ops.clone()).unwrap();
         assert_eq!(
             &ops.0.lock().unwrap().deletes[..3],
             ["table", "rule", "route"]
         );
         assert!(ops.0.lock().unwrap().table.is_some());
         recovered.rollback().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn journal_rejects_a_foreign_nftables_owner() {
-        let root = temp_root("foreign-owner");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile_path = root.join("Profile.conf");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let source = profile("");
         let plan = ManagedTproxyPlan::compile(
@@ -1177,15 +1166,15 @@ mod tests {
         foreign.comment = "spike:foreign".into();
         let error = foreign.validate(&profile_path, 1000).unwrap_err();
         assert!(error.to_string().contains("owner comment"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn version_one_journal_defaults_to_ipv4_resources() {
-        let root = temp_root("journal-v1");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile_path = root.join("Profile.conf");
         let state_path = root.join("state/linux-tproxy/owner.json");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let source = profile("");
         let plan = ManagedTproxyPlan::compile(
@@ -1212,14 +1201,14 @@ mod tests {
         assert_eq!(journal.resources.nft_family, "ip");
         assert!(!journal.resources.ipv6_enabled);
         journal.resources.validate(&profile_path, 1000).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn dual_stack_resources_use_inet_table_and_ipv6_lifecycle() {
-        let root = temp_root("dual-stack");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile_path = root.join("Profile.conf");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
         std::fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
         let source = profile("ipv6-vif = always");
         let plan = ManagedTproxyPlan::compile(
@@ -1237,27 +1226,27 @@ mod tests {
         assert!(plan.resources.ipv6_enabled);
         assert!(plan.nft_script.contains("table inet"));
         assert!(plan.nft_script.contains("ip6 daddr ::/0"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn all_partial_apply_boundaries_are_recoverable() {
         for failure in [Failure::Route, Failure::Rule, Failure::Table] {
-            let root = temp_root("all-boundaries");
+            let scratch = tempfile::tempdir().unwrap();
+            let root = scratch.path();
             let ops = FakeOps::default();
             ops.0.lock().unwrap().failure = Some(failure);
-            assert!(test_manager(&root, &profile(""), ops.clone()).is_err());
+            assert!(test_manager(root, &profile(""), ops.clone()).is_err());
             let state = ops.0.lock().unwrap();
             assert!(state.route.is_none() && state.rule.is_none() && state.table.is_none());
             drop(state);
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn live_state_lock_rejects_a_second_owner() {
-        let root = temp_root("state-lock");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let state_path = root.join("state/linux-tproxy/owner.json");
         let first = acquire_state_lock(&state_path).unwrap();
         let error = acquire_state_lock(&state_path).unwrap_err();
@@ -1265,7 +1254,6 @@ mod tests {
         drop(first);
         let recovered = acquire_state_lock(&state_path).unwrap();
         drop(recovered);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

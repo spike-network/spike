@@ -1144,18 +1144,12 @@ mod tests {
             )
             .unwrap()],
         };
-        let cache_dir = std::env::temp_dir().join(format!(
-            "spike-map-local-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let cache_dir = scratch.path();
         rules
             .fetch_remote_files(
                 &crate::runtime::provider::remote_cache::RemoteCacheOptions {
-                    cache_dir: cache_dir.clone(),
+                    cache_dir: cache_dir.to_path_buf(),
                     allow_stale_on_error: false,
                     ..crate::runtime::provider::remote_cache::RemoteCacheOptions::default()
                 },
@@ -1178,18 +1172,12 @@ mod tests {
                 .any(|(name, value)| name.eq_ignore_ascii_case("content-type")
                     && value == "application/json")
         );
-        let _ = std::fs::remove_dir_all(cache_dir);
     }
 
     #[tokio::test]
     async fn reads_local_file_without_blocking_the_runtime_thread() {
-        let path = std::env::temp_dir().join(format!(
-            "spike-map-local-file-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("mapped.txt");
         tokio::fs::write(&path, b"mapped").await.unwrap();
         let rules = MapLocalRules {
             rules: vec![
@@ -1210,7 +1198,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(mapped.body, b"mapped");
-        let _ = tokio::fs::remove_file(path).await;
     }
 
     #[tokio::test]

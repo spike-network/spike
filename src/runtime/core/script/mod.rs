@@ -685,14 +685,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn javascript_rule_script_returns_matched() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-js-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("rule.js"),
             "$done({matched: $request.hostname === 'hit.example.test'});\n",
@@ -706,10 +700,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -741,19 +735,12 @@ mod tests {
             .unwrap_or_else(|error| panic!("{error:#}"));
         assert_eq!(output.value.get("matched"), Some(&serde_json::json!(true)));
         assert_eq!(runtime.evaluate_rule_blocking("check", &meta), Some(true));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn http_request_script_reads_and_replaces_body() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-req-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("req.js"),
             "if ($request.body !== 'hello') { $done({abort:true}); }\n\
@@ -769,10 +756,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -795,19 +782,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.body.as_deref(), Some(b"got:hello".as_slice()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn http_request_script_mock_response_keeps_its_trailers() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-mock-trailers-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("req.js"),
             "$done({response: {status: 200, headers: {'content-type': 'application/grpc'}, \
@@ -823,10 +803,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -854,19 +834,12 @@ mod tests {
                 ("grpc-status".to_string(), "12".to_string()),
             ]
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_local_script_file_leaves_the_profile_and_traffic_untouched() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-missing-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let options = RemoteCacheOptions {
             cache_dir: dir.join("cache"),
             cache_only: true,
@@ -883,10 +856,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &options,
             &RemoteFetchPolicy::default(),
@@ -924,11 +897,11 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         assert!(
             ScriptRuntime::load(
                 &profile,
-                &dir,
+                dir,
                 store,
                 &options,
                 &RemoteFetchPolicy::default(),
@@ -937,7 +910,6 @@ mod tests {
             .await
             .is_err()
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1018,14 +990,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn binary_response_body_at_the_default_limit_round_trips() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-binary-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("binary.js"),
             "var body = $response.body;\n\
@@ -1043,10 +1009,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -1088,7 +1054,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.body.as_deref(), Some(&body[1..4]));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1106,14 +1071,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
 
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-globals-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("globals.js"),
             format!(
@@ -1137,10 +1096,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -1166,19 +1125,12 @@ mod tests {
             Some(&Value::String("hello".into()))
         );
         assert_eq!(output.value.get("capture"), Some(&Value::Bool(true)));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn http_api_requires_control_plane() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-httpapi-unready-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         std::fs::write(
             dir.join("api.js"),
             "$httpAPI('GET', '/v1/outbound', {}, function(result) { $done(result); });\n",
@@ -1192,10 +1144,10 @@ mod tests {
             &ParseOptions::default(),
         )
         .unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -1215,24 +1167,17 @@ mod tests {
             format!("{error:#}")
                 .contains("$httpAPI is unavailable before the control plane is ready")
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn evaluates_temporary_script_text() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-text-{}",
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let store = ScriptStore::open(dir).unwrap();
         let runtime = ScriptRuntime::load(
             &profile,
-            &dir,
+            dir,
             store,
             &RemoteCacheOptions {
                 cache_writes: false,
@@ -1266,7 +1211,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("script_text is required"), "{error}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

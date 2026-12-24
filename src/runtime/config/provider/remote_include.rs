@@ -593,7 +593,7 @@ mod wildcard_tests;
 mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_str};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::SystemTime;
 
     #[test]
     fn only_include_entries_are_discovered() {
@@ -687,16 +687,9 @@ mod tests {
             }
         });
 
-        let root = std::env::temp_dir().join(format!(
-            "spike-remote-include-parallel-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile_path = root.join("profile.conf");
-        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             &profile_path,
             format!(
@@ -734,7 +727,6 @@ mod tests {
                 .count(),
             2
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -899,18 +891,11 @@ mod tests {
 
     #[tokio::test]
     async fn cache_only_preview_never_discards_an_invalid_cache_entry() {
-        let root = std::env::temp_dir().join(format!(
-            "spike-remote-include-preview-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile = root.join("profile.conf");
         let cache = root.join("cache");
         let url = "http://127.0.0.1:9/private?token=secret";
-        std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             &profile,
             format!("[Proxy]\n#!include {url}\n[Rule]\nFINAL,DIRECT\n"),
@@ -936,6 +921,5 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("parse remote include"));
         assert_eq!(std::fs::read_to_string(&cache_file).unwrap(), "[Proxy\n");
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

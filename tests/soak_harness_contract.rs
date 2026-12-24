@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
@@ -223,14 +222,8 @@ fn bundled_tests_resolve_paths_at_runtime() {
 
 #[test]
 fn resource_stats_ignore_partial_final_process_batches() {
-    let path = std::env::temp_dir().join(format!(
-        "spike-soak-resource-stats-{}-{}.tsv",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("resource-stats.tsv");
     let header = readonly_value("sample_header");
     let rows = [
         "6\tc\t1\ts\t2026-01-01T00:00:00Z\t100\t10\t100\t1\tbaseline",
@@ -255,7 +248,6 @@ fn resource_stats_ignore_partial_final_process_batches() {
         .arg(&path)
         .output()
         .unwrap();
-    std::fs::remove_file(path).unwrap();
     assert!(output.status.success(), "{:?}", output.stderr);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),

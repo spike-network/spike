@@ -753,23 +753,9 @@ mod tests {
 
     #[test]
     fn fragment_edits_validate_fields_and_complete_files_validate_merged_sources() {
-        struct Directory(std::path::PathBuf);
-        impl Drop for Directory {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let directory = Directory(std::env::temp_dir().join(format!(
-                "spike-wireguard-fragment-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
-        std::fs::create_dir(&directory.0).unwrap();
-        let root = directory.0.join("Example.conf");
-        let child = directory.0.join("Tunnel.dconf");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("Example.conf");
+        let child = directory.path().join("Tunnel.dconf");
         let key = "01".repeat(32);
         std::fs::write(&root, format!("[WireGuard test]\nprivate-key = {key}\nself-ip = 192.0.2.2\n#!include Tunnel.dconf\n[Rule]\nFINAL,DIRECT\n")).unwrap();
         let original = format!(
@@ -819,7 +805,7 @@ mod tests {
             .to_string();
         assert!(!error.contains(&key));
         assert!(!error.contains("wg.example.test"));
-        assert!(!error.contains(directory.0.to_str().unwrap()));
+        assert!(!error.contains(directory.path().to_str().unwrap()));
     }
 
     fn source() -> String {

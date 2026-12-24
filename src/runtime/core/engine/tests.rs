@@ -172,32 +172,6 @@ impl Drop for DropFlag {
     }
 }
 
-#[cfg(unix)]
-struct WatchTestDirectory(PathBuf);
-
-#[cfg(unix)]
-impl WatchTestDirectory {
-    fn new() -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "spike-profile-watch-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path.canonicalize().unwrap())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for WatchTestDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn profile_watcher_ignores_rewrites_with_identical_content() {
     let dir = tempfile::tempdir().unwrap();
@@ -230,10 +204,11 @@ fn profile_watcher_follows_symlink_target_and_retargets() {
     use notify::{RecommendedWatcher, RecursiveMode, Watcher};
     use std::os::unix::fs::symlink;
 
-    let root = WatchTestDirectory::new();
-    let entry_directory = root.0.join("entry");
-    let first_directory = root.0.join("first");
-    let second_directory = root.0.join("second");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let entry_directory = root.join("entry");
+    let first_directory = root.join("first");
+    let second_directory = root.join("second");
     for directory in [&entry_directory, &first_directory, &second_directory] {
         std::fs::create_dir_all(directory).unwrap();
     }

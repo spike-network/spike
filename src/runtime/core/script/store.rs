@@ -158,15 +158,9 @@ mod tests {
 
     #[test]
     fn rejects_path_separators_and_oversize_values() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-store-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let store = ScriptStore::open(dir).unwrap();
         assert!(store.write("a/b", Some("1")).is_err());
         assert!(
             store
@@ -177,20 +171,13 @@ mod tests {
         assert_eq!(store.read("ok").as_deref(), Some("hello"));
         assert!(store.write("ok", None).unwrap());
         assert_eq!(store.read("ok"), None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn failed_oversize_persist_does_not_change_memory_or_disk() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-store-transaction-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = ScriptStore::open(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
+        let store = ScriptStore::open(dir).unwrap();
         let value = "x".repeat(MAX_VALUE_BYTES);
         let mut rejected = false;
         for index in 0..MAX_ENTRIES {
@@ -212,6 +199,5 @@ mod tests {
             }
         }
         assert!(rejected, "store never reached its file-size limit");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

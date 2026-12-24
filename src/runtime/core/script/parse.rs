@@ -984,14 +984,8 @@ mod tests {
 
     #[tokio::test]
     async fn parses_named_http_script_and_inline_rule_constant() {
-        let dir = std::env::temp_dir().join(format!(
-            "spike-script-parse-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path();
         let path = dir.join("req.js");
         std::fs::write(&path, "$done({abort:true});\n").unwrap();
         let profile = parse_str(
@@ -1006,7 +1000,7 @@ mod tests {
         .unwrap();
         let scripts = load_scripts(
             &profile,
-            &dir,
+            dir,
             &RemoteCacheOptions {
                 cache_writes: false,
                 allow_stale_on_error: false,
@@ -1021,6 +1015,5 @@ mod tests {
         assert!(matches!(scripts[0].body, ScriptBody::JavaScript { .. }));
         assert_eq!(scripts[1].kind, ScriptKind::Rule);
         assert_eq!(scripts[1].body, ScriptBody::Constant(true));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

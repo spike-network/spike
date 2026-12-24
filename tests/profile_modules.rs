@@ -3,18 +3,6 @@
 use spike_core::profile::{Entry, ParseOptions};
 use spike_core::runtime::load_profile_with_modules;
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn temp_dir(name: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("spike-profile-module-{name}-{unique}"));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn rule_values(profile: &spike_core::profile::Profile) -> Vec<&str> {
     profile
@@ -31,7 +19,8 @@ fn rule_values(profile: &spike_core::profile::Profile) -> Vec<&str> {
 
 #[test]
 fn runtime_loader_applies_local_modules_before_validation() {
-    let dir = temp_dir("runtime");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let cache = dir.join("cache");
     fs::create_dir_all(&cache).unwrap();
     fs::write(
@@ -93,7 +82,8 @@ fn runtime_loader_applies_local_modules_before_validation() {
 
 #[test]
 fn runtime_loader_applies_enabled_installed_modules() {
-    let dir = temp_dir("installed-runtime");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let cache = dir.join("cache");
     let state = dir.join("state");
     fs::create_dir_all(&cache).unwrap();
@@ -134,7 +124,8 @@ fn runtime_loader_applies_enabled_installed_modules() {
 
 #[test]
 fn local_instance_arguments_preserve_explicit_precedence_and_source_identity() {
-    let dir = temp_dir("local-instances");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let profile_path = dir.join("profile.conf");
     let module = dir.join("Feature,One.sgmodule");
     let installed = dir.join("state/modules");
@@ -181,12 +172,12 @@ fn local_instance_arguments_preserve_explicit_precedence_and_source_identity() {
     fs::write(&profile_path, "[Rule]\nFINAL,DIRECT\n").unwrap();
     fs::remove_file(module).unwrap();
     assert!(load().is_err());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn runtime_module_arguments_layer_defaults_instances_and_explicit_declarations() {
-    let dir = temp_dir("arguments");
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
     let cache = dir.join("cache");
     fs::create_dir_all(&cache).unwrap();
     let profile_path = dir.join("profile.conf");
@@ -262,5 +253,4 @@ fn runtime_module_arguments_layer_defaults_instances_and_explicit_declarations()
             .iter()
             .any(|entry| matches!(entry,Entry::Named{name,..} if name=="default.example.test"))
     );
-    fs::remove_dir_all(dir).unwrap();
 }

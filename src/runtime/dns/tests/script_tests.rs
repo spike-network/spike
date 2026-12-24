@@ -1,7 +1,6 @@
 use super::*;
 use crate::runtime::provider::remote_cache::{RemoteCacheOptions, RemoteFetchPolicy};
 use crate::runtime::script::{ScriptRuntime, ScriptStore};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 struct DnsScriptFixture {
     _directory: DnsScriptDirectory,
@@ -11,24 +10,13 @@ struct DnsScriptFixture {
     upstream: tokio::task::JoinHandle<()>,
 }
 
-struct DnsScriptDirectory(PathBuf);
+struct DnsScriptDirectory(tempfile::TempDir);
 
 impl DnsScriptDirectory {
     fn new(script: &str) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "spike-dns-script-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let directory = Self(dir);
+        let directory = Self(tempfile::tempdir().unwrap());
         std::fs::write(
-            directory.0.join("dns.js"),
+            directory.0.path().join("dns.js"),
             format!(
                 "const count = Number($persistentStore.read('calls') || 0) + 1;\n\
                  $persistentStore.write(String(count), 'calls');\n\
@@ -40,19 +28,13 @@ impl DnsScriptDirectory {
     }
 }
 
-impl Drop for DnsScriptDirectory {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 #[test]
 fn script_directory_is_removed_when_fixture_initialization_panics() {
     let mut path = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let directory = DnsScriptDirectory::new("$done({});");
-        path = Some(directory.0.clone());
-        assert!(directory.0.join("dns.js").is_file());
+        path = Some(directory.0.path().to_path_buf());
+        assert!(directory.0.path().join("dns.js").is_file());
         panic!("synthetic fixture initialization failure");
     }));
     assert!(result.is_err());
@@ -62,7 +44,7 @@ fn script_directory_is_removed_when_fixture_initialization_panics() {
 impl DnsScriptFixture {
     async fn new(script: &str, ipv6: bool) -> Self {
         let directory = DnsScriptDirectory::new(script);
-        let dir = directory.0.clone();
+        let dir = directory.0.path().to_path_buf();
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = socket.local_addr().unwrap();
         let upstream_queries = Arc::new(AtomicU64::new(0));

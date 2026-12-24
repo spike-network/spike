@@ -3,7 +3,6 @@ use crate::profile::{ParseOptions, parse_str};
 use crate::runtime::capture::gateway::GatewayConfig;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 struct FakeState {
@@ -52,17 +51,6 @@ fn profile(general: &str) -> Profile {
         },
     )
     .unwrap()
-}
-
-fn temp_root(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "spike-linux-route-{label}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
 }
 
 fn gateway(profile: &Profile) -> GatewayPlan {
@@ -442,22 +430,23 @@ fn route_journal_accepts_legacy_unscoped_uid_rule_for_recovery() {
 
 #[test]
 fn partial_initial_apply_is_rolled_back_and_journal_removed() {
-    let root = temp_root("initial-failure");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let ops = FakeOps::default();
     ops.0.lock().unwrap().fail_add_call = Some(2);
-    let result = test_manager(&root, &profile(""), ops.clone());
+    let result = test_manager(root, &profile(""), ops.clone());
     assert!(result.is_err());
     assert!(ops.0.lock().unwrap().objects.is_empty());
     let state_dir = root.join("state/linux-routes");
     assert!(!state_dir.exists() || std::fs::read_dir(state_dir).unwrap().next().is_none());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn failed_reload_restores_previous_kernel_plan() {
-    let root = temp_root("reload-failure");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let ops = FakeOps::default();
-    let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
+    let mut manager = test_manager(root, &profile(""), ops.clone()).unwrap();
     let previous = ops.0.lock().unwrap().objects.clone();
     let next_add = ops.0.lock().unwrap().add_calls + 2;
     ops.0.lock().unwrap().fail_add_call = Some(next_add);
@@ -468,14 +457,14 @@ fn failed_reload_restores_previous_kernel_plan() {
     assert!(error.to_string().contains("restored previous plan"));
     assert_eq!(ops.0.lock().unwrap().objects, previous);
     manager.rollback().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn successful_reload_only_mutates_changed_route_objects() {
-    let root = temp_root("incremental-reload");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let ops = FakeOps::default();
-    let mut manager = test_manager(&root, &profile(""), ops.clone()).unwrap();
+    let mut manager = test_manager(root, &profile(""), ops.clone()).unwrap();
     let (initial_adds, initial_deletes) = {
         let state = ops.0.lock().unwrap();
         (state.add_calls, state.delete_calls)
@@ -489,30 +478,30 @@ fn successful_reload_only_mutates_changed_route_objects() {
     assert_eq!(state.add_calls - initial_adds, 2);
     drop(state);
     manager.rollback().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn stale_journal_is_cleaned_before_idempotent_reapply() {
-    let root = temp_root("recovery");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let ops = FakeOps::default();
-    let mut first = test_manager(&root, &profile(""), ops.clone()).unwrap();
+    let mut first = test_manager(root, &profile(""), ops.clone()).unwrap();
     let active = first.current.take().unwrap();
     drop(first);
     assert_eq!(ops.0.lock().unwrap().objects.len(), active.objects.len());
 
-    let mut recovered = test_manager(&root, &profile(""), ops.clone()).unwrap();
+    let mut recovered = test_manager(root, &profile(""), ops.clone()).unwrap();
     assert!(ops.0.lock().unwrap().delete_calls >= active.objects.len());
     assert_eq!(ops.0.lock().unwrap().objects.len(), active.objects.len());
     recovered.rollback().unwrap();
     assert!(ops.0.lock().unwrap().objects.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_route_state_lock_rejects_a_second_owner() {
-    let root = temp_root("state-lock");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let state_path = root.join("state/linux-routes/route.json");
     let first = acquire_state_lock(&state_path).unwrap();
     let error = acquire_state_lock(&state_path).unwrap_err();
@@ -520,5 +509,4 @@ fn live_route_state_lock_rejects_a_second_owner() {
     drop(first);
     let recovered = acquire_state_lock(&state_path).unwrap();
     drop(recovered);
-    std::fs::remove_dir_all(root).unwrap();
 }

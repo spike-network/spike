@@ -262,18 +262,6 @@ fn absolute_or_canonical(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "spike-directories-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    }
 
     #[test]
     fn explicit_directories_must_be_absolute() {
@@ -287,7 +275,8 @@ mod tests {
 
     #[test]
     fn prepare_creates_private_directory_roots() {
-        let root = temp_path("prepare");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let directories = RuntimeDirectories::resolve(DirectoryOverrides {
             cache_dir: Some(root.join("cache")),
             state_dir: Some(root.join("state")),
@@ -311,12 +300,12 @@ mod tests {
                 0o700
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn runtime_directories_must_not_equal_profile_directory() {
-        let root = temp_path("profile-tree");
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
         let profile = root.join("config").join("Profile.conf");
         let directories = RuntimeDirectories {
             cache_dir: root.join("config"),
