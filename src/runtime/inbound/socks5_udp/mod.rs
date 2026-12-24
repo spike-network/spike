@@ -1143,8 +1143,9 @@ mod tests {
             age: Duration,
         ) {
             let destination = (UdpTargetHost::from_host_str(host), port);
+            // Age the stored resolution so it is at least `age` old.
             if let Some(entry) = self.route_cache.get_mut(&destination) {
-                entry.set_resolved_at_for_test(Instant::now() - age);
+                entry.age_for_test(age);
             }
         }
 

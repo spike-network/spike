@@ -814,7 +814,7 @@ mod tests {
         assert!(format!("{:#}", result.unwrap_err()).contains("idle timeout after 20 ms"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn activity_resets_the_idle_deadline() {
         let (stream, mut peer) = tokio::io::duplex(16);
         let (activity, receiver) = ConnectionActivity::channel();

@@ -93,8 +93,8 @@ impl TypedCachedRoute {
     }
 
     #[cfg(test)]
-    pub(super) fn set_resolved_at_for_test(&mut self, resolved_at: Instant) {
-        self.route.resolved_at = resolved_at;
+    pub(super) fn age_for_test(&mut self, age: Duration) {
+        self.route.resolved_at -= age;
     }
 
     pub(super) fn wire_host(&self) -> &str {

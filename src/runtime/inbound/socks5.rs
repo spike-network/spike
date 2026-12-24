@@ -485,7 +485,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn udp_associate_replies_with_canonical_local_addr_and_keeps_receive_only_alive() {
         use crate::profile::{ParseOptions, parse_str};
         use crate::runtime::dns::{DnsConfig, DnsResolver};
@@ -500,6 +500,13 @@ mod tests {
         use crate::runtime::udp_relay::{encode_socks5_udp, parse_socks5_udp};
         use std::path::PathBuf;
         use std::time::Duration;
+
+        // Real loopback sockets carry the datagrams; a parked blocking task
+        // keeps the paused clock from auto-advancing, so only `advance` moves it.
+        let (release_clock, clock_held) = std::sync::mpsc::channel::<()>();
+        let clock_hold = tokio::task::spawn_blocking(move || {
+            let _ = clock_held.recv();
+        });
 
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
         let general = Arc::new(GeneralSettings::from_profile(&profile));
@@ -564,15 +571,18 @@ mod tests {
         // Part 2: Receive-only UDP replies keep enforce_idle_timeout alive and BND.ADDR is loopback.
         let origin = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let origin_addr = origin.local_addr().unwrap();
+        let (next_push, mut push_requested) = tokio::sync::mpsc::unbounded_channel::<()>();
         let origin_task = tokio::spawn(async move {
             let mut buf = [0u8; 256];
             let (_, from) = origin.recv_from(&mut buf).await.unwrap();
             for index in 0u8..8 {
+                if index > 0 && push_requested.recv().await.is_none() {
+                    return;
+                }
                 origin
                     .send_to(format!("mock-push-{index}").as_bytes(), from)
                     .await
                     .unwrap();
-                tokio::time::sleep(Duration::from_millis(35)).await;
             }
         });
 
@@ -632,10 +642,14 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Receive 8 pushed replies spanning ~280ms (> 140ms idle timeout)
-            // without sending any more client-to-remote packets.
+            // Receive 8 pushed replies 35 ms apart, spanning 245 ms (> 140 ms
+            // idle timeout), without sending more client-to-remote packets.
             let mut buf = [0u8; 512];
             for index in 0u8..8 {
+                if index > 0 {
+                    tokio::time::advance(Duration::from_millis(35)).await;
+                    next_push.send(()).unwrap();
+                }
                 let n = client_udp.recv(&mut buf).await.unwrap();
                 let (_host, port, payload) = parse_socks5_udp(&buf[..n]).unwrap();
                 assert_eq!(port, origin_addr.port());
@@ -652,5 +666,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), origin_task).await;
+        release_clock.send(()).unwrap();
+        clock_hold.await.unwrap();
     }
 }
