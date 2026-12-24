@@ -760,20 +760,17 @@ async fn reload_keeps_unchanged_wireguard_session_and_moves_its_transport() {
         let error = reused(&edited).await.err().unwrap();
         assert!(error.to_string().contains("session rebuilt"), "{error:#}");
 
-        unrelated.activate_adopted_sessions(&resolver);
+        let reopening = unrelated.activate_adopted_sessions(&resolver);
         first.retire();
         assert!(Arc::ptr_eq(&reused(&unrelated).await.unwrap(), &session));
+        for task in reopening {
+            task.await.unwrap();
+        }
         // The kept tunnel now reaches the peer through the new engine's
         // underlying policy, without another handshake.
-        let mut datagrams = Vec::new();
-        let moved = loop {
-            datagrams.push(send(&unrelated, b"two").await);
-            let source = sources.recv().await.unwrap();
-            if source != original {
-                break source;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let _moved_datagram = send(&unrelated, b"two").await;
+        let moved = sources.recv().await.unwrap();
+        assert_ne!(moved, original);
         assert_eq!(moved.ip(), original.ip());
         responder.abort();
     })

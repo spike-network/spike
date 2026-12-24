@@ -126,7 +126,14 @@ impl PolicyEngine {
 
     /// Route adopted sessions through this engine. Call when its snapshot
     /// becomes active, after group selections are applied.
-    pub(crate) fn activate_adopted_sessions(self: &Arc<Self>, probe_resolver: &Arc<DnsResolver>) {
+    ///
+    /// Returns the tasks reopening WireGuard underlying transports; dropping
+    /// them leaves the tasks running.
+    pub(crate) fn activate_adopted_sessions(
+        self: &Arc<Self>,
+        probe_resolver: &Arc<DnsResolver>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut reopening = Vec::new();
         let adopted = std::mem::take(
             &mut *self
                 .adopted_sessions
@@ -210,9 +217,10 @@ impl PolicyEngine {
                             }
                         }
                     };
-                    drop(self.metrics.outbound_traffic_context().spawn(reopen));
+                    reopening.push(self.metrics.outbound_traffic_context().spawn(reopen));
                 }
             }
         }
+        reopening
     }
 }

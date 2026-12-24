@@ -78,11 +78,9 @@ async fn reload_stops_reopening_wireguard_peers_after_the_first_failure() {
         let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
         next.adopt_tunnel_sessions(&first, &resolver);
         next.select_member("Relay", "Bad").await.unwrap();
-        next.activate_adopted_sessions(&resolver);
-        while dials.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        for reopening in next.activate_adopted_sessions(&resolver) {
+            reopening.await.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(dials.load(Ordering::SeqCst), 1);
         accepter.abort();
     })
