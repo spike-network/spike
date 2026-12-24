@@ -176,22 +176,15 @@ fn readiness_is_authenticated_and_keeps_health_as_liveness() {
     let health: Value = serde_json::from_reader(health_response).unwrap();
     assert_eq!(health, serde_json::json!({ "ok": true }));
 
-    let readiness = (0..100)
-        .find_map(|_| {
-            let response = client
-                .get(format!("{}/spike/ready", runtime.base_url()))
-                .bearer_auth("control-secret")
-                .send()
-                .unwrap();
-            if response.status() == reqwest::StatusCode::OK {
-                Some(serde_json::from_reader::<_, Value>(response).unwrap())
-            } else {
-                assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-                std::thread::sleep(Duration::from_millis(10));
-                None
-            }
-        })
-        .expect("runtime never became ready");
+    // The runtime announces readiness only after it marks itself serving
+    // and activates every listener, so the first probe must already pass.
+    let response = client
+        .get(format!("{}/spike/ready", runtime.base_url()))
+        .bearer_auth("control-secret")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let readiness: Value = serde_json::from_reader(response).unwrap();
     assert_eq!(readiness["schema_version"], 1);
     assert_eq!(readiness["ok"], true);
     assert_eq!(readiness["status"], "ready");

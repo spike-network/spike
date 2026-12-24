@@ -2,6 +2,7 @@
 mod runtime;
 
 use runtime::{ChildGuard, TempRoot, reserve_port, spike_command, test_ca};
+use std::net::Ipv4Addr;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -36,27 +37,19 @@ async fn serves_authenticated_https_with_mitm_ca() {
         .no_proxy()
         .build()
         .unwrap();
-    let url = format!("https://127.0.0.1:{port}/health");
-    let mut last_error = None;
-    for _ in 0..120 {
-        match client.get(&url).bearer_auth(PASSWORD).send().await {
-            Ok(response) => {
-                assert!(response.status().is_success());
-                let body = response.text().await.unwrap();
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"],
-                    true
-                );
-                return;
-            }
-            Err(error) => {
-                last_error = Some(format!("{error:?}"));
-                if let Some(status) = runtime.try_wait().unwrap() {
-                    panic!("Spike exited before HTTPS startup: {status}");
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        }
-    }
-    panic!("HTTPS control API did not become ready: {last_error:?}");
+    runtime
+        .wait_for_tcp_async((Ipv4Addr::LOCALHOST, port), Duration::from_secs(10))
+        .await;
+    let response = client
+        .get(format!("https://127.0.0.1:{port}/health"))
+        .bearer_auth(PASSWORD)
+        .send()
+        .await
+        .expect("HTTPS control API answers once Spike reports readiness");
+    assert!(response.status().is_success());
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"],
+        true
+    );
 }

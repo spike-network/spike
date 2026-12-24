@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const AUTH_HEADER: &str = "dXNlcjpzZWNyZXQ=";
 const AUTH_SECRET: &str = "secret";
@@ -181,35 +181,20 @@ impl LoggedRuntime {
             runtime.mixed_address = mixed_address;
             runtime.api_address = api_address;
             runtime.startup_attempts = attempt;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if runtime
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()
-                    .unwrap()
-                    .is_some()
-                {
-                    break;
-                }
-                if client
-                    .status()
-                    .is_ok_and(|status| status.profile == profile.to_string_lossy())
-                    && client
-                        .get_json::<ControlReadiness>("/ready")
-                        .is_ok_and(|ready| ready.ok)
-                    && runtime
-                        .child
-                        .as_mut()
-                        .unwrap()
-                        .try_wait()
-                        .unwrap()
-                        .is_none()
-                {
-                    return runtime;
-                }
-                std::thread::sleep(Duration::from_millis(25));
+            let ready = runtime.child.as_mut().unwrap().await_ready(
+                "the control API",
+                Duration::from_secs(5),
+                || {
+                    client
+                        .status()
+                        .is_ok_and(|status| status.profile == profile.to_string_lossy())
+                        && client
+                            .get_json::<ControlReadiness>("/ready")
+                            .is_ok_and(|ready| ready.ok)
+                },
+            );
+            if ready.is_ok() {
+                return runtime;
             }
             let logs = runtime.stop();
             // Windows reports the localized WSAEADDRINUSE text.

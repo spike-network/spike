@@ -14,7 +14,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct TestRoot(TempRoot);
 
@@ -143,7 +143,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
     ]);
     let mut runtime = RunningSpike::spawn(&mut command);
     runtime.wait_for_socket(&socket);
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--socket",
         socket.to_str().unwrap(),
@@ -152,7 +152,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
         "--json",
     ]);
     let first: Value = serde_json::from_slice(&std::fs::read(&client_file).unwrap()).unwrap();
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--client-config",
         client_file.to_str().unwrap(),
@@ -251,7 +251,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
     .unwrap();
     let unchanged: Value = serde_json::from_slice(&std::fs::read(&client_file).unwrap()).unwrap();
     assert_eq!(unchanged, first);
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--client-config",
         client_file.to_str().unwrap(),
@@ -267,7 +267,7 @@ fn private_client_configuration_tracks_actual_startup_and_rejects_old_runtime_re
     );
     let mut restarted = RunningSpike::spawn(&mut command);
     restarted.wait_for_socket(&socket);
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--socket",
         socket.to_str().unwrap(),
@@ -303,26 +303,19 @@ fn spike_output(args: &[&str]) -> Output {
     output(Command::new(env!("CARGO_BIN_EXE_spike")).args(args))
 }
 
-/// The Unix listener is published (bind) before the accept loop is ready,
-/// so a successful connect does not guarantee the API answers; CI machines
-/// under load widen that window.
-fn assert_status_retry(args: &[&str]) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let output = spike_output(args);
-        if output.status.success() {
-            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(status["schema_version"], 1);
-            assert_eq!(status["ok"], true);
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+/// Expects one successful `spike status` call. Callers first wait for the
+/// runtime's readiness notification, which follows the control endpoints'
+/// binds; a connect queued before the accept loop runs is still answered.
+fn assert_status(args: &[&str]) {
+    let output = spike_output(args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["schema_version"], 1);
+    assert_eq!(status["ok"], true);
 }
 
 fn wait_for_failure(mut child: Child) -> String {
@@ -368,7 +361,7 @@ fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
     assert!(metadata.file_type().is_socket());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
 
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--socket",
         socket.to_str().unwrap(),
@@ -438,7 +431,7 @@ fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
     );
     assert_eq!(route["rule_policy"], "PROXY");
     assert_eq!(route["resolution"]["builtin_action"], "direct");
-    assert_status_retry(&[
+    assert_status(&[
         "status",
         "--url",
         &format!("http://127.0.0.1:{api_port}"),
@@ -471,26 +464,19 @@ fn bare_socket_flags_resolve_through_xdg_runtime_dir() {
     let mut runtime = RunningSpike::spawn(&mut command);
     runtime.wait_for_socket(&socket);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let output = output(
-            Command::new(env!("CARGO_BIN_EXE_spike"))
-                .env("XDG_RUNTIME_DIR", &xdg)
-                .args(["status", "--socket", "--json"]),
-        );
-        if output.status.success() {
-            let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(status["schema_version"], 1);
-            assert_eq!(status["ok"], true);
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let output = output(
+        Command::new(env!("CARGO_BIN_EXE_spike"))
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .args(["status", "--socket", "--json"]),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["schema_version"], 1);
+    assert_eq!(status["ok"], true);
     runtime.terminate();
     assert!(!socket.exists());
 }
@@ -516,7 +502,7 @@ fn stale_socket_is_replaced_but_active_and_regular_paths_are_preserved() {
     ]);
     let mut runtime = RunningSpike::spawn(&mut stale_command);
     runtime.wait_for_socket(&stale);
-    assert_status_retry(&["status", "--socket", stale.to_str().unwrap(), "--json"]);
+    assert_status(&["status", "--socket", stale.to_str().unwrap(), "--json"]);
     runtime.terminate();
 
     let active = root.path().join("active.sock");
