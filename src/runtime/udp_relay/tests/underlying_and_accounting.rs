@@ -778,7 +778,7 @@ async fn reload_keeps_unchanged_wireguard_session_and_moves_its_transport() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn native_snell_qpm_counts_wire_bytes_across_pre_establishment_datagrams() {
     tokio::time::timeout(Duration::from_secs(5), async {
         assert_snell_qpm_wire_traffic(Ipv4Addr::LOCALHOST.into(), false).await;
@@ -788,7 +788,7 @@ async fn native_snell_qpm_counts_wire_bytes_across_pre_establishment_datagrams()
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn snell_qpm_direct_underlying_counts_physical_bytes_once() {
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -799,6 +799,9 @@ async fn snell_qpm_direct_underlying_counts_physical_bytes_once() {
 }
 
 async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
+    // Real loopback sockets carry the datagrams, so only `advance` may move
+    // the paused clock past the rebind cooldown.
+    let _clock = crate::runtime::test_harness::hold_paused_clock();
     let server = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
     let underlying_option = if underlying {
@@ -886,7 +889,7 @@ async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
     // After the rebind cooldown elapses without a server reply, a retransmitted
     // QUIC Initial rebinds a fresh UDP socket and replays the buffered Initials
     // (packet #1 enveloped, packet #2 raw).
-    tokio::time::sleep(Duration::from_millis(110)).await;
+    tokio::time::advance(SNELL_QPM_INITIAL_REBIND_DELAY).await;
     datagram
         .send("origin.example.test".into(), 443, initial.clone())
         .await

@@ -782,14 +782,9 @@ pub(in crate::runtime::udp_relay) enum SnellV5QuicTransport {
     Policy(Box<DatagramUnderlying>),
 }
 
-#[cfg(not(test))]
-const SNELL_QPM_INITIAL_REBIND_DELAY: Duration = Duration::from_secs(1);
-#[cfg(not(test))]
+pub(in crate::runtime::udp_relay) const SNELL_QPM_INITIAL_REBIND_DELAY: Duration =
+    Duration::from_secs(1);
 const SNELL_QPM_MAX_REBIND_DELAY: Duration = Duration::from_secs(4);
-#[cfg(test)]
-const SNELL_QPM_INITIAL_REBIND_DELAY: Duration = Duration::from_millis(80);
-#[cfg(test)]
-const SNELL_QPM_MAX_REBIND_DELAY: Duration = Duration::from_millis(320);
 
 const SNELL_QPM_MAX_CACHED_INITIALS: usize = 8;
 const SNELL_QPM_MAX_CACHED_INITIAL_BYTES: usize = 16 * 1024;
@@ -866,10 +861,11 @@ impl SnellQpmHandshakeState {
         }
     }
 
-    fn should_rebind(&self, payload: &[u8], now: tokio::time::Instant) -> bool {
+    fn should_rebind(&self, payload: &[u8]) -> bool {
         if self.established || !self.envelope_sent || !is_quic_initial(payload) {
             return false;
         }
+        let now = tokio::time::Instant::now();
         self.last_envelope_at
             .is_some_and(|sent_at| now.saturating_duration_since(sent_at) >= self.rebind_delay)
     }
@@ -880,12 +876,11 @@ impl SnellQpmHandshakeState {
         host: &str,
         port: u16,
         payload: Vec<u8>,
-        now: tokio::time::Instant,
     ) -> Result<Vec<u8>> {
         if !self.envelope_sent {
             let wire = snell_v5_quic_proxy_wire(psk, host, port, &payload, false)?;
             self.envelope_sent = true;
-            self.last_envelope_at = Some(now);
+            self.last_envelope_at = Some(tokio::time::Instant::now());
             if !self.established && is_quic_initial(&payload) {
                 self.cache_initial(&payload);
             }
@@ -903,7 +898,6 @@ impl SnellQpmHandshakeState {
         host: &str,
         port: u16,
         payload: Vec<u8>,
-        now: tokio::time::Instant,
     ) -> Result<Vec<Vec<u8>>> {
         let payload_in_cache = if is_quic_initial(&payload) {
             self.cache_initial(&payload)
@@ -930,7 +924,7 @@ impl SnellQpmHandshakeState {
             }
         }
         self.envelope_sent = true;
-        self.last_envelope_at = Some(now);
+        self.last_envelope_at = Some(tokio::time::Instant::now());
         self.rebind_delay = self
             .rebind_delay
             .saturating_mul(2)
@@ -1255,13 +1249,7 @@ async fn snell_v5_quic_proxy_flow(
                 replies,
             } = flow;
             let mut datagram = underlying.dial().await?;
-            let envelope = handshake.prepare_current_datagram(
-                &psk,
-                &host,
-                port,
-                first_payload,
-                tokio::time::Instant::now(),
-            )?;
+            let envelope = handshake.prepare_current_datagram(&psk, &host, port, first_payload)?;
             datagram
                 .send(server.clone(), sport, envelope)
                 .await
@@ -1271,7 +1259,7 @@ async fn snell_v5_quic_proxy_flow(
                 tokio::select! {
                     message = rx.recv() => {
                         let Some(payload) = message else { break; };
-                        if handshake.should_rebind(&payload, tokio::time::Instant::now()) {
+                        if handshake.should_rebind(&payload) {
                             let fresh_datagram = underlying.dial().await?;
                             datagram = fresh_datagram;
                             let replay = handshake.prepare_rebind_datagrams(
@@ -1279,7 +1267,6 @@ async fn snell_v5_quic_proxy_flow(
                                 &host,
                                 port,
                                 payload,
-                                tokio::time::Instant::now(),
                             )?;
                             for (index, wire) in replay.into_iter().enumerate() {
                                 let context = if index == 0 {
@@ -1299,7 +1286,6 @@ async fn snell_v5_quic_proxy_flow(
                             &host,
                             port,
                             payload,
-                            tokio::time::Instant::now(),
                         )?;
                         datagram
                             .send(server.clone(), sport, wire)
@@ -1355,13 +1341,7 @@ async fn snell_v5_quic_proxy_flow_direct(
         .next()
         .with_context(|| format!("no usable Snell QUIC proxy address for {server}:{sport}"))?;
     let mut raw_socket = connect_snell_v5_quic_proxy_socket(destination, opts).await?;
-    let envelope = handshake.prepare_current_datagram(
-        psk,
-        host,
-        port,
-        first_payload,
-        tokio::time::Instant::now(),
-    )?;
+    let envelope = handshake.prepare_current_datagram(psk, host, port, first_payload)?;
     metrics
         .meter_udp_socket(&raw_socket)
         .send(&envelope)
@@ -1376,7 +1356,7 @@ async fn snell_v5_quic_proxy_flow_direct(
             tokio::select! {
                 message = rx.recv() => {
                     let Some(payload) = message else { break 'socket; };
-                    if handshake.should_rebind(&payload, tokio::time::Instant::now()) {
+                    if handshake.should_rebind(&payload) {
                         drop(socket);
                         // Bind the replacement socket before dropping the old one so
                         // the kernel assigns a distinct source port for the fresh
@@ -1389,7 +1369,6 @@ async fn snell_v5_quic_proxy_flow_direct(
                             host,
                             port,
                             payload,
-                            tokio::time::Instant::now(),
                         )?;
                         let fresh_metered = metrics.meter_udp_socket(&raw_socket);
                         for (index, wire) in replay.into_iter().enumerate() {
@@ -1407,7 +1386,6 @@ async fn snell_v5_quic_proxy_flow_direct(
                         host,
                         port,
                         payload,
-                        tokio::time::Instant::now(),
                     )?;
                     socket
                         .send(&wire)
@@ -1844,11 +1822,10 @@ mod snell_v5_quic_proxy_tests {
         assert_eq!(subsequent, payload);
     }
 
-    #[test]
-    fn handshake_state_enforces_exponential_backoff_and_replays_cached_initials() {
+    #[tokio::test(start_paused = true)]
+    async fn handshake_state_enforces_exponential_backoff_and_replays_cached_initials() {
         let (psk, host) = ("mock-secret", "backoff.example.test");
         let overhead = 61 + host.len();
-        let t0 = tokio::time::Instant::now();
         let mut s = SnellQpmHandshakeState::with_rebind_delays(
             Duration::from_secs(1),
             Duration::from_secs(4),
@@ -1856,43 +1833,46 @@ mod snell_v5_quic_proxy_tests {
         let (i1, i2) = (mock_quic_initial(0x11, 1200), mock_quic_initial(0x22, 1240));
 
         assert_eq!(
-            s.prepare_current_datagram(psk, host, 443, i1.clone(), t0)
+            s.prepare_current_datagram(psk, host, 443, i1.clone())
                 .unwrap()
                 .len(),
             i1.len() + overhead
         );
         // Split Initial #2 within the 1s cooldown stays raw on the current socket.
-        let t_split = t0 + Duration::from_millis(5);
-        assert!(!s.should_rebind(&i2, t_split));
+        tokio::time::advance(Duration::from_millis(5)).await;
+        assert!(!s.should_rebind(&i2));
         assert_eq!(
-            s.prepare_current_datagram(psk, host, 443, i2.clone(), t_split)
+            s.prepare_current_datagram(psk, host, 443, i2.clone())
                 .unwrap(),
             i2
         );
         assert_eq!(s.cached_initials.len(), 2);
 
         // Backoff progression: 1s -> 2s -> 4s -> 4s (capped).
-        assert!(!s.should_rebind(&i1, t0 + Duration::from_millis(999)));
-        let t1 = t0 + Duration::from_secs(1);
-        assert!(s.should_rebind(&i1, t1));
+        tokio::time::advance(Duration::from_millis(994)).await;
+        assert!(!s.should_rebind(&i1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(s.should_rebind(&i1));
         let replay = s
-            .prepare_rebind_datagrams(psk, host, 443, i1.clone(), t1)
+            .prepare_rebind_datagrams(psk, host, 443, i1.clone())
             .unwrap();
         assert_eq!((replay.len(), replay[0].len()), (2, i1.len() + overhead));
         assert_eq!(replay[1], i2);
         assert_eq!(s.rebind_delay, Duration::from_secs(2));
 
-        assert!(!s.should_rebind(&i1, t1 + Duration::from_millis(1999)));
-        let t2 = t1 + Duration::from_secs(2);
-        assert!(s.should_rebind(&i1, t2));
-        s.prepare_rebind_datagrams(psk, host, 443, i1.clone(), t2)
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(!s.should_rebind(&i1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(s.should_rebind(&i1));
+        s.prepare_rebind_datagrams(psk, host, 443, i1.clone())
             .unwrap();
         assert_eq!(s.rebind_delay, Duration::from_secs(4));
 
-        assert!(!s.should_rebind(&i1, t2 + Duration::from_millis(3999)));
-        let t3 = t2 + Duration::from_secs(4);
-        assert!(s.should_rebind(&i1, t3));
-        s.prepare_rebind_datagrams(psk, host, 443, i1.clone(), t3)
+        tokio::time::advance(Duration::from_millis(3999)).await;
+        assert!(!s.should_rebind(&i1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(s.should_rebind(&i1));
+        s.prepare_rebind_datagrams(psk, host, 443, i1.clone())
             .unwrap();
         assert_eq!(s.rebind_delay, Duration::from_secs(4));
 
@@ -1902,14 +1882,14 @@ mod snell_v5_quic_proxy_tests {
             (s.cached_initials.capacity(), s.cached_initial_bytes),
             (0, 0)
         );
-        assert!(!s.should_rebind(&i1, t3 + Duration::from_secs(60)));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(!s.should_rebind(&i1));
     }
 
-    #[test]
-    fn handshake_state_bounds_cache_and_deduplicates_retransmits() {
+    #[tokio::test(start_paused = true)]
+    async fn handshake_state_bounds_cache_and_deduplicates_retransmits() {
         let (psk, host) = ("mock-secret", "cache.example.test");
         let overhead = 61 + host.len();
-        let t0 = tokio::time::Instant::now();
         let mut s = SnellQpmHandshakeState::with_rebind_delays(
             Duration::from_secs(1),
             Duration::from_secs(4),
@@ -1917,21 +1897,23 @@ mod snell_v5_quic_proxy_tests {
 
         let i0 = mock_quic_initial(0x01, 1200);
         for _ in 0..5 {
-            s.prepare_current_datagram(psk, host, 443, i0.clone(), t0)
+            s.prepare_current_datagram(psk, host, 443, i0.clone())
                 .unwrap();
         }
         assert_eq!((s.cached_initials.len(), s.cached_initial_bytes), (1, 1200));
 
         for idx in 1..=(SNELL_QPM_MAX_CACHED_INITIALS + 2) {
             let pkt = mock_quic_initial(idx as u8 + 1, 1200);
-            s.prepare_current_datagram(psk, host, 443, pkt, t0).unwrap();
+            s.prepare_current_datagram(psk, host, 443, pkt).unwrap();
         }
         assert_eq!(s.cached_initials.len(), SNELL_QPM_MAX_CACHED_INITIALS);
         assert!(s.cached_initial_bytes <= SNELL_QPM_MAX_CACHED_INITIAL_BYTES);
 
         let extra = mock_quic_initial(0xee, 1200);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(s.should_rebind(&extra));
         let replay = s
-            .prepare_rebind_datagrams(psk, host, 443, extra.clone(), t0 + Duration::from_secs(1))
+            .prepare_rebind_datagrams(psk, host, 443, extra.clone())
             .unwrap();
         assert_eq!(replay.len(), SNELL_QPM_MAX_CACHED_INITIALS + 1);
         assert_eq!(
@@ -1947,17 +1929,19 @@ mod snell_v5_quic_proxy_tests {
         );
         let (large_a, large_b) = (mock_quic_initial(0xa1, 9000), mock_quic_initial(0xb2, 9000));
         capped
-            .prepare_current_datagram(psk, host, 443, large_a, t0)
+            .prepare_current_datagram(psk, host, 443, large_a)
             .unwrap();
         capped
-            .prepare_current_datagram(psk, host, 443, large_b.clone(), t0)
+            .prepare_current_datagram(psk, host, 443, large_b.clone())
             .unwrap();
         assert_eq!(
             (capped.cached_initials.len(), capped.cached_initial_bytes),
             (1, 9000)
         );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(capped.should_rebind(&large_b));
         let replay_large = capped
-            .prepare_rebind_datagrams(psk, host, 443, large_b.clone(), t0 + Duration::from_secs(1))
+            .prepare_rebind_datagrams(psk, host, 443, large_b.clone())
             .unwrap();
         assert_eq!(
             (replay_large.len(), replay_large[0].len()),

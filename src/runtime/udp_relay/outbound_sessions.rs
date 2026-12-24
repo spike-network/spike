@@ -8,8 +8,8 @@ pub(crate) use proxy_sessions::is_quic_initial;
 use proxy_sessions::*;
 #[cfg(test)]
 pub(super) use proxy_sessions::{
-    SnellStreamPath, SnellUdpServer, SnellV5DestinationTable, SnellV5QuicTransport,
-    SnellV5SessionLimits, SsUdpCrypto, encode_snell_udp,
+    SNELL_QPM_INITIAL_REBIND_DELAY, SnellStreamPath, SnellUdpServer, SnellV5DestinationTable,
+    SnellV5QuicTransport, SnellV5SessionLimits, SsUdpCrypto, encode_snell_udp,
     session_snell_v5_auto_quic_proxy_with_limits,
 };
 #[cfg(test)]

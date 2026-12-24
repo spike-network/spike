@@ -418,8 +418,11 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn snell_v5_quic_proxy_flow_idles_out_and_releases_flow_slot() {
+    // Real loopback sockets carry the datagrams, so only `advance` may move
+    // the paused clock.
+    let _clock = crate::runtime::test_harness::hold_paused_clock();
     with_timeout(Duration::from_secs(5), async {
         let (server, sender, mut reply_rx, session) = spawn_snell_v5_quic_proxy_session(
             32,
@@ -465,7 +468,7 @@ async fn snell_v5_quic_proxy_flow_idles_out_and_releases_flow_slot() {
 
         // Keep the second flow (and the outer session) active while the first idles out.
         for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::advance(Duration::from_millis(30)).await;
             sender
                 .send(("active.example.test".into(), 443, b"\x40mock-keep".to_vec()))
                 .await
@@ -1033,8 +1036,11 @@ async fn snell_v5_quic_proxy_split_client_hello_uses_single_socket() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_after_loss() {
+    // Real loopback sockets carry the datagrams, so only `advance` may move
+    // the paused clock.
+    let _clock = crate::runtime::test_harness::hold_paused_clock();
     with_timeout(Duration::from_secs(5), async {
         let target_host = "retransmit.example.test";
         // Snell v5 QPM envelope overhead: 16B salt + (7B header + 16B tag)
@@ -1093,7 +1099,7 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
         // 3. After waiting past the initial 30ms rebind cooldown, the QUIC client's
         //    PTO-retransmitted Initial binds a fresh UDP socket and replays both
         //    buffered Initials in order: packet #1 enveloped, packet #2 raw.
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::time::advance(Duration::from_millis(45)).await;
         sender
             .send((target_host.into(), 443, initial_1.clone()))
             .await
@@ -1132,7 +1138,7 @@ async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_afte
 
         // 6. Once established, subsequent Initial ACKs (even after waiting past the
         //    rebind delay) and 1-RTT packets go out raw on socket #2 without rebinding.
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        tokio::time::advance(Duration::from_millis(75)).await;
         sender
             .send((target_host.into(), 443, initial_ack.clone()))
             .await
