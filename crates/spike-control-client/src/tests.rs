@@ -4,21 +4,6 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
-
-fn accept_with_deadline<T>(mut accept: impl FnMut() -> std::io::Result<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match accept() {
-            Ok(stream) => return stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "mock accept timed out");
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("mock accept failed: {error}"),
-        }
-    }
-}
 
 fn status_body(schema_version: u32) -> Vec<u8> {
     serde_json::to_vec(&ControlStatusPayload {
@@ -72,15 +57,16 @@ fn serve_response<S>(
 ) where
     S: Read + Write,
 {
+    // Each read is bounded by the stream's read timeout and the request by
+    // its size, so a stalled or runaway client fails the test.
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1024];
-    let deadline = Instant::now() + Duration::from_secs(3);
     while let Ok(read) = stream.read(&mut chunk) {
         if read == 0 {
             break;
         }
         request.extend_from_slice(&chunk[..read]);
-        assert!(request.len() <= 16 * 1024 && Instant::now() < deadline);
+        assert!(request.len() <= 16 * 1024);
         if request.windows(4).any(|window| window == b"\r\n\r\n") {
             break;
         }
@@ -111,12 +97,10 @@ fn spawn_http_server(
     headers: Vec<(String, String)>,
 ) -> (String, Receiver<Vec<u8>>, JoinHandle<()>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, requests) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let (stream, _) = accept_with_deadline(|| listener.accept());
-        stream.set_nonblocking(false).unwrap();
+        let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -164,12 +148,11 @@ fn dns_query_omits_unset_interface() {
 #[test]
 fn rule_usage_fetches_and_validates_multiple_pages() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let (sender, requests) = mpsc::channel();
     let handle = thread::spawn(move || {
         for offset in 0..2 {
-            let (stream, _) = accept_with_deadline(|| listener.accept());
+            let (stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
@@ -401,11 +384,9 @@ fn unix_socket_status_uses_the_same_wire_contract() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("api.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let (sender, requests) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let (stream, _) = accept_with_deadline(|| listener.accept());
-        stream.set_nonblocking(false).unwrap();
+        let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -489,11 +470,11 @@ fn rejects_untrusted_https_certificate_with_ip_san() {
     .with_single_cert(vec![cert.der().clone()], signing_key.into())
     .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
+    let (accepted, connected) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let (stream, _) = accept_with_deadline(|| listener.accept());
-        stream.set_nonblocking(false).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        accepted.send(()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -520,6 +501,9 @@ fn rejects_untrusted_https_certificate_with_ip_san() {
         ControlApiClient::new(&format!("https://{address}"), None, Duration::from_secs(2)).unwrap();
     let error = client.status().unwrap_err();
     assert_eq!(error.kind(), ControlFailureKind::Unavailable);
+    connected
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the client never connected");
     handle.join().unwrap();
 }
 
