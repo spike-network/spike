@@ -678,7 +678,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn legacy_read_wait_is_bounded_and_cancellation_does_not_retain_a_lease() {
         let fixture = Fixture::new();
         let generation = CacheGeneration::begin(&fixture.0).await.unwrap();

@@ -226,6 +226,9 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const READER_READY: &str = "client-policy-reader-ready";
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn reader_process_fixture() {
         let Some(root) = std::env::var_os("SPIKE_TEST_CLIENT_POLICY_LEASE_ROOT") else {
@@ -233,7 +236,7 @@ mod tests {
         };
         let root = PathBuf::from(root);
         let _lease = ClientPolicyRead::open(&root).await.unwrap();
-        fs::write(root.join("reader-ready"), b"ready").unwrap();
+        println!("{READER_READY}");
         std::future::pending::<()>().await;
     }
 
@@ -257,18 +260,25 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("SPIKE_TEST_CLIENT_POLICY_LEASE_ROOT", &fixture.0)
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !fixture.0.join("reader-ready").exists() {
-                assert!(child.0.try_wait().unwrap().is_none(), "reader exited early");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("reader did not acquire its lease");
+        // The reader reports its lease on stdout; end of output means it
+        // exited first. Killing the child on failure unblocks the read.
+        let stdout = child.0.stdout.take().unwrap();
+        let ready = tokio::task::spawn_blocking(move || {
+            use std::io::BufRead;
+            std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains(READER_READY))
+        });
+        let ready = tokio::time::timeout(Duration::from_secs(3), ready)
+            .await
+            .expect("reader did not acquire its lease")
+            .unwrap();
+        assert!(ready, "reader exited early");
         assert!(matches!(
             collector.try_lock(),
             Err(TryLockError::WouldBlock)

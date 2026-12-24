@@ -98,11 +98,15 @@ fn cancelled_cache_writes_keep_staging_owned_until_blocking_io_finishes() {
             assert!(directory.exists());
             release_tx.send(()).unwrap();
             blocker.await.unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while weak.upgrade().is_some() || directory.exists() {
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            // The single blocking worker reaches a later task only after the
+            // queued write has run and dropped its generation.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while weak.upgrade().is_some() || directory.exists() {
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                }
+            })
+            .await
+            .expect("cancelled I/O kept its generation");
             assert!(
                 !directory.exists(),
                 "cancelled I/O recreated discarded staging"
