@@ -15,7 +15,9 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Idle times feed the reaper's tokio sleeps, so they come from the runtime clock.
+use tokio::time::Instant;
 use tracing::warn;
 
 const MAX_POOLED_SESSIONS: usize = 256;
@@ -1057,8 +1059,9 @@ mod tests {
             Box::pin(context.scope(SshSession::connect(stream, &config, Duration::from_secs(5))));
         tokio::select! {
             result = &mut connect => panic!("stalled handshake completed: {}", result.is_ok()),
-            ready = wait => ready.unwrap(),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("KEX worker did not start"),
+            ready = tokio::time::timeout(Duration::from_secs(5), wait) => {
+                ready.expect("KEX worker did not start").unwrap();
+            }
         }
         if timeout {
             assert!(
@@ -1249,7 +1252,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn refusal_keeps_session_pooled_slow_target_does_not_block_lock_and_ipv6_is_unbracketed()
     {
         let (client_io, server_io) = tokio::io::duplex(65536);
@@ -1282,7 +1285,7 @@ mod tests {
                 .await
         });
 
-        let scope = format!("mock-ssh-refusal-lock-{:?}", Instant::now());
+        let scope = format!("mock-ssh-refusal-lock-{}", rand::random::<u64>());
         let connect_calls = Arc::new(AtomicUsize::new(0));
         let client_slot = Arc::new(Mutex::new(Some(AnyStream::new(client_io))));
 
@@ -1362,12 +1365,13 @@ mod tests {
         assert!(hosts.iter().any(|host| host == "2001:db8::1"), "{hosts:?}");
 
         // Reaper sleeps only the remaining idle duration once channels are closed.
-        *pooled.idle_since.lock().unwrap() = Instant::now() - Duration::from_secs(4);
-        let remaining = pooled
-            .next_idle_reap_delay(Duration::from_secs(10))
-            .expect("session not yet idle for full timeout");
-        assert!(remaining <= Duration::from_secs(6), "{remaining:?}");
-        *pooled.idle_since.lock().unwrap() = Instant::now() - Duration::from_secs(11);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            pooled.next_idle_reap_delay(Duration::from_secs(10)),
+            Some(Duration::from_secs(6)),
+            "session not yet idle for full timeout"
+        );
+        tokio::time::advance(Duration::from_secs(7)).await;
         assert!(
             pooled
                 .next_idle_reap_delay(Duration::from_secs(10))
@@ -1459,7 +1463,7 @@ mod tests {
                 .await
         });
 
-        let scope = format!("mock-ssh-stalled-{:?}", Instant::now());
+        let scope = format!("mock-ssh-stalled-{}", rand::random::<u64>());
         let first_io = AnyStream::new(PauseableIo {
             inner: client1,
             stalled: Arc::clone(&stalled),
