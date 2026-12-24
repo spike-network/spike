@@ -13,7 +13,7 @@ use anyhow::{Result, bail};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScriptInput {

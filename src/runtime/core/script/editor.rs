@@ -4,7 +4,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -415,7 +416,7 @@ mod tests {
         assert!(!format!("{input:?}").contains("mock-secret"));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(start_paused = true)]
     async fn expired_editor_deadlines_do_not_run_the_script() {
         let (_fixture, runtime) = runtime().await;
         let script = ScriptDefinition::temporary(
@@ -425,8 +426,10 @@ mod tests {
         )
         .unwrap();
         let logs = Arc::new(Mutex::new(EditorLogs::default()));
+        let deadline = Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
         let input = ScriptInput {
-            deadline: Some(Instant::now() - Duration::from_secs(1)),
+            deadline: Some(deadline),
             editor_logs: Some(Arc::clone(&logs)),
             ..Default::default()
         };
