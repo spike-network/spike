@@ -129,7 +129,7 @@ async fn reload_rejects_changed_activation_plan_and_restores_candidate_listeners
                 !reload.is_finished(),
                 "candidate listener was never prepared"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -153,7 +153,7 @@ async fn reload_rejects_changed_activation_plan_and_restores_candidate_listeners
     assert_eq!(plane.active_profile_path(), fixture.active);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while plane.readiness.snapshot().listeners.active != 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -167,7 +167,7 @@ async fn reload_rejects_changed_activation_plan_and_restores_candidate_listeners
     plane.listeners.lock().await.stop_accepting().await;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while plane.readiness.snapshot().listeners.active != 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -672,11 +672,14 @@ async fn exercise_current_profile_save(interrupted: &str) {
                 )
                 .await
         });
-        tokio::select! {
-            _ = decided.notified() => {},
-            outcome = &mut worker => panic!("current save did not decide: {outcome:?}"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("current save did not reach decision"),
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = decided.notified() => {},
+                outcome = &mut worker => panic!("current save did not decide: {outcome:?}"),
+            }
+        })
+        .await
+        .expect("current save did not reach decision");
         assert_eq!(plane.state.load().revision, 7);
         assert_eq!(tasks.available_permits(), 0);
         let journal_path = fixture
@@ -699,11 +702,14 @@ async fn exercise_current_profile_save(interrupted: &str) {
         }
         decision_gate.add_permits(1);
         if interrupted.ends_with("after-swap") {
-            tokio::select! {
-                _ = activated.notified() => {},
-                outcome = &mut worker => panic!("current save did not activate: {outcome:?}"),
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("current save did not reach activation"),
-            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = activated.notified() => {},
+                    outcome = &mut worker => panic!("current save did not activate: {outcome:?}"),
+                }
+            })
+            .await
+            .expect("current save did not reach activation");
             assert_eq!(plane.state.load().revision, 8);
             assert_eq!(std::fs::read(&journal_path).unwrap(), decided_bytes);
             if interrupted == "source-after-swap" {
@@ -775,26 +781,13 @@ async fn exercise_current_profile_save(interrupted: &str) {
             drop(session);
             drop(tasks);
             drop(plane);
-            use crate::tailscale::publication::recovery::{
-                EditorTailscaleJournalState, inspect_all,
-            };
-            // A child forked by a concurrent test shares the journal lock
-            // until it execs, so only a lasting lock means a leaked owner.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let inspection = loop {
-                let inspection = inspect_all(
-                    &fixture.directories.state_dir,
-                    &tokio_util::sync::CancellationToken::new(),
-                )
-                .unwrap();
-                if inspection.first().map(|journal| journal.state)
-                    != Some(EditorTailscaleJournalState::InUse)
-                    || std::time::Instant::now() >= deadline
-                {
-                    break inspection;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+            use crate::tailscale::publication::recovery::EditorTailscaleJournalState;
+            let state_dir = fixture.directories.state_dir.clone();
+            let inspection = tokio::task::spawn_blocking(move || {
+                crate::tailscale::publication::tests::released_in(&state_dir)
+            })
+            .await
+            .unwrap();
             assert_eq!(inspection.len(), 1);
             assert_eq!(
                 inspection[0].state,

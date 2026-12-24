@@ -179,7 +179,7 @@ async fn provider_refresh_tasks_keep_the_requested_scope_from_pending_to_complet
                 if task.status != Status::Running {
                     break task;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -236,7 +236,7 @@ async fn geodata_only_manual_task_reaches_refresh_and_preserves_runtime_on_failu
                     if task.status != crate::runtime::ControlProviderRefreshTaskStatus::Running {
                         break task;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
@@ -1341,7 +1341,7 @@ async fn mtproto_refresh_waits_for_snapshot_activation() {
             {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

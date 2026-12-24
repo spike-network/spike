@@ -268,43 +268,57 @@ impl PublicationHarness {
     }
 }
 
-/// Inspects once a journal lock its owner just dropped is free. A child
-/// forked by a concurrent test shares every descriptor until it execs,
-/// so only a lasting lock means the owner leaked it.
+/// Waits until no descriptor holds the journal lock on `path`. A child
+/// forked by a concurrent test shares every descriptor until it execs, so
+/// an owner's dropped lock can outlive it briefly. A lock that outlasts the
+/// bound is left for the caller's inspection to report.
+fn await_journal_unlocked(path: &Path) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return;
+    };
+    let (unlocked, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A shared lock waits out every exclusive holder; dropping the file
+        // releases it before the caller inspects.
+        let _ = file.lock_shared();
+        drop(file);
+        let _ = unlocked.send(());
+    });
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+}
+
+/// Inspects once every journal lock its owner just dropped is free; only a
+/// lasting lock means the owner leaked it.
 pub(crate) fn released(fixture: &Fixture) -> Vec<recovery::EditorTailscaleJournalInspection> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let inspections = recovery::inspect_all(
-            &fixture.active.state_dir,
-            &tokio_util::sync::CancellationToken::new(),
-        )
-        .unwrap();
-        if inspections
-            .iter()
-            .all(|inspection| inspection.state != recovery::EditorTailscaleJournalState::InUse)
-            || std::time::Instant::now() >= deadline
-        {
-            return inspections;
+    released_in(&fixture.active.state_dir)
+}
+
+pub(crate) fn released_in(state_dir: &Path) -> Vec<recovery::EditorTailscaleJournalInspection> {
+    let journals = state_dir.join("tailscale/transactions-v1");
+    if let Ok(entries) = std::fs::read_dir(&journals) {
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                await_journal_unlocked(&path);
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    recovery::inspect_all(state_dir, &tokio_util::sync::CancellationToken::new()).unwrap()
 }
 
 /// Discards an inspected preparation once such a briefly shared lock is
 /// free; a lasting failure is still reported.
 pub(crate) fn discarded(fixture: &Fixture, id: &str) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let result = recovery::discard_unpublished(
-            &fixture.active.state_dir,
-            id,
-            &tokio_util::sync::CancellationToken::new(),
-        );
-        if result.is_ok() || std::time::Instant::now() >= deadline {
-            return result.unwrap();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    await_journal_unlocked(&journal_path(fixture, id));
+    recovery::discard_unpublished(
+        &fixture.active.state_dir,
+        id,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]

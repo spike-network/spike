@@ -77,5 +77,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 p12-keystore = "0.4"
 spike-snell = { path = "../spike-snell", features = ["test-support"] }
+spike-transport = { path = "../spike-transport", features = ["test-support"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring", "tls12"] }

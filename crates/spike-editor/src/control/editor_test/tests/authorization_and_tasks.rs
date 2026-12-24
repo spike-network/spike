@@ -12,25 +12,24 @@ async fn editor_tailscale_authorization_keeps_identity_only_after_daemon_exit() 
     let (mut session, root, daemon, cli) = authorization_session(&fixture, &plane, up).await;
     let original = std::fs::read(&fixture.edited).unwrap();
     let mut observed = false;
-    session
-        .authorize_until(
-            &EditorControl::new(&plane),
-            &CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            |progress| {
-                if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
-                    assert!(progress.auth_url.is_some());
-                    assert!(daemon.with_file_name("mock-daemon.started").exists());
-                    assert!(!cli.with_file_name("mock-cli.approved").exists());
-                    observed = true;
-                    std::fs::write(cli.with_file_name("mock-cli.approved"), "mock-approved")
-                        .unwrap();
-                }
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
+    let editor_control = EditorControl::new(&plane);
+    let cancellation = CancellationToken::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        session.authorize(&editor_control, &cancellation, |progress| {
+            if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                assert!(progress.auth_url.is_some());
+                assert!(daemon.with_file_name("mock-daemon.started").exists());
+                assert!(!cli.with_file_name("mock-cli.approved").exists());
+                observed = true;
+                std::fs::write(cli.with_file_name("mock-cli.approved"), "mock-approved").unwrap();
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .expect("authorization did not finish")
+    .unwrap();
     assert!(observed && session.is_authorized());
     assert!(root.exists());
     let identity = std::fs::read_dir(root.join("state/tailscale"))
@@ -80,25 +79,25 @@ async fn editor_tailscale_authorization_waits_for_actual_machine_approval_withou
     let up = "printf '%s' '{\"BackendState\":\"NeedsMachineAuth\"}'";
     let (mut session, root, _, cli) = authorization_session(&fixture, &plane, up).await;
     let mut waiting = 0;
-    session
-        .authorize_until(
-            &EditorControl::new(&plane),
-            &CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            |progress| {
-                assert!(progress.auth_url.is_none());
-                if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
-                    waiting += 1;
-                    if waiting == 2 {
-                        std::fs::write(cli.with_file_name("mock-cli.approved"), "mock-approved")
-                            .unwrap();
-                    }
+    let editor_control = EditorControl::new(&plane);
+    let cancellation = CancellationToken::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        session.authorize(&editor_control, &cancellation, |progress| {
+            assert!(progress.auth_url.is_none());
+            if progress.stage == EditorTailscaleAuthorizationStage::WaitingForUser {
+                waiting += 1;
+                if waiting == 2 {
+                    std::fs::write(cli.with_file_name("mock-cli.approved"), "mock-approved")
+                        .unwrap();
                 }
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .expect("authorization did not finish")
+    .unwrap();
     assert!(waiting >= 2 && session.is_authorized());
     assert!(root.exists());
     session.discard().await.unwrap();
@@ -1124,11 +1123,15 @@ async fn editor_named_tunnel_dependency_task_probes_only_the_unsaved_wireguard_p
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn editor_named_tunnel_dependency_task_returns_unsaved_wireguard_handshake_rtt() {
     use base64::Engine;
     use boringtun::noise::{Tunn, TunnResult};
     use boringtun::x25519;
+
+    // The probe stamps the handshake on the runtime clock; holding it makes
+    // the peer's reply delay the only time that passes.
+    let _clock = spike_transport::test_clock::hold_paused_clock();
 
     let fixture = Fixture::new();
     let saved = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1195,7 +1198,7 @@ async fn editor_named_tunnel_dependency_task_returns_unsaved_wireguard_handshake
         else {
             panic!("draft WireGuard key did not produce a handshake response");
         };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
         edited.send_to(response, address).await.unwrap();
     };
     let mut saved_packet = [0; 2048];

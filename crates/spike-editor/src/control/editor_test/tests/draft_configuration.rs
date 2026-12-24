@@ -1040,41 +1040,20 @@ async fn editor_draft_geodata_tracks_process_overrides_without_mutating_active_r
             "{}::editor_draft_geodata_tracks_process_overrides_without_mutating_active_readers",
             module_path!().trim_start_matches("spike_editor::")
         );
-        tokio::task::spawn_blocking(move || {
-            struct Child(std::process::Child);
-            impl Drop for Child {
-                fn drop(&mut self) {
-                    if self.0.try_wait().ok().flatten().is_none() {
-                        let _ = self.0.kill();
-                    }
-                    let _ = self.0.wait();
-                }
-            }
-            let _fixture = fixture;
-            let mut child = Child(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", name.as_str(), "--nocapture"])
-                    .env(CHILD, "1")
-                    .env("SPIKE_GEOIP_DB", country)
-                    .env("SPIKE_ASN_DB", asn)
-                    .spawn()
-                    .unwrap(),
-            );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    assert!(status.success(), "geodata override child failed: {status}");
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "geodata override child timed out"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        })
-        .await
-        .unwrap();
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.as_str(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("SPIKE_GEOIP_DB", country)
+            .env("SPIKE_ASN_DB", asn)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
+            .await
+            .expect("geodata override child timed out")
+            .unwrap();
+        assert!(status.success(), "geodata override child failed: {status}");
+        drop(fixture);
         return;
     }
     let fixture = Fixture::new();

@@ -290,11 +290,13 @@ async fn editor_protocol_probe_returns_safe_failure_after_cleanup() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn editor_protocol_probe_authenticates_unsaved_ssh_and_retires_the_connection() {
     use base64::Engine;
     use russh::keys::{PrivateKey, PublicKeyBase64};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _clock = spike_transport::test_clock::hold_paused_clock();
 
     struct Server {
         channels: Vec<russh::Channel<russh::server::Msg>>,
@@ -561,13 +563,13 @@ async fn editor_protocol_probe_authenticates_unsaved_ssh_and_retires_the_connect
 }
 
 #[cfg(all(unix, feature = "interop-ssh"))]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[ignore = "requires an explicitly configured local OpenSSH 10.3p1 server binary and account"]
 async fn editor_ssh_encrypted_draft_interoperates_with_local_openssh() {
     use base64::Engine;
     use russh::keys::{PrivateKey, PublicKeyBase64};
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
     let binary = std::env::var("SPIKE_EDITOR_SSHD").expect("set SPIKE_EDITOR_SSHD");
     let user = std::env::var("SPIKE_EDITOR_SSH_USER").expect("set SPIKE_EDITOR_SSH_USER");
@@ -589,6 +591,8 @@ async fn editor_ssh_encrypted_draft_interoperates_with_local_openssh() {
         },
         russh::keys::Algorithm::Rsa { hash: None },
     ] {
+        // Keep each round's deadlines fixed while the real daemon works.
+        let _clock = spike_transport::test_clock::hold_paused_clock();
         let fixture = Fixture::new();
         let host = PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
         let client = PrivateKey::random(&mut rand::rng(), algorithm.clone()).unwrap();
@@ -657,29 +661,35 @@ async fn editor_ssh_encrypted_draft_interoperates_with_local_openssh() {
             ))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        // `-e` logs to stderr, and the daemon reports its bound socket there
+        // before it accepts connections.
+        let mut log = tokio::io::BufReader::new(daemon.stderr.take().unwrap()).lines();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                assert!(
-                    daemon.try_wait().unwrap().is_none(),
-                    "reference sshd exited before readiness"
-                );
-                if let Ok(mut stream) =
-                    tokio::net::TcpStream::connect(("127.0.0.1", ssh_port)).await
-                {
-                    let mut banner = [0; 128];
-                    let count = stream.read(&mut banner).await.unwrap();
-                    assert!(banner[..count].starts_with(b"SSH-2.0-OpenSSH_10.3"));
+                let line = log
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("reference sshd exited before readiness");
+                if line.starts_with("Server listening on 127.0.0.1 port ") {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
+        tokio::spawn(async move { while let Ok(Some(_)) = log.next_line().await {} });
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", ssh_port))
+            .await
+            .unwrap();
+        let mut banner = [0; 128];
+        let count = stream.read(&mut banner).await.unwrap();
+        assert!(banner[..count].starts_with(b"SSH-2.0-OpenSSH_10.3"));
+        drop(stream);
         let key_path = fixture.root.join("Keys.conf");
         let saved_key =
             PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
@@ -1431,11 +1441,14 @@ async fn editor_session_dropped_root_future_can_be_explicitly_retired() {
             &cancellation,
         );
         tokio::pin!(operation);
-        tokio::select! {
-            _ = receiving => {},
-            result = &mut operation => panic!("root finished before cancellation: {result:?}"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("root did not start"),
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::select! {
+                _ = receiving => {},
+                result = &mut operation => panic!("root finished before cancellation: {result:?}"),
+            }
+        })
+        .await
+        .expect("root did not start");
     }
     assert!(root.is_dir());
     assert!(graph.upgrade().is_some());

@@ -375,7 +375,7 @@ async fn serve_independent_rules(
 async fn wait_independent(predicate: impl Fn() -> bool) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while !predicate() {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -772,11 +772,14 @@ async fn exercise_current_profile_copy_save(interrupted: &str) {
             )
             .await
     });
-    tokio::select! {
-        _ = decided.notified() => {},
-        outcome = &mut worker => panic!("copy save did not decide activation: {outcome:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("copy save did not reach decision"),
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = decided.notified() => {},
+            outcome = &mut worker => panic!("copy save did not decide activation: {outcome:?}"),
+        }
+    })
+    .await
+    .expect("copy save did not reach decision");
     assert!(Arc::ptr_eq(&plane.state.load_full(), &original));
     assert_eq!(tasks.available_permits(), available_permits - 1);
     match interrupted {
@@ -879,7 +882,7 @@ async fn wait_authorization_task(
             if view.task.status == expected {
                 return view;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -989,7 +992,7 @@ async fn wait_editor_task(
             if task.status == status {
                 return task;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
