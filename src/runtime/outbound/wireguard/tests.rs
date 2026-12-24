@@ -1245,7 +1245,7 @@ async fn longest_prefix_rpf_rejects_spoofed_source_from_broader_peer() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_pipe_and_peer_queues_drop_excess_without_deadlocking() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let local_private = x25519::StaticSecret::from([13_u8; 32]);
@@ -1293,7 +1293,7 @@ async fn full_pipe_and_peer_queues_drop_excess_without_deadlocking() {
         harness
             .cmd_tx
             .send(DriverCommand::Probe {
-                started: Instant::now(),
+                started: tokio::time::Instant::now(),
                 response: probe_tx,
             })
             .await

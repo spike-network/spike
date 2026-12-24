@@ -99,8 +99,8 @@ struct WireGuardSessionRuntime {
 struct WireGuardPeerRuntime {
     transport: String,
     transport_endpoint: Option<String>,
-    handshake_started: Option<Instant>,
-    last_handshake: Option<Instant>,
+    handshake_started: Option<tokio::time::Instant>,
+    last_handshake: Option<tokio::time::Instant>,
     error: Option<String>,
 }
 
@@ -841,7 +841,7 @@ impl WireGuardSession {
         let (response, result) = oneshot::channel();
         self.driver_commands
             .send(DriverCommand::Probe {
-                started: Instant::now(),
+                started: tokio::time::Instant::now(),
                 response,
             })
             .await

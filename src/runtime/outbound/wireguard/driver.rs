@@ -206,13 +206,13 @@ pub(super) fn endpoint_refresh_interval() -> Duration {
 
 pub(super) enum DriverCommand {
     Probe {
-        started: Instant,
+        started: tokio::time::Instant,
         response: oneshot::Sender<std::result::Result<u64, String>>,
     },
 }
 
 pub(super) struct PendingProbe {
-    pub(super) started: Instant,
+    pub(super) started: tokio::time::Instant,
     pub(super) response: oneshot::Sender<std::result::Result<u64, String>>,
 }
 
@@ -1323,7 +1323,7 @@ pub(super) fn send_peer_packet(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(peer) = runtime.peers.get_mut(peer) {
-            peer.handshake_started = Some(Instant::now());
+            peer.handshake_started = Some(tokio::time::Instant::now());
         }
     }
     if let Some(client_id) = peers[peer].config.client_id {
@@ -1867,7 +1867,7 @@ pub(super) async fn run_wireguard_driver(
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 if let Some(status) = status.peers.get_mut(peer) {
-                                    status.last_handshake = Some(Instant::now());
+                                    status.last_handshake = Some(tokio::time::Instant::now());
                                     status.handshake_started = None;
                                     status.error = None;
                                 }
