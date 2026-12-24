@@ -505,17 +505,20 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id().unwrap() as i32;
-        let started = std::time::Instant::now();
-        terminate_owned_child(child, None, None, Vec::new());
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        let (reaped, reaped_on) = std::sync::mpsc::channel();
+        let cleanup = ChildExitCleanup::new(move || {
+            let _ = reaped.send(std::thread::current().id());
+            Ok(())
+        });
+        terminate_owned_child(child, None, None, vec![cleanup]);
 
-        for _ in 0..100 {
-            if unsafe { libc::kill(pid, 0) } == -1 {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        panic!("child reaper did not collect process {pid}");
+        // Exit cleanups run right after the wait, so their thread is the
+        // one that collected the child.
+        let reaper = reaped_on
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|_| panic!("child reaper did not collect process {pid}"));
+        assert_ne!(reaper, std::thread::current().id());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     }
 
     #[cfg(unix)]
@@ -744,10 +747,10 @@ mod tests {
                 let mut command = Command::new("sh");
                 command.args(["-c", "exec sleep 10"]);
                 let mut output = Box::pin(command.managed_output());
-                tokio::select! {
-                    result = &mut output => panic!("mock command exited early: {result:?}"),
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
+                assert!(
+                    futures_util::poll!(output.as_mut()).is_pending(),
+                    "mock command exited early"
+                );
                 assert_eq!(context.children.exit.state.lock().unwrap().active, 1);
                 drop(output);
             })

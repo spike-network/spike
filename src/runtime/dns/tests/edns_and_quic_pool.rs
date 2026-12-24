@@ -376,8 +376,7 @@ async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
             );
             assert_eq!(resolver.quic_pool_tracked_counts(), (1, 0));
 
-            // A query before the idle TTL refreshes last_used and reuses conn1.
-            tokio::time::sleep(Duration::from_millis(35)).await;
+            // A query within the idle TTL reuses conn1.
             let q2 = build_query("doq-idle-2.example.test", 1).unwrap();
             assert_eq!(
                 resolver
@@ -393,7 +392,7 @@ async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
             conn1_closed.notified().await;
             while resolver.quic_pool_tracked_counts().0 != 0 || resolver.quic_pool_reaper_running()
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
 
             // A new query after idle eviction dials a fresh DoQ connection.
@@ -523,7 +522,6 @@ async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
             );
             assert_eq!(resolver.quic_pool_tracked_counts(), (0, 1));
 
-            tokio::time::sleep(Duration::from_millis(35)).await;
             let q2 = build_query("doh3-idle-2.example.test", 1).unwrap();
             assert_eq!(
                 resolver
@@ -538,7 +536,7 @@ async fn pooled_doq_and_doh3_sessions_close_and_evict_when_idle() {
             conn1_closed.notified().await;
             while resolver.quic_pool_tracked_counts().1 != 0 || resolver.quic_pool_reaper_running()
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::task::yield_now().await;
             }
 
             resolver.set_quic_pool_idle_ttl(Duration::from_secs(90));

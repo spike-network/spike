@@ -427,17 +427,22 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
+        // The two concurrent queries are answered only once both are in
+        // flight, which one connection achieves only by multiplexing them.
+        let both_in_flight = Arc::new(tokio::sync::Barrier::new(2));
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let stream = acceptor.accept(stream).await.unwrap();
             let service =
                 hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
                     let seen = seen.clone();
+                    let both_in_flight = both_in_flight.clone();
                     async move {
                         assert_eq!(request.version(), hyper::Version::HTTP_2);
                         let query = request.into_body().collect().await.unwrap().to_bytes();
-                        seen.fetch_add(1, AtomicOrdering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        if seen.fetch_add(1, AtomicOrdering::Relaxed) > 0 {
+                            both_in_flight.wait().await;
+                        }
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(response(&query)))))
                     }
                 });
