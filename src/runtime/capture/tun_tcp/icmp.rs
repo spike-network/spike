@@ -54,7 +54,27 @@ impl TunIcmpRuntime {
         }))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    /// Android's VPN service has no ICMP forwarder yet: the TUN runs
+    /// without one, and echo requests are dropped, rather than the
+    /// device getting no VPN at all.
+    #[cfg(target_os = "android")]
+    pub(super) fn start<S: CaptureSnapshot>(
+        _incoming: mpsc::Receiver<TunIcmpPacket>,
+        _outbound: mpsc::Sender<Vec<u8>>,
+        _state: Arc<ArcSwap<S>>,
+        _mtu: usize,
+        _ipv6_enabled: bool,
+    ) -> Result<Option<Self>> {
+        tracing::warn!("TUN ICMP forwarding is not available on Android; ICMP packets are dropped");
+        Ok(None)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
     pub(super) fn start<S: CaptureSnapshot>(
         _incoming: mpsc::Receiver<TunIcmpPacket>,
         _outbound: mpsc::Sender<Vec<u8>>,
