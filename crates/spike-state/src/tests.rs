@@ -312,7 +312,9 @@ async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
     assert!(store.snapshot().await.is_empty());
 }
 
-#[tokio::test]
+// The paused clock holds the write debounce until every upsert has queued,
+// and blocking file IO keeps it from advancing past an in-flight write.
+#[tokio::test(start_paused = true)]
 async fn fake_ip_deferred_updates_are_coalesced() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
@@ -346,7 +348,7 @@ async fn fake_ip_deferred_updates_are_coalesced() {
     drop(store);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_ip_drop_flushes_pending_deferred_update() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
