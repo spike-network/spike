@@ -752,15 +752,6 @@ impl ControlPlane {
                 cache_view,
             );
         }
-        let crate::runtime::control::reload::SnapshotActivationPlan {
-            reload,
-            current_plan,
-            candidate_plan,
-            current_mtproto_listen,
-            candidate_mtproto_listen,
-            candidate_startup,
-            ..
-        } = &activation_plan;
         let candidate_gateway = snap.gateway.as_ref();
         let mut routes_applied = false;
         if let Some(routes) = &self.transparent.routes {
@@ -799,26 +790,20 @@ impl ControlPlane {
         }
         {
             let mut listeners = self.listeners.lock().await;
-            let result = listeners
-                .reconcile_with_http_auth(
-                    candidate_plan.data_addrs(),
-                    *candidate_mtproto_listen,
+            let result = activation_plan
+                .migrate_listeners(
+                    &mut listeners,
                     snap.port_forwarding.iter().cloned().collect(),
-                    candidate_plan.http_listener_authentication(),
                 )
-                .await
-                .context("migrate reusable listeners");
+                .await;
             if let Err(error) = result {
                 let mut rollback = Vec::new();
-                if let Err(rollback_error) = listeners
-                    .reconcile_with_http_auth(
-                        current_plan.data_addrs(),
-                        *current_mtproto_listen,
+                if let Err(rollback_error) = activation_plan
+                    .restore_listeners(
+                        &mut listeners,
                         current.port_forwarding.iter().cloned().collect(),
-                        current_plan.http_listener_authentication(),
                     )
                     .await
-                    .context("restore previous listeners")
                 {
                     rollback.push(rollback_error);
                 }
@@ -881,18 +866,12 @@ impl ControlPlane {
                     drop(_outbound_guard);
                     drop(_selection_guard);
                     let mut rollback = Vec::new();
-                    if let Err(error) = self
-                        .listeners
-                        .lock()
-                        .await
-                        .reconcile_with_http_auth(
-                            current_plan.data_addrs(),
-                            *current_mtproto_listen,
+                    if let Err(error) = activation_plan
+                        .restore_listeners(
+                            &mut *self.listeners.lock().await,
                             current.port_forwarding.iter().cloned().collect(),
-                            current_plan.http_listener_authentication(),
                         )
                         .await
-                        .context("restore previous listeners")
                     {
                         rollback.push(error);
                     }
@@ -921,9 +900,7 @@ impl ControlPlane {
                     }
                 }
             }
-            self.transparent
-                .reload_config
-                .apply_hot_listeners(candidate_startup);
+            activation_plan.apply_hot_listeners(&self.transparent.reload_config);
             if let Some(policy) = fallback_policy {
                 self.events.publish(
                     "outbound.fallback",
@@ -942,7 +919,8 @@ impl ControlPlane {
             let active = self.state.load_full();
             activate_mtproto_runtime(&active);
             self.follow_network_metered_request(&active);
-            self.group_tests.activate_revision(reload.revision);
+            self.group_tests
+                .activate_revision(activation_plan.reload.revision);
             self.stores.store(Arc::clone(&candidate_stores));
             // No await separates activation from publishing its selected path.
             // A cancelled candidate build must never change active selection.
@@ -965,7 +943,10 @@ impl ControlPlane {
             self.queue_script_event("profile-reloaded", serde_json::json!({}));
         }
         if matches!(reason, SnapshotActivationReason::Network) {
-            info!(revision = reload.revision, "network context activated");
+            info!(
+                revision = activation_plan.reload.revision,
+                "network context activated"
+            );
         } else if matches!(
             reason,
             SnapshotActivationReason::Profile {
@@ -973,19 +954,19 @@ impl ControlPlane {
             }
         ) {
             info!(
-                revision = reload.revision,
-                groups = reload.groups,
-                leaves = reload.leaves,
-                rules = reload.rules,
+                revision = activation_plan.reload.revision,
+                groups = activation_plan.reload.groups,
+                leaves = activation_plan.reload.leaves,
+                rules = activation_plan.reload.rules,
                 "provider refresh activated"
             );
         } else {
             info!(
-                revision = reload.revision,
-                profile = %reload.profile,
-                groups = reload.groups,
-                leaves = reload.leaves,
-                rules = reload.rules,
+                revision = activation_plan.reload.revision,
+                profile = %activation_plan.reload.profile,
+                groups = activation_plan.reload.groups,
+                leaves = activation_plan.reload.leaves,
+                rules = activation_plan.reload.rules,
                 "runtime reloaded"
             );
         }

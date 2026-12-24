@@ -6,11 +6,11 @@ pub struct SnapshotActivationPlan {
     original_profile: std::path::PathBuf,
     original_startup: StartupSettings,
     pub reload: crate::runtime::ControlReload,
-    pub(super) current_plan: ListenPlan,
+    current_plan: ListenPlan,
     pub candidate_plan: ListenPlan,
-    pub(super) current_mtproto_listen: Option<std::net::SocketAddr>,
-    pub(super) candidate_mtproto_listen: Option<std::net::SocketAddr>,
-    pub(super) candidate_startup: StartupSettings,
+    current_mtproto_listen: Option<std::net::SocketAddr>,
+    candidate_mtproto_listen: Option<std::net::SocketAddr>,
+    candidate_startup: StartupSettings,
 }
 
 impl SnapshotActivationPlan {
@@ -93,6 +93,45 @@ impl SnapshotActivationPlan {
             "Snapshot activation plan changed"
         );
         Ok(())
+    }
+
+    /// Move the reusable listeners to the candidate's addresses.
+    pub(in crate::runtime::control) async fn migrate_listeners(
+        &self,
+        listeners: &mut crate::runtime::live_listeners::LiveListenerSet,
+        forwards: Vec<crate::profile::PortForwardingConfig>,
+    ) -> Result<()> {
+        listeners
+            .reconcile_with_http_auth(
+                self.candidate_plan.data_addrs(),
+                self.candidate_mtproto_listen,
+                forwards,
+                self.candidate_plan.http_listener_authentication(),
+            )
+            .await
+            .context("migrate reusable listeners")
+    }
+
+    /// Put the listeners back on the current snapshot's addresses.
+    pub(in crate::runtime::control) async fn restore_listeners(
+        &self,
+        listeners: &mut crate::runtime::live_listeners::LiveListenerSet,
+        forwards: Vec<crate::profile::PortForwardingConfig>,
+    ) -> Result<()> {
+        listeners
+            .reconcile_with_http_auth(
+                self.current_plan.data_addrs(),
+                self.current_mtproto_listen,
+                forwards,
+                self.current_plan.http_listener_authentication(),
+            )
+            .await
+            .context("restore previous listeners")
+    }
+
+    /// Record the candidate's listeners as the running startup settings.
+    pub(in crate::runtime::control) fn apply_hot_listeners(&self, config: &ReloadRuntimeConfig) {
+        config.apply_hot_listeners(&self.candidate_startup);
     }
 }
 
