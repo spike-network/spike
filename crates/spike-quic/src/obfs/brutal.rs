@@ -550,9 +550,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cwnd_matches_target_rate_over_ack_rate_across_rtts() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn cwnd_matches_target_rate_over_ack_rate_across_rtts() {
+        // Quinn stamps controller events from the runtime clock; a paused one
+        // gives these synthetic stamps a fixed origin.
+        let start = tokio::time::Instant::now().into_std();
         let target_bps = 100_000_000; // 100 Mbps = 12_500_000 B/s
         let target_bytes_per_sec = target_bps as f64 / 8.0;
         let (_factory, control) = BrutalFactory::pair(target_bps);
@@ -599,9 +601,9 @@ mod tests {
         assert_eq!(ctrl.window(), 12_500);
     }
 
-    #[test]
-    fn sliding_window_expires_old_buckets_and_clamps_loss_compensation() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn sliding_window_expires_old_buckets_and_clamps_loss_compensation() {
+        let start = tokio::time::Instant::now().into_std();
         let target_bps = 100_000_000;
         let rtt = Duration::from_millis(20); // baseline cwnd = 250_000 B
         let mut ctrl = Brutal::new(Arc::new(AtomicU64::new(target_bps)), start, 1200);
@@ -643,9 +645,9 @@ mod tests {
         assert_eq!(ctrl.window(), 250_000);
     }
 
-    #[test]
-    fn shared_target_bps_updates_live_controller_immediately() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn shared_target_bps_updates_live_controller_immediately() {
+        let start = tokio::time::Instant::now().into_std();
         let (factory, control) = BrutalFactory::pair(200_000_000);
         let ctrl = Arc::new(factory).build(start, 1200);
         // Default initial RTT is 100ms: 200 Mbps = 25 MB/s => 2_500_000 B window.
@@ -672,9 +674,9 @@ mod tests {
         assert_eq!(inner.window(), 125_000);
     }
 
-    #[test]
-    fn auto_cc_switches_live_controller_to_bbr_and_delegates_all_methods() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn auto_cc_switches_live_controller_to_bbr_and_delegates_all_methods() {
+        let start = tokio::time::Instant::now().into_std();
         let (factory, control) = BrutalFactory::pair(MIN_BPS);
         let factory = Arc::new(factory);
         let mut ctrl = Arc::clone(&factory).build(start, 1200);
@@ -750,9 +752,9 @@ mod tests {
         assert_eq!(migrated.initial_window(), reference.initial_window());
     }
 
-    #[test]
-    fn mtu_floor_and_max_cwnd_bounds_hold() {
-        let start = Instant::now();
+    #[tokio::test(start_paused = true)]
+    async fn mtu_floor_and_max_cwnd_bounds_hold() {
+        let start = tokio::time::Instant::now().into_std();
         let mut low = Brutal::new(Arc::new(AtomicU64::new(MIN_BPS)), start, 1200);
         low.on_ack_sample(start, Duration::from_millis(1));
         assert_eq!(low.window(), 4 * 1200);

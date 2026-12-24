@@ -1141,11 +1141,12 @@ mod tests {
         TuicClient::new(tcp_metrics, udp_metrics, resolver)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dial_tcp_does_not_evict_concurrently_replaced_healthy_session() {
         use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
 
+        let _clock = spike_transport::test_clock::hold_paused_clock();
         tokio::time::timeout(Duration::from_secs(5), async {
             let server_ep = tuic_test_endpoint();
             let addr = server_ep.local_addr().unwrap();
@@ -1342,10 +1343,11 @@ mod tests {
         .expect("tuic one-way udp reuse test timed out");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn full_dissociate_queue_retires_session_without_closing_active_connection() {
         use std::time::Duration;
 
+        let _clock = spike_transport::test_clock::hold_paused_clock();
         tokio::time::timeout(Duration::from_secs(5), async {
             let server_ep = tuic_test_endpoint();
             let addr = server_ep.local_addr().unwrap();
@@ -1393,10 +1395,12 @@ mod tests {
         .expect("tuic dissociate backpressure test timed out");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dial_tcp_v4_slow_connect_response_exceeding_open_slice_succeeds_without_eviction() {
         use std::sync::atomic::AtomicUsize;
         use std::time::Duration;
+
+        let _clock = spike_transport::test_clock::hold_paused_clock();
 
         assert_eq!(
             pooled_open_slice(Duration::from_secs(10)),
@@ -1413,6 +1417,9 @@ mod tests {
             let accepted = Arc::new(AtomicUsize::new(0));
             let accepted_server = Arc::clone(&accepted);
             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let (slow_seen_tx, slow_seen_rx) = tokio::sync::oneshot::channel();
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let slow_reply = Duration::from_millis(450);
 
             let server = tokio::spawn(async move {
                 let conn = server_ep.accept().await.unwrap().await.unwrap();
@@ -1430,7 +1437,8 @@ mod tests {
                 // but finishes within the full dial timeout (700ms).
                 let (mut s2, mut r2) = conn.accept_bi().await.unwrap();
                 let _ = r2.read(&mut hdr).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(450)).await;
+                let _ = slow_seen_tx.send(());
+                tokio::time::sleep(slow_reply).await;
                 s2.write_all(&[VER4, 0xff, 0x00]).await.unwrap();
                 s2.finish().unwrap();
 
@@ -1443,6 +1451,7 @@ mod tests {
                 // Stream 4: remote target stalls past full timeout on healthy session.
                 let (_s4, mut r4) = conn.accept_bi().await.unwrap();
                 let _ = r4.read(&mut hdr).await.unwrap();
+                let _ = stalled_tx.send(());
 
                 let _ = release_rx.await;
                 (server_ep, conn)
@@ -1472,17 +1481,21 @@ mod tests {
             assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
             // Slow target (>350ms open slice, <700ms full timeout) must succeed on cell1.
-            let slow = client
-                .dial_tcp(
+            let (slow, ()) = tokio::join!(
+                client.dial_tcp(
                     &cfg,
                     "slow.example.test",
                     443,
                     opts,
                     "tuic-v4-slow-target",
                     None,
-                )
-                .await
-                .expect("slow v4 target within full deadline must succeed");
+                ),
+                async {
+                    slow_seen_rx.await.unwrap();
+                    tokio::time::advance(slow_reply).await;
+                }
+            );
+            let slow = slow.expect("slow v4 target within full deadline must succeed");
             drop(slow);
             let (after_slow, _) = client
                 .sessions
@@ -1517,18 +1530,21 @@ mod tests {
                 timeout: Duration::from_millis(120),
                 ..opts
             };
-            let err = client
-                .dial_tcp(
+            let (stalled, ()) = tokio::join!(
+                client.dial_tcp(
                     &cfg,
                     "blackhole.example.test",
                     443,
                     short_opts,
                     "tuic-v4-slow-target",
                     None,
-                )
-                .await
-                .err()
-                .expect("stalled target must time out");
+                ),
+                async {
+                    stalled_rx.await.unwrap();
+                    tokio::time::advance(short_opts.timeout).await;
+                }
+            );
+            let err = stalled.err().expect("stalled target must time out");
             assert!(err.to_string().contains("timed out"), "{err:#}");
             let (after_timeout, _) = client
                 .sessions
@@ -1599,10 +1615,11 @@ mod tests {
         assert!(policy.contains("mtu_discovery_config: None,"), "{policy}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_disables_server_bidi_streams_while_allowing_server_uni_streams() {
         use std::time::Duration;
 
+        let _clock = spike_transport::test_clock::hold_paused_clock();
         tokio::time::timeout(Duration::from_secs(5), async {
             let server_ep = tuic_test_endpoint();
             let addr = server_ep.local_addr().unwrap();
@@ -1614,8 +1631,10 @@ mod tests {
                     conn.open_uni().await.is_ok(),
                     "TUIC client must still allow server-initiated uni streams"
                 );
+                // Without bidi credit from the client, an open cannot complete
+                // on its first poll.
                 assert!(
-                    tokio::time::timeout(Duration::from_millis(100), conn.open_bi())
+                    tokio::time::timeout(Duration::ZERO, conn.open_bi())
                         .await
                         .is_err(),
                     "TUIC client must advertise zero server-initiated bidi streams"

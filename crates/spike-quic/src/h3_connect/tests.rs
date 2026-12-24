@@ -373,16 +373,12 @@ async fn retires_surplus_sessions_after_idle_grace() {
         let second_lease = H3SessionLease::acquire(Arc::clone(&second), pool.reaper()).unwrap();
         drop(second_lease);
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if pool.sessions.lock().await.len() == 1 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("surplus idle HTTP/3 session stayed pooled");
+        tokio::time::timeout(Duration::from_secs(2), second.connection.closed())
+            .await
+            .expect("surplus idle HTTP/3 session stayed open");
+        // The reaper closes the surplus session while it holds the pool lock,
+        // so the lock is next free once the pool has dropped it.
+        assert_eq!(pool.sessions.lock().await.len(), 1);
         assert!(first.alive());
         assert!(!second.alive());
         drop(first_lease);
@@ -448,7 +444,6 @@ async fn stream_flush_reports_transport_shutdown() {
             send_ok(&mut stream).await;
             close_rx.await.unwrap();
             connection_guard.close(0_u32.into(), b"close before DATA");
-            tokio::time::sleep(Duration::from_millis(100)).await;
             (endpoint, connection_guard, h3, stream)
         });
 
@@ -463,7 +458,13 @@ async fn stream_flush_reports_transport_shutdown() {
         .await
         .unwrap();
         close_tx.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The read side reports the peer's close once it has arrived.
+        let mut probe = [0u8; 1];
+        let observed = stream.read(&mut probe).await;
+        assert!(
+            matches!(observed, Err(_) | Ok(0)),
+            "read after transport close returned {observed:?}"
+        );
         let error = match stream.write_all(b"must fail").await {
             Ok(()) => stream.flush().await.unwrap_err(),
             Err(error) => error,
@@ -492,8 +493,10 @@ async fn pooled_request_timeout_preserves_established_streams() {
                 echo_h3_stream(&mut established).await;
             });
 
-            let (_, slow) = accept_h3_request(&mut first_h3, "missing slow CONNECT request").await;
-            tokio::time::sleep(POOLED_OPEN_TIMEOUT + Duration::from_millis(250)).await;
+            let (_, mut slow) =
+                accept_h3_request(&mut first_h3, "missing slow CONNECT request").await;
+            // Hold the response until the client gives up and ends the request.
+            let _ = slow.recv_data().await;
             drop(slow);
 
             let (replacement_guard, mut replacement_h3) = accept_h3_connection(&endpoint).await;
@@ -559,12 +562,13 @@ async fn fresh_session_request_timeout_redials_direct_transport() {
             drop(first_h3);
 
             let (replacement_guard, mut replacement_h3) = accept_h3_connection(&endpoint).await;
-            let (_, slow) = accept_h3_request(
+            let (_, mut slow) = accept_h3_request(
                 &mut replacement_h3,
                 "missing slow replacement CONNECT request",
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            // Hold the response until the client gives up and ends the request.
+            let _ = slow.recv_data().await;
             drop(slow);
             drop(replacement_h3);
 
@@ -1034,7 +1038,7 @@ async fn dropping_connect_stream_drains_accepted_writes_before_finishing() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
     with_timeout(
         5,
@@ -1045,6 +1049,7 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
             let mut transport = quinn::TransportConfig::default();
             transport.stream_receive_window(quinn::VarInt::from_u32(4096));
             transport.receive_window(quinn::VarInt::from_u32(4096));
+            let clock = spike_transport::test_clock::hold_paused_clock();
             let endpoint = test_endpoint_with_transport(Some(transport));
             let (done_tx, done_rx) = oneshot::channel();
 
@@ -1077,7 +1082,13 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
             // Push more than the 4 KiB flow-control window so send_data() blocks in-flight.
             let chunk = vec![0x5au8; 16 * 1024];
             stream.write_all(&chunk).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            // QUIC announces the stall once the peer's window is used up.
+            while {
+                let sent = session.connection.stats().frame_tx;
+                sent.data_blocked + sent.stream_data_blocked == 0
+            } {
+                tokio::task::yield_now().await;
+            }
             assert!(
                 !write_task.is_finished(),
                 "write task must still be stalled on peer flow control before stream drop"
@@ -1085,6 +1096,7 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
 
             let dropped_at = tokio::time::Instant::now();
             drop(stream);
+            drop(clock);
 
             tokio::time::timeout(Duration::from_secs(2), write_task)
                 .await
@@ -1093,7 +1105,7 @@ async fn dropping_connect_stream_bounds_in_flight_stalled_send_data() {
                 )
                 .unwrap();
             assert!(
-                dropped_at.elapsed() >= Duration::from_millis(50),
+                dropped_at.elapsed() >= drop_timeout,
                 "write task must honor drop drain timeout rather than aborting immediately"
             );
 

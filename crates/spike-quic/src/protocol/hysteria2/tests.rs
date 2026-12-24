@@ -499,14 +499,16 @@ fn obfs_gecko_poll_recv_sets_reassembled_stride_not_fragment_stride() {
     assert_eq!(&buf[..meta[0].len], long_header.as_slice());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_silent_server_fails_the_handshake_after_three_seconds() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (client_cfg, _) =
         make_client_config(true, None, &[], None, false, None, None, false, 0, None).unwrap();
     endpoint.set_default_client_config(client_cfg);
-    let started = std::time::Instant::now();
+    // Nothing ever answers, so the paused clock jumps straight between the
+    // handshake's probe timers.
+    let started = tokio::time::Instant::now();
     let error = endpoint
         .connect(silent.local_addr().unwrap(), "example.test")
         .unwrap()
@@ -663,8 +665,9 @@ fn hy2_test_client() -> Hy2Client {
     Hy2Client::new(tcp_metrics, udp_metrics, resolver)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dial_tcp_does_not_evict_concurrently_replaced_healthy_session() {
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     tokio::time::timeout(Duration::from_secs(5), async {
         let server_ep = hy2_test_endpoint();
         let addr = server_ep.local_addr().unwrap();
@@ -782,6 +785,8 @@ async fn dial_tcp_does_not_evict_concurrently_replaced_healthy_session() {
             .get_or_try_init(key.clone(), || async move { Ok::<_, anyhow::Error>(s2) })
             .await
             .unwrap();
+        // Let the stale session's share of the dial budget run out.
+        tokio::time::advance(opts.timeout / 2).await;
 
         let _stream = dial_a.await.unwrap().unwrap();
         let (after_cell, _) = client
@@ -1119,8 +1124,9 @@ fn parse_auth_headers_handles_cc_rx_and_udp_modes() {
     assert_eq!(lower_client.mode(), BrutalMode::Auto);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     tokio::time::timeout(Duration::from_secs(5), async {
         let server_ep = hy2_test_endpoint();
         let addr = server_ep.local_addr().unwrap();
@@ -1204,8 +1210,9 @@ async fn auth_cc_rx_clamps_live_brutal_rate_and_udp_false_fails_fast() {
     .expect("hy2 auth header negotiation test timed out");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn auth_cc_rx_auto_switches_live_controller_to_standard_cc() {
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     tokio::time::timeout(Duration::from_secs(5), async {
         let server_ep = hy2_test_endpoint();
         let addr = server_ep.local_addr().unwrap();

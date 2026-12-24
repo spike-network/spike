@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(sent.2, b"x");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn quinn_socket_keeps_sending_when_policy_receive_queue_is_full() {
         use quinn::AsyncUdpSocket;
 
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(sent.2, b"quic ack");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn quinn_socket_keeps_receiving_when_policy_send_queue_is_full() {
         use quinn::AsyncUdpSocket;
 
