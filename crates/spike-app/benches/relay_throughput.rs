@@ -1,9 +1,7 @@
-//! End-to-end relay throughput measurement (not a correctness test).
-//!
-//! Ignored by default; run manually before/after data-plane changes:
-//! `cargo test --test throughput -- --ignored --nocapture`
+//! End-to-end relay throughput measurement, run before and after data-plane
+//! changes: `cargo bench -p spike-app --bench relay_throughput`
 
-#[path = "support/runtime.rs"]
+#[path = "../tests/support/runtime.rs"]
 mod runtime;
 
 use runtime::{DirMode, ReadyMode, RunningSpike};
@@ -38,9 +36,7 @@ impl Sink {
     }
 }
 
-#[test]
-#[ignore = "manual throughput measurement, run with --ignored --nocapture"]
-fn direct_relay_throughput() {
+fn main() {
     let sink = Sink::start();
     let runtime = RunningSpike::builder("spike-throughput")
         .profile(
