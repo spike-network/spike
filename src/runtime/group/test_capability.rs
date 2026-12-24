@@ -165,7 +165,7 @@ mod tests {
     use crate::runtime::dns::{DnsConfig, DnsResolver};
     use crate::runtime::policy::PolicyTable;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn engine() -> Arc<PolicyEngine> {
         let encode = |bytes: &[u8]| {
@@ -255,10 +255,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // On the paused clock a wait for any probe timeout shows up in full.
+    #[tokio::test(start_paused = true)]
     async fn private_network_tests_fail_immediately_with_an_explicit_error() {
         let engine = engine();
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
 
         let error = engine
             .test_policy_nat_type("G", "198.51.100.1", 19002, None)
