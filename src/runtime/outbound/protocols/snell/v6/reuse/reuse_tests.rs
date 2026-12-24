@@ -380,9 +380,14 @@ async fn serve_one_raw_then_stall(stream: AnyStream) {
     }
 }
 
-/// Serve two raw-mode logical connections, delaying only the second
-/// CONNECT reply while keeping the pooled transport healthy.
-async fn serve_two_raw_with_delayed_second_reply(stream: AnyStream, delay: std::time::Duration) {
+/// Serve two raw-mode logical connections, holding only the second
+/// CONNECT reply until `second_reply` resolves while keeping the pooled
+/// transport healthy.
+async fn serve_two_raw_with_delayed_second_reply(
+    stream: AnyStream,
+    second_reply: impl std::future::Future<Output = ()>,
+) {
+    let mut second_reply = std::pin::pin!(second_reply);
     let (read, write) = tokio::io::split(stream);
     let mut reader = RawReader::new(read);
     let mut writer = RawWriter::new(write);
@@ -391,7 +396,7 @@ async fn serve_two_raw_with_delayed_second_reply(stream: AnyStream, delay: std::
         assert_eq!(request[0], REQUEST_VERSION);
         assert_eq!(request[1], CMD_CONNECT_V2);
         if connection == 1 {
-            tokio::time::sleep(delay).await;
+            second_reply.as_mut().await;
         }
         writer.write_bytes(&[REPLY_TUNNEL]).await.unwrap();
         loop {
@@ -405,15 +410,17 @@ async fn serve_two_raw_with_delayed_second_reply(stream: AnyStream, delay: std::
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reuse_healthy_delayed_reply_within_pool_timeout_stays_reused() {
     let mode = Mode::UnsafeRaw;
     let client = SnellV6Client::new(PSK.as_bytes().to_vec(), Vec::new(), mode);
     let scope = "healthy-delayed-reuse-scope";
     let (a, b) = tokio::io::duplex(1 << 20);
+    // The first logical connection takes no time on the paused clock, so the
+    // second reply comes half way through the pooled open timeout.
     let server = tokio::spawn(serve_two_raw_with_delayed_second_reply(
         AnyStream::new(b),
-        std::time::Duration::from_millis(500),
+        tokio::time::sleep(std::time::Duration::from_millis(500)),
     ));
     let payload: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
     let mut conn1 = crate::runtime::outbound::snell::v6::reuse::dial_reused(
