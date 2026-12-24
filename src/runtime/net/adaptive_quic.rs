@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Probe windows follow the runtime clock.
+use tokio::time::Instant;
 
 const PROBE_WINDOW: Duration = Duration::from_secs(1);
 const CACHE_CAPACITY: usize = 200;
@@ -59,15 +61,7 @@ impl AdaptiveQuicDetector {
     /// Decide a QUIC datagram to `host`. Only a QUIC Initial packet
     /// (`handshake`) may start a probe.
     pub(crate) fn decide(&self, host: &str, handshake: bool) -> AdaptiveQuicVerdict {
-        self.decide_at(host, handshake, Instant::now())
-    }
-
-    /// Record a TCP connection; it settles a running probe for the host.
-    pub(crate) fn note_tcp(&self, host: &str) {
-        self.note_tcp_at(host, Instant::now());
-    }
-
-    fn decide_at(&self, host: &str, handshake: bool, now: Instant) -> AdaptiveQuicVerdict {
+        let now = Instant::now();
         let key = host.to_ascii_lowercase();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match state.hosts.get(&key) {
@@ -100,7 +94,9 @@ impl AdaptiveQuicDetector {
         AdaptiveQuicVerdict::Probing
     }
 
-    fn note_tcp_at(&self, host: &str, now: Instant) {
+    /// Record a TCP connection; it settles a running probe for the host.
+    pub(crate) fn note_tcp(&self, host: &str) {
+        let now = Instant::now();
         let key = host.to_ascii_lowercase();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(HostState::Probing(started)) = state.hosts.get(&key) {
@@ -157,108 +153,108 @@ impl<V: Copy> BoundedMap<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::time::advance;
 
-    #[test]
-    fn handshake_without_tcp_fallback_is_allowed_after_the_probe() {
+    #[tokio::test(start_paused = true)]
+    async fn handshake_without_tcp_fallback_is_allowed_after_the_probe() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
         assert_eq!(
-            detector.decide_at("Video.Example.Test", true, start),
+            detector.decide("Video.Example.Test", true),
             AdaptiveQuicVerdict::Probing
         );
+        advance(Duration::from_millis(500)).await;
         assert_eq!(
-            detector.decide_at(
-                "video.example.test",
-                true,
-                start + Duration::from_millis(500)
-            ),
+            detector.decide("video.example.test", true),
             AdaptiveQuicVerdict::Probing
         );
+        advance(PROBE_WINDOW - Duration::from_millis(500)).await;
         assert_eq!(
-            detector.decide_at("video.example.test", false, start + PROBE_WINDOW),
+            detector.decide("video.example.test", false),
             AdaptiveQuicVerdict::Allow
         );
         // A later TCP connection does not revoke the decision.
-        detector.note_tcp_at("video.example.test", start + Duration::from_secs(5));
+        advance(Duration::from_secs(4)).await;
+        detector.note_tcp("video.example.test");
+        advance(Duration::from_secs(1)).await;
         assert_eq!(
-            detector.decide_at("video.example.test", false, start + Duration::from_secs(6)),
+            detector.decide("video.example.test", false),
             AdaptiveQuicVerdict::Allow
         );
     }
 
-    #[test]
-    fn tcp_fallback_during_the_probe_keeps_quic_blocked() {
+    #[tokio::test(start_paused = true)]
+    async fn tcp_fallback_during_the_probe_keeps_quic_blocked() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
-        detector.decide_at("app.example.test", true, start);
-        detector.note_tcp_at("APP.example.test", start + Duration::from_millis(300));
+        detector.decide("app.example.test", true);
+        advance(Duration::from_millis(300)).await;
+        detector.note_tcp("APP.example.test");
+        advance(Duration::from_millis(1700)).await;
         assert_eq!(
-            detector.decide_at("app.example.test", true, start + Duration::from_secs(2)),
+            detector.decide("app.example.test", true),
             AdaptiveQuicVerdict::Block
         );
     }
 
-    #[test]
-    fn probe_window_expiry_wins_over_a_late_tcp_connection() {
+    #[tokio::test(start_paused = true)]
+    async fn probe_window_expiry_wins_over_a_late_tcp_connection() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
-        detector.decide_at("late.example.test", true, start);
-        detector.note_tcp_at("late.example.test", start + Duration::from_millis(1500));
+        detector.decide("late.example.test", true);
+        advance(Duration::from_millis(1500)).await;
+        detector.note_tcp("late.example.test");
+        advance(Duration::from_millis(500)).await;
         assert_eq!(
-            detector.decide_at("late.example.test", true, start + Duration::from_secs(2)),
+            detector.decide("late.example.test", true),
             AdaptiveQuicVerdict::Allow
         );
     }
 
-    #[test]
-    fn recent_tcp_blocks_a_new_handshake_without_probing() {
+    #[tokio::test(start_paused = true)]
+    async fn recent_tcp_blocks_a_new_handshake_without_probing() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
-        detector.note_tcp_at("web.example.test", start);
+        detector.note_tcp("web.example.test");
+        detector.note_tcp("old.example.test");
+        advance(Duration::from_millis(200)).await;
         assert_eq!(
-            detector.decide_at("web.example.test", true, start + Duration::from_millis(200)),
+            detector.decide("web.example.test", true),
             AdaptiveQuicVerdict::Block
         );
 
-        detector.note_tcp_at("old.example.test", start);
+        advance(Duration::from_millis(2800)).await;
         assert_eq!(
-            detector.decide_at("old.example.test", true, start + Duration::from_secs(3)),
+            detector.decide("old.example.test", true),
             AdaptiveQuicVerdict::Probing
         );
     }
 
-    #[test]
-    fn established_connection_packets_never_start_a_probe() {
+    #[tokio::test(start_paused = true)]
+    async fn established_connection_packets_never_start_a_probe() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
-        for offset in [0, 500, 1500] {
+        for step in [0, 500, 1000] {
+            advance(Duration::from_millis(step)).await;
             assert_eq!(
-                detector.decide_at(
-                    "stream.example.test",
-                    false,
-                    start + Duration::from_millis(offset)
-                ),
+                detector.decide("stream.example.test", false),
                 AdaptiveQuicVerdict::NotHandshake
             );
         }
+        advance(Duration::from_millis(500)).await;
         assert_eq!(
-            detector.decide_at("stream.example.test", true, start + Duration::from_secs(2)),
+            detector.decide("stream.example.test", true),
             AdaptiveQuicVerdict::Probing
         );
+        advance(Duration::from_secs(1)).await;
         assert_eq!(
-            detector.decide_at("stream.example.test", false, start + Duration::from_secs(3)),
+            detector.decide("stream.example.test", false),
             AdaptiveQuicVerdict::Allow
         );
     }
 
-    #[test]
-    fn caches_are_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn caches_are_bounded() {
         let detector = AdaptiveQuicDetector::default();
-        let start = Instant::now();
         for index in 0..=CACHE_CAPACITY {
             let host = format!("host-{index}.example.test");
-            detector.note_tcp_at(&host, start);
-            detector.decide_at(&host, true, start);
+            detector.note_tcp(&host);
+            detector.decide(&host, true);
         }
         let state = detector.state.lock().unwrap();
         assert_eq!(state.hosts.entries.len(), CACHE_CAPACITY);
