@@ -844,6 +844,7 @@ auth-key = mock-secret
         ));
         let resolver = DnsResolver::new(crate::runtime::dns::DnsConfig::default());
         let events = RuntimeEventLog::new(16);
+        let mut published = events.subscribe();
         let manager = ThroughputTaskManager::new(events);
         let testing = TestingConfig::default();
         for (policy, expected_code) in [
@@ -866,17 +867,21 @@ auth-key = mock-secret
                     },
                 )
                 .unwrap();
-            let finished = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let task = manager.get(started.id).unwrap();
-                    if task.status.is_terminal() {
-                        break task;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                RuntimeEventLog::next_task_event(
+                    &mut published,
+                    started.id,
+                    &[
+                        "throughput-test.completed",
+                        "throughput-test.cancelled",
+                        "throughput-test.failed",
+                    ],
+                ),
+            )
             .await
-            .unwrap();
+            .expect("the throughput task never finished");
+            let finished = manager.get(started.id).unwrap();
             assert_eq!(finished.status, ControlThroughputTestStatus::Failed);
             assert_eq!(finished.error_code.as_deref(), Some(expected_code));
         }

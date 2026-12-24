@@ -792,6 +792,7 @@ mod tests {
     #[tokio::test]
     async fn queued_tasks_can_be_cancelled_idempotently() {
         let events = RuntimeEventLog::new(64);
+        let mut published = events.subscribe();
         let manager = GroupTestTaskManager::new(events, 16, 0, 1);
         let task = manager
             .start(
@@ -807,16 +808,15 @@ mod tests {
         assert!(manager.cancel(task.id).unwrap().cancel_requested);
         assert!(manager.cancel(task.id).unwrap().cancel_requested);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        loop {
-            let task = manager.get(task.id).unwrap();
-            if task.status == ControlGroupTestTaskStatus::Cancelled {
-                assert_eq!(task.completed, 0);
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            RuntimeEventLog::next_task_event(&mut published, task.id, &["group-test.cancelled"]),
+        )
+        .await
+        .expect("the queued task was never cancelled");
+        let task = manager.get(task.id).unwrap();
+        assert_eq!(task.status, ControlGroupTestTaskStatus::Cancelled);
+        assert_eq!(task.completed, 0);
     }
 
     #[tokio::test]

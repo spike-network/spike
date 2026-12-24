@@ -1672,7 +1672,9 @@ async fn queued_probe_task_retains_paths_for_same_leaf_distinct_routes() {
         leaf.address.port(),
         relay.address.port(),
     ));
-    let manager = GroupTestTaskManager::new(RuntimeEventLog::new(64), 16, 1, 1);
+    let events = RuntimeEventLog::new(64);
+    let mut published = events.subscribe();
+    let manager = GroupTestTaskManager::new(events, 16, 1, 1);
     let task = manager
         .start(
             Arc::clone(&engine),
@@ -1684,18 +1686,18 @@ async fn queued_probe_task_retains_paths_for_same_leaf_distinct_routes() {
         .await
         .unwrap();
     assert_eq!(task.total, 2);
-    let done = timeout(Duration::from_secs(5), async {
-        loop {
-            let current = manager.get(task.id).unwrap();
-            if current.status == ControlGroupTestTaskStatus::Completed {
-                break current;
-            }
-            assert_ne!(current.status, ControlGroupTestTaskStatus::Failed);
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
+    timeout(
+        Duration::from_secs(5),
+        RuntimeEventLog::next_task_event(
+            &mut published,
+            task.id,
+            &["group-test.completed", "group-test.failed"],
+        ),
+    )
     .await
-    .unwrap();
+    .expect("the probe task never finished");
+    let done = manager.get(task.id).unwrap();
+    assert_eq!(done.status, ControlGroupTestTaskStatus::Completed);
     assert_eq!(done.result_ok, Some(true));
     assert_eq!(done.completed, 2);
     assert_eq!(done.results.len(), 2);

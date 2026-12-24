@@ -379,6 +379,21 @@ impl RuntimeEventLog {
         self.sender.subscribe()
     }
 
+    /// The next event about task `id` whose kind is one of `kinds`.
+    #[cfg(test)]
+    pub(crate) async fn next_task_event(
+        events: &mut broadcast::Receiver<Arc<ControlEvent>>,
+        id: u64,
+        kinds: &[&str],
+    ) -> Arc<ControlEvent> {
+        loop {
+            let event = events.recv().await.expect("task events were lost");
+            if kinds.contains(&event.kind.as_str()) && event.data["id"] == id {
+                return event;
+            }
+        }
+    }
+
     pub(crate) fn metrics(&self) -> (u64, usize) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         (
