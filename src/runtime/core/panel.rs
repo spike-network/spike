@@ -5,7 +5,9 @@ use crate::profile::{PanelContent, PanelDefinition, Profile};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+// Refresh attempts are timed on the runtime clock.
+use tokio::time::Instant;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 pub enum PanelTrigger {
@@ -256,8 +258,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn automatic_refresh_is_on_demand_and_uses_monotonic_attempt_time() {
+    #[tokio::test(start_paused = true)]
+    async fn automatic_refresh_is_on_demand_and_uses_monotonic_attempt_time() {
         for body in ["title=Static,update-interval=1", "script-name=report"] {
             assert!(!panel(body).view().refresh_due);
         }
@@ -265,7 +267,7 @@ mod tests {
         assert!(automatic.view().refresh_due);
         automatic.state().last_attempt = Some(Instant::now());
         assert!(!automatic.view().refresh_due);
-        automatic.state().last_attempt = Some(Instant::now() - Duration::from_secs(61));
+        tokio::time::advance(Duration::from_secs(61)).await;
         assert!(automatic.view().refresh_due);
         let zero = panel("script-name=report,update-interval=0");
         zero.state().last_attempt = Some(Instant::now());
