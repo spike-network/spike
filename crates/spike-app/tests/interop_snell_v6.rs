@@ -17,7 +17,7 @@ use interop_probes::{
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const PASSWORD: &str = "interop-password";
 const SERVER_VERSION: &str = "v6.0.0rc";
@@ -115,14 +115,7 @@ impl SnellServer {
         host_port: Option<u16>,
     ) -> Self {
         let bin = snell_server_bin();
-        let conf = std::env::temp_dir().join(format!(
-            "spike-snell-v6-{}-{mode}-{port}-{}.conf",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let conf = interop_probes::unique_temp_path(&format!("snell-v6-{mode}-{port}"), "conf");
         std::fs::write(
             &conf,
             format!("[snell-server]\nlisten = 0.0.0.0:{port}\npsk = {PASSWORD}\nmode = {mode}\n"),

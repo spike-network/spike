@@ -9,7 +9,7 @@ use interop::{DockerNetwork, DockerService, DockerServiceSpec, PublishedPort};
 use interop_probes::SpikeProcess;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
@@ -120,14 +120,7 @@ struct TestFiles {
 
 impl TestFiles {
     fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-interop-encrypted-dns-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let directory = interop_probes::unique_temp_path("encrypted-dns", "");
         std::fs::create_dir(&directory).unwrap();
         let certificate = directory.join("server.crt");
         let key = directory.join("server.key");

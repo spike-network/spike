@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -480,14 +480,7 @@ fn ssh_line(
 }
 
 fn write_profile(proxy_lines: &str, keystore: Option<&str>) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "spike-interop-ssh-{}-{}.conf",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let path = interop_probes::unique_temp_path("ssh", "conf");
     let keystore = keystore.map_or_else(String::new, |entry| format!("\n[Keystore]\n{entry}\n"));
     std::fs::write(
         &path,

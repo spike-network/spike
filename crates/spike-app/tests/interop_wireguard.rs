@@ -19,7 +19,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -68,14 +68,7 @@ struct ProfilePeer<'a> {
 
 impl TestFiles {
     fn new(server: &KeyPair, client: &KeyPair, preshared_key: &[u8; 32]) -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "spike-interop-wireguard-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let directory = interop_probes::unique_temp_path("wireguard", "");
         let wg_confs = directory.join("wg_confs");
         std::fs::create_dir_all(&wg_confs).unwrap();
         let encode = |key: &[u8; 32]| base64::engine::general_purpose::STANDARD.encode(key);

@@ -15,7 +15,7 @@ use interop_probes::{
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -117,14 +117,7 @@ struct OfficialEndpoint {
 impl OfficialEndpoint {
     async fn start(binary: &Path, port: u16) -> Self {
         assert_official_endpoint_version(binary);
-        let config_dir = std::env::temp_dir().join(format!(
-            "spike-interop-trust-tunnel-h3-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let config_dir = interop_probes::unique_temp_path("trust-tunnel-h3", "");
         std::fs::create_dir(&config_dir).unwrap();
         let root = interop::manifest_dir();
         let credentials = config_dir.join("credentials.toml");
@@ -166,12 +159,8 @@ impl OfficialEndpoint {
             .unwrap_or_else(|| std::env::temp_dir().join("spike-interop-logs"));
         std::fs::create_dir_all(&log_dir).unwrap();
         let log_path = log_dir.join(format!(
-            "trust-tunnel-official-h3-{}-{}.log",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "{}.log",
+            interop_probes::unique_name("trust-tunnel-official-h3", "")
         ));
         let log = std::fs::File::create(&log_path).unwrap();
         let child = Command::new(binary)

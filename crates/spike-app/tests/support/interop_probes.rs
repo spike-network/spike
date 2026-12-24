@@ -10,7 +10,8 @@ use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -39,16 +40,18 @@ pub fn reserve_udp_port() -> u16 {
         .port()
 }
 
+/// Returns a name no other call in any test process returns: the process id
+/// separates concurrent test binaries, a random tag separates reused process
+/// ids, and a counter separates calls within one process.
 pub fn unique_name(prefix: &str, suffix: &str) -> String {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let tag = rand::random::<u32>();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     if suffix.is_empty() {
-        format!("{prefix}-{pid}-{nanos}")
+        format!("{prefix}-{pid}-{tag:08x}-{id}")
     } else {
-        format!("{prefix}-{pid}-{nanos}-{suffix}")
+        format!("{prefix}-{pid}-{tag:08x}-{id}-{suffix}")
     }
 }
 
