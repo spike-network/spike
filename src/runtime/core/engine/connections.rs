@@ -1118,9 +1118,20 @@ pub(super) fn update_profile_watch_paths(
     Ok(true)
 }
 
-pub(super) async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Result<()> {
-    use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+/// A profile watch registered with the file system, which
+/// [`watch_profile`] follows.
+pub(super) struct ProfileWatch {
+    watcher: notify::RecommendedWatcher,
+    events: tokio::sync::mpsc::UnboundedReceiver<notify::Event>,
+    paths: ProfileWatchPaths,
+    contents: WatchedContents,
+}
+
+/// Registers the directories of the profile at `path`, so a change made
+/// from here on reaches [`watch_profile`].
+pub(super) fn register_profile_watch(path: &Path) -> Result<ProfileWatch> {
+    use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+    let (tx, events) = tokio::sync::mpsc::unbounded_channel();
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
             if let Ok(ev) = res {
@@ -1129,20 +1140,36 @@ pub(super) async fn watch_profile(path: PathBuf, plane: Arc<ControlPlane>) -> Re
         },
         notify::Config::default(),
     )?;
-    let mut watch_paths = ProfileWatchPaths::resolve(&path)?;
-    for directory in &watch_paths.directories {
+    let paths = ProfileWatchPaths::resolve(path)?;
+    for directory in &paths.directories {
         watcher
             .watch(directory, RecursiveMode::NonRecursive)
             .with_context(|| format!("watch profile directory {}", directory.display()))?;
     }
     info!(
-        path = %watch_paths.entry.display(),
-        target = %watch_paths.target.display(),
+        path = %paths.entry.display(),
+        target = %paths.target.display(),
         "watching profile for changes"
     );
-
     let mut contents = WatchedContents::default();
-    contents.observe([watch_paths.target.as_path()]);
+    contents.observe([paths.target.as_path()]);
+    Ok(ProfileWatch {
+        watcher,
+        events,
+        paths,
+        contents,
+    })
+}
+
+/// Reloads the runtime when the watched profile's files change.
+pub(super) async fn watch_profile(watch: ProfileWatch, plane: Arc<ControlPlane>) -> Result<()> {
+    use notify::EventKind;
+    let ProfileWatch {
+        mut watcher,
+        events: mut rx,
+        paths: mut watch_paths,
+        mut contents,
+    } = watch;
     let mut last = std::time::Instant::now() - Duration::from_secs(10);
     while let Some(ev) = rx.recv().await {
         // Attribute-only changes (touch, chmod, extended attributes) leave

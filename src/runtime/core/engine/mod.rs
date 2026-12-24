@@ -1228,15 +1228,23 @@ async fn run_with_shutdown_source(
         })
     };
 
-    // Optional file watcher
+    // Optional file watcher, registered before the runtime reports ready so
+    // an edit saved from then on is seen.
     let profile_watch_task = if opts.profile_watch {
-        let plane_w = Arc::clone(&plane);
-        let path = opts.profile.clone();
-        Some(tokio::spawn(async move {
-            if let Err(e) = watch_profile(path, plane_w).await {
-                tracing::debug!(error = %e, "profile watcher stopped");
+        match register_profile_watch(&opts.profile) {
+            Ok(watch) => {
+                let plane_w = Arc::clone(&plane);
+                Some(tokio::spawn(async move {
+                    if let Err(e) = watch_profile(watch, plane_w).await {
+                        tracing::debug!(error = %e, "profile watcher stopped");
+                    }
+                }))
             }
-        }))
+            Err(e) => {
+                tracing::debug!(error = %e, "profile watcher stopped");
+                None
+            }
+        }
     } else {
         None
     };
