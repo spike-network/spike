@@ -426,16 +426,8 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     );
     let task_id = started["id"].as_u64().unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let completed = loop {
-        let task = runtime.refresh_task(task_id);
-        if task["status"] == "succeeded" {
-            break task;
-        }
-        assert_eq!(task["status"], "running", "{task}");
-        assert!(Instant::now() < deadline, "provider refresh task timed out");
-        std::thread::sleep(Duration::from_millis(25));
-    };
+    let completed = runtime.finished_refresh_task(task_id);
+    assert_eq!(completed["status"], "succeeded", "{completed}");
     assert!(completed["completed_at_unix_ms"].as_u64().unwrap() > 0);
     assert_eq!(completed["task_namespace"], task_namespace);
     assert!(completed["revision"].as_u64().unwrap() > initial_revision);
@@ -460,16 +452,8 @@ fn asynchronous_operator_refresh_is_owned_by_the_runtime() {
     )
     .unwrap();
     let failed_task_id = failed["id"].as_u64().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let failed = loop {
-        let task = runtime.refresh_task(failed_task_id);
-        if task["status"] == "failed" {
-            break task;
-        }
-        assert_eq!(task["status"], "running", "{task}");
-        assert!(Instant::now() < deadline, "provider refresh task timed out");
-        std::thread::sleep(Duration::from_millis(25));
-    };
+    let failed = runtime.finished_refresh_task(failed_task_id);
+    assert_eq!(failed["status"], "failed", "{failed}");
     let results = failed["provider_results"].as_array().unwrap();
     assert_eq!(failed["task_namespace"], task_namespace);
     assert!(results.iter().any(|result| {
@@ -541,27 +525,45 @@ fn provider_refresh_swaps_atomically_backs_off_and_recovers() {
     assert_eq!(runtime.matched_policy("refreshed.example"), "REJECT");
     assert_eq!(runtime.dns_addresses("refreshed.example"), ["192.0.2.44"]);
 
+    let mut events = runtime.events(Duration::from_secs(20));
     server.serve_invalid_policy();
-    let failed = wait_for_status(
-        &runtime,
-        |status| {
-            status["provider_refresh"]["failures_total"].as_u64() >= Some(1)
-                && status["provider_refresh"]["backoff_seconds"]
-                    .as_u64()
-                    .is_some_and(|seconds| seconds >= 2)
-        },
-        "failed provider refresh with backoff",
-    );
+    let failure = loop {
+        let event = events.next_event();
+        if event["kind"] == "provider.refresh-round-failed" {
+            break event;
+        }
+    };
+    let backoff = failure["data"]["backoff_seconds"].as_u64().unwrap();
+    assert!(backoff >= 2, "{failure}");
+    assert_eq!(failure["data"]["consecutive_failures"], 1, "{failure}");
+    // The failure is announced after it is recorded, and the next attempt
+    // waits out the backoff.
+    let failed = runtime.status();
     let failed_revision = failed["revision"].as_u64().unwrap();
     let failures_total = failed["provider_refresh"]["failures_total"]
         .as_u64()
         .unwrap();
+    assert!(failures_total >= 1, "{failed}");
     assert_eq!(failed["provider_refresh"]["last_result"], "error");
     assert_eq!(failed["provider_refresh"]["consecutive_failures"], 1);
     server.serve_policy("Node-C");
     assert_eq!(selected_members(&runtime.groups()), ["Node-B"]);
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(runtime.status()["revision"], failed_revision);
+    let retry = loop {
+        let event = events.next_event();
+        assert_ne!(
+            event["kind"], "provider.refresh-succeeded",
+            "resources changed during the backoff: {event}"
+        );
+        if event["kind"] == "provider.refresh-requested" {
+            break event;
+        }
+    };
+    let waited = retry["occurred_at_unix_ms"].as_u64().unwrap()
+        - failure["occurred_at_unix_ms"].as_u64().unwrap();
+    assert!(
+        waited >= backoff * 1000,
+        "retried after {waited} ms despite a {backoff} s backoff"
+    );
 
     wait_for_member(&mut runtime, &server, "Node-C");
     let recovered = wait_for_status(
@@ -638,25 +640,13 @@ fn operator_refresh_downloads_at_most_ten_resources_concurrently() {
     // an eleventh download would have started by now without the limit.
     assert_eq!(server.requests.get(), 10);
     server.release();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let task = runtime.refresh_task(task_id);
-        if task["status"] == "succeeded" {
-            break;
-        }
-        assert_eq!(task["status"], "running", "{task}");
-        assert!(Instant::now() < deadline, "provider refresh task timed out");
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let task = runtime.finished_refresh_task(task_id);
+    assert_eq!(task["status"], "succeeded", "{task}");
     assert_eq!(server.requests.get(), 11);
     assert_eq!(server.peak.load(Ordering::Relaxed), 10);
     assert_eq!(runtime.provider("geoip")["status"], "ready");
     assert_eq!(runtime.provider("asn")["status"], "ready");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while runtime.refresh_task(joined["id"].as_u64().unwrap())["status"] == "running" {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    runtime.finished_refresh_task(joined["id"].as_u64().unwrap());
     assert_eq!(
         server.requests.get(),
         11,

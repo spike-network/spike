@@ -111,6 +111,12 @@ impl ControlPlane {
                     }
                     if outcome.failures.is_empty() {
                         self.provider_refresh_state.record_success();
+                        self.events.publish(
+                            "provider.refresh-round-succeeded",
+                            serde_json::json!({
+                                "revision": outcome.reload.as_ref().map(|reload| reload.revision),
+                            }),
+                        );
                         retry_delay = None;
                         refresh_succeeded = true;
                         continue;

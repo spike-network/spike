@@ -298,35 +298,41 @@ impl ControlPlane {
             if let Some(reload) = reload {
                 engine.reloads.insert(id, reload);
             }
-            if let Some(task) = plane
+            let completed = plane
                 .provider_refresh_tasks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_mut(&id)
-            {
-                task.status = if failures == 0 {
-                    TaskStatus::Succeeded
-                } else {
-                    TaskStatus::Failed
-                };
-                let incomplete = (failures > 0).then(|| {
-                    crate::runtime::user_error::UserError::new(
-                        &crate::runtime::user_error::codes::PROVIDER_REFRESH_INCOMPLETE,
-                    )
-                    .arg("count", failures)
+                .map(|task| {
+                    task.status = if failures == 0 {
+                        TaskStatus::Succeeded
+                    } else {
+                        TaskStatus::Failed
+                    };
+                    let incomplete = (failures > 0).then(|| {
+                        crate::runtime::user_error::UserError::new(
+                            &crate::runtime::user_error::codes::PROVIDER_REFRESH_INCOMPLETE,
+                        )
+                        .arg("count", failures)
+                    });
+                    task.error = incomplete.as_ref().map(ToString::to_string);
+                    task.error_code = incomplete.as_ref().map(|error| error.code().to_owned());
+                    task.error_args = incomplete
+                        .map(|error| error.detail().args)
+                        .unwrap_or_default();
+                    task.completed_at_unix_ms = Some(unix_time_millis());
+                    task.revision = revision;
+                    task.provider_results = results;
+                    task.clone()
                 });
-                task.error = incomplete.as_ref().map(ToString::to_string);
-                task.error_code = incomplete.as_ref().map(|error| error.code().to_owned());
-                task.error_args = incomplete
-                    .map(|error| error.detail().args)
-                    .unwrap_or_default();
-                task.completed_at_unix_ms = Some(unix_time_millis());
-                task.revision = revision;
-                task.provider_results = results;
-            }
             engine.requests.remove(&id);
             drop(engine);
             plane.provider_refresh_engine.completed.notify_waiters();
+            if let Some(task) = completed {
+                plane
+                    .events
+                    .publish("provider.refresh-task-completed", &task);
+            }
         });
         Ok(task)
     }

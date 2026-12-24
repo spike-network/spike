@@ -607,6 +607,16 @@ impl RunningSpike {
             .unwrap()
     }
 
+    /// Waits for a refresh task to leave `running`; its completion is
+    /// announced after the terminal task is stored.
+    fn finished_refresh_task(&self, id: u64) -> Value {
+        self.events(Duration::from_secs(10))
+            .until(&format!("provider refresh task {id}"), || {
+                let task = self.refresh_task(id);
+                (task["status"] != "running").then_some(task)
+            })
+    }
+
     fn expire_ruleset_cache(&self) {
         let directory = self.active_cache_root().join("ruleset");
         let paths: Vec<_> = std::fs::read_dir(&directory)
@@ -699,20 +709,20 @@ fn selected_group_member<'a>(groups: &'a Value, name: &str) -> Option<&'a str> {
         })
 }
 
+/// Waits for `predicate` to hold on the runtime status. Each change to the
+/// refresh status is followed by a provider event, so the status is reread
+/// on each event.
 fn wait_for_status(
     runtime: &RunningSpike,
     predicate: impl Fn(&Value) -> bool,
     description: &str,
 ) -> Value {
     let mut last = Value::Null;
-    for _ in 0..240 {
+    let matched = runtime.events(Duration::from_secs(12)).try_until(|| {
         last = runtime.status();
-        if predicate(&last) {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("timed out waiting for {description}: {last}");
+        predicate(&last).then(|| last.clone())
+    });
+    matched.unwrap_or_else(|reason| panic!("{reason} while waiting for {description}: {last}"))
 }
 
 /// Waits for the remote group to list only `member`. A refreshed policy is
@@ -1002,15 +1012,7 @@ fn geodata_resources_support_targeted_and_all_refresh_with_auto_updates_disabled
     assert_eq!(started.status(), reqwest::StatusCode::ACCEPTED);
     let started: Value = serde_json::from_str(&started.text().unwrap()).unwrap();
     assert_eq!(started["provider_results"].as_array().unwrap().len(), 3);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let task = loop {
-        let task = runtime.refresh_task(started["id"].as_u64().unwrap());
-        if task["status"] != "running" {
-            break task;
-        }
-        assert!(Instant::now() < deadline, "refresh timed out");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let task = runtime.finished_refresh_task(started["id"].as_u64().unwrap());
     assert_eq!(task["status"], "failed", "{task}");
     let results = task["provider_results"].as_array().unwrap();
     assert_eq!(

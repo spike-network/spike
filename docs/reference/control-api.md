@@ -1457,8 +1457,14 @@ errors are explicit request failures, not the removed Busy response.
 and its live `revision`. A coalesced batch emits one success event; successful
 single-resource fallback activations each emit their own event.
 `provider.refresh-failed` remains per resource. Removed resources emit neither outcome event.
-Scheduler retry/backoff failures use `provider.refresh-round-failed`. Manual
-requests retain their existing attempt/outcome metrics; joined requests count
+Scheduler retry/backoff failures use `provider.refresh-round-failed`, and a
+scheduled round that completes without failures emits
+`provider.refresh-round-succeeded` with the activated `revision` (null when
+nothing was due). Both follow the round's record in `provider_refresh` status.
+Each task's terminal transition is announced as `provider.refresh-task-completed`
+with the terminal task snapshot, after any outcome metrics of the request are
+recorded, so clients reading the task or status on that event see its result.
+Manual requests retain their existing attempt/outcome metrics; joined requests count
 once per request rather than duplicating network operations. Scheduled rounds
 record their aggregate outcome once. Readiness never derives health from these
 aggregate counters. The synchronous compatibility endpoint retains detailed
