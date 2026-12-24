@@ -1108,7 +1108,9 @@ enum ConnectionCancellation {
 #[derive(Debug, Clone)]
 pub struct ConnectionActivityMarker {
     counters: Arc<ConnectionCounters>,
-    started: Instant,
+    /// Activity times count from here on the runtime clock, which tests can
+    /// pause.
+    started: tokio::time::Instant,
     runtime_metrics: Arc<RuntimeMetrics>,
 }
 
@@ -1128,19 +1130,23 @@ impl ConnectionActivityMarker {
     fn new(runtime_metrics: Arc<RuntimeMetrics>) -> Self {
         Self {
             counters: Arc::new(ConnectionCounters {
-                last_activity_millis: AtomicU64::new(monotonic_millis()),
+                last_activity_millis: AtomicU64::new(0),
                 upload_bytes: CacheLineCounter::default(),
                 download_bytes: CacheLineCounter::default(),
                 first_remote_byte_recorded: std::sync::atomic::AtomicBool::new(false),
                 modified: std::sync::atomic::AtomicBool::new(false),
             }),
-            started: Instant::now(),
+            started: tokio::time::Instant::now(),
             runtime_metrics,
         }
     }
 
+    fn elapsed_millis(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn mark(&self) {
-        self.record_activity_millis(monotonic_millis());
+        self.record_activity_millis(self.elapsed_millis());
     }
 
     fn record_activity_millis(&self, activity_millis: u64) {
@@ -1154,7 +1160,7 @@ impl ConnectionActivityMarker {
 
     fn idle_for(&self) -> Duration {
         Duration::from_millis(
-            monotonic_millis()
+            self.elapsed_millis()
                 .saturating_sub(self.counters.last_activity_millis.load(Ordering::Relaxed)),
         )
     }
@@ -1201,15 +1207,6 @@ impl ConnectionActivityMarker {
             self.counters.download_bytes.0.load(Ordering::Relaxed),
         )
     }
-}
-
-fn monotonic_millis() -> u64 {
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    ORIGIN
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

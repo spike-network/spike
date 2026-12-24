@@ -509,7 +509,7 @@ async fn live_index_preserves_snapshot_order_and_finish_accounting() {
     assert_eq!(metrics.succeeded_total, 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shutdown_cancels_idle_connections_but_preserves_recent_activity() {
     let log = ConnectionLog::new(16);
     let mut idle = log
@@ -521,7 +521,7 @@ async fn shutdown_cancels_idle_connections_but_preserves_recent_activity() {
             "connect",
         )
         .await;
-    std::thread::sleep(Duration::from_millis(5));
+    tokio::time::advance(Duration::from_millis(5)).await;
     let mut active = log
         .start(
             "127.0.0.1:1001".into(),
