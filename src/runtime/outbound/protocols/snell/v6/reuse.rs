@@ -58,16 +58,6 @@ struct PooledV6Session {
     idle_since: Instant,
 }
 
-#[cfg(test)]
-impl PooledV6Session {
-    fn new(session: Arc<V6ReuseSession>) -> Self {
-        Self {
-            session,
-            idle_since: Instant::now(),
-        }
-    }
-}
-
 #[derive(Default)]
 struct V6ReusePool {
     sessions: HashMap<V6PoolKey, Vec<PooledV6Session>>,
@@ -205,17 +195,11 @@ pub(crate) async fn park_ready_session_for_test(
         transport,
         route_chain,
     ));
+    let lease = begin_scope_lease(scope);
     assert!(
-        session.mark_ready(),
+        release_session(key, &session, lease, true),
         "fresh session must enter the READY pool"
     );
-    pool()
-        .lock()
-        .unwrap()
-        .sessions
-        .entry(key)
-        .or_default()
-        .push(PooledV6Session::new(session));
 }
 
 #[cfg(test)]
@@ -1082,14 +1066,12 @@ mod tests {
         let key = test_key(&client, scope, 4401);
         let probe = Arc::new(DropProbeState::default());
         let sibling = pooled_probe_session(client, &probe);
-        assert!(sibling.mark_ready());
-        pool()
-            .lock()
-            .unwrap()
-            .sessions
-            .entry(key.clone())
-            .or_default()
-            .push(PooledV6Session::new(Arc::clone(&sibling)));
+        assert!(release_session(
+            key.clone(),
+            &sibling,
+            begin_scope_lease(scope),
+            true
+        ));
         drop(sibling);
 
         invalidate_ready_sessions(&key);
@@ -1117,15 +1099,18 @@ mod tests {
         let inserted = (0..MAX_POOL_KEYS)
             .map(|index| test_key(&client, scope, index as u16))
             .collect::<Vec<_>>();
-        {
-            let mut pool = pool().lock().unwrap();
-            assert!(pool.sessions.is_empty(), "isolated pool must start empty");
-            for key in &inserted {
-                let session = pooled_probe_session(client.clone(), &probe);
-                assert!(session.mark_ready());
-                pool.sessions
-                    .insert(key.clone(), vec![PooledV6Session::new(session)]);
-            }
+        assert!(
+            pool().lock().unwrap().sessions.is_empty(),
+            "isolated pool must start empty"
+        );
+        for key in &inserted {
+            let session = pooled_probe_session(client.clone(), &probe);
+            assert!(release_session(
+                key.clone(),
+                &session,
+                begin_scope_lease(scope),
+                true
+            ));
         }
         let returning = pooled_probe_session(client, &probe);
         let lease = begin_scope_lease(scope);
@@ -1162,14 +1147,14 @@ mod tests {
         let client = test_client(scope);
         let key = test_key(&client, scope, 4402);
         let probe = Arc::new(DropProbeState::default());
-        {
-            let mut pool = pool().lock().unwrap();
-            let list = pool.sessions.entry(key.clone()).or_default();
-            for _ in 0..POOL_SIZE_PER_KEY {
-                let session = pooled_probe_session(client.clone(), &probe);
-                assert!(session.mark_ready());
-                list.push(PooledV6Session::new(session));
-            }
+        for _ in 0..POOL_SIZE_PER_KEY {
+            let session = pooled_probe_session(client.clone(), &probe);
+            assert!(release_session(
+                key.clone(),
+                &session,
+                begin_scope_lease(scope),
+                true
+            ));
         }
         let returning = pooled_probe_session(client, &probe);
         let lease = begin_scope_lease(scope);
@@ -1200,12 +1185,13 @@ mod tests {
         let key = test_key(&client, scope, 4403);
         let probe = Arc::new(DropProbeState::default());
         let session = pooled_probe_session(client, &probe);
-        assert!(session.mark_ready());
-        pool()
-            .lock()
-            .unwrap()
-            .sessions
-            .insert(key, vec![PooledV6Session::new(session)]);
+        assert!(release_session(
+            key,
+            &session,
+            begin_scope_lease(scope),
+            true
+        ));
+        drop(session);
 
         clear_scope(prefix);
 
