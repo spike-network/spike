@@ -148,6 +148,7 @@ mod tests {
     use crate::runtime::dns::ConnectorDnsContext;
     use crate::runtime::editor_storage::tests::Fixture;
     use crate::runtime::outbound::tailscale::registry::tests::released_writer;
+    use crate::runtime::outbound::tailscale::tests::child_signal;
     use crate::runtime::outbound::tailscale::{
         UnderlyingDial, config_from_profile, configure_daemon, registry,
     };
@@ -433,8 +434,15 @@ mod tests {
         for cancel in [false, true] {
             let fixture = Fixture::new();
             let config = config();
-            let binaries =
-                mock_binaries(&fixture, if cancel { "exec sleep 10" } else { "exit 17" });
+            let signal = fixture.parent.join("mock-daemon-started");
+            let binaries = mock_binaries(
+                &fixture,
+                &if cancel {
+                    format!("printf started > '{}'\nexec sleep 10", signal.display())
+                } else {
+                    "exit 17".to_owned()
+                },
+            );
             let mut storage = ProxyEditorStorage::create(&fixture.parent, &fixture.active).unwrap();
             let lease = storage.lease().unwrap();
             let context = ConnectorDnsContext::new_with_storage(None, Some(lease.clone()));
@@ -444,9 +452,12 @@ mod tests {
                     PolicyTransportDials { derp: None, control: None },
                 ));
                 if cancel {
+                    let started = child_signal(&signal);
                     tokio::select! {
                         result = &mut start => assert!(result.is_err(), "mock daemon must wait for a listener"),
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        started = tokio::time::timeout(Duration::from_secs(5), started) => {
+                            started.expect("mock daemon did not start").unwrap();
+                        }
                     }
                 } else {
                     assert!(start.as_mut().await.is_err());

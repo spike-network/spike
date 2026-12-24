@@ -5,6 +5,22 @@ use std::sync::atomic::AtomicUsize;
 #[cfg(target_os = "macos")]
 mod traffic;
 
+/// A FIFO at `path`; the receiver resolves once a mock child writes to it.
+#[cfg(unix)]
+pub(super) fn child_signal(path: &Path) -> tokio::sync::oneshot::Receiver<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+    let path = path.to_owned();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    // Opening a FIFO to read blocks until the child opens it to write.
+    std::thread::spawn(move || {
+        let _ = std::fs::read(path);
+        let _ = sent.send(());
+    });
+    received
+}
+
 #[cfg(unix)]
 struct CleanupFixture(PathBuf);
 
@@ -80,10 +96,16 @@ async fn cancelled_registration_keeps_auth_file_until_cli_exit() {
         .scope(async {
             let auth = AuthKeyFile::create(&fixture.0, "mock-auth-key").unwrap();
             path = Some(auth.path.clone());
+            let signal = fixture.0.join("mock-cli-started");
+            let started = child_signal(&signal);
             let mut command = Command::new("sh");
             command
-                .args(["-c", "test -r \"$SPIKE_MOCK_AUTH_FILE\" && exec sleep 10"])
-                .env("SPIKE_MOCK_AUTH_FILE", &auth.path);
+                .args([
+                    "-c",
+                    "test -r \"$SPIKE_MOCK_AUTH_FILE\" && printf started > \"$SPIKE_MOCK_SIGNAL\" && exec sleep 10",
+                ])
+                .env("SPIKE_MOCK_AUTH_FILE", &auth.path)
+                .env("SPIKE_MOCK_SIGNAL", &signal);
             let mut output = Box::pin(registration::run(
                 &mut command,
                 vec![auth.defer_cleanup()],
@@ -91,7 +113,9 @@ async fn cancelled_registration_keeps_auth_file_until_cli_exit() {
             ));
             tokio::select! {
                 result = &mut output => panic!("mock registration exited early: {result:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                started = tokio::time::timeout(Duration::from_secs(5), started) => {
+                    started.expect("mock registration did not start").unwrap();
+                }
             }
             assert!(path.as_ref().unwrap().exists());
             drop(output);
