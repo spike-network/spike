@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// Rejection windows follow the runtime clock.
+use tokio::time::Instant;
 
 pub(crate) const REJECT_DROP_HOLD: Duration = Duration::from_secs(5);
 const AUTO_DROP_WINDOW: Duration = Duration::from_secs(30);
@@ -128,20 +130,18 @@ impl RejectTracker {
     }
 
     pub(crate) fn decide(&self, policy: RejectPolicy, host: &str) -> RejectDecision {
-        self.decide_at(policy, host, Instant::now())
-    }
-
-    pub(crate) fn decide_tcp(&self, policy: RejectPolicy, host: &str) -> RejectDecision {
-        let now = Instant::now();
-        if policy != RejectPolicy::NoDrop {
-            return self.decide_at(policy, host, now);
+        if policy == RejectPolicy::Drop {
+            return RejectDecision::Drop;
+        }
+        if !policy.auto_drops() {
+            return RejectDecision::Respond(policy);
         }
         if record_threshold(
-            &self.no_drop_tcp_resets,
+            &self.requests,
             host,
-            now,
-            NO_DROP_TCP_GUARD_WINDOW,
-            NO_DROP_TCP_GUARD_THRESHOLD,
+            Instant::now(),
+            AUTO_DROP_WINDOW,
+            AUTO_DROP_THRESHOLD,
         ) {
             RejectDecision::Drop
         } else {
@@ -149,44 +149,17 @@ impl RejectTracker {
         }
     }
 
-    fn decide_at(&self, policy: RejectPolicy, host: &str, now: Instant) -> RejectDecision {
-        if policy == RejectPolicy::Drop {
-            return RejectDecision::Drop;
+    pub(crate) fn decide_tcp(&self, policy: RejectPolicy, host: &str) -> RejectDecision {
+        if policy != RejectPolicy::NoDrop {
+            return self.decide(policy, host);
         }
-        if !policy.auto_drops() {
-            return RejectDecision::Respond(policy);
-        }
-
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        let mut requests = self
-            .requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !requests.contains_key(&key) && requests.len() >= MAX_TRACKED_HOSTS {
-            requests.retain(|_, samples| {
-                samples.back().is_some_and(|sample| {
-                    now.saturating_duration_since(*sample) <= AUTO_DROP_WINDOW
-                })
-            });
-            if requests.len() >= MAX_TRACKED_HOSTS
-                && let Some(evicted) = requests.keys().next().cloned()
-            {
-                requests.remove(&evicted);
-            }
-        }
-        let samples = requests.entry(key).or_default();
-        while samples
-            .front()
-            .is_some_and(|sample| now.saturating_duration_since(*sample) > AUTO_DROP_WINDOW)
-        {
-            samples.pop_front();
-        }
-        samples.push_back(now);
-        while samples.len() > AUTO_DROP_THRESHOLD {
-            samples.pop_front();
-        }
-
-        if samples.len() >= AUTO_DROP_THRESHOLD {
+        if record_threshold(
+            &self.no_drop_tcp_resets,
+            host,
+            Instant::now(),
+            NO_DROP_TCP_GUARD_WINDOW,
+            NO_DROP_TCP_GUARD_THRESHOLD,
+        ) {
             RejectDecision::Drop
         } else {
             RejectDecision::Respond(policy)
@@ -239,13 +212,12 @@ pub(crate) async fn hold_drop() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn editor_tracker_keeps_initial_guard_history_without_sharing_counters() {
+    #[tokio::test(start_paused = true)]
+    async fn editor_tracker_keeps_initial_guard_history_without_sharing_counters() {
         let source = RejectTracker::default();
-        let now = Instant::now();
         for _ in 0..AUTO_DROP_THRESHOLD - 2 {
             assert_eq!(
-                source.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+                source.decide(RejectPolicy::Reject, "guard.example.test"),
                 RejectDecision::Respond(RejectPolicy::Reject)
             );
         }
@@ -257,15 +229,15 @@ mod tests {
         }
         let fork = source.fork_for_editor();
         assert_eq!(
-            fork.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            fork.decide(RejectPolicy::Reject, "guard.example.test"),
             RejectDecision::Respond(RejectPolicy::Reject)
         );
         assert_eq!(
-            fork.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            fork.decide(RejectPolicy::Reject, "guard.example.test"),
             RejectDecision::Drop
         );
         assert_eq!(
-            source.decide_at(RejectPolicy::Reject, "guard.example.test", now),
+            source.decide(RejectPolicy::Reject, "guard.example.test"),
             RejectDecision::Respond(RejectPolicy::Reject)
         );
         assert_eq!(
@@ -282,26 +254,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reject_upgrades_at_fifty_requests_in_thirty_seconds() {
+    #[tokio::test(start_paused = true)]
+    async fn reject_upgrades_at_fifty_requests_in_thirty_seconds() {
         let tracker = RejectTracker::default();
-        let start = Instant::now();
-        for offset in 0..49 {
+        for _ in 0..49 {
             assert_eq!(
-                tracker.decide_at(
-                    RejectPolicy::Reject,
-                    "ads.example.test",
-                    start + Duration::from_millis(offset),
-                ),
+                tracker.decide(RejectPolicy::Reject, "ads.example.test"),
                 RejectDecision::Respond(RejectPolicy::Reject)
             );
+            tokio::time::advance(Duration::from_millis(1)).await;
         }
+        tokio::time::advance(Duration::from_millis(951)).await;
         assert_eq!(
-            tracker.decide_at(
-                RejectPolicy::TinyGif,
-                "ADS.EXAMPLE.TEST.",
-                start + Duration::from_secs(1),
-            ),
+            tracker.decide(RejectPolicy::TinyGif, "ADS.EXAMPLE.TEST."),
             RejectDecision::Drop
         );
     }
@@ -369,22 +334,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn old_samples_expire_from_the_upgrade_window() {
+    #[tokio::test(start_paused = true)]
+    async fn old_samples_expire_from_the_upgrade_window() {
         let tracker = RejectTracker::default();
-        let start = Instant::now();
         for _ in 0..49 {
             assert_eq!(
-                tracker.decide_at(RejectPolicy::Reject, "ads.example.test", start),
+                tracker.decide(RejectPolicy::Reject, "ads.example.test"),
                 RejectDecision::Respond(RejectPolicy::Reject)
             );
         }
+        tokio::time::advance(AUTO_DROP_WINDOW + Duration::from_millis(1)).await;
         assert_eq!(
-            tracker.decide_at(
-                RejectPolicy::Reject,
-                "ads.example.test",
-                start + AUTO_DROP_WINDOW + Duration::from_millis(1),
-            ),
+            tracker.decide(RejectPolicy::Reject, "ads.example.test"),
             RejectDecision::Respond(RejectPolicy::Reject)
         );
     }
