@@ -618,7 +618,7 @@ async fn wireguard_native_and_policy_transports_keep_engine_wire_accounting() {
                     {
                         break observed;
                     }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await;

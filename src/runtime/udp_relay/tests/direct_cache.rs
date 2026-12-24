@@ -536,7 +536,7 @@ async fn direct_session_does_not_fall_back_after_configured_dns_failure() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn direct_session_uses_configured_idle_timeout() {
     let (reply_sender, _reply_receiver) = mpsc::channel(1);
     let (_sender, receiver) = mpsc::channel(1);
@@ -558,7 +558,7 @@ async fn direct_session_uses_configured_idle_timeout() {
     .unwrap()
     .unwrap();
 
-    assert!(started.elapsed() >= Duration::from_millis(20));
+    assert!(started.elapsed() >= Duration::from_millis(25));
 }
 
 #[tokio::test(start_paused = true)]

@@ -517,24 +517,23 @@ async fn udp_session_records_a_process_lookup_that_finishes_after_it_opens() {
     .await
     .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let recorded = loop {
-        let (_, live) = log.snapshot_live().await;
-        if let Some(process) = live[0].process.clone() {
-            break process;
+    let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, live) = log.snapshot_live().await;
+            if let Some(process) = live[0].process.clone() {
+                break process;
+            }
+            tokio::task::yield_now().await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "process was not backfilled"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    })
+    .await
+    .expect("process was not backfilled");
     assert_eq!(recorded.lookup, "matched");
     assert_eq!(recorded.pid, Some(std::process::id()));
     handle.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn vmess_udp_receives_replies_without_another_outbound_datagram() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

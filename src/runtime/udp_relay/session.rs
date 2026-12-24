@@ -633,14 +633,14 @@ mod reply_sink_tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn socks5_reply_sink_refreshes_connection_activity() {
         let sender_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (activity, signal) = crate::runtime::stats::activity::ConnectionActivity::channel();
         let initial = signal.last_activity();
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
         let sink = UdpReplySink::Socks5 {
             socket: sender_socket,
             client: client_socket.local_addr().unwrap(),
@@ -657,7 +657,7 @@ mod reply_sink_tests {
         let after_send = signal.last_activity();
         assert!(after_send > initial);
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::advance(Duration::from_millis(5)).await;
         tokio::time::timeout(
             Duration::from_secs(2),
             sink.send_from("192.0.2.7:53".parse().unwrap(), b"mock-reply-2"),

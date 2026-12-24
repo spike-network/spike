@@ -385,8 +385,15 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
         slow_session.await.unwrap().unwrap();
 
         // Part 2: a failing per-destination dial must not stop the MASQUE session.
+        let (failed_tx, mut failed_rx) = mpsc::unbounded_channel();
         let failing_dial: crate::runtime::outbound::h3_connect::PolicyDatagramDial =
-            Arc::new(|| Box::pin(async { bail!("mock-masque-dial-failed") }));
+            Arc::new(move || {
+                let failed = failed_tx.clone();
+                Box::pin(async move {
+                    let _ = failed.send(());
+                    bail!("mock-masque-dial-failed")
+                })
+            });
         let (reply_tx, _reply_rx) = mpsc::channel(8);
         let (sender, receiver) = mpsc::channel(8);
         let failing_session = tokio::spawn(session_masque_connect_udp(
@@ -406,7 +413,13 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
             .send(("fail.example.test".into(), 443, b"mock-fail".to_vec()))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        failed_rx.recv().await.unwrap();
+        // The session still dials the next destination after the first failure.
+        sender
+            .send(("fail-2.example.test".into(), 443, b"mock-fail-2".to_vec()))
+            .await
+            .unwrap();
+        failed_rx.recv().await.unwrap();
         assert!(
             !failing_session.is_finished(),
             "a single failed MASQUE destination dial must not stop the session"
@@ -865,7 +878,13 @@ async fn session_ss_survives_transient_icmp_connection_refused() {
             .send("origin.example.test".into(), 53, b"mock-probe".to_vec())
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Drive the receive path over the queued error; it must not surface.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), datagram.recv())
+                .await
+                .is_err(),
+            "transient ICMP ConnectionRefused must not end the receive path"
+        );
 
         // Bind a server on the same port and confirm the same session still relays traffic.
         let server = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
