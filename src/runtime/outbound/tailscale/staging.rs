@@ -121,7 +121,25 @@ impl StagedIdentity {
         })
     }
 
-    pub fn create(state_root: &Path) -> Result<Self> {
+    /// Stage `source` into `slot` and return the staged id. A ready copy is
+    /// reused; an unfinished one is retired first. A copy that fails to
+    /// populate stays in `slot` so its owner can still retire it.
+    pub fn stage_into<'a>(
+        slot: &'a mut Option<Self>,
+        state_root: &Path,
+        source: &AuthorizedIdentity,
+    ) -> Result<&'a str> {
+        if let Some(unfinished) = slot.as_mut().filter(|staged| !staged.is_ready()) {
+            unfinished.discard()?;
+            *slot = None;
+        }
+        if slot.is_none() {
+            slot.insert(Self::create(state_root)?).populate(source)?;
+        }
+        slot.as_ref().expect("staged identity").id()
+    }
+
+    fn create(state_root: &Path) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .directory()
@@ -181,7 +199,7 @@ impl StagedIdentity {
         })
     }
 
-    pub fn populate(&mut self, source: &AuthorizedIdentity) -> Result<()> {
+    fn populate(&mut self, source: &AuthorizedIdentity) -> Result<()> {
         ensure!(
             !self.cleaned && !self.complete && self.length == 0,
             "Identity staging already used"
@@ -221,7 +239,7 @@ impl StagedIdentity {
         Ok(&self.id)
     }
 
-    pub fn is_ready(&self) -> bool {
+    fn is_ready(&self) -> bool {
         self.complete && !self.cleaned
     }
 

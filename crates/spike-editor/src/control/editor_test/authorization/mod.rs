@@ -1041,32 +1041,12 @@ impl EditorTailscaleAuthorizationSession {
             self.phase == Phase::Authorized,
             "File publication has already begun"
         );
-        if self
-            .staged
-            .as_ref()
-            .is_some_and(|staged| !staged.is_ready())
-        {
-            self.staged
-                .as_mut()
-                .expect("owned staging file")
-                .discard()?;
-            self.staged.take();
-        }
-        if self.staged.is_none() {
-            self.staged = Some(
-                crate::runtime::outbound::tailscale::staging::StagedIdentity::create(state_root)?,
-            );
-            self.staged
-                .as_mut()
-                .expect("owned staging file")
-                .populate(self.identity.as_ref().expect("authorized identity"))?;
-        }
-        Ok(self
-            .staged
-            .as_ref()
-            .expect("owned staging file")
-            .id()?
-            .to_string())
+        let id = crate::runtime::outbound::tailscale::staging::StagedIdentity::stage_into(
+            &mut self.staged,
+            state_root,
+            self.identity.as_ref().expect("authorized identity"),
+        )?;
+        Ok(id.to_string())
     }
 
     pub(super) async fn bind_copy_creation_checkpoint(
