@@ -894,7 +894,7 @@ mod udp_resend_tests {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server = upstream.local_addr().unwrap();
         let query = build_query("resend.example.test", 1).unwrap();
-        let _clock = crate::runtime::test_harness::hold_paused_clock();
+        let _clock = spike_transport::test_clock::hold_paused_clock();
         let exchange = tokio::spawn({
             let query = query.clone();
             async move { udp_exchange_message(server, &query, None).await }

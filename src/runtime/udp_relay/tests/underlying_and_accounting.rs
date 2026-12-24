@@ -801,7 +801,7 @@ async fn snell_qpm_direct_underlying_counts_physical_bytes_once() {
 async fn assert_snell_qpm_wire_traffic(address: IpAddr, underlying: bool) {
     // Real loopback sockets carry the datagrams, so only `advance` may move
     // the paused clock past the rebind cooldown.
-    let _clock = crate::runtime::test_harness::hold_paused_clock();
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     let server = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
     let port = server.local_addr().unwrap().port();
     let underlying_option = if underlying {

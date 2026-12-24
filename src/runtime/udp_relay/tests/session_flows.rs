@@ -435,7 +435,7 @@ async fn masque_session_slow_or_failing_destination_does_not_stall_or_stop_sessi
 async fn snell_v5_quic_proxy_flow_idles_out_and_releases_flow_slot() {
     // Real loopback sockets carry the datagrams, so only `advance` may move
     // the paused clock.
-    let _clock = crate::runtime::test_harness::hold_paused_clock();
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     with_timeout(Duration::from_secs(5), async {
         let (server, sender, mut reply_rx, session) = spawn_snell_v5_quic_proxy_session(
             32,
@@ -1059,7 +1059,7 @@ async fn snell_v5_quic_proxy_split_client_hello_uses_single_socket() {
 async fn snell_v5_quic_proxy_rebinds_and_re_envelopes_retransmitted_initial_after_loss() {
     // Real loopback sockets carry the datagrams, so only `advance` may move
     // the paused clock.
-    let _clock = crate::runtime::test_harness::hold_paused_clock();
+    let _clock = spike_transport::test_clock::hold_paused_clock();
     with_timeout(Duration::from_secs(5), async {
         let target_host = "retransmit.example.test";
         // Snell v5 QPM envelope overhead: 16B salt + (7B header + 16B tag)

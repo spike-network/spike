@@ -36,6 +36,8 @@ pub mod tasks;
 mod tcp_connection;
 #[path = "stream/tcp_retransmission.rs"]
 mod tcp_retransmission;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_clock;
 #[path = "crypto/tls.rs"]
 mod tls;
 #[path = "stream/traffic.rs"]

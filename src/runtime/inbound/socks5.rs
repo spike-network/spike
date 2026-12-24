@@ -503,7 +503,7 @@ mod tests {
 
         // Real loopback sockets carry the datagrams, so only `advance` may
         // move the paused clock.
-        let _clock = crate::runtime::test_harness::hold_paused_clock();
+        let _clock = spike_transport::test_clock::hold_paused_clock();
 
         let profile = parse_str("[Rule]\nFINAL,DIRECT\n", &ParseOptions::default()).unwrap();
         let general = Arc::new(GeneralSettings::from_profile(&profile));
