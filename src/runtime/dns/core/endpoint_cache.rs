@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+// Lifetimes are counted on the runtime clock.
+use tokio::time::Instant;
 
 const MAX_ENDPOINT_ENTRIES: usize = 1024;
 
@@ -153,8 +154,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn answers_expire_by_ttl_counted_from_the_query_start() {
+    #[tokio::test(start_paused = true)]
+    async fn answers_expire_by_ttl_counted_from_the_query_start() {
         let cache = EndpointCache::default();
         let started = Instant::now();
         let generation = cache.lookup(&key("proxy.example"), started).unwrap_err();
@@ -181,8 +182,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn answers_without_a_usable_lifetime_are_not_stored() {
+    #[tokio::test(start_paused = true)]
+    async fn answers_without_a_usable_lifetime_are_not_stored() {
         let cache = EndpointCache::default();
         let started = Instant::now();
         let empty = AddressAnswer {
@@ -255,8 +256,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clear_drops_answers_and_rejects_queries_started_before_it() {
+    #[tokio::test(start_paused = true)]
+    async fn clear_drops_answers_and_rejects_queries_started_before_it() {
         let cache = EndpointCache::default();
         let now = Instant::now();
         let generation = cache.lookup(&key("proxy.example"), now).unwrap_err();
@@ -280,8 +281,8 @@ mod tests {
         assert!(cache.lookup(&key("other.example"), now).is_err());
     }
 
-    #[test]
-    fn capacity_evicts_expired_answers_before_the_soonest_live_expiry() {
+    #[tokio::test(start_paused = true)]
+    async fn capacity_evicts_expired_answers_before_the_soonest_live_expiry() {
         let cache = EndpointCache::default();
         let now = Instant::now();
         for index in 0..MAX_ENDPOINT_ENTRIES {
