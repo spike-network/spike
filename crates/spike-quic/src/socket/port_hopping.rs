@@ -9,7 +9,8 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -279,8 +280,8 @@ mod tests {
         assert_eq!(config.interval, Duration::from_secs(15));
     }
 
-    #[test]
-    fn schedule_rotates_from_its_initial_port() {
+    #[tokio::test(start_paused = true)]
+    async fn schedule_rotates_from_its_initial_port() {
         let config = PortHoppingConfig::parse("1000;2000;3000", Some("10")).unwrap();
         let schedule = PortHoppingSchedule {
             ports: Arc::clone(&config.ports),
@@ -289,16 +290,19 @@ mod tests {
             epoch: PortHoppingEpoch::Started(Instant::now()),
             initial_index: 1,
         };
-        assert_eq!(schedule.port_at(Duration::ZERO), 2000);
-        assert_eq!(schedule.port_at(Duration::from_secs(10)), 3000);
-        assert_eq!(schedule.port_at(Duration::from_secs(20)), 1000);
+        assert_eq!(schedule.current_port(), 2000);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(schedule.current_port(), 3000);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(schedule.current_port(), 1000);
     }
 
-    #[test]
-    fn paused_schedule_keeps_its_initial_port_until_activation() {
+    #[tokio::test(start_paused = true)]
+    async fn paused_schedule_keeps_its_initial_port_until_activation() {
         let config = PortHoppingConfig::parse("1000;2000", Some("1")).unwrap();
         let schedule = config.paused_schedule();
         let initial = schedule.current_port();
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(schedule.current_port(), initial);
         let PortHoppingEpoch::Paused(activated_at) = &schedule.epoch else {
             panic!("paused schedule used an immediate epoch");
@@ -308,6 +312,8 @@ mod tests {
         schedule.activate();
         assert!(activated_at.get().is_some());
         assert_eq!(schedule.current_port(), initial);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_ne!(schedule.current_port(), initial);
     }
 
     #[test]
