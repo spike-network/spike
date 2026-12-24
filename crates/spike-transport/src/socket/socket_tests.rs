@@ -766,11 +766,11 @@ async fn candidate_race_never_starts_more_than_the_limit() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_first_family_does_not_block_the_other_family() {
     let slow = "[2001:db8::1]:443".parse().unwrap();
     let fast = "192.0.2.1:443".parse().unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let slow_drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let attempt_drops = Arc::clone(&slow_drops);
 

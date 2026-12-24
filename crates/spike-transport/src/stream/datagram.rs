@@ -517,10 +517,10 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn split_receiver_arms_silent_timeout_when_recv_starts_before_first_send() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Instant;
+        use tokio::time::Instant;
 
         struct SilentObserver {
             timeout: Duration,
@@ -583,9 +583,10 @@ mod tests {
             }));
             let (mut sender, mut receiver) = datagram.split();
 
-            // Start recv() BEFORE the first outbound send while response_timeout() is None.
+            // Start recv() BEFORE the first outbound send while response_timeout() is None,
+            // and wait past the silent timeout.
             let recv_task = tokio::spawn(async move { receiver.recv().await });
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(
                 failures.load(Ordering::SeqCst),
                 0,
