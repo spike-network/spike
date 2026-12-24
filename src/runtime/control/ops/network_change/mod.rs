@@ -1055,16 +1055,16 @@ mod fingerprint_tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
-    #[test]
-    fn a_lone_change_settles_after_the_quiet_period() {
+    #[tokio::test(start_paused = true)]
+    async fn a_lone_change_settles_after_the_quiet_period() {
         let start = Instant::now();
         let burst = ChangeBurst::new(start);
         assert_eq!(burst.deadline(), start + ChangeBurst::QUIET);
         assert!(ChangeBurst::QUIET < Duration::from_secs(1));
     }
 
-    #[test]
-    fn continued_changes_extend_the_burst_only_up_to_the_cap() {
+    #[tokio::test(start_paused = true)]
+    async fn continued_changes_extend_the_burst_only_up_to_the_cap() {
         let start = Instant::now();
         let mut burst = ChangeBurst::new(start);
         burst.record(start + Duration::from_millis(400));
