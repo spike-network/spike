@@ -1388,7 +1388,9 @@ Deduplication is bounded by the 32 retained records, not a durable exactly-once
 guarantee; do not automatically replay absent or old-namespace operations.
 
 Tasks transition from `running` to `succeeded` or `failed`, with start/completion
-timestamps. Closing a client connection does not cancel an accepted task. Module
+timestamps. The transition is announced on the event journal as
+`module-update.succeeded` or `module-update.failed`, carrying the terminal task
+snapshot, so clients can wait for it instead of polling the task. Closing a client connection does not cancel an accepted task. Module
 fetch and the existing catalog staging, candidate validation, reload, and rollback
 run in Core. If the active Profile changes while a download is pending, the task
 fails before altering the catalog. Failure responses are bounded generic messages:

@@ -8,7 +8,8 @@ use crate::runtime::ControlProviderRefreshItemStatus::{Failed, Succeeded};
 use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use spike_control_types::{
-    ControlModuleUpdateRequest, ControlModuleUpdateTask, ControlModuleUpdateTasks,
+    ControlModuleUpdateRequest, ControlModuleUpdateStatus, ControlModuleUpdateTask,
+    ControlModuleUpdateTasks,
 };
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -69,7 +70,16 @@ impl ControlPlane {
                         .to_owned(),
                 ),
             };
-            plane.module_updates.finish(&request.id, error, error_code);
+            let Some(task) = plane.module_updates.finish(&request.id, error, error_code) else {
+                return;
+            };
+            let kind = match task.status {
+                ControlModuleUpdateStatus::Failed => "module-update.failed",
+                _ => "module-update.succeeded",
+            };
+            // Publish while the gate is held: a client that reads modules on
+            // this event sees this task's result, not a later mutation's.
+            plane.events.publish(kind, &task);
         });
         Ok(task)
     }

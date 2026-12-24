@@ -1,4 +1,5 @@
 use super::*;
+use runtime::events::EventStream;
 use std::net::TcpStream;
 
 struct HeldModule {
@@ -56,15 +57,18 @@ impl Drop for HeldModule {
     }
 }
 
+/// The terminal snapshot of module task `id`. Completion is announced on the
+/// event journal after the task records its outcome.
 fn wait_module_task(client: &Client, runtime: &RunningSpike, id: &str) -> Value {
-    for _ in 0..200 {
+    let mut events = EventStream::open(
+        &runtime.base_url,
+        Some(CONTROL_PASSWORD),
+        Duration::from_secs(5),
+    );
+    events.until(&format!("module task {id}"), || {
         let task = read_native(client, runtime, &format!("module-updates/{id}"));
-        if task["status"] != "running" {
-            return task;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("module task did not settle");
+        (task["status"] != "running").then_some(task)
+    })
 }
 
 #[test]

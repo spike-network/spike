@@ -88,21 +88,27 @@ impl ModuleUpdates {
         Ok((task, Some(guard)))
     }
 
-    pub(super) fn finish(&self, id: &str, error: Option<String>, error_code: Option<String>) {
+    /// Records the outcome of task `id` and returns its terminal snapshot.
+    pub(super) fn finish(
+        &self,
+        id: &str,
+        error: Option<String>,
+        error_code: Option<String>,
+    ) -> Option<ControlModuleUpdateTask> {
         let mut records = self
             .records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(record) = records.iter_mut().find(|record| record.task.id == id) {
-            record.task.status = if error.is_some() {
-                ControlModuleUpdateStatus::Failed
-            } else {
-                ControlModuleUpdateStatus::Succeeded
-            };
-            record.task.completed_at_unix_ms = Some(unix_time_millis());
-            record.task.error = error;
-            record.task.error_code = error_code;
-        }
+        let record = records.iter_mut().find(|record| record.task.id == id)?;
+        record.task.status = if error.is_some() {
+            ControlModuleUpdateStatus::Failed
+        } else {
+            ControlModuleUpdateStatus::Succeeded
+        };
+        record.task.completed_at_unix_ms = Some(unix_time_millis());
+        record.task.error = error;
+        record.task.error_code = error_code;
+        Some(record.task.clone())
     }
 
     pub(super) fn list(&self, namespace: &str) -> ControlModuleUpdateTasks {
