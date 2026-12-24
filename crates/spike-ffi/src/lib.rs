@@ -80,6 +80,17 @@ impl EmbeddedConfig {
         Option<spike_core::runtime::TunDescriptor>,
         Option<spike_core::runtime::EmbeddedTunPlan>,
     )> {
+        // An Android VPN service establishes the interface itself and hands
+        // over its descriptor without a helper plan.
+        #[cfg(target_os = "android")]
+        if tun_descriptor.is_some() && !self.helper_managed_tun {
+            if !self.tun || self.tun_auto_route || self.helper_tun_plan.is_some() {
+                anyhow::bail!(
+                    "a VPN service descriptor requires TUN capture without auto-route or a helper plan"
+                );
+            }
+            return Ok((tun_descriptor, None));
+        }
         if self.helper_managed_tun != tun_descriptor.is_some() {
             anyhow::bail!("helper-managed TUN requires exactly one supplied descriptor");
         }
@@ -258,6 +269,8 @@ impl SpikeRuntime {
         let executor = runtime.handle().clone();
         let control = match (descriptor, plan) {
             (Some(descriptor), Some(plan)) => RuntimeControl::with_helper_tun(descriptor, plan),
+            #[cfg(target_os = "android")]
+            (Some(descriptor), None) => RuntimeControl::with_tun_descriptor(descriptor),
             (None, None) => RuntimeControl::new(),
             _ => anyhow::bail!("incomplete helper TUN startup resources"),
         };

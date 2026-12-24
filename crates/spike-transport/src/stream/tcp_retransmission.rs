@@ -203,7 +203,7 @@ struct PlatformSampler {
     previous: TcpCounters,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 type NativeSocket = std::os::fd::OwnedFd;
 #[cfg(windows)]
 type NativeSocket = std::os::windows::io::OwnedSocket;

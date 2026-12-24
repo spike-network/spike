@@ -485,7 +485,13 @@ impl<K, V> Default for IdleStreamPool<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash, V> IdleStreamPool<K, V> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows,
+        test
+    ))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
             .lock()
@@ -1179,7 +1185,13 @@ impl OutboundDnsConnPool {
         lock
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows,
+        test
+    ))]
     pub(in crate::runtime::dns) fn clear(&self) {
         self.connections
             .lock()

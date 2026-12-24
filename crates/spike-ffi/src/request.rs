@@ -464,6 +464,10 @@ pub enum RuntimeRequest {
         error: Option<String>,
     },
     NetworkSummary,
+    /// The host saw the default network change (Android, whose apps cannot
+    /// watch routes themselves).
+    #[cfg(target_os = "android")]
+    NetworkChanged,
     SetNetworkContext {
         context: Option<spike_core::profile::SubnetNetwork>,
     },
@@ -1013,6 +1017,11 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
             Ok(json!({}))
         }
         RuntimeRequest::NetworkSummary => json_result(plane.network_summary(), "network summary"),
+        #[cfg(target_os = "android")]
+        RuntimeRequest::NetworkChanged => {
+            plane.notify_host_network_change().await;
+            Ok(json!({}))
+        }
         RuntimeRequest::SetNetworkContext { context } => json_result(
             plane.set_network_context(context).await?,
             "network context update",

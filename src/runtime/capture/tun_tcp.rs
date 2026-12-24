@@ -3,7 +3,12 @@
 
 use crate::profile::IpRewriteRules;
 use crate::runtime::capture::CaptureSnapshot;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 use crate::runtime::capture::tun::TunPacketFraming;
 pub(crate) use crate::runtime::network::tun_packet::TunUdpDatagram;
 use crate::runtime::network::tun_packet::TunUdpFlow;
@@ -67,10 +72,20 @@ const MAX_DEVICE_PACKET_QUEUE: usize = 256;
 const MAX_STACK_POLLS_PER_TURN: usize = 256;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
 /// Frames read per readiness before the driver runs the stack again.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 const TUN_READ_BATCH: usize = 32;
 /// Packets written per readiness before the driver runs the stack again.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 const TUN_WRITE_BATCH: usize = 32;
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
@@ -242,7 +257,12 @@ impl TunTcpRuntime {
         metrics: Arc<RuntimeMetrics>,
         #[cfg(target_os = "macos")] physical: Option<crate::runtime::outbound::InterfaceBinding>,
     ) -> Result<Self> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            windows
+        ))]
         {
             #[cfg(unix)]
             device
@@ -318,7 +338,12 @@ impl TunTcpRuntime {
                 accepting: true,
             })
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            windows
+        )))]
         {
             let _ = (device, semaphore, state, readiness_guard, metrics);
             bail!("TUN forwarding is supported only on Linux, macOS and Windows")
@@ -550,7 +575,12 @@ struct TunPacketIngress<'a> {
 
 #[cfg(any(test, feature = "bench-internals"))]
 impl TunPacketIngress<'_> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     fn enqueue_frame(
         self,
         framing: crate::runtime::capture::tun::TunPacketFraming,
@@ -614,19 +644,39 @@ impl TunPacketIngress<'_> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 const TUN_IO_MAX_RETRIES: u32 = 16;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 const TUN_IO_RETRY_MAX_DELAY: Duration = Duration::from_millis(250);
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 #[derive(Default)]
 struct TunIoRetry {
     consecutive_failures: u32,
     retry_at: Option<tokio::time::Instant>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 impl TunIoRetry {
     fn ready(&mut self, now: tokio::time::Instant) -> bool {
         if self.retry_at.is_some_and(|retry_at| retry_at <= now) {
@@ -656,7 +706,7 @@ impl TunIoRetry {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn is_transient_tun_io_error(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
         || matches!(
@@ -670,7 +720,7 @@ fn is_transient_tun_io_error(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn packet_bridge_backpressure(framing: TunPacketFraming, error: &io::Error) -> bool {
     cfg!(target_os = "macos")
         && framing == TunPacketFraming::RawIp
@@ -728,7 +778,12 @@ mod pipe_queue {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 fn deliver_accepted(
     accepted_tx: &mpsc::UnboundedSender<TunAcceptedConnection>,
     accepting: bool,
@@ -746,7 +801,12 @@ fn deliver_accepted(
     true
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
 async fn run_tun_driver(
     device: TunDevice,
     shared: Arc<SharedStack>,

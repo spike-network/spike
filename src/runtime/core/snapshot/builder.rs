@@ -794,6 +794,15 @@ async fn load_snapshot_inner(
         );
         plan.configure_dns(&mut dns_cfg, &general)?;
     }
+    // An Android VPN service points the interface's resolver at the address
+    // after the TUN host address; answer it from the userspace responder.
+    #[cfg(target_os = "android")]
+    if let Some(tun) = options
+        .gateway_config
+        .and_then(|config| config.vpn_service_tun())
+    {
+        crate::runtime::capture::gateway::configure_vpn_service_dns(tun, &mut dns_cfg, &general)?;
+    }
     let dns = if options.activate_runtime_state || runtime_publication {
         super::new_persistent_dns_with_outbound(
             dns_cfg,

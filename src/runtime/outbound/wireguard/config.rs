@@ -232,6 +232,7 @@ impl WireGuardConfig {
     }
 
     /// The ports whose peer traffic reaches the host's own network stack.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn passthrough_ports(&self) -> super::PassthroughPorts {
         self.passthrough_ports.clone().unwrap_or_default()
     }

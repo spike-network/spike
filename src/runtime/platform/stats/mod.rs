@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{RwLock, watch};
 
@@ -751,7 +751,7 @@ fn traffic_total_shard() -> usize {
 #[derive(Debug, Default)]
 pub struct RuntimeMetrics {
     #[cfg(target_os = "macos")]
-    peer_host: OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    peer_host: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     interface_traffic: Arc<interface_traffic::InterfaceTraffic>,
     ip_rewrite_reflect: AtomicU64,
     ip_rewrite_reject: AtomicU64,

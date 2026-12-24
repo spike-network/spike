@@ -452,14 +452,26 @@ impl fmt::Display for TunIpv6Address {
 /// keeping that translation here lets the userspace TCP/UDP driver remain
 /// platform independent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(target_os = "linux", target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows,
+    all(test, unix)
+))]
 pub(crate) enum TunPacketFraming {
     RawIp,
     #[cfg(any(target_os = "macos", all(test, unix)))]
     Utun,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows, all(test, unix)))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows,
+    all(test, unix)
+))]
 impl TunPacketFraming {
     pub(crate) fn read_buffer_len(self, mtu: usize) -> usize {
         match self {
@@ -548,9 +560,9 @@ fn packet_family(packet: &[u8]) -> std::io::Result<u32> {
 #[derive(Debug)]
 pub struct TunDevice {
     config: TunDeviceConfig,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     file: std::fs::File,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     created: bool,
     #[cfg(target_os = "linux")]
     vnet_rx: Option<std::sync::Mutex<vnet::VnetRxBuffer>>,
@@ -558,9 +570,19 @@ pub struct TunDevice {
     vnet_csum_offload: bool,
     #[cfg(windows)]
     pipe: packet_pipe::PacketPipe,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     framing: TunPacketFraming,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     platform: &'static str,
 }
 
@@ -725,6 +747,33 @@ impl TunDevice {
         })
     }
 
+    /// Adopts the interface descriptor an Android `VpnService.Builder`
+    /// established. The service configured the addresses, routes and DNS of
+    /// the interface; this queue only exchanges raw IP packets (no packet
+    /// information header), one packet per read or write.
+    #[cfg(target_os = "android")]
+    pub fn adopt_vpn_service(
+        mut config: TunDeviceConfig,
+        descriptor: std::os::fd::OwnedFd,
+    ) -> Result<Self> {
+        config.validate().map_err(anyhow::Error::msg)?;
+        let file = std::fs::File::from(descriptor);
+        config.name = "vpn-service".into();
+        tracing::info!(
+            mtu = config.mtu,
+            ipv4_address = %config.ipv4_address,
+            ipv6_address = config.ipv6_address.map(|address| address.to_string()),
+            "adopted Android VPN service interface"
+        );
+        Ok(Self {
+            config,
+            file,
+            created: false,
+            framing: TunPacketFraming::RawIp,
+            platform: "Android",
+        })
+    }
+
     /// Adopts the application end of a privileged adapter owner's packet
     /// pipe. The owner created the adapter, its addresses and routes; this
     /// queue only exchanges raw IP packets.
@@ -804,27 +853,42 @@ impl TunDevice {
     }
 
     pub fn created(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             self.created
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         {
             false
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     pub(crate) fn packet_framing(&self) -> TunPacketFraming {
         self.framing
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     pub(crate) fn platform_name(&self) -> &'static str {
         self.platform
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    ))]
     pub(crate) fn vnet_csum_offload(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -836,7 +900,7 @@ impl TunDevice {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     pub(crate) fn enable_nonblocking_io(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
 
@@ -853,7 +917,7 @@ impl TunDevice {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     pub(crate) fn read_frame(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
         use std::os::fd::AsRawFd;
 
@@ -871,7 +935,7 @@ impl TunDevice {
 
     /// Writes `packet` as one frame, sending the framing header from a
     /// separate buffer so the packet is not copied.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     pub(crate) fn write_packet(
         &self,
         framing: TunPacketFraming,
@@ -930,7 +994,7 @@ impl TunDevice {
 
 impl Drop for TunDevice {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         tracing::info!(
             interface = %self.config.name,
             created = self.created,
@@ -940,7 +1004,7 @@ impl Drop for TunDevice {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn read_raw_fd(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<usize> {
     // SAFETY: the mutable slice is valid for `buffer.len()` bytes, and `fd`
     // remains owned by the caller's `TunDevice` for the duration of the call.
@@ -952,7 +1016,7 @@ fn read_raw_fd(fd: std::os::fd::RawFd, buffer: &mut [u8]) -> std::io::Result<usi
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn write_iovec_slices(
     fd: std::os::fd::RawFd,
     slices: &[std::io::IoSlice<'_>],
@@ -980,7 +1044,7 @@ fn write_iovec_slices(
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl std::os::fd::AsRawFd for TunDevice {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         std::os::fd::AsRawFd::as_raw_fd(&self.file)

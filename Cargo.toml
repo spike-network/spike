@@ -240,6 +240,10 @@ ts_netstack_smoltcp = { package = "geiserx_ts_netstack_smoltcp", version = "0.58
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.7"
 
+# QuickJS ships no prebuilt bindings for Android triples.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.14", default-features = false, optional = true, features = ["bindgen"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Wdk_System_SystemInformation",

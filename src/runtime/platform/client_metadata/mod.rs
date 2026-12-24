@@ -182,6 +182,7 @@ impl ClientMetadataResolver {
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn format_mac_address(bytes: [u8; 6]) -> String {
     format!(
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",

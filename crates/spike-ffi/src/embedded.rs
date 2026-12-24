@@ -85,6 +85,24 @@ impl EmbeddedRuntime {
         })
     }
 
+    /// Starts a runtime that captures the packets of the interface an
+    /// Android `VpnService.Builder` established. `config_json` must enable
+    /// `tun` without `tun_auto_route`, and its TUN address and MTU must match
+    /// the ones the service configured. The runtime owns `descriptor` from
+    /// here on, also when startup fails. The host keeps its own sockets off
+    /// the interface (for example by excluding its package from the VPN).
+    #[cfg(target_os = "android")]
+    pub fn create_with_vpn_service(
+        config_json: &str,
+        descriptor: std::os::fd::OwnedFd,
+    ) -> Result<Self> {
+        let config: EmbeddedConfig =
+            serde_json::from_str(config_json).context("parse engine configuration")?;
+        Ok(Self {
+            runtime: SpikeRuntime::start_with_tun(config, Some(descriptor))?,
+        })
+    }
+
     /// Waits for startup and returns the readiness envelope. With a timeout,
     /// an error envelope is returned once it elapses.
     pub fn wait_ready(&self, timeout: Option<Duration>) -> String {

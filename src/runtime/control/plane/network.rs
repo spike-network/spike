@@ -9,6 +9,14 @@ impl ControlPlane {
         }
     }
 
+    /// Applies a default-network change the host observed. Android apps
+    /// cannot subscribe to route netlink, so the host forwards its
+    /// connectivity callbacks here.
+    #[cfg(target_os = "android")]
+    pub async fn notify_host_network_change(&self) {
+        self.handle_network_change("host").await;
+    }
+
     test_support_fn! {
         /// Reports that the virtual network interface stopped accepting packets
         /// and enhanced-mode capture was turned off as a result.
@@ -38,7 +46,12 @@ impl ControlPlane {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             crate::runtime::ControlNetworkChange {
-                supported: cfg!(any(target_os = "linux", target_os = "macos", windows)),
+                supported: cfg!(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    windows
+                )),
                 events_total: self.network_change_events.load(Ordering::Relaxed),
                 last_changed_unix_ms: last.as_ref().map(|(changed_at, _)| *changed_at),
                 last_source: last.map(|(_, source)| source),
@@ -139,7 +152,13 @@ impl ControlPlane {
         self.handle_network_change_inner("system-wake", true).await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows,
+        test
+    ))]
     async fn handle_network_change_inner(&self, source: &str, system_wake: bool) {
         crate::runtime::network::note_path_change();
         #[cfg(target_os = "macos")]

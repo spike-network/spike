@@ -901,11 +901,15 @@ async fn run_with_shutdown_source(
                 {
                     TunDevice::adopt_utun(config, descriptor)?
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "android")]
+                {
+                    TunDevice::adopt_vpn_service(config, descriptor)?
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "android")))]
                 {
                     let _ = (config, descriptor);
                     anyhow::bail!(
-                        "adopting a helper-managed TUN descriptor is only supported on macOS"
+                        "adopting a helper-managed TUN descriptor is only supported on macOS and Android"
                     );
                 }
             } else {

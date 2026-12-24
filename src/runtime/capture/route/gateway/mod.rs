@@ -139,6 +139,31 @@ impl EmbeddedTunPlan {
     }
 }
 
+/// Resolver setup for an interface an Android `VpnService` established: the
+/// service advertises the address after the TUN host address as the DNS
+/// server, and captured queries to it are answered by the userspace
+/// responder with fake IPs unless the Profile asks for real addresses.
+#[cfg(target_os = "android")]
+pub(crate) fn configure_vpn_service_dns(
+    tun: &TunDeviceConfig,
+    dns: &mut crate::runtime::dns::DnsConfig,
+    general: &crate::runtime::general::GeneralSettings,
+) -> Result<()> {
+    let host = u32::from(tun.ipv4_address.address());
+    let stub = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(host.wrapping_add(1))), 53);
+    ensure!(
+        !dns.servers.contains(&stub),
+        "TUN DNS cannot use its own stub as upstream"
+    );
+    let rule = crate::runtime::dns::DnsHijackRule::Exact(stub);
+    if !dns.hijack_rules.contains(&rule) {
+        dns.hijack_rules.push(rule);
+    }
+    dns.fake_ip_enabled = !general.always_real_ip.covers_all();
+    dns.hijack_binds.clear();
+    Ok(())
+}
+
 /// Unix outlets are kernel interface names. Windows outlets are adapter
 /// aliases, friendly names such as `Wi-Fi` or `Ethernet 2` that bind by alias.
 pub(crate) fn valid_outlet(name: &str, windows: bool) -> bool {
@@ -302,6 +327,12 @@ impl GatewayRuntimeConfig {
 
     pub(crate) fn helper_tun_plan(&self) -> Option<&EmbeddedTunPlan> {
         self.helper_tun_plan.as_ref()
+    }
+
+    /// The interface an Android `VpnService` established and handed over.
+    #[cfg(target_os = "android")]
+    pub(crate) fn vpn_service_tun(&self) -> Option<&TunDeviceConfig> {
+        self.tun.as_ref().filter(|_| self.helper_tun_plan.is_none())
     }
 
     pub(crate) fn outbound_interface(&self) -> Option<crate::runtime::outbound::InterfaceBinding> {

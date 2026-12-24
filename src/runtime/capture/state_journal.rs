@@ -179,6 +179,7 @@ pub(crate) fn ensure_valid_interface(interface: &str, context: &str) -> Result<(
     Ok(())
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 #[cfg(unix)]
 pub(crate) fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and does not mutate process state.
@@ -213,6 +214,7 @@ pub(crate) fn linux_scoped_state_path(
         .join(format!("{}.json", hasher.finalize().to_hex()))
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 #[cfg(unix)]
 pub(crate) fn open_private(path: &Path, create: bool) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -231,6 +233,7 @@ pub(crate) fn open_private(path: &Path, create: bool) -> Result<std::fs::File> {
         .with_context(|| format!("open `{}`", path.display()))
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 #[cfg(unix)]
 pub(crate) fn acquire_state_lock(
     state_path: &Path,

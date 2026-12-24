@@ -4,7 +4,9 @@ use anyhow::{Context, Result, ensure};
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const TCP: u8 = 6;
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const UDP: u8 = 17;
 
 /// The ports of `peer-passthrough-ports`. Without the option, the Apple
@@ -57,6 +59,7 @@ impl PassthroughPorts {
         Ok(Some(Self::Listed(merged.into())))
     }
 
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn contains(&self, protocol: u8, port: u16) -> bool {
         match self {
             Self::ScreenSharing => match protocol {
