@@ -68,7 +68,7 @@ fn dns_server_system_is_ignored() {
     assert!(super::config::parse_dns_server("system").is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unroutable_family_does_not_consume_the_response_grace() {
     let source = profile(&format!(
         "private-key = {}\n\

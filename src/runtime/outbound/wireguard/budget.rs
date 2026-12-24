@@ -1815,7 +1815,7 @@ hierarchical_memsw_limit 9223372036854771712
         drop(r2);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn inbound_try_acquire_borrows_from_outbound_and_never_starves_under_outbound_waiters() {
         tokio::time::timeout(Duration::from_secs(5), async {
             // Room for 4 compact outbound streams (1024 KiB, 25% borrow cap = 256 KiB = 2 inbound
