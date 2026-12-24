@@ -421,6 +421,9 @@ impl<'a> MatchCtx<'a> {
             MatchCond::DomainWildcard { pattern, extended } => MatchState::from_bool(
                 self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate)),
             ),
+            MatchCond::DomainRegex { re, extended } => MatchState::from_bool(
+                self.domain_candidate_match(*extended, |candidate| re.is_match(candidate)),
+            ),
             MatchCond::IpCidr { net, no_resolve } => {
                 self.ip_match_state(*no_resolve, |ip| net.contains(ip))
             }
@@ -685,6 +688,9 @@ impl<'a> MatchCtx<'a> {
             MatchRule::DomainWildcard {
                 pattern, extended, ..
             } => self.domain_candidate_match(*extended, |candidate| pattern.is_match(candidate)),
+            MatchRule::DomainRegex { re, extended, .. } => {
+                self.domain_candidate_match(*extended, |candidate| re.is_match(candidate))
+            }
             MatchRule::IpCidr { net, .. } => self
                 .effective_ip()
                 .map(|ip| net.contains(ip))

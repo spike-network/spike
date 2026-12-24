@@ -216,6 +216,7 @@ fn index_config_start(s: &str) -> Option<usize> {
         "DOMAIN-SUFFIX,",
         "DOMAIN-KEYWORD,",
         "DOMAIN-WILDCARD,",
+        "DOMAIN-REGEX,",
         "DOMAIN-SET,",
         "DOMAIN,",
         "IP-CIDR6,",

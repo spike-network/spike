@@ -15,6 +15,7 @@ granit-parser = { version = "1.3", default-features = false, features = ["error_
 http = "1"
 ipnet = "2"
 rand = "0.10"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 spike-control-types = { path = "../spike-control-types", features = ["anyhow"] }

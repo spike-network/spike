@@ -153,6 +153,94 @@ fn domain_wildcard_supports_pre_matching() {
 }
 
 #[test]
+fn domain_regex_matches_the_normalized_hostname_in_order() {
+    let r = router(
+        "[Ruleset Media]\n\
+             DOMAIN-REGEX,^media[0-9]+\\.example\\.test$\n\
+             [Rule]\n\
+             DOMAIN,api.example.test,EXACT\n\
+             DOMAIN-REGEX,'^(www|api)\\.example\\.test$',REGEX\n\
+             DOMAIN-REGEX,ads,UNANCHORED\n\
+             AND,((DOMAIN-REGEX,^cdn\\.),(DEST-PORT,443)),LOGICAL\n\
+             NOT,((DOMAIN-REGEX,\\.test$)),NOT-TEST\n\
+             RULE-SET,Media,SET\n\
+             FINAL,DIRECT\n",
+    );
+    for (host, port, policy) in [
+        ("api.example.test", 443, "EXACT"),
+        ("WWW.Example.Test.", 443, "REGEX"),
+        ("my-ads-host.example.test", 443, "UNANCHORED"),
+        ("cdn.example.test", 443, "LOGICAL"),
+        ("cdn.example.test", 80, "DIRECT"),
+        ("media7.example.test", 80, "SET"),
+        ("www.example.invalid", 443, "NOT-TEST"),
+    ] {
+        let meta = RequestMeta {
+            host: host.into(),
+            port,
+            ..Default::default()
+        };
+        assert_eq!(r.match_policy(&meta), policy, "{host}:{port}");
+    }
+    let detail = r.match_detail(
+        &RequestMeta {
+            host: "www.example.test".into(),
+            port: 443,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(detail.rule_index, Some(1));
+    assert_eq!(detail.rule_type, "DOMAIN-REGEX");
+    assert_eq!(
+        detail.rule_value.as_deref(),
+        Some(r"^(www|api)\.example\.test$")
+    );
+}
+
+#[test]
+fn domain_regex_supports_pre_matching_and_extended_matching() {
+    let r = router(
+        "[Rule]\n\
+             DOMAIN-REGEX,^blocked-[a-z]+\\.example\\.test$,REJECT,pre-matching\n\
+             DOMAIN-REGEX,^secure-,EXTENDED,extended-matching\n\
+             DOMAIN-REGEX,^plain-,PLAIN\n\
+             FINAL,DIRECT\n",
+    );
+    let detail = r
+        .match_pre_matching(
+            &RequestMeta {
+                host: "blocked-api.example.test".into(),
+                port: 443,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("regex pre-matching rule should match");
+    assert_eq!(detail.policy, "REJECT");
+    assert_eq!(detail.rule_type, "DOMAIN-REGEX");
+
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("SECURE-api.example.test.".into()),
+            ..Default::default()
+        }),
+        "EXTENDED"
+    );
+    assert_eq!(
+        r.match_policy(&RequestMeta {
+            host: "192.0.2.10".into(),
+            port: 443,
+            tls_sni: Some("plain-api.example.test".into()),
+            ..Default::default()
+        }),
+        "DIRECT"
+    );
+}
+
+#[test]
 fn extended_domain_wildcard_considers_available_alternate_hosts() {
     let r = router(
         "[Rule]\n\

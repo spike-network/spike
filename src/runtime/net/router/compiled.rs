@@ -672,6 +672,11 @@ pub(super) enum MatchRule {
         policy: String,
         extended: bool,
     },
+    DomainRegex {
+        re: Regex,
+        policy: String,
+        extended: bool,
+    },
     IpCidr {
         net: IpNet,
         policy: String,
@@ -802,6 +807,10 @@ pub(super) enum MatchCond {
     },
     DomainWildcard {
         pattern: DomainWildcardPattern,
+        extended: bool,
+    },
+    DomainRegex {
+        re: Regex,
         extended: bool,
     },
     IpCidr {
@@ -1071,6 +1080,17 @@ fn compile_rule_with_modifiers(rule: &ParsedRule, inherited: InheritedModifiers)
             pattern: DomainWildcardPattern::new(value.trim_end_matches('.')),
             policy,
             extended,
+        },
+        "DOMAIN-REGEX" => match Regex::new(value) {
+            Ok(re) => MatchRule::DomainRegex {
+                re,
+                policy,
+                extended,
+            },
+            Err(e) => {
+                debug!(error = %e, pattern = %value, "bad DOMAIN-REGEX");
+                MatchRule::Skip
+            }
         },
         "IP-CIDR" | "IP-CIDR6" => {
             if let Some(net) = IpNet::parse(value) {
@@ -1356,6 +1376,7 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
         MatchRule::DomainWildcard {
             pattern, extended, ..
         } => MatchCond::DomainWildcard { pattern, extended },
+        MatchRule::DomainRegex { re, extended, .. } => MatchCond::DomainRegex { re, extended },
         MatchRule::IpCidr {
             net, no_resolve, ..
         } => MatchCond::IpCidr { net, no_resolve },
@@ -1516,6 +1537,7 @@ pub(super) fn rule_policy(rule: &MatchRule) -> Option<&str> {
         | MatchRule::DomainSuffix { policy, .. }
         | MatchRule::DomainKeyword { policy, .. }
         | MatchRule::DomainWildcard { policy, .. }
+        | MatchRule::DomainRegex { policy, .. }
         | MatchRule::IpCidr { policy, .. }
         | MatchRule::GeoIp { policy, .. }
         | MatchRule::GeoIpUnknown { policy, .. }
@@ -1552,6 +1574,7 @@ pub(super) fn rule_type_name(r: &MatchRule) -> &'static str {
         MatchRule::DomainSuffix { .. } => "DOMAIN-SUFFIX",
         MatchRule::DomainKeyword { .. } => "DOMAIN-KEYWORD",
         MatchRule::DomainWildcard { .. } => "DOMAIN-WILDCARD",
+        MatchRule::DomainRegex { .. } => "DOMAIN-REGEX",
         MatchRule::IpCidr { .. } => "IP-CIDR",
         MatchRule::GeoIp { .. } | MatchRule::GeoIpUnknown { .. } => "GEOIP",
         MatchRule::IpAsn { .. } | MatchRule::IpAsnUnknown { .. } => "IP-ASN",

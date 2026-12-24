@@ -4473,6 +4473,7 @@ dependencies = [
  "ipnet",
  "pretty_assertions",
  "rand",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

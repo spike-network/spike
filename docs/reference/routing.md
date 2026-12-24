@@ -7,6 +7,7 @@ Runtime matcher: `src/runtime/router.rs`.
 | Type | Notes |
 |------|--------|
 | DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD | wildcard supports `*`, `?`, and character classes; `extended-matching` tests the requested host plus available TLS SNI and HTTP Host/`:authority` without changing each rule's own matching semantics |
+| DOMAIN-REGEX | Spike extension; Rust `regex` on the lowercased hostname without its trailing dot, unanchored unless the pattern anchors it; not indexed; supports `extended-matching` and `pre-matching`; a pattern that does not compile fails validation, or is left out with a warning inside a RULE-SET |
 | IP-CIDR / IP-CIDR6 | `no-resolve`; DNS resolve when needed |
 | GEOIP | MaxMind country MMDB |
 | IP-ASN | MaxMind ASN MMDB (`GeoDb::asn`) |

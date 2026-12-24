@@ -415,6 +415,7 @@ pub(super) const RULE_SPECS: &[CapabilitySpec] = &[
             "DOMAIN-SUFFIX",
             "DOMAIN-KEYWORD",
             "DOMAIN-WILDCARD",
+            "DOMAIN-REGEX",
             "IP-CIDR",
             "IP-CIDR6",
             "SRC-IP",
@@ -1550,7 +1551,12 @@ pub(super) fn rule_modifier_classification(rule_type: &str, name: &str) -> Class
         "extended-matching"
             if matches!(
                 rule_type,
-                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "URL-REGEX"
+                "DOMAIN"
+                    | "DOMAIN-SUFFIX"
+                    | "DOMAIN-KEYWORD"
+                    | "DOMAIN-WILDCARD"
+                    | "DOMAIN-REGEX"
+                    | "URL-REGEX"
             ) =>
         {
             registered
@@ -1564,6 +1570,7 @@ pub(super) fn rule_modifier_classification(rule_type: &str, name: &str) -> Class
                     | "DOMAIN-SUFFIX"
                     | "DOMAIN-KEYWORD"
                     | "DOMAIN-WILDCARD"
+                    | "DOMAIN-REGEX"
                     | "IP-CIDR"
                     | "IP-CIDR6"
                     | "GEOIP"

@@ -762,6 +762,91 @@ rules:
     }
 
     #[test]
+    fn converts_domain_regex_rules() {
+        let sample = r#"proxies:
+  - {name: Proxy, type: socks5, server: 192.0.2.1, port: 1080}
+rule-providers:
+  patterns:
+    type: inline
+    behavior: classical
+    payload:
+      - DOMAIN-REGEX,^img[0-9]+\.example\.test$
+      - DOMAIN-REGEX,^(?=x)
+rules:
+  - DOMAIN-REGEX,^ad[0-9]+\.example\.test$,REJECT
+  - DOMAIN-REGEX,^(www|api)\.example\.test$,Proxy
+  - DOMAIN-REGEX,^it's\.example\.test$,Proxy
+  - AND,((DOMAIN-REGEX,^(a|b)\.example\.test$),(NETWORK,UDP)),REJECT
+  - DOMAIN-REGEX,(?<=a)b,Proxy
+  - RULE-SET,patterns,Proxy
+  - MATCH,DIRECT
+"#;
+        let converted = convert_config(sample).unwrap();
+        let rules = converted
+            .text
+            .split_once("[Rule]\n")
+            .map(|(_, rules)| rules)
+            .unwrap();
+        assert_eq!(
+            rules,
+            "DOMAIN-REGEX,^ad[0-9]+\\.example\\.test$,REJECT\n\
+             DOMAIN-REGEX,'^(www|api)\\.example\\.test$',Proxy\n\
+             DOMAIN-REGEX,\"^it's\\\\.example\\\\.test$\",Proxy\n\
+             AND,((DOMAIN-REGEX,'^(a|b)\\.example\\.test$'),(PROTOCOL,UDP)),REJECT\n\
+             RULE-SET,patterns,Proxy\n\
+             FINAL,DIRECT\n\
+             [Ruleset patterns]\n\
+             DOMAIN-REGEX,^img[0-9]+\\.example\\.test$\n"
+        );
+        let notes: Vec<_> = converted
+            .notes
+            .iter()
+            .map(|note| (note.line, note.message.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                (
+                    9,
+                    "rule provider `patterns`: the item is left out: DOMAIN-REGEX pattern `^(?=x)` is not a valid regular expression: look-around, including look-ahead and look-behind, is not supported"
+                ),
+                (
+                    15,
+                    "the rule `DOMAIN-REGEX,(?<=a)b,Proxy` is left out: DOMAIN-REGEX pattern `(?<=a)b` is not a valid regular expression: look-around, including look-ahead and look-behind, is not supported"
+                ),
+            ]
+        );
+
+        let options = crate::profile::ParseOptions {
+            yaml_config: true,
+            ..Default::default()
+        };
+        let profile = crate::profile::parse_str(sample, &options).unwrap();
+        let report = crate::profile::validate(&profile, &Default::default());
+        assert!(report.ok(), "{:?}", report.diagnostics);
+        let patterns: Vec<_> = profile
+            .sections_named("Rule")
+            .flat_map(|section| &section.entries)
+            .filter_map(|entry| match entry {
+                crate::profile::Entry::List { value, .. } => {
+                    crate::profile::parse_rule_line(value).ok()
+                }
+                _ => None,
+            })
+            .filter(|rule| rule.rtype == "DOMAIN-REGEX")
+            .filter_map(|rule| rule.value)
+            .collect();
+        assert_eq!(
+            patterns,
+            [
+                r"^ad[0-9]+\.example\.test$",
+                r"^(www|api)\.example\.test$",
+                r"^it's\.example\.test$",
+            ]
+        );
+    }
+
+    #[test]
     fn loads_as_a_profile_with_source_lines_and_notes() {
         let options = crate::profile::ParseOptions {
             yaml_config: true,

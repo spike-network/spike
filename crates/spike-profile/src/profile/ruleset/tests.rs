@@ -345,6 +345,60 @@ fn wildcard_rules_inherit_policy_and_flags() {
 }
 
 #[test]
+fn set_items_with_invalid_domain_patterns_are_left_out() {
+    let profile = crate::profile::parse_physical_str(
+        "[Ruleset Patterns]\n\
+         DOMAIN-REGEX,'^(www|api)\\.example\\.test$'\n\
+         DOMAIN-REGEX,(?=x)\n\
+         NOT,((DOMAIN-REGEX,^[unclosed))\n\
+         [Rule]\n\
+         RULE-SET,Patterns,REJECT,extended-matching\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            expand_local: true,
+            ..Default::default()
+        },
+    );
+    let kept: Vec<_> = report
+        .rules
+        .iter()
+        .map(|expanded| (expanded.rule.rtype.as_str(), expanded.rule.value.as_deref()))
+        .collect();
+    assert_eq!(
+        kept,
+        [("DOMAIN-REGEX", Some(r"^(www|api)\.example\.test$"))]
+    );
+    assert!(
+        report.rules[0]
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag == "extended-matching")
+    );
+    let warnings: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Warning)
+        .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].1.starts_with("DOMAIN-REGEX pattern `(?=x)`"));
+    assert!(
+        warnings[1]
+            .1
+            .starts_with("DOMAIN-REGEX pattern `^[unclosed`")
+    );
+    assert!(
+        warnings
+            .iter()
+            .all(|(_, message)| message.ends_with("; the set item is left out"))
+    );
+}
+
+#[test]
 fn one_extended_domain_entry_enables_matching_for_the_whole_set() {
     let profile = crate::profile::parse_physical_str(
         "[Ruleset Domains]\n\

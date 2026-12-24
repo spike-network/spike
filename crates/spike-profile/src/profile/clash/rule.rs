@@ -4,6 +4,7 @@ use super::fields::Fields;
 use super::group::{Names, Target};
 use super::output::{Output, RULE, fits_line, line_of};
 use super::yaml::{Node, YamlError};
+use crate::profile::rule_schema::domain_regex_error;
 
 /// Rule types whose condition reads the same in a profile.
 const SAME: &[&str] = &[
@@ -220,10 +221,28 @@ fn condition(kind: &str, payload: &str) -> Result<String, String> {
             "udp" => Ok("PROTOCOL,UDP".into()),
             other => Err(format!("unknown network `{other}`")),
         },
+        "DOMAIN-REGEX" => domain_regex(payload),
         "AND" | "OR" | "NOT" => logical(kind, payload),
         "RULE-SET" => Err("`RULE-SET` is supported only as a rule of its own".into()),
         other => Err(format!("`{other}` rules are not supported")),
     }
+}
+
+/// A `DOMAIN-REGEX` condition. The pattern is quoted when it holds a
+/// character that would split it into fields or read as a parameter.
+fn domain_regex(pattern: &str) -> Result<String, String> {
+    if let Some(error) = domain_regex_error(pattern) {
+        return Err(error);
+    }
+    let pattern = if !pattern.contains([',', '(', ')', '=', '"', '\'']) {
+        pattern.to_owned()
+    } else if !pattern.contains('\'') {
+        format!("'{pattern}'")
+    } else {
+        let escaped = pattern.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    };
+    Ok(format!("DOMAIN-REGEX,{pattern}"))
 }
 
 /// Port lists separated by `/`; each item is a port or a range.
@@ -337,6 +356,19 @@ mod tests {
             .unwrap(),
             "OR,((IP-CIDR,192.0.2.0/24,no-resolve),(DOMAIN,example.test))"
         );
+        assert_eq!(
+            condition("DOMAIN-REGEX", r"^ad\d+\.example\.test$").unwrap(),
+            r"DOMAIN-REGEX,^ad\d+\.example\.test$"
+        );
+        assert_eq!(
+            condition("DOMAIN-REGEX", r"^[a=b]+\.example\.test$").unwrap(),
+            r"DOMAIN-REGEX,'^[a=b]+\.example\.test$'"
+        );
+        assert_eq!(
+            condition("DOMAIN-REGEX", r#"^["']\.example\.test$"#).unwrap(),
+            r#"DOMAIN-REGEX,"^[\"']\\.example\\.test$""#
+        );
+        assert!(condition("DOMAIN-REGEX", "^(unclosed").is_err());
         assert!(condition("GEOSITE", "example").is_err());
         assert!(condition("AND", "((GEOSITE,example),(NETWORK,UDP))").is_err());
         assert!(condition("AND", "((RULE-SET,ads),(NETWORK,UDP))").is_err());

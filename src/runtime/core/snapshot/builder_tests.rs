@@ -1766,6 +1766,7 @@ rule-providers:
 rules:
   - RULE-SET,blocked,REJECT
   - RULE-SET,pinned,DIRECT
+  - DOMAIN-REGEX,^(cdn|img)[0-9]+\.example\.test$,DIRECT
   - DOMAIN-SUFFIX,example.test,Proxy
   - GEOIP,LAN,DIRECT
   - DST-PORT,25/465,REJECT
@@ -1825,6 +1826,7 @@ rules:
         [
             "RULE-SET,blocked.yaml,REJECT",
             "RULE-SET,pinned,DIRECT",
+            r"DOMAIN-REGEX,'^(cdn|img)[0-9]+\.example\.test$',DIRECT",
             "DOMAIN-SUFFIX,example.test,Proxy",
             "RULE-SET,LAN,DIRECT",
             "OR,((DEST-PORT,25),(DEST-PORT,465)),REJECT",
@@ -1846,8 +1848,10 @@ rules:
     assert_eq!(policy("pinned.example.test", 443), "DIRECT");
     assert_eq!(policy("other.example.test", 8443), "DIRECT");
     assert_eq!(policy("a.one.example.test", 443), "Proxy");
+    assert_eq!(policy("img12.example.test", 443), "DIRECT");
+    assert_eq!(policy("img.example.test", 443), "Proxy");
     let notes = &snapshot.profile.conversion_notes;
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].line, Some(39));
+    assert_eq!(notes[0].line, Some(40));
     assert!(notes[0].message.contains("GEOSITE"), "{notes:?}");
 }

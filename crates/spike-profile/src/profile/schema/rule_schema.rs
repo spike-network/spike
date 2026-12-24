@@ -61,6 +61,7 @@ pub static RULE_TYPES: &[RuleTypeSchema] = &[
     RuleTypeSchema::value_policy("DOMAIN-SUFFIX", &["extended-matching"]),
     RuleTypeSchema::value_policy("DOMAIN-KEYWORD", &["extended-matching"]),
     RuleTypeSchema::value_policy("DOMAIN-WILDCARD", &["extended-matching"]),
+    RuleTypeSchema::value_policy("DOMAIN-REGEX", &["extended-matching"]),
     RuleTypeSchema::new(
         "DOMAIN-SET",
         RuleArity::SetRef,
@@ -120,6 +121,7 @@ const PRE_MATCHING_RULE_TYPES: &[&str] = &[
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
     "DOMAIN-WILDCARD",
+    "DOMAIN-REGEX",
     "DOMAIN-SET",
     "IP-CIDR",
     "IP-CIDR6",
@@ -584,7 +586,7 @@ fn validate_parsed_rule(
             // no-resolve on pure domain rules is unusual
             if matches!(
                 schema.name,
-                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD"
+                "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "DOMAIN-REGEX"
             ) {
                 push(
                     diags,
@@ -635,6 +637,10 @@ fn validate_parsed_rule(
                 "always-capture requires a non-empty session name".into(),
             );
         }
+    }
+
+    for message in invalid_patterns(rule) {
+        push(diags, Severity::Error, message);
     }
 
     if rule
@@ -760,6 +766,53 @@ pub fn validate_expanded_pre_matching_rule(
         ));
     }
     diagnostics
+}
+
+/// Why the pattern of a `DOMAIN-REGEX` rule cannot be compiled, if it cannot.
+pub fn domain_regex_error(pattern: &str) -> Option<String> {
+    let error = regex::Regex::new(pattern).err()?.to_string();
+    // Syntax errors span several lines and end with the reason.
+    let reason = error.lines().last().unwrap_or_default();
+    let reason = reason.trim().trim_start_matches("error: ");
+    Some(format!(
+        "DOMAIN-REGEX pattern `{pattern}` is not a valid regular expression: {reason}"
+    ))
+}
+
+/// Patterns in a rule, including the rules nested in `AND`, `OR` and `NOT`,
+/// that cannot be compiled and would never match.
+pub fn invalid_patterns(rule: &ParsedRule) -> Vec<String> {
+    let mut messages = Vec::new();
+    collect_invalid_patterns(&rule.rtype, rule.value.as_deref(), 0, &mut messages);
+    messages
+}
+
+fn collect_invalid_patterns(
+    rule_type: &str,
+    value: Option<&str>,
+    depth: usize,
+    messages: &mut Vec<String>,
+) {
+    let Some(value) = value else {
+        return;
+    };
+    let rule_type = rule_type.to_ascii_uppercase();
+    if rule_type == "DOMAIN-REGEX" {
+        messages.extend(domain_regex_error(value));
+        return;
+    }
+    if depth >= 16 || !matches!(rule_type.as_str(), "AND" | "OR" | "NOT") {
+        return;
+    }
+    for child in split_logical_children(value) {
+        let Ok(parts) = split_rule_csv(strip_logical_outer_parens(child)) else {
+            continue;
+        };
+        if let Some(child_type) = parts.first().copied().filter(|part| !part.is_empty()) {
+            let child_value = parts.get(1).map(|value| unquote_token(value));
+            collect_invalid_patterns(child_type, child_value.as_deref(), depth + 1, messages);
+        }
+    }
 }
 
 fn unsupported_pre_matching_types(rule: &ParsedRule) -> BTreeSet<String> {
@@ -985,6 +1038,40 @@ mod tests {
         let r = parse_rule_line("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve").unwrap();
         assert!(r.flags.iter().any(|f| f.eq_ignore_ascii_case("no-resolve")));
         assert_eq!(r.policy.as_deref(), Some("DIRECT"));
+    }
+
+    #[test]
+    fn domain_regex_patterns_must_compile() {
+        let policies = BTreeSet::from(["Proxy".to_string(), "REJECT".to_string()]);
+        let rule = validate_rule_line(
+            r"DOMAIN-REGEX,'^(www|api)\.example\.test$',Proxy,extended-matching",
+            &policies,
+        )
+        .unwrap();
+        assert_eq!(rule.value.as_deref(), Some(r"^(www|api)\.example\.test$"));
+        assert!(
+            validate_rule_line(
+                r"DOMAIN-REGEX,^blocked\.example\.test$,REJECT,pre-matching",
+                &policies
+            )
+            .is_ok()
+        );
+        for (line, pattern) in [
+            ("DOMAIN-REGEX,(?<=a)b,Proxy", "(?<=a)b"),
+            (
+                "AND,((DEST-PORT,443),(NOT,((DOMAIN-REGEX,^[unclosed)))),Proxy",
+                "^[unclosed",
+            ),
+        ] {
+            let error = validate_rule_line(line, &policies).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "DOMAIN-REGEX pattern `{pattern}` is not a valid regular expression: "
+                )),
+                "{error}"
+            );
+            assert!(!error.contains('\n'), "{error}");
+        }
     }
 
     #[test]

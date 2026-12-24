@@ -10,7 +10,8 @@ use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
 use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
-    ParsedRule, parse_rule_line, split_rule_csv, validate_expanded_pre_matching_rule,
+    ParsedRule, invalid_patterns, parse_rule_line, split_rule_csv,
+    validate_expanded_pre_matching_rule,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -378,6 +379,25 @@ fn expand_one(
         || rule.rtype.eq_ignore_ascii_case("DOMAIN-SET");
 
     if !is_set {
+        // Profile rules report invalid patterns as errors when validated;
+        // a set item that would never match is left out with a warning.
+        let invalid = if depth > 0 {
+            invalid_patterns(&rule)
+        } else {
+            Vec::new()
+        };
+        if !invalid.is_empty() {
+            for message in invalid {
+                report.diagnostics.push(Diagnostic {
+                    severity: Severity::Warning,
+                    message: format!("{message}; the set item is left out"),
+                    line: Some(line),
+                    file: file.map(|p| p.to_path_buf()),
+                    section: Some("Rule".into()),
+                });
+            }
+            return;
+        }
         push_expanded_rule(
             report,
             state,
@@ -993,7 +1013,12 @@ fn reserve_source_bytes(
 fn supports_extended_matching(rule: &ParsedRule) -> bool {
     matches!(
         rule.rtype.to_ascii_uppercase().as_str(),
-        "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD" | "DOMAIN-WILDCARD" | "URL-REGEX"
+        "DOMAIN"
+            | "DOMAIN-SUFFIX"
+            | "DOMAIN-KEYWORD"
+            | "DOMAIN-WILDCARD"
+            | "DOMAIN-REGEX"
+            | "URL-REGEX"
     )
 }
 
