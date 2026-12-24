@@ -606,7 +606,7 @@ pub(super) async fn measure_probe_rounds(
     // Await TLS setup inside the caller's total timeout, before starting the RTT clock.
     let mut stream = setup.await?;
     // Round 1: warm-up HEAD (may pay remote DNS / origin connect / cold path).
-    let round1_start = Instant::now();
+    let round1_start = tokio::time::Instant::now();
     stream.write_all(req.as_bytes()).await?;
     let _ = stream.flush().await;
     let round1_headers = read_http_response_headers(&mut stream).await?;
@@ -621,7 +621,7 @@ pub(super) async fn measure_probe_rounds(
     // request; burning the whole test-timeout would mark a healthy node dead.
     let round2_budget = Duration::from_millis(round1_ms.saturating_mul(5).clamp(800, 5_000));
     let round2 = timeout(round2_budget, async {
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         stream.write_all(req.as_bytes()).await?;
         let _ = stream.flush().await;
         read_http_response_headers(&mut stream).await?;
@@ -654,7 +654,7 @@ pub(super) async fn measure_udp_dns_probe(
 ) -> Result<u64> {
     let server = target.server.to_string();
     let query = crate::runtime::dns::build_probe_query(&target.hostname)?;
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     datagram
         .send(server, server_port, query.clone())
         .await
@@ -841,7 +841,8 @@ pub(crate) use crate::runtime::url_pattern::validate_probe_url;
 mod round_tests {
     use super::*;
 
-    #[tokio::test]
+    // The server's pauses are the only time that passes on the paused clock.
+    #[tokio::test(start_paused = true)]
     async fn trusted_https_rounds_measure_http_rtt_not_tls_setup() {
         let certificate =
             rcgen::generate_simple_self_signed(vec!["probe.example.test".into()]).unwrap();
@@ -895,7 +896,7 @@ mod round_tests {
                     stream.flush().await.unwrap();
                 }
             });
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let setup = async {
                 let connector = tokio_rustls::TlsConnector::from(client_config.clone());
                 let stream = connector
