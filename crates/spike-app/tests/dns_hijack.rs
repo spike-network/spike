@@ -3,13 +3,16 @@
 //! The runtime is stopped and reloaded with POSIX signals.
 #![cfg(unix)]
 
+#[path = "support/output.rs"]
+mod output;
 #[path = "support/tun.rs"]
 mod tun;
 
+use output::RuntimeOutput;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tun::{
     RuntimeChild as SharedRuntimeChild, TempRoot, answer_count, dns_query, dns_query_a as query,
     dns_tcp_exchange as tcp_exchange, first_ipv4_answer, spike_command, with_edns,
@@ -63,7 +66,10 @@ impl TempProfile {
     }
 }
 
-struct RuntimeChild(SharedRuntimeChild);
+struct RuntimeChild {
+    child: SharedRuntimeChild,
+    logs: RuntimeOutput,
+}
 
 impl RuntimeChild {
     fn start(profile: &TempProfile, dns_address: SocketAddr) -> Self {
@@ -74,21 +80,25 @@ impl RuntimeChild {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut runtime = SharedRuntimeChild::spawn(&mut command, None);
-        runtime.wait_for_tcp(dns_address, "DNS startup", Duration::from_secs(10));
-        Self(runtime)
+        let mut child = SharedRuntimeChild::spawn(&mut command, None);
+        let stdout = child.child_mut().stdout.take().unwrap();
+        let logs = RuntimeOutput::capture(vec![Box::new(stdout)]);
+        child.wait_for_tcp(dns_address, "DNS startup", Duration::from_secs(10));
+        Self { child, logs }
     }
 
-    fn terminate_and_wait(self) -> Output {
-        self.0.terminate_and_wait()
+    /// Stops the runtime; the returned output carries its logs as stdout.
+    fn terminate_and_wait(mut self) -> Output {
+        let mut output = self.child.terminate_and_wait();
+        output.stdout = self.logs.finish().into_bytes();
+        output
     }
 
+    /// Reloads through SIGHUP and returns once the runtime logs that the new
+    /// snapshot is active.
     fn reload(&mut self) {
-        self.0.signal(libc::SIGHUP);
-    }
-
-    fn assert_running(&mut self) {
-        self.0.assert_running("DNS reload");
+        self.child.signal(libc::SIGHUP);
+        self.logs.wait_for("runtime reloaded");
     }
 }
 
@@ -272,21 +282,14 @@ fn udp_and_tcp_hijack_return_fake_real_and_large_answers() {
     let reloaded_address = Ipv4Addr::new(192, 0, 2, 8);
     profile.replace_real_address(reloaded_address);
     runtime.reload();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(response) = try_udp_exchange(dns_address, &real_query, Duration::from_millis(100))
-            && answer_count(&response) == 1
-            && first_ipv4_answer(&response) == reloaded_address
-        {
-            break;
-        }
-        runtime.assert_running();
-        assert!(
-            Instant::now() < deadline,
-            "DNS UDP listener did not activate the reloaded resolver"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // The reload closes the replaced listeners before it completes.
+    let response = udp_exchange(dns_address, &real_query);
+    assert_eq!(answer_count(&response), 1);
+    assert_eq!(
+        first_ipv4_answer(&response),
+        reloaded_address,
+        "DNS UDP listener did not activate the reloaded resolver"
+    );
     assert_eq!(
         first_ipv4_answer(&tcp_exchange(dns_address, &real_query)),
         reloaded_address,

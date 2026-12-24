@@ -928,8 +928,9 @@ impl ControlPlane {
             (previous, selection_warnings)
         };
         self.record_snapshot_provider_loads(&self.current());
-        // Abort previous hijack listeners so :53 can re-bind.
-        prev.hijack.abort();
+        // Close the previous hijack listeners before reporting the reload, so
+        // no later query reaches the replaced resolver through a shared bind.
+        prev.hijack.close().await;
         // Live client connections keep the replaced snapshot alive, so its
         // engine may drop long after activation. Release its pooled
         // transports now: exclusive owners such as a Tailscale identity must

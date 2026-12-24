@@ -1,13 +1,15 @@
 #![cfg(unix)]
 
+#[path = "support/output.rs"]
+mod output;
 #[path = "support/runtime.rs"]
 mod runtime;
 
+use output::RuntimeOutput;
 use runtime::{ChildGuard as SharedChildGuard, TempRoot, reserve_port, spike_command, wait_exit};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -19,69 +21,6 @@ struct ChildGuard {
     child: SharedChildGuard,
     output: RuntimeOutput,
     _root: TempRoot,
-}
-
-/// Runtime stdout and stderr, read line by line as they are written so a test
-/// can wait for the log line that marks a lifecycle phase.
-struct RuntimeOutput {
-    lines: Receiver<String>,
-    seen: String,
-}
-
-impl RuntimeOutput {
-    fn capture(child: &mut SharedChildGuard) -> Self {
-        let stdout = child.child_mut().stdout.take().unwrap();
-        let stderr = child.child_mut().stderr.take().unwrap();
-        let (sender, lines) = mpsc::channel();
-        for pipe in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
-            let sender = sender.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    if sender.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        Self {
-            lines,
-            seen: String::new(),
-        }
-    }
-
-    /// Blocks until a line containing `needle` arrives; the watchdog only
-    /// bounds a runtime that never logs it.
-    fn wait_for(&mut self, needle: &str) {
-        loop {
-            match self.lines.recv_timeout(Duration::from_secs(10)) {
-                Ok(line) => {
-                    let found = line.contains(needle);
-                    self.seen.push_str(&line);
-                    self.seen.push('\n');
-                    if found {
-                        return;
-                    }
-                }
-                Err(error) => panic!("runtime never logged {needle:?}: {error}\n{}", self.seen),
-            }
-        }
-    }
-
-    /// Everything the runtime wrote, once both pipes have closed.
-    fn finish(&mut self) -> String {
-        loop {
-            match self.lines.recv_timeout(Duration::from_secs(10)) {
-                Ok(line) => {
-                    self.seen.push_str(&line);
-                    self.seen.push('\n');
-                }
-                Err(RecvTimeoutError::Disconnected) => return std::mem::take(&mut self.seen),
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("runtime output stayed open:\n{}", self.seen)
-                }
-            }
-        }
-    }
 }
 
 impl ChildGuard {
@@ -111,7 +50,9 @@ fn start_runtime(port: u16, extra_args: &[&str]) -> ChildGuard {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = SharedChildGuard::spawn(&mut command);
-    let output = RuntimeOutput::capture(&mut child);
+    let stdout = child.child_mut().stdout.take().unwrap();
+    let stderr = child.child_mut().stderr.take().unwrap();
+    let output = RuntimeOutput::capture(vec![Box::new(stdout), Box::new(stderr)]);
     ChildGuard {
         child,
         output,

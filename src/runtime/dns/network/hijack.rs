@@ -1,19 +1,39 @@
 use super::*;
 
-/// Owns hijack UDP/TCP abort handles; `abort()` frees binds for reload.
+/// Owns the hijack UDP/TCP listener tasks of one snapshot.
 pub struct HijackServers {
-    pub(in crate::runtime::dns) aborts: Vec<tokio::task::AbortHandle>,
+    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl HijackServers {
     pub(crate) fn empty() -> Self {
-        Self { aborts: Vec::new() }
+        Self {
+            tasks: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
-    /// Abort all hijack listeners (safe under Arc — uses AbortHandle).
+    fn tasks(&self) -> std::sync::MutexGuard<'_, Vec<tokio::task::JoinHandle<()>>> {
+        self.tasks.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Abort all hijack listeners without waiting for them to stop.
     pub fn abort(&self) {
-        for a in &self.aborts {
-            a.abort();
+        for task in self.tasks().iter() {
+            task.abort();
+        }
+    }
+
+    /// Abort all hijack listeners and wait until each listener task has
+    /// dropped its sockets. Replacement listeners share the binds through
+    /// reusable sockets, so afterwards they receive every new query; a
+    /// replaced query still in flight keeps its socket until it is cancelled.
+    pub async fn close(&self) {
+        let tasks = std::mem::take(&mut *self.tasks());
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 }
@@ -29,7 +49,7 @@ pub fn spawn_hijack_servers(
     resolver: Arc<DnsResolver>,
     transparent_port: Option<u16>,
 ) -> HijackServers {
-    let mut aborts = Vec::new();
+    let mut tasks = Vec::new();
     resolver.for_each_hijack_bind(|bind| {
         let transparent = transparent_port == Some(bind.port());
         let (udp, tcp, local) = match bind_hijack_pair(bind, transparent) {
@@ -41,16 +61,15 @@ pub fn spawn_hijack_servers(
         };
         info!(configured = %bind, %local, transparent, "dns hijack listening (UDP/TCP)");
         let resolver = Arc::clone(&resolver);
-        let handle = tokio::spawn(async move {
+        tasks.push(tokio::spawn(async move {
             if let Err(error) = run_hijack_pair(udp, tcp, resolver, transparent).await {
                 warn!(%bind, %error, "dns hijack listener exited");
             }
-        });
-        aborts.push(handle.abort_handle());
-        // Detach join handle: lifetime owned by AbortHandle + runtime
-        drop(handle);
+        }));
     });
-    HijackServers { aborts }
+    HijackServers {
+        tasks: std::sync::Mutex::new(tasks),
+    }
 }
 
 pub(crate) fn bind_hijack_pair(
