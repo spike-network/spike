@@ -1036,29 +1036,45 @@ async fn editor_draft_geodata_tracks_process_overrides_without_mutating_active_r
         std::fs::copy(fixtures.join("GeoLite2-ASN-Test.mmdb"), &asn).unwrap();
         // Environment overrides belong only to this owned child, never to
         // the parallel test runner or the user's process environment.
+        let name = format!(
+            "{}::editor_draft_geodata_tracks_process_overrides_without_mutating_active_readers",
+            module_path!().trim_start_matches("spike_editor::")
+        );
         tokio::task::spawn_blocking(move || {
             struct Child(std::process::Child);
             impl Drop for Child {
                 fn drop(&mut self) {
-                    if self.0.try_wait().ok().flatten().is_none() { let _ = self.0.kill(); }
+                    if self.0.try_wait().ok().flatten().is_none() {
+                        let _ = self.0.kill();
+                    }
                     let _ = self.0.wait();
                 }
             }
             let _fixture = fixture;
-            let mut child = Child(std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "runtime::control::editor_test::tests::editor_draft_geodata_tracks_process_overrides_without_mutating_active_readers", "--nocapture"])
-                .env(CHILD, "1").env("SPIKE_GEOIP_DB", country).env("SPIKE_ASN_DB", asn)
-                .spawn().unwrap());
+            let mut child = Child(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name.as_str(), "--nocapture"])
+                    .env(CHILD, "1")
+                    .env("SPIKE_GEOIP_DB", country)
+                    .env("SPIKE_ASN_DB", asn)
+                    .spawn()
+                    .unwrap(),
+            );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 if let Some(status) = child.0.try_wait().unwrap() {
                     assert!(status.success(), "geodata override child failed: {status}");
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "geodata override child timed out");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "geodata override child timed out"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         return;
     }
     let fixture = Fixture::new();
