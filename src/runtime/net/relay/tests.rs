@@ -22,8 +22,7 @@ enum RelayTestRead {
     Panic,
     Complete(RelayTestCompletion),
     Delayed {
-        delay: std::time::Duration,
-        sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
         completion: RelayTestCompletion,
     },
     Block {
@@ -62,11 +61,10 @@ impl RelayTestStream {
         }
     }
 
-    fn delayed(completion: RelayTestCompletion) -> Self {
+    fn delayed(completion: RelayTestCompletion, sleep: tokio::time::Sleep) -> Self {
         Self {
             read: RelayTestRead::Delayed {
-                delay: std::time::Duration::from_millis(5),
-                sleep: None,
+                sleep: Box::pin(sleep),
                 completion,
             },
             dropped: None,
@@ -136,15 +134,8 @@ impl AsyncRead for RelayTestStream {
             RelayTestRead::Pending => std::task::Poll::Pending,
             RelayTestRead::Panic => panic!("synthetic read panic"),
             RelayTestRead::Complete(completion) => poll_relay_test_completion(*completion),
-            RelayTestRead::Delayed {
-                delay,
-                sleep,
-                completion,
-            } => {
-                let sleep = sleep
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(*delay)))
-                    .as_mut();
-                if std::future::Future::poll(sleep, context).is_pending() {
+            RelayTestRead::Delayed { sleep, completion } => {
+                if std::future::Future::poll(sleep.as_mut(), context).is_pending() {
                     return std::task::Poll::Pending;
                 }
                 poll_relay_test_completion(*completion)
@@ -418,17 +409,13 @@ async fn relay_error_reclaims_the_peer_after_its_in_flight_poll_returns() {
         Arc::clone(&release),
         Arc::clone(&dropped),
     );
-    let releaser = {
-        let started = Arc::clone(&started);
-        let release = Arc::clone(&release);
-        std::thread::spawn(move || {
-            while !started.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-            release.store(true, Ordering::Release);
-        })
-    };
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let release_guard = ReleaseOnDrop(Arc::clone(&release));
 
     // `finish_relay_tasks` coordinates two spawned tasks (used by Linux splice);
     // verify abort waits for an in-flight peer poll on another worker thread
@@ -443,11 +430,22 @@ async fn relay_error_reclaims_the_peer_after_its_in_flight_poll_returns() {
             copy_then_shutdown(&mut b_read, &mut a_write).await
         }),
     };
-    let result =
-        tokio::time::timeout(std::time::Duration::from_secs(5), finish_relay_tasks(tasks)).await;
-    release.store(true, Ordering::Release);
-    releaser.join().unwrap();
-    let error = result
+    // The failing side returns only after the peer poll is in flight.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !tasks.client_to_remote.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failing side should finish while the peer poll blocks");
+    let mut finish = Box::pin(finish_relay_tasks(tasks));
+    // The first poll takes the failure and aborts the peer, whose poll is
+    // still running on the other worker.
+    assert!(futures_util::poll!(finish.as_mut()).is_pending());
+    assert!(!dropped.load(Ordering::SeqCst));
+    drop(release_guard);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), finish)
+        .await
         .expect("relay should finish once the in-flight peer poll returns")
         .unwrap_err();
     assert!(format!("{error:#}").contains("relay client->remote I/O failed"));
@@ -595,7 +593,7 @@ async fn relay_flushes_buffered_writes_while_reader_waits() {
             if complete {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -654,13 +652,19 @@ fn relay_rejects_snell_eof_while_client_is_open() {
     assert!(format!("{error:#}").contains("snell closed before reply"));
 }
 
-#[tokio::test]
+/// A delayed read completes inside the 25 ms Snell half-close grace.
+const READ_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+
+#[tokio::test(start_paused = true)]
 async fn relay_accepts_snell_reply_when_client_eof_completes_first() {
     tokio::time::timeout(
         std::time::Duration::from_millis(250),
         relay(
             RelayTestStream::complete(RelayTestCompletion::CleanEof),
-            RelayTestStream::delayed(RelayTestCompletion::SnellReply),
+            RelayTestStream::delayed(
+                RelayTestCompletion::SnellReply,
+                tokio::time::sleep(READ_DELAY),
+            ),
         ),
     )
     .await
@@ -668,12 +672,15 @@ async fn relay_accepts_snell_reply_when_client_eof_completes_first() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn relay_accepts_snell_reply_when_client_eof_completes_during_grace() {
     tokio::time::timeout(
         std::time::Duration::from_millis(250),
         relay(
-            RelayTestStream::delayed(RelayTestCompletion::CleanEof),
+            RelayTestStream::delayed(
+                RelayTestCompletion::CleanEof,
+                tokio::time::sleep(READ_DELAY),
+            ),
             RelayTestStream::complete(RelayTestCompletion::SnellReply),
         ),
     )
@@ -682,14 +689,15 @@ async fn relay_accepts_snell_reply_when_client_eof_completes_during_grace() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn relay_prefers_client_error_over_an_earlier_snell_reply() {
     let error = tokio::time::timeout(
         std::time::Duration::from_millis(250),
         relay(
-            RelayTestStream::delayed(RelayTestCompletion::Error(
-                "synthetic delayed client failure",
-            )),
+            RelayTestStream::delayed(
+                RelayTestCompletion::Error("synthetic delayed client failure"),
+                tokio::time::sleep(READ_DELAY),
+            ),
             RelayTestStream::complete(RelayTestCompletion::SnellReply),
         ),
     )
@@ -701,12 +709,15 @@ async fn relay_prefers_client_error_over_an_earlier_snell_reply() {
     assert!(format!("{error:#}").contains("synthetic delayed client failure"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn relay_keeps_snell_error_after_client_disconnects_during_grace() {
     let error = tokio::time::timeout(
         std::time::Duration::from_millis(250),
         relay(
-            RelayTestStream::delayed(RelayTestCompletion::ExpectedDisconnect),
+            RelayTestStream::delayed(
+                RelayTestCompletion::ExpectedDisconnect,
+                tokio::time::sleep(READ_DELAY),
+            ),
             RelayTestStream::complete(RelayTestCompletion::SnellReply),
         ),
     )

@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(hint.prefix(), &[TLS_HANDSHAKE, 0x03, 0x01]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn partial_reads_do_not_extend_the_peek_deadline() {
         let (mut client, mut server) = tokio::io::duplex(64);
         let writer = tokio::spawn(async move {
@@ -479,8 +479,10 @@ mod tests {
         )
         .await
         .expect("partial progress must not restart the peek timeout");
-        assert!(
-            hint.prefix().len() <= 3,
+        // Bytes arrive at 0, 100, and 200 ms; the 250 ms deadline ends the peek.
+        assert_eq!(
+            hint.prefix(),
+            &[TLS_HANDSHAKE, 0x03, 0x01],
             "peek exceeded its absolute deadline"
         );
 

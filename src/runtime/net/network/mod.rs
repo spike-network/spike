@@ -739,8 +739,8 @@ mod tests {
         );
         assert_eq!(current_with(&cache, || unreachable!()), snapshot("first"));
 
-        let expired = Instant::now() - CACHE_TTL - Duration::from_secs(1);
-        lock_cache(&cache).entry.as_mut().unwrap().0 = expired;
+        // Age the stored capture past its lifetime.
+        lock_cache(&cache).entry.as_mut().unwrap().0 -= CACHE_TTL + Duration::from_secs(1);
         let refreshed = current_with(&cache, || {
             // A concurrent caller neither waits nor captures again.
             assert_eq!(current_with(&cache, || unreachable!()), snapshot("first"));
@@ -768,8 +768,8 @@ mod tests {
     fn panicking_refresh_does_not_leave_the_entry_stuck() {
         let cache = Mutex::new(NetworkCache::default());
         current_with(&cache, || snapshot("first"));
-        let expired = Instant::now() - CACHE_TTL - Duration::from_secs(1);
-        lock_cache(&cache).entry.as_mut().unwrap().0 = expired;
+        // Age the stored capture past its lifetime.
+        lock_cache(&cache).entry.as_mut().unwrap().0 -= CACHE_TTL + Duration::from_secs(1);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             current_with(&cache, || panic!("capture failed"))
         }));
