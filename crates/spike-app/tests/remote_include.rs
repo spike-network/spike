@@ -297,7 +297,9 @@ fn runtime_uses_listener_settings_from_a_remote_general_include() {
 #[cfg(unix)]
 #[test]
 fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
+    use runtime::events::EventStream;
     use std::os::unix::fs::PermissionsExt;
+    const API_PASSWORD: &str = "mock-secret";
 
     let root = TempRoot::new("read-only-profile");
     let config = root.path().join("config");
@@ -305,7 +307,9 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&writable).unwrap();
     let profile = config.join("profile.conf");
-    let mixed_port = reserve_port();
+    let [mixed_port, api_port] = runtime::reserve_ports(2)[..] else {
+        unreachable!()
+    };
     let server = IncludeServer::start(&[
         ("/proxy.conf", "[Proxy]\nRemote = http, 127.0.0.1, 8080\n"),
         ("/policies", "Provider = http, 127.0.0.1, 8081\n"),
@@ -314,7 +318,7 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
     std::fs::write(
         &profile,
         format!(
-            "[General]\nmixed-port = {mixed_port}\n\
+            "[General]\nmixed-port = {mixed_port}\nhttp-api = {API_PASSWORD}@127.0.0.1:{api_port}\n\
              [Proxy]\n#!include {}\n\
              [Proxy Group]\nMain = select, DIRECT, Remote, policy-path={}\n\
              [Rule]\nRULE-SET,{},REJECT\nFINAL,Main\n",
@@ -354,16 +358,19 @@ fn explicit_writable_roots_keep_a_read_only_profile_tree_clean() {
         let mut spike = ChildGuard::spawn(&mut command);
         wait_for_listener(&mut spike, mixed_port);
 
-        for _ in 0..200 {
+        // The policy provider loads in the background after startup; its
+        // activation is announced once the new cache generation is live.
+        let mut events = EventStream::open(
+            &format!("http://127.0.0.1:{api_port}"),
+            Some(API_PASSWORD),
+            Duration::from_secs(5),
+        );
+        events.until("the policy-path cache", || {
             let policy_cache = active_remote_cache(&cache).join("policy-path");
-            if policy_cache.is_dir()
-                && std::fs::read_dir(&policy_cache).is_ok_and(|entries| entries.count() == 1)
-            {
-                break;
-            }
-            assert!(spike.try_wait().unwrap().is_none(), "Spike exited early");
-            std::thread::sleep(Duration::from_millis(25));
-        }
+            std::fs::read_dir(&policy_cache)
+                .is_ok_and(|entries| entries.count() == 1)
+                .then_some(())
+        });
         let resources = active_remote_cache(&cache);
         let policy_cache = resources.join("policy-path");
         assert!(policy_cache.is_dir(), "policy-path refresh did not run");
