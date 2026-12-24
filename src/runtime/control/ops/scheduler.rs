@@ -230,8 +230,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn clock(suspended: Arc<AtomicU64>) -> impl Fn() -> SystemTime {
-        let started = tokio::time::Instant::now();
+    /// Wall time that follows the paused runtime clock from `started`,
+    /// plus the seconds the test reports as spent suspended.
+    fn clock(started: tokio::time::Instant, suspended: Arc<AtomicU64>) -> impl Fn() -> SystemTime {
         move || {
             SystemTime::UNIX_EPOCH
                 + started.elapsed()
@@ -245,7 +246,7 @@ mod tests {
         let suspended = Arc::new(AtomicU64::new(0));
         let tasks = [60, 90].map(|seconds| {
             let resume = resume.clone();
-            let now = clock(suspended.clone());
+            let now = clock(tokio::time::Instant::now(), suspended.clone());
             tokio::spawn(async move {
                 wait_resource_refresh(Duration::from_secs(seconds), &resume, now).await;
             })
@@ -265,7 +266,7 @@ mod tests {
     async fn early_wakes_preserve_the_original_interval_or_backoff_deadline() {
         let resume = Arc::new(Notify::new());
         let suspended = Arc::new(AtomicU64::new(0));
-        let now = clock(suspended.clone());
+        let now = clock(tokio::time::Instant::now(), suspended.clone());
         let task = {
             let resume = resume.clone();
             tokio::spawn(async move {
