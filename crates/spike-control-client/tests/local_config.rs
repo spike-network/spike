@@ -4,42 +4,28 @@ use spike_control_client::ControlApiClient;
 use spike_control_types::{CONTROL_LOCAL_CLIENT_FORMAT, ControlLocalClientConfig};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-// macOS clocks are microsecond-granular, so parallel tests need a sequence too.
-static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
-
-struct Root(PathBuf);
+/// Private (`0700`) scratch directory removed on drop.
+struct Root(tempfile::TempDir);
 
 impl Root {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "spike-client-read-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Self(path)
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        Self(directory)
     }
-}
 
-impl Drop for Root {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
     }
 }
 
 #[test]
 fn private_client_reader_rejects_untrusted_files_and_never_reports_credentials() {
     let root = Root::new();
-    let path = root.0.join("client.json");
-    let socket = root.0.join("control.sock");
+    let path = root.join("client.json");
+    let socket = root.join("control.sock");
     let mut config = ControlLocalClientConfig {
         format: CONTROL_LOCAL_CLIENT_FORMAT.into(),
         schema_version: 1,
@@ -61,11 +47,11 @@ fn private_client_reader_rejects_untrusted_files_and_never_reports_credentials()
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(read().is_err());
     write(&config);
-    let linked = root.0.join("linked.json");
+    let linked = root.join("linked.json");
     std::fs::hard_link(&path, &linked).unwrap();
     assert!(read().is_err());
     std::fs::remove_file(linked).unwrap();
-    let target = root.0.join("target.json");
+    let target = root.join("target.json");
     std::fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();
     assert!(read().is_err());
@@ -87,7 +73,7 @@ fn private_client_reader_rejects_untrusted_files_and_never_reports_credentials()
 #[test]
 fn mac_app_connection_reader_requires_private_regular_file() {
     let root = Root::new();
-    let path = root.0.join("connection.json");
+    let path = root.join("connection.json");
     let token = "a".repeat(64);
     let write = || {
         std::fs::write(&path, format!(r#"{{"port":6153,"token":"{token}"}}"#)).unwrap();
@@ -103,11 +89,11 @@ fn mac_app_connection_reader_requires_private_regular_file() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(read().is_err());
     write();
-    let linked = root.0.join("linked.json");
+    let linked = root.join("linked.json");
     std::fs::hard_link(&path, &linked).unwrap();
     assert!(read().is_err());
     std::fs::remove_file(linked).unwrap();
-    let target = root.0.join("target.json");
+    let target = root.join("target.json");
     std::fs::rename(&path, &target).unwrap();
     symlink(&target, &path).unwrap();
     assert!(read().is_err());

@@ -208,10 +208,16 @@ fn socket_owner_lookup_passes_canonical_source_addresses_in_one_batch() {
     );
 }
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-pub(crate) static NEXT_TEST_ROOT_ID: AtomicU64 = AtomicU64::new(0);
+/// Creates a private scratch directory whose removal the caller owns.
+pub(crate) fn scratch_root(prefix: &str) -> PathBuf {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .unwrap()
+        .keep()
+}
 
 #[test]
 fn geodata_update_command_decodes_database_and_profile_binding() {
@@ -369,16 +375,7 @@ fn async_request_reports_immediate_failures_through_the_callback() {
 
 #[test]
 fn async_request_not_ready_error_runs_callback_off_calling_thread() {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "spike-ffi-async-thread-{}-{nonce}-{}",
-        std::process::id(),
-        NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let root = scratch_root("spike-ffi-async-thread-");
     let profile = root.join("mock.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let config: EmbeddedConfig = serde_json::from_value(json!({
@@ -464,16 +461,7 @@ fn start_test_runtime_with_setup(
     extra: &str,
     setup: impl FnOnce(&Path),
 ) -> (SpikeRuntime, PathBuf, u16) {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "spike-ffi-stop-{}-{nonce}-{}",
-        std::process::id(),
-        NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let root = scratch_root("spike-ffi-stop-");
     setup(&root);
     let profile = root.join("profile.conf");
     std::fs::write(
@@ -525,12 +513,7 @@ fn run_module_changes(
 
 #[test]
 fn embedded_runtime_can_start_without_data_listeners() {
-    let root = std::env::temp_dir().join(format!(
-        "spike-ffi-no-listeners-{}-{}",
-        std::process::id(),
-        NEXT_TEST_ROOT_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let root = scratch_root("spike-ffi-no-listeners-");
     let profile = root.join("profile.conf");
     std::fs::write(
         &profile,

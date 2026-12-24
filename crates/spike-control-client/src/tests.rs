@@ -20,17 +20,6 @@ fn accept_with_deadline<T>(mut accept: impl FnMut() -> std::io::Result<T>) -> T 
     }
 }
 
-#[cfg(unix)]
-struct SocketDirectory(PathBuf);
-
-#[cfg(unix)]
-impl Drop for SocketDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0.join("api.sock"));
-        let _ = std::fs::remove_dir(&self.0);
-    }
-}
-
 fn status_body(schema_version: u32) -> Vec<u8> {
     serde_json::to_vec(&ControlStatusPayload {
         schema_version,
@@ -409,17 +398,8 @@ fn http_status_preserves_auth_and_shared_gateway_payload() {
 fn unix_socket_status_uses_the_same_wire_contract() {
     use std::os::unix::net::UnixListener;
 
-    let directory = std::env::temp_dir().join(format!(
-        "ctl-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
-    let directory = SocketDirectory(directory);
-    let path = directory.0.join("api.sock");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("api.sock");
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let (sender, requests) = mpsc::channel();

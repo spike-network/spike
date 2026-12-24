@@ -1,22 +1,11 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn temp_root(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "spike-selection-state-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ))
-}
-
 #[tokio::test]
 async fn selection_state_is_atomic_private_and_reloadable() {
-    let root = temp_root("roundtrip");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = SelectionStore::open_at(&profile, root.join("state")).await;
     store.set("Ops".into(), "REJECT".into()).await.unwrap();
@@ -48,14 +37,13 @@ async fn selection_state_is_atomic_private_and_reloadable() {
 
     let reopened = SelectionStore::open_at(&profile, root.join("state")).await;
     assert_eq!(reopened.snapshot().await, decoded.selections);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn corrupt_or_incompatible_state_warns_and_falls_back_empty() {
-    let root = temp_root("invalid");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let path = selection_state_path(&profile, &root.join("state"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -70,14 +58,13 @@ async fn corrupt_or_incompatible_state_warns_and_falls_back_empty() {
             .contains("unsupported schema version 99")
     );
     assert!(store.take_load_warning().is_none());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
-    let root = temp_root("group-runtime-roundtrip");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
     let state = PersistedGroupRuntimeState {
@@ -212,14 +199,13 @@ async fn group_runtime_state_is_atomic_private_bounded_and_reloadable() {
             0o600
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn corrupt_group_runtime_state_warns_and_falls_back_empty() {
-    let root = temp_root("group-runtime-invalid");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let path = group_runtime_state_path(&profile, &root.join("state"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -237,14 +223,13 @@ async fn corrupt_group_runtime_state_warns_and_falls_back_empty() {
     let reopened = GroupRuntimeStore::open_at(&profile, root.join("state")).await;
     assert!(reopened.take_load_warning().is_none());
     assert!(reopened.snapshot().await.groups.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn device_overrides_are_atomic_private_and_reloadable() {
-    let root = temp_root("device-roundtrip");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = DeviceStore::open_at(&profile, root.join("state")).await;
     let overrides = BTreeMap::from([
@@ -276,14 +261,13 @@ async fn device_overrides_are_atomic_private_and_reloadable() {
             .await
             .is_err()
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
-    let root = temp_root("fake-ip-roundtrip");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
     let expiry = SystemTime::now()
@@ -331,14 +315,13 @@ async fn fake_ip_state_is_atomic_private_bounded_and_clearable() {
     store.clear().await.unwrap();
     assert!(!store.path.exists());
     assert!(store.snapshot().await.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_deferred_updates_are_coalesced() {
-    let root = temp_root("fake-ip-coalesced");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
     let expiry = SystemTime::now()
@@ -370,14 +353,13 @@ async fn fake_ip_deferred_updates_are_coalesced() {
     assert_eq!(restored.snapshot().await.len(), 100);
     drop(restored);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_drop_flushes_pending_deferred_update() {
-    let root = temp_root("fake-ip-drop-flush");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
     let path = store.path.clone();
@@ -402,14 +384,13 @@ async fn fake_ip_drop_flushes_pending_deferred_update() {
     }
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].name, "pending.example");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_state_migrates_legacy_schemas() {
-    let root = temp_root("fake-ip-v1");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let path = fake_ip_state_path(&profile, &root.join("state"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -438,14 +419,13 @@ async fn fake_ip_state_migrates_legacy_schemas() {
         assert!(!decoded.leases[0].retired);
         store.prepare_retirement().await.commit();
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_state_rejects_corruption_version_and_excess_entries() {
-    let root = temp_root("fake-ip-invalid");
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
-    std::fs::create_dir_all(&root).unwrap();
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open_at(&profile, &root.join("state")).await;
     std::fs::create_dir_all(store.path.parent().unwrap()).unwrap();
@@ -471,13 +451,12 @@ async fn fake_ip_state_rejects_corruption_version_and_excess_entries() {
         MAX_FAKE_IP_STATE_ENTRIES + 1
     ];
     assert!(store.replace(&oversized).await.is_err());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn inactive_fake_ip_candidate_drop_cannot_overwrite_a_newer_projection() {
-    let root = temp_root("fake-ip-inactive");
-    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let current = FakeIpStore::open(&profile, &root.join("state")).await;
@@ -506,13 +485,12 @@ async fn inactive_fake_ip_candidate_drop_cannot_overwrite_a_newer_projection() {
     worker.await.unwrap();
     assert_eq!(std::fs::read(current.path()).unwrap(), bytes);
     current.prepare_retirement().await.commit();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn read_only_fake_ip_view_loads_without_a_writer_and_cannot_publish() {
-    let root = temp_root("fake-ip-read-only");
-    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let state_root = root.join("state");
@@ -550,13 +528,12 @@ async fn read_only_fake_ip_view_loads_without_a_writer_and_cannot_publish() {
     assert!(view.writer.lock().unwrap().is_none());
     drop(view);
     assert!(!missing.exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_identical_renewal_does_not_dirty_the_projection_again() {
-    let root = temp_root("fake-ip-renewal");
-    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open(&profile, &root.join("state")).await;
@@ -571,13 +548,12 @@ async fn fake_ip_identical_renewal_does_not_dirty_the_projection_again() {
     store.upsert_deferred(lease).await.unwrap();
     assert_eq!(store.revision.load(Ordering::Acquire), revision);
     store.prepare_retirement().await.commit();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn fake_ip_expired_reservations_do_not_block_new_persisted_leases() {
-    let root = temp_root("fake-ip-expired-reservations");
-    std::fs::create_dir_all(&root).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
     let profile = root.join("profile.conf");
     std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
     let store = FakeIpStore::open(&profile, &root.join("state")).await;
@@ -607,5 +583,4 @@ async fn fake_ip_expired_reservations_do_not_block_new_persisted_leases() {
     store.flush().await.unwrap();
     assert_eq!(read_fake_ip_state(store.path()).await.unwrap().len(), 1);
     store.prepare_retirement().await.commit();
-    std::fs::remove_dir_all(root).unwrap();
 }

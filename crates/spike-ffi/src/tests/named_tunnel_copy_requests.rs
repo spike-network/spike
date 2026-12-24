@@ -30,15 +30,7 @@ fn identity(path: &Path) -> Value {
 
 #[test]
 fn named_tunnel_copy_keystore_requests_confirm_publish_restore_and_retry() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-copy-keys-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = super::scratch_root("spike-copy-keys-ffi-");
     let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
     let root = fixture.0.join("Example.conf");
     let child = fixture.0.join("Original.conf");
@@ -226,15 +218,7 @@ fn named_tunnel_copy_keystore_requests_confirm_publish_restore_and_retry() {
 
 #[test]
 fn named_tunnel_copy_requests_freeze_verify_restore_and_release() {
-    let directory = std::env::temp_dir().join(format!(
-        "spike-tunnel-copy-ffi-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = super::scratch_root("spike-tunnel-copy-ffi-");
     let mut fixture = Fixture(directory.canonicalize().unwrap(), None);
     let root = fixture.0.join("Example.conf");
     let child = fixture.0.join("Original.conf");

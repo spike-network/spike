@@ -35,3 +35,4 @@ rcgen = { version = "0.14", default-features = false, features = [
   "crypto",
   "ring",
 ] }
+tempfile = "3"

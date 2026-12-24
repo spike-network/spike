@@ -53,15 +53,7 @@ fn authorized_editor_saves_cross_c_abi_in_isolated_processes() {
         return;
     }
     for target in ["inactive", "current"] {
-        let root = std::env::temp_dir().join(format!(
-            "spike-ffi-authorized-{}-{}-{target}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = scratch_root(&format!("spike-ffi-authorized-{target}-"));
         let mut fixture = ChildFixture { child: None, root };
         let daemon = fixture.root.join("mock-daemon");
         let cli = fixture.root.join("mock-cli");

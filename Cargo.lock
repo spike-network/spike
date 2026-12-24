@@ -4289,6 +4289,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spike-control-types",
+ "tempfile",
  "thiserror",
  "webpki-roots",
 ]
@@ -4447,6 +4448,7 @@ dependencies = [
  "spike-control-types",
  "spike-core",
  "spike-editor",
+ "tempfile",
  "tokio",
 ]
 
@@ -4575,6 +4577,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spike-profile",
+ "tempfile",
  "tokio",
  "tracing",
 ]

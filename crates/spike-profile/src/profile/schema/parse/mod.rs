@@ -1233,18 +1233,17 @@ fn split_kv_at(code: &str, eq: usize) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Writes a profile into the shared temporary directory, where include
+    /// tests refer to siblings by file name. The process id separates test
+    /// processes and the sequence separates calls; `fs::write` replaces any
+    /// file a previous process with the same id left behind.
     fn temp_profile(contents: &str) -> PathBuf {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "spike-remote-include-parser-{}-{}-{}.conf",
+            "spike-remote-include-parser-{}-{}.conf",
             std::process::id(),
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
         ));
         fs::write(&path, contents).unwrap();
         path
