@@ -277,16 +277,15 @@ fn script_only_profile_refreshes_on_its_declared_interval() {
     assert_eq!(runtime.matched_policy("gate.example.test"), "REJECT");
     assert_eq!(runtime.status()["provider_refresh"]["script_providers"], 1);
     server.response.lock().unwrap().script_body = b"false\n".to_vec();
-    for _ in 0..240 {
-        if runtime.matched_policy("gate.example.test") == "DIRECT" {
-            assert!(server.script_requests.get() >= 2);
-            assert!(runtime.status()["revision"].as_u64().unwrap() > 1);
-            assert_eq!(runtime.cached_resource("scripts"), b"false\n");
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("script-only profile did not refresh: {}", runtime.status());
+    // The refreshed script is announced after it becomes active.
+    runtime
+        .events(Duration::from_secs(10))
+        .until("the refreshed script", || {
+            (runtime.matched_policy("gate.example.test") == "DIRECT").then_some(())
+        });
+    assert!(server.script_requests.get() >= 2);
+    assert!(runtime.status()["revision"].as_u64().unwrap() > 1);
+    assert_eq!(runtime.cached_resource("scripts"), b"false\n");
 }
 
 #[test]
@@ -800,19 +799,26 @@ fn reinstalling_a_module_by_url_redownloads_its_remote_resources() {
         counter.wait_for(at_least, Duration::from_secs(6), what);
     };
 
+    let mut events = runtime.events(Duration::from_secs(10));
     install();
     wait(&server.rules_requests, 1, "the first rule set download");
     wait(&server.script_requests, 1, "the script download");
-    // A first install downloads while it activates and adds no refresh.
-    std::thread::sleep(Duration::from_millis(300));
+    // A first install downloads while it activates and adds no refresh. A
+    // refresh it started would have been requested before it responded.
+    let published = runtime.events_before_barrier(&mut events);
+    assert!(
+        published
+            .iter()
+            .all(|event| event["kind"] != "provider.refresh-requested"),
+        "{published:?}"
+    );
     let rules = server.rules_requests.get();
     let scripts = server.script_requests.get();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(server.rules_requests.get(), rules);
-    assert_eq!(server.script_requests.get(), scripts);
 
-    // Cache timestamps have one-second resolution.
-    std::thread::sleep(Duration::from_millis(1100));
+    // A reinstall renews only downloads older than its start, and cache
+    // timestamps have one-second resolution.
+    runtime.backdate_cached_resource("ruleset", Duration::from_secs(2));
+    runtime.backdate_cached_resource("scripts", Duration::from_secs(2));
     install();
     wait(
         &server.rules_requests,

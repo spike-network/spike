@@ -5,6 +5,7 @@ mod runtime;
 #[path = "provider_refresh/scripts_and_lifecycle.rs"]
 mod scripts_and_lifecycle;
 
+use runtime::events::EventStream;
 use runtime::loopback::{Gate, LoopbackServer, Tally};
 use runtime::{DirMode, RunningSpike as SharedRunningSpike, StderrMode, stderr};
 use serde_json::Value;
@@ -398,6 +399,10 @@ impl RunningSpike {
     }
 
     fn cached_resource(&self, namespace: &str) -> Vec<u8> {
+        std::fs::read(self.cached_resource_path(namespace)).unwrap()
+    }
+
+    fn cached_resource_path(&self, namespace: &str) -> PathBuf {
         let directory = self.active_cache_root().join(namespace);
         let paths: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()
@@ -405,7 +410,19 @@ impl RunningSpike {
             .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
             .collect();
         assert_eq!(paths.len(), 1, "unexpected resource cache in {directory:?}");
-        std::fs::read(&paths[0]).unwrap()
+        paths.into_iter().next().unwrap()
+    }
+
+    /// Moves a cached download's timestamp `by` into the past, relative to
+    /// its own timestamp rather than the clock.
+    fn backdate_cached_resource(&self, namespace: &str, by: Duration) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.cached_resource_path(namespace))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(modified - by))
+            .unwrap();
     }
 
     fn active_cache_root(&self) -> PathBuf {
@@ -606,6 +623,35 @@ impl RunningSpike {
             .unwrap();
     }
 
+    /// Subscribes to the event journal; reads fail after `limit`.
+    fn events(&self, limit: Duration) -> EventStream {
+        EventStream::open(&self.base_url, Some(CONTROL_PASSWORD), limit)
+    }
+
+    /// Returns the events published before this call: a DNS flush issued now
+    /// is announced after all of them.
+    fn events_before_barrier(&self, events: &mut EventStream) -> Vec<Value> {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{}/spike/dns/flush", self.base_url))
+            .bearer_auth(CONTROL_PASSWORD)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut published = Vec::new();
+        loop {
+            let event = events.next_event();
+            if event["kind"] == "dns.flushed" {
+                return published;
+            }
+            published.push(event);
+        }
+    }
+
     fn control_json(&self, command: &[&str]) -> Value {
         let mut args = command.to_vec();
         args.extend_from_slice(&[
@@ -669,21 +715,22 @@ fn wait_for_status(
     panic!("timed out waiting for {description}: {last}");
 }
 
+/// Waits for the remote group to list only `member`. A refreshed policy is
+/// announced after it becomes active, so groups are reread on each event.
 fn wait_for_member(runtime: &mut RunningSpike, server: &ProviderServer, member: &str) -> Value {
     let mut last = Value::Null;
-    for _ in 0..240 {
+    let selected = runtime.events(Duration::from_secs(12)).try_until(|| {
         last = runtime.groups();
-        if selected_members(&last) == [member] {
-            return last;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let logs = runtime.take_logs();
-    panic!(
-        "timed out waiting for provider member {member}: {last}\n\
-         provider requests: {:?}\nspike logs:\n{logs}",
-        server.requests(),
-    );
+        (selected_members(&last) == [member]).then(|| last.clone())
+    });
+    selected.unwrap_or_else(|reason| {
+        let logs = runtime.take_logs();
+        panic!(
+            "{reason} while waiting for provider member {member}: {last}\n\
+             provider requests: {:?}\nspike logs:\n{logs}",
+            server.requests(),
+        )
+    })
 }
 
 #[test]

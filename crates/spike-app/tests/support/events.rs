@@ -130,29 +130,46 @@ impl EventStream {
     ///
     /// The first evaluation happens before any event, which covers a state
     /// reached between the subscription and the call.
-    pub fn until<T>(&mut self, what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    pub fn until<T>(&mut self, what: &str, probe: impl FnMut() -> Option<T>) -> T {
+        self.try_until(probe)
+            .unwrap_or_else(|reason| panic!("{reason} while waiting for {what}"))
+    }
+
+    /// Like [`Self::until`], but hands a closed or silent stream back to the
+    /// caller so it can attach its own diagnostics.
+    pub fn try_until<T>(&mut self, mut probe: impl FnMut() -> Option<T>) -> Result<T, String> {
         loop {
             if let Some(value) = probe() {
-                return value;
+                return Ok(value);
             }
             let frame = self
-                .read_frame()
-                .unwrap_or_else(|| panic!("event stream closed while waiting for {what}"));
+                .try_read_frame()?
+                .ok_or_else(|| "the event stream closed".to_owned())?;
             journal_event(frame, &mut self.after);
         }
     }
 
     fn read_frame(&mut self) -> Option<SseFrame> {
+        self.try_read_frame()
+            .unwrap_or_else(|reason| panic!("{reason}"))
+    }
+
+    fn try_read_frame(&mut self) -> Result<Option<SseFrame>, String> {
         let mut line = String::new();
         loop {
             line.clear();
             match self.reader.read_line(&mut line) {
-                Ok(0) => return None,
+                Ok(0) => return Ok(None),
                 Ok(_) => {}
-                Err(error) => panic!("no runtime event arrived within {:?}: {error}", self.limit),
+                Err(error) => {
+                    return Err(format!(
+                        "no runtime event arrived within {:?}: {error}",
+                        self.limit
+                    ));
+                }
             }
             if let Some(frame) = self.decoder.line(line.trim_end_matches(['\r', '\n'])) {
-                return Some(frame);
+                return Ok(Some(frame));
             }
         }
     }
