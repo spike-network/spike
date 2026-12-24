@@ -153,11 +153,12 @@ async fn pending_flow_operations_have_a_deadline() {
 mod process_lookup {
     use super::*;
     use crate::runtime::capture::gateway::GatewayClientScope;
-    use crate::runtime::process::{LookupFlow, ProcessMetadata, ProcessMetadataResolver};
+    use crate::runtime::process::{
+        LookupFlow, ProcessMetadata, ProcessMetadataResolver, ScanLatch,
+    };
     use crate::runtime::snapshot::{RuntimeStores, load_snapshot};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
-    static SCAN_RELEASED: AtomicBool = AtomicBool::new(false);
+    static SCAN_LATCH: ScanLatch = ScanLatch::new();
 
     fn immediate_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
         let app = ProcessMetadata {
@@ -171,10 +172,7 @@ mod process_lookup {
 
     /// Holds the scan until the test releases it, as a slow socket table would.
     fn gated_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !SCAN_RELEASED.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        SCAN_LATCH.wait();
         immediate_scan(flows)
     }
 
@@ -435,19 +433,19 @@ mod process_lookup {
         let (_, live) = conn_log.snapshot_live().await;
         assert!(live[0].process.is_none(), "the scan is still held");
 
-        SCAN_RELEASED.store(true, Ordering::Release);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let recorded = loop {
-            let (_, live) = conn_log.snapshot_live().await;
-            if let Some(process) = live[0].process.clone() {
-                break process;
+        let mut changes = conn_log.refresh_changes();
+        SCAN_LATCH.open();
+        let recorded = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, live) = conn_log.snapshot_live().await;
+                if let Some(process) = live[0].process.clone() {
+                    break process;
+                }
+                changes.changed().await.unwrap();
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "process was not backfilled"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        })
+        .await
+        .expect("process was not backfilled");
         assert_eq!(recorded.pid, Some(4242));
         assert_eq!(recorded.name.as_deref(), Some("scripted-app"));
         session.shutdown().await;

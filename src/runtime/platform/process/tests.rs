@@ -519,20 +519,20 @@ async fn unobserved_lookup_is_deferred_and_backfills_the_connection() {
     let recorded = metadata.recorded();
     log.set_process_metadata(connection.id(), recorded.clone())
         .await;
+    let mut changes = log.refresh_changes();
     metadata.backfill(&log, connection.id(), &recorded);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let process = loop {
-        let (_, live) = log.snapshot_live().await;
-        if let Some(process) = live[0].process.clone() {
-            break process;
+    let process = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, live) = log.snapshot_live().await;
+            if let Some(process) = live[0].process.clone() {
+                break process;
+            }
+            changes.changed().await.unwrap();
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "process was not backfilled"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    })
+    .await
+    .expect("process was not backfilled");
     assert_eq!(process.lookup, "matched");
     assert_eq!(process.pid, Some(std::process::id()));
     assert_eq!(metadata.current().pid, Some(std::process::id()));
@@ -610,13 +610,18 @@ async fn one_scan_answers_every_queued_lookup() {
 async fn a_busy_scanner_picks_up_lookups_queued_behind_it() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SCANS: AtomicUsize = AtomicUsize::new(0);
-    fn slow_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
+    static LATCH: ScanLatch = ScanLatch::new();
+    fn held_scan(flows: &[LookupFlow]) -> Vec<ProcessMetadata> {
         SCANS.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(20));
+        LATCH.wait();
         port_answers(flows)
     }
 
-    let queue = Arc::new(LookupQueue::new(slow_scan));
+    // The scan is held on purpose, so the lookup timeout must not race it.
+    let queue = Arc::new(LookupQueue::with_timeout(
+        held_scan,
+        Duration::from_secs(10),
+    ));
     // Leave one scanner, then queue lookups while it is mid-scan: none of
     // them can start a scanner, so the busy one has to come back for them.
     let _held = Arc::clone(&queue.scanners)
@@ -627,6 +632,10 @@ async fn a_busy_scanner_picks_up_lookups_queued_behind_it() {
         tokio::task::yield_now().await;
     }
     lookups.extend(spawn_port_lookups(&queue, 40_001..40_064));
+    while queue.waiting().len() < 63 {
+        tokio::task::yield_now().await;
+    }
+    LATCH.open();
 
     for (port, lookup) in (40_000..).zip(lookups) {
         let metadata = lookup.await.unwrap();
@@ -635,6 +644,7 @@ async fn a_busy_scanner_picks_up_lookups_queued_behind_it() {
             ("matched", Some(port))
         );
     }
+    assert_eq!(SCANS.load(Ordering::SeqCst), 2, "one scan for the backlog");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

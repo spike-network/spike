@@ -260,6 +260,40 @@ impl ProcessMetadataResolver {
     }
 }
 
+/// Holds scripted scans until the test opens it, as a slow socket table
+/// would hold a real one.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct ScanLatch {
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl ScanLatch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            open: std::sync::Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Blocks the scanning thread until the latch opens. The bound only keeps
+    /// a failed test from parking a blocking-pool thread forever.
+    pub(crate) fn wait(&self) {
+        let open = self.open.lock().unwrap();
+        drop(
+            self.opened
+                .wait_timeout_while(open, Duration::from_secs(10), |open| !*open)
+                .unwrap(),
+        );
+    }
+
+    pub(crate) fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
 /// Lookups waiting for a scan. A scan only answers lookups queued before it
 /// started, which a scan of its own would have seen too, so sharing one
 /// changes no result.
