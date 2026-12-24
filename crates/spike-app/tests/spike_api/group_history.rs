@@ -1,5 +1,5 @@
 use super::*;
-use std::time::Instant;
+use runtime::events::EventStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -437,6 +437,13 @@ fn real_probe_apis_keep_derived_members_on_distinct_routes() {
     );
     for asynchronous in [false, true] {
         let offset = proxies.requests.lock().unwrap().len();
+        let mut events = asynchronous.then(|| {
+            EventStream::open(
+                &runtime.base_url,
+                Some(CONTROL_PASSWORD),
+                Duration::from_secs(10),
+            )
+        });
         let mut response = post(
             &runtime,
             &client,
@@ -447,17 +454,25 @@ fn real_probe_apis_keep_derived_members_on_distinct_routes() {
             },
             serde_json::json!({"group":"Outer"}),
         );
-        if asynchronous {
+        if let Some(events) = &mut events {
             let id = response["id"].as_u64().unwrap();
             let namespace = response["task_namespace"].clone();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while matches!(response["status"].as_str(), Some("queued" | "running")) {
-                assert!(Instant::now() < deadline, "probe task did not finish");
-                std::thread::sleep(Duration::from_millis(10));
-                response = get(&runtime, &client, &format!("/spike/group-tests/{id}"));
-                assert_eq!(response["id"], id);
-                assert_eq!(response["task_namespace"], namespace);
-            }
+            response = loop {
+                let event = events.next_event();
+                if event["data"]["id"] == id
+                    && matches!(
+                        event["kind"].as_str(),
+                        Some("group-test.completed" | "group-test.cancelled")
+                    )
+                {
+                    break event["data"].clone();
+                }
+            };
+            assert_eq!(
+                response,
+                get(&runtime, &client, &format!("/spike/group-tests/{id}"))
+            );
+            assert_eq!(response["task_namespace"], namespace);
             assert_eq!(response["status"], "completed", "{response}");
             assert_eq!(response["total"], 2);
             assert_eq!(response["completed"], 2);
