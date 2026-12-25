@@ -8,9 +8,13 @@ pub mod loopback;
 pub mod spike_binary;
 #[path = "temp.rs"]
 pub mod temp;
+#[path = "wait.rs"]
+pub mod wait;
 
 pub use spike_binary::spike_binary;
 pub use temp::TempRoot;
+#[cfg(unix)]
+pub use wait::wait_exit;
 
 use base64::Engine as _;
 use p12_keystore::{Certificate, KeyStore, KeyStoreEntry, PrivateKey, PrivateKeyChain};
@@ -103,76 +107,6 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// Runs `probe` until it yields a value. Progress never waits on the clock:
-/// each round only yields the thread, and a watchdog turns a state that never
-/// settles within `limit` into a failure.
-pub fn settle<T>(what: &str, limit: Duration, mut probe: impl FnMut() -> Option<T>) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::RecvTimeoutError;
-
-    let expired = AtomicBool::new(false);
-    let (settled, watched) = std::sync::mpsc::channel::<()>();
-    std::thread::scope(|scope| {
-        let expired = &expired;
-        scope.spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = watched.recv_timeout(limit) {
-                expired.store(true, Ordering::Relaxed);
-            }
-        });
-        loop {
-            if let Some(value) = probe() {
-                drop(settled);
-                return value;
-            }
-            assert!(!expired.load(Ordering::Relaxed), "{what} did not settle");
-            std::thread::yield_now();
-        }
-    })
-}
-
-/// Calls `notify` once process `pid` exits, from a thread blocked in
-/// `waitid(WNOWAIT)`. The exit is observed without reaping, so the pid stays
-/// reserved until its owner calls `wait`.
-#[cfg(unix)]
-fn on_exit(pid: u32, notify: impl FnOnce() + Send + 'static) {
-    std::thread::spawn(move || {
-        loop {
-            // SAFETY: an all-zero `siginfo_t` is a valid out-parameter.
-            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-            // SAFETY: `waitid` only writes `info`; WNOWAIT leaves the child unreaped.
-            let observed = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if observed == 0
-                || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-            {
-                break;
-            }
-        }
-        notify();
-    });
-}
-
-/// Waits up to `limit` for `child` to exit and reaps it; `None` leaves the
-/// child running for the caller to kill.
-#[cfg(unix)]
-pub fn wait_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
-    if let Some(status) = child.try_wait().unwrap() {
-        return Some(status);
-    }
-    let (exited, watched) = std::sync::mpsc::channel();
-    on_exit(child.id(), move || {
-        let _ = exited.send(());
-    });
-    watched.recv_timeout(limit).ok()?;
-    Some(child.wait().unwrap())
-}
-
 /// Readiness channel for Spike children. A child receives the socket path as
 /// `NOTIFY_SOCKET` and sends `READY=1` once its listeners, control endpoints
 /// and capture tasks are serving; an exit watcher adds `EXITED=<pid>` so a
@@ -200,7 +134,7 @@ impl ReadySocket {
     fn watch(&self, child: &Child) {
         let pid = child.id();
         let path = self.path.clone();
-        on_exit(pid, move || {
+        wait::on_exit(pid, move || {
             let message = format!("EXITED={pid}");
             let _ = UnixDatagram::unbound()
                 .and_then(|socket| socket.send_to(message.as_bytes(), &path));
@@ -336,7 +270,7 @@ impl ChildGuard {
         #[cfg(not(unix))]
         {
             let child = self.child_mut();
-            settle(what, limit, || {
+            wait::settle(what, limit, || {
                 if serving() {
                     return Some(Ok(()));
                 }
@@ -400,7 +334,7 @@ impl ChildGuard {
         #[cfg(not(unix))]
         let status = {
             let child = self.child_mut();
-            Some(settle(what, limit, || child.try_wait().unwrap()))
+            Some(wait::settle(what, limit, || child.try_wait().unwrap()))
         };
         status.unwrap_or_else(|| panic!("{what} within {limit:?}"))
     }

@@ -4,9 +4,14 @@
 pub mod spike_binary;
 #[path = "temp.rs"]
 pub mod temp;
+#[path = "wait.rs"]
+pub mod wait;
 
 pub use spike_binary::spike_binary;
 pub use temp::TempRoot;
+pub use wait::settle;
+#[cfg(unix)]
+pub use wait::wait_exit;
 
 use serde_json::Value;
 #[cfg(target_os = "macos")]
@@ -20,7 +25,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub fn reserve_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -137,18 +142,13 @@ impl RuntimeChild {
     }
 
     pub fn wait_for_tcp(&mut self, addr: SocketAddr, operation: &str, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        loop {
+        settle(&format!("{operation} on {addr}"), timeout, || {
             if TcpStream::connect(addr).is_ok() {
-                return;
+                return Some(());
             }
             self.assert_running(operation);
-            assert!(
-                Instant::now() < deadline,
-                "{operation} on {addr} did not become ready"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            None
+        });
     }
 
     pub fn wait_for_api(&mut self, port: u16) {
@@ -164,34 +164,13 @@ impl RuntimeChild {
     }
 
     pub fn wait_for_ready_http(&mut self, port: u16, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
-                let mut response = String::new();
-                if stream
-                    .write_all(
-                        b"GET /spike/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .is_ok()
-                    && stream.read_to_string(&mut response).is_ok()
-                    && response.starts_with("HTTP/1.1 200")
-                {
-                    return;
-                }
+        settle("Spike runtime readiness", timeout, || {
+            if ready_http(port) {
+                return Some(());
             }
             self.assert_running("runtime readiness");
-            assert!(
-                Instant::now() < deadline,
-                "Spike runtime did not become ready"
-            );
-            std::thread::sleep(Duration::from_millis(25));
-        }
+            None
+        });
     }
 
     pub fn cli_json(&self, arguments: &[&str]) -> Value {
@@ -268,18 +247,8 @@ impl Drop for RuntimeChild {
         if self.graceful_drop {
             // SAFETY: the PID belongs to this child.
             let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        break;
-                    }
-                }
+            if wait_exit(&mut child, Duration::from_secs(3)).is_none() {
+                let _ = child.kill();
             }
         } else {
             let _ = child.kill();
@@ -296,6 +265,25 @@ impl Drop for RuntimeChild {
             let _ = child.wait();
         }
     }
+}
+
+/// One `GET /spike/ready` on the loopback control API answers 200.
+fn ready_http(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)) else {
+        return false;
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut response = String::new();
+    stream
+        .write_all(b"GET /spike/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_ok()
+        && stream.read_to_string(&mut response).is_ok()
+        && response.starts_with("HTTP/1.1 200")
 }
 
 /// Local UDP DNS stub server for TUN data-plane tests.
@@ -559,48 +547,55 @@ pub fn route_ok(arguments: &[&str]) -> Output {
 
 #[cfg(target_os = "macos")]
 pub fn utun_interfaces() -> BTreeSet<String> {
-    let output = Command::new("/sbin/ifconfig")
-        .arg("-l")
-        .output()
-        .expect("run ifconfig -l");
-    assert!(output.status.success(), "ifconfig -l failed");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .split_ascii_whitespace()
-        .filter(|name| name.starts_with("utun"))
-        .map(str::to_string)
-        .collect()
+    // SAFETY: `if_nameindex` returns a list ended by a zero index, or null.
+    let list = unsafe { libc::if_nameindex() };
+    assert!(
+        !list.is_null(),
+        "if_nameindex: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut names = BTreeSet::new();
+    let mut entry = list;
+    // SAFETY: entries up to the terminator are valid, each naming its
+    // interface with a NUL-terminated string; the list is freed once read.
+    unsafe {
+        while (*entry).if_index != 0 {
+            let name = std::ffi::CStr::from_ptr((*entry).if_name).to_string_lossy();
+            if name.starts_with("utun") {
+                names.insert(name.into_owned());
+            }
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(list);
+    }
+    names
 }
 
 #[cfg(target_os = "macos")]
 pub fn wait_for_new_utun(before: &BTreeSet<String>) -> String {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let added = utun_interfaces()
-            .difference(before)
-            .cloned()
-            .collect::<Vec<_>>();
-        if let [interface] = added.as_slice() {
-            return interface.clone();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected exactly one new utun interface, observed {added:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settle(
+        "exactly one new utun interface",
+        Duration::from_secs(5),
+        || {
+            let added = utun_interfaces()
+                .difference(before)
+                .cloned()
+                .collect::<Vec<_>>();
+            match <[String; 1]>::try_from(added) {
+                Ok([interface]) => Some(interface),
+                Err(_) => None,
+            }
+        },
+    )
 }
 
 #[cfg(target_os = "macos")]
 pub fn wait_for_interface_removal(interface: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while utun_interfaces().contains(interface) {
-        assert!(
-            Instant::now() < deadline,
-            "utun interface `{interface}` remained after shutdown"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settle(
+        &format!("removal of utun interface `{interface}` after shutdown"),
+        Duration::from_secs(5),
+        || (!utun_interfaces().contains(interface)).then_some(()),
+    );
 }
 
 #[cfg(target_os = "macos")]
