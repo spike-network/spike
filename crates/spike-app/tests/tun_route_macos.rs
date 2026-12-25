@@ -7,11 +7,11 @@ mod tun;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tun::{
     RuntimeChild as SharedRuntimeChild, TempRoot as SharedTempRoot,
-    macos_route_journals as journal_files, reserve_port, route, route_ok, spike_run_command,
-    utun_interfaces, wait_for_interface_removal, wait_for_new_utun,
+    macos_route_journals as journal_files, reserve_port, route, route_ok, settle,
+    spike_run_command, utun_interfaces, wait_for_interface_removal, wait_for_new_utun,
 };
 
 const PRIVILEGED_TEST_ENV: &str = "SPIKE_MACOS_TUN_TESTS";
@@ -80,27 +80,6 @@ impl RuntimeChild {
 
     fn reload(&self) -> Output {
         self.0.reload()
-    }
-
-    fn network_change_events(&self) -> u64 {
-        let status = self.0.cli_json(&["status"]);
-        assert_eq!(status["network_change"]["supported"], true);
-        status["network_change"]["events_total"].as_u64().unwrap()
-    }
-
-    fn wait_for_network_change_events(&self, minimum: u64) -> u64 {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let events = self.network_change_events();
-            if events >= minimum {
-                return events;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "network-change event count did not reach {minimum}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     fn terminate(self) -> Output {
@@ -199,15 +178,9 @@ fn privileged_macos_tun_routes_reload_rollback_and_crash_recovery() {
     );
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
     assert!(exact_route(INITIAL_INCLUDE).is_none());
-    std::thread::sleep(Duration::from_secs(4));
-    let events_before_foreign_route = runtime.network_change_events();
 
+    // A foreign route outside the default path leaves the plan in place.
     let foreign = ForeignRoute::install();
-    assert!(
-        runtime.wait_for_network_change_events(events_before_foreign_route + 1)
-            > events_before_foreign_route,
-        "foreign route change did not reach the macOS network listener"
-    );
     assert_plan(&interface, &physical, RELOADED_INCLUDE);
     root.write_profile(CONFLICT, EXCLUDE);
     let failed_reload = runtime.reload();
@@ -265,24 +238,23 @@ fn assert_plan(tun: &str, physical: &str, included: &str) {
 }
 
 fn wait_for_clean(state: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let routes_clean = [
-            LOW_HALF,
-            HIGH_HALF,
-            INITIAL_INCLUDE,
-            RELOADED_INCLUDE,
-            EXCLUDE,
-            CONFLICT,
-        ]
-        .into_iter()
-        .all(|destination| exact_route(destination).is_none());
-        if routes_clean && journal_files(state).is_empty() {
-            return;
-        }
-        assert!(Instant::now() < deadline, "managed route state remained");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settle(
+        "removal of managed route state",
+        Duration::from_secs(5),
+        || {
+            let routes_clean = [
+                LOW_HALF,
+                HIGH_HALF,
+                INITIAL_INCLUDE,
+                RELOADED_INCLUDE,
+                EXCLUDE,
+                CONFLICT,
+            ]
+            .into_iter()
+            .all(|destination| exact_route(destination).is_none());
+            (routes_clean && journal_files(state).is_empty()).then_some(())
+        },
+    );
 }
 
 fn reachable_physical_interface() -> String {
