@@ -1,4 +1,4 @@
-const WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
+const WORKFLOW: &str = include_str!("../../.github/workflows/ci.yml");
 
 #[test]
 fn ci_runs_the_large_router_baseline_in_release_mode() {

@@ -1,6 +1,6 @@
 //! Static trigger contract for the reference interoperability workflow.
 
-const WORKFLOW: &str = include_str!("../.github/workflows/interop.yml");
+const WORKFLOW: &str = include_str!("../../.github/workflows/interop.yml");
 
 #[test]
 fn interop_runs_only_when_manually_dispatched() {

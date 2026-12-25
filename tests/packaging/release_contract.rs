@@ -1,8 +1,8 @@
 //! Static contracts for the tag-driven and manually retriggered Linux release workflow.
 
-const WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
-const PACKAGER: &str = include_str!("../scripts/package-release.sh");
-const ENSURE_RUSTUP: &str = include_str!("../scripts/ci-ensure-rustup.sh");
+const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
+const PACKAGER: &str = include_str!("../../scripts/package-release.sh");
+const ENSURE_RUSTUP: &str = include_str!("../../scripts/ci-ensure-rustup.sh");
 
 #[test]
 fn workflow_builds_both_supported_linux_architectures_from_tags() {

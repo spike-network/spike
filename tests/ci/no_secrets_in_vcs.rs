@@ -64,7 +64,7 @@ fn collect_versioned_text_files(root: &Path) -> Vec<PathBuf> {
 #[test]
 fn source_tree_has_no_banned_subscription_markers() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let self_abs = root.join("tests/no_secrets_in_vcs.rs");
+    let self_abs = root.join("tests/ci/no_secrets_in_vcs.rs");
 
     let files = collect_versioned_text_files(&root);
     assert!(!files.is_empty(), "expected to scan source files");
@@ -73,7 +73,7 @@ fn source_tree_has_no_banned_subscription_markers() {
     let mut hits = Vec::new();
     for path in files {
         // Do not flag this guard file itself.
-        if path == self_abs || path.ends_with("tests/no_secrets_in_vcs.rs") {
+        if path == self_abs || path.ends_with("tests/ci/no_secrets_in_vcs.rs") {
             continue;
         }
         // notes that document the policy may mention the rule without secrets;

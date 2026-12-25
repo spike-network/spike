@@ -1,14 +1,14 @@
-#[path = "support/app_tests.rs"]
+#[path = "../support/app_tests.rs"]
 mod app_tests;
 
 use app_tests::app_test_targets;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
-const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
+const HARNESS: &str = include_str!("../../scripts/interop-soak.sh");
+const BUNDLE_BUILDER: &str = include_str!("../../scripts/build-interop-soak-bundle.sh");
 const SHADOWSOCKS_TESTS: &str =
-    include_str!("../crates/spike-app/tests/interop/proxy/interop_shadowsocks.rs");
+    include_str!("../../crates/spike-app/tests/interop/proxy/interop_shadowsocks.rs");
 
 /// `suite|family|feature|test_target|test_name|workloads` entries.
 fn case_registry() -> Vec<Vec<&'static str>> {

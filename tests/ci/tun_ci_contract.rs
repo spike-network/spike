@@ -1,10 +1,10 @@
 //! Static guard for the isolated privileged TUN CI layer.
 
-#[path = "support/app_tests.rs"]
+#[path = "../support/app_tests.rs"]
 mod app_tests;
 
-const WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
-const ENDURANCE_SCRIPT: &str = include_str!("../scripts/privileged-capture-endurance.sh");
+const WORKFLOW: &str = include_str!("../../.github/workflows/ci.yml");
+const ENDURANCE_SCRIPT: &str = include_str!("../../scripts/privileged-capture-endurance.sh");
 
 /// `(target name, source)` for every privileged Linux capture test target.
 fn privileged_targets() -> Vec<(String, String)> {

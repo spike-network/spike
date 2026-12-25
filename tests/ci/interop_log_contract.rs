@@ -1,4 +1,4 @@
-const INTEROP_SUPPORT: &str = include_str!("../crates/spike-app/tests/support/interop.rs");
+const INTEROP_SUPPORT: &str = include_str!("../../crates/spike-app/tests/support/interop.rs");
 
 #[test]
 fn reference_container_logs_are_bounded() {

@@ -6,7 +6,7 @@ use spike_core::runtime::{
 #[test]
 fn native_control_api_v1_matches_the_committed_contract() {
     let expected: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/control-api-v1.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/control-api-v1.json")).unwrap();
     let actual = serde_json::to_value(ControlApiInfo::current()).unwrap();
 
     assert_eq!(actual, expected);

@@ -1,8 +1,8 @@
 //! Static contract checks for the production container image.
 
-const DOCKERFILE: &str = include_str!("../Dockerfile");
-const DOCKERIGNORE: &str = include_str!("../.dockerignore");
-const CI: &str = include_str!("../.github/workflows/ci.yml");
+const DOCKERFILE: &str = include_str!("../../Dockerfile");
+const DOCKERIGNORE: &str = include_str!("../../.dockerignore");
+const CI: &str = include_str!("../../.github/workflows/ci.yml");
 
 fn build_arg(name: &str) -> &str {
     DOCKERFILE

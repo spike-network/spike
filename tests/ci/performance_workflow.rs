@@ -1,6 +1,6 @@
 #[test]
 fn performance_workflow_compares_same_runner_baselines() {
-    let workflow = include_str!("../.github/workflows/performance.yml");
+    let workflow = include_str!("../../.github/workflows/performance.yml");
     assert!(workflow.contains("workflow_dispatch:"));
     assert!(!workflow.contains("pull_request:"));
     assert!(!workflow.contains("\n  push:"));

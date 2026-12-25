@@ -1,8 +1,8 @@
 //! Static contract checks for the production systemd packaging.
 
-const UNIT: &str = include_str!("../packaging/systemd/spike.service");
-const SYSUSERS: &str = include_str!("../packaging/systemd/spike.sysusers");
-const TMPFILES: &str = include_str!("../packaging/systemd/spike.tmpfiles");
+const UNIT: &str = include_str!("../../packaging/systemd/spike.service");
+const SYSUSERS: &str = include_str!("../../packaging/systemd/spike.sysusers");
+const TMPFILES: &str = include_str!("../../packaging/systemd/spike.tmpfiles");
 
 fn setting(section: &str, key: &str) -> Option<&'static str> {
     let header = format!("[{section}]");

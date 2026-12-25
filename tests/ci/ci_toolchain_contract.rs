@@ -1,18 +1,24 @@
 use std::collections::BTreeSet;
 
-const CI: &str = include_str!("../.github/workflows/ci.yml");
+const CI: &str = include_str!("../../.github/workflows/ci.yml");
 const WORKFLOWS: [(&str, &str); 4] = [
     ("ci", CI),
-    ("interop", include_str!("../.github/workflows/interop.yml")),
+    (
+        "interop",
+        include_str!("../../.github/workflows/interop.yml"),
+    ),
     (
         "performance",
-        include_str!("../.github/workflows/performance.yml"),
+        include_str!("../../.github/workflows/performance.yml"),
     ),
-    ("release", include_str!("../.github/workflows/release.yml")),
+    (
+        "release",
+        include_str!("../../.github/workflows/release.yml"),
+    ),
 ];
-const MANIFEST: &str = include_str!("../Cargo.toml");
-const TOOLCHAIN: &str = include_str!("../rust-toolchain.toml");
-const UI_PACKAGE: &str = include_str!("../ui/package.json");
+const MANIFEST: &str = include_str!("../../Cargo.toml");
+const TOOLCHAIN: &str = include_str!("../../rust-toolchain.toml");
+const UI_PACKAGE: &str = include_str!("../../ui/package.json");
 
 fn version(value: &str) -> Vec<u32> {
     value

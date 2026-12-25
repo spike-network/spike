@@ -396,3 +396,87 @@ panic = "unwind"
 [profile.fast-release-ffi]
 inherits = "fast-release"
 panic = "unwind"
+
+[[test]]
+name = "ci_toolchain_contract"
+path = "tests/ci/ci_toolchain_contract.rs"
+
+[[test]]
+name = "fault_injection_harness_contract"
+path = "tests/ci/fault_injection_harness_contract.rs"
+
+[[test]]
+name = "interop_ci_contract"
+path = "tests/ci/interop_ci_contract.rs"
+
+[[test]]
+name = "interop_log_contract"
+path = "tests/ci/interop_log_contract.rs"
+
+[[test]]
+name = "no_secrets_in_vcs"
+path = "tests/ci/no_secrets_in_vcs.rs"
+
+[[test]]
+name = "performance_ci_contract"
+path = "tests/ci/performance_ci_contract.rs"
+
+[[test]]
+name = "performance_workflow"
+path = "tests/ci/performance_workflow.rs"
+
+[[test]]
+name = "soak_harness_contract"
+path = "tests/ci/soak_harness_contract.rs"
+
+[[test]]
+name = "tun_ci_contract"
+path = "tests/ci/tun_ci_contract.rs"
+
+[[test]]
+name = "build_profile_contract"
+path = "tests/packaging/build_profile_contract.rs"
+
+[[test]]
+name = "container_contract"
+path = "tests/packaging/container_contract.rs"
+
+[[test]]
+name = "release_contract"
+path = "tests/packaging/release_contract.rs"
+
+[[test]]
+name = "systemd_contract"
+path = "tests/packaging/systemd_contract.rs"
+
+[[test]]
+name = "capability_inventory"
+path = "tests/library/capability_inventory.rs"
+
+[[test]]
+name = "control_api_contract"
+path = "tests/library/control_api_contract.rs"
+
+[[test]]
+name = "control_connection_trace"
+path = "tests/library/control_connection_trace.rs"
+
+[[test]]
+name = "control_crate_compat"
+path = "tests/library/control_crate_compat.rs"
+
+[[test]]
+name = "profile_modules"
+path = "tests/library/profile_modules.rs"
+
+[[test]]
+name = "router_performance"
+path = "tests/library/router_performance.rs"
+
+[[test]]
+name = "surge_parity"
+path = "tests/library/surge_parity.rs"
+
+[[test]]
+name = "transport_boundary"
+path = "tests/library/transport_boundary.rs"

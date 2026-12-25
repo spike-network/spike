@@ -21,7 +21,7 @@ Status: Accepted
 
 ## Enforcement
 
-- `tests/no_secrets_in_vcs.rs`：通过 `git ls-files` 只扫描已跟踪文件（不会读取本机
+- `tests/ci/no_secrets_in_vcs.rs`：通过 `git ls-files` 只扫描已跟踪文件（不会读取本机
   被 ignore 的真实配置），并覆盖 `.conf`、`.dconf`、`.sgmodule`、`.spp` 等
   profile 格式；高风险域名/标记命中即 fail。
 - 若误提交：立刻改密/轮换订阅，并 `git filter-repo` / `filter-branch` 清洗历史后 `gc --prune=now`。

@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const MANIFEST: &str = include_str!("../Cargo.toml");
-const APP_MANIFEST: &str = include_str!("../crates/spike-app/Cargo.toml");
-const BUILD_SCRIPT: &str = include_str!("../crates/spike-app/build.rs");
+const MANIFEST: &str = include_str!("../../Cargo.toml");
+const APP_MANIFEST: &str = include_str!("../../crates/spike-app/Cargo.toml");
+const BUILD_SCRIPT: &str = include_str!("../../crates/spike-app/build.rs");
 
 #[test]
 fn state_crate_depends_only_on_profile() {
-    let manifest = include_str!("../crates/spike-state/Cargo.toml");
+    let manifest = include_str!("../../crates/spike-state/Cargo.toml");
     assert!(manifest.contains("spike-profile = { path = \"../spike-profile\" }"));
     for forbidden in ["spike-core", "spike-app", "spike-transport", "build ="] {
         assert!(
