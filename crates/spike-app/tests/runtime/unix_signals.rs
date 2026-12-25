@@ -10,7 +10,6 @@ use runtime::{ChildGuard as SharedChildGuard, TempRoot, reserve_port, spike_comm
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Command, ExitStatus, Stdio};
-use std::thread;
 use std::time::Duration;
 
 /// Logged once listeners are closed and the remaining connections are
@@ -273,34 +272,6 @@ fn second_sigint_forces_an_immediate_exit() {
     assert!(
         logs.contains("forced=true"),
         "missing forced shutdown log:\n{logs}"
-    );
-    drop(tunnel);
-    drop(upstream);
-}
-
-#[test]
-fn shutdown_cancels_idle_connections_without_waiting_for_the_deadline() {
-    let port = reserve_port();
-    let mut runtime = start_runtime(port, &[]);
-    wait_for_listener(&mut runtime, port);
-    let (tunnel, upstream) = open_active_tunnel(port);
-    // The runtime classifies a connection as idle from its own monotonic
-    // clock once it has carried no bytes for the fixed one-second shutdown
-    // threshold; a separate process offers no clock to advance, so the
-    // tunnel has to sit quiet for real.
-    thread::sleep(Duration::from_millis(1_100));
-
-    send_signal(&runtime.child, "TERM");
-    let status = wait_for_exit(
-        &mut runtime.child,
-        Duration::from_secs(1),
-        "idle connection was not cancelled before the SIGTERM deadline",
-    );
-    assert!(status.success(), "idle shutdown exit failed: {status}");
-    let logs = runtime.read_logs();
-    assert!(
-        logs.contains("cancelled_idle=1"),
-        "missing idle cancellation log:\n{logs}"
     );
     drop(tunnel);
     drop(upstream);

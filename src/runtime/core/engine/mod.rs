@@ -1537,37 +1537,19 @@ async fn run_with_shutdown_source(
         );
     }
 
-    let active = connection_tasks.len();
-    let connections = conn_log
-        .cancel_idle_for_shutdown(SHUTDOWN_IDLE_THRESHOLD)
-        .await;
-    info!(
-        signal = signal_name,
-        live = connections.live,
-        idle = connections.idle,
-        recently_active = connections.recently_active,
-        untracked = active.saturating_sub(connections.live),
-        cancelled_idle = connections.cancelled_idle,
-        idle_threshold_ms = SHUTDOWN_IDLE_THRESHOLD.as_millis(),
-        "shutdown connection classes"
-    );
-    let stats = drain_connection_tasks(&mut connection_tasks, shutdown_grace, async {
-        if let Some(forced) = editor_forced_shutdown {
-            return Ok(forced);
-        }
-        shutdown_source.recv_force().await
-    })
+    shutdown_connections(
+        &mut connection_tasks,
+        &conn_log,
+        signal_name,
+        shutdown_grace,
+        async {
+            if let Some(forced) = editor_forced_shutdown {
+                return Ok(forced);
+            }
+            shutdown_source.recv_force().await
+        },
+    )
     .await?;
-    info!(
-        signal = signal_name,
-        active,
-        drained = stats.drained,
-        aborted = stats.aborted,
-        forced = stats.forced_by.is_some(),
-        forced_by = stats.forced_by.map(ShutdownSignal::as_str),
-        deadline_seconds = shutdown_grace.as_secs_f64(),
-        "shutdown connection drain complete"
-    );
     conn_log
         .runtime_metrics()
         .flush_traffic_history(crate::runtime::stats::unix_time_millis())
@@ -1594,6 +1576,49 @@ async fn run_with_shutdown_source(
     route_rollback?;
     tproxy_rollback?;
     Ok(())
+}
+
+/// Ends the connections left once the listeners close: those idle for
+/// [`SHUTDOWN_IDLE_THRESHOLD`] are cancelled at once, and the rest get until
+/// `deadline`, or a forced shutdown, to finish before they are aborted. Both
+/// steps are logged, the classes before the drain starts, under the engine's
+/// target.
+async fn shutdown_connections<F>(
+    tasks: &mut JoinSet<()>,
+    conn_log: &ConnectionLog,
+    signal_name: &str,
+    deadline: Duration,
+    force_shutdown: F,
+) -> Result<DrainStats>
+where
+    F: Future<Output = Result<ShutdownSignal>>,
+{
+    let active = tasks.len();
+    let connections = conn_log
+        .cancel_idle_for_shutdown(SHUTDOWN_IDLE_THRESHOLD)
+        .await;
+    info!(
+        signal = signal_name,
+        live = connections.live,
+        idle = connections.idle,
+        recently_active = connections.recently_active,
+        untracked = active.saturating_sub(connections.live),
+        cancelled_idle = connections.cancelled_idle,
+        idle_threshold_ms = SHUTDOWN_IDLE_THRESHOLD.as_millis(),
+        "shutdown connection classes"
+    );
+    let stats = drain_connection_tasks(tasks, deadline, force_shutdown).await?;
+    info!(
+        signal = signal_name,
+        active,
+        drained = stats.drained,
+        aborted = stats.aborted,
+        forced = stats.forced_by.is_some(),
+        forced_by = stats.forced_by.map(ShutdownSignal::as_str),
+        deadline_seconds = deadline.as_secs_f64(),
+        "shutdown connection drain complete"
+    );
+    Ok(stats)
 }
 
 fn dashboard_assets_for_plan(

@@ -295,6 +295,85 @@ async fn drain_waits_for_connections_that_finish_before_deadline() {
     assert!(tasks.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_cancels_idle_connections_without_waiting_for_the_deadline() {
+    let conn_log = ConnectionLog::new(16);
+    let mut idle = conn_log
+        .start(
+            "127.0.0.1:1000".into(),
+            "idle.example".into(),
+            443,
+            "DIRECT".into(),
+            "connect",
+        )
+        .await;
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let _ = idle.run(std::future::pending::<Result<()>>()).await;
+    });
+    // Quiet for exactly the shutdown threshold: idle, not recently active.
+    tokio::time::advance(SHUTDOWN_IDLE_THRESHOLD).await;
+
+    let stats = shutdown_connections(
+        &mut tasks,
+        &conn_log,
+        ShutdownSignal::Sigterm.as_str(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    // Aborted at the deadline it would count as aborted, not drained.
+    assert_eq!(
+        stats,
+        DrainStats {
+            drained: 1,
+            aborted: 0,
+            forced_by: None,
+        }
+    );
+    assert!(tasks.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_lets_recently_active_connections_run_until_the_deadline() {
+    let conn_log = ConnectionLog::new(16);
+    let mut active = conn_log
+        .start(
+            "127.0.0.1:1001".into(),
+            "active.example".into(),
+            443,
+            "DIRECT".into(),
+            "connect",
+        )
+        .await;
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let _ = active.run(std::future::pending::<Result<()>>()).await;
+    });
+
+    let stats = shutdown_connections(
+        &mut tasks,
+        &conn_log,
+        ShutdownSignal::Sigterm.as_str(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        stats,
+        DrainStats {
+            drained: 0,
+            aborted: 1,
+            forced_by: None,
+        }
+    );
+    assert!(tasks.is_empty());
+}
+
 #[tokio::test]
 async fn drain_aborts_connections_left_at_deadline() {
     let mut tasks = JoinSet::new();
