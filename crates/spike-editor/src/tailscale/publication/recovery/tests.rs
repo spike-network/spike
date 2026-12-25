@@ -986,13 +986,16 @@ fn held(fixture: &Fixture) -> EditorTailscaleJournalState {
 }
 
 #[tokio::test]
-async fn abrupt_exit_at_any_point_of_a_save_leaves_a_recoverable_journal() {
+async fn abrupt_exit_at_each_durable_boundary_of_a_save_leaves_a_recoverable_journal() {
     use EditorTailscaleJournalState::{InUse, InvalidJournal};
     let reference = Fixture::new();
     let original = prepared_fixture(&reference).await.5;
-    let run = |delay: Option<std::time::Duration>| {
+    // A child runs the whole save and exits at the boundary `at` names (`all`
+    // passes every one): each step the save takes, each journal write and
+    // each cancellation check inside an identity step.
+    let run = |at: &str| {
         let fixture = Fixture::new();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 format!(
                     "{}::restart_inspection_after_process_exit_preserves_unconfirmed_publication",
@@ -1003,60 +1006,67 @@ async fn abrupt_exit_at_any_point_of_a_save_leaves_a_recoverable_journal() {
             ])
             .env("SPIKE_PUBLICATION_EXIT_TEST_ROOT", &fixture.parent)
             .env("SPIKE_PUBLICATION_EXIT_TEST_PHASE", "sweep")
+            .env("SPIKE_PUBLICATION_EXIT_TEST_AT", at)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()
+            .status()
             .unwrap();
-        let ready = fixture.parent.join("sweep-ready");
-        while !ready.exists() {
-            assert!(child.try_wait().unwrap().is_none());
-            std::thread::sleep(std::time::Duration::from_micros(200));
-        }
-        let started = std::time::Instant::now();
-        if let Some(delay) = delay {
-            std::thread::sleep(delay);
-            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGKILL) };
-        }
-        let status = child.wait().unwrap();
-        (fixture, status, started.elapsed())
+        assert_eq!(status.code(), Some(73), "{at}");
+        fixture
     };
-    let (_, status, span) = run(None);
-    assert_eq!(status.code(), Some(73));
-    let points = 24;
+    let boundaries: usize = {
+        let fixture = run("all");
+        std::fs::read_to_string(fixture.parent.join("sweep-boundaries"))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
     let mut states = std::collections::BTreeSet::new();
-    for point in 0..=points {
-        let delay = span * point / points;
-        let (fixture, _, _) = run(Some(delay));
+    for at in 0..boundaries {
+        let fixture = run(&at.to_string());
         let inspections = released(&fixture);
-        assert!(inspections.len() <= 1, "{delay:?}");
+        assert!(inspections.len() <= 1, "{at}");
         let Some(inspection) = inspections.into_iter().next() else {
             states.insert("none".to_owned());
             continue;
         };
-        assert!(
-            !matches!(inspection.state, InUse | InvalidJournal),
-            "{delay:?}"
-        );
-        assert_eq!(state(&fixture), inspection.state, "{delay:?}");
+        assert!(!matches!(inspection.state, InUse | InvalidJournal), "{at}");
+        assert_eq!(state(&fixture), inspection.state, "{at}");
         let journal = journal_path(&fixture, &inspection.id);
         if std::fs::metadata(journal).unwrap().len() == 0 {
             // Exit between creating and populating the journal.
-            assert!(inspection.can_discard_unpublished, "{delay:?}");
+            assert!(inspection.can_discard_unpublished, "{at}");
             states.insert("empty".to_owned());
         } else {
             states.insert(format!("{:?}", inspection.state));
         }
         if inspection.can_discard_unpublished {
-            assert!(discarded(&fixture, &inspection.id), "{delay:?}");
+            assert!(discarded(&fixture, &inspection.id), "{at}");
             assert_eq!(
                 std::fs::read_to_string(fixture.parent.join("Owner.conf")).unwrap(),
                 original,
-                "{delay:?}"
+                "{at}"
             );
         }
     }
-    // The sweep must reach beyond the first durable step.
-    assert!(states.len() > 1, "{states:?}");
+    // Every state a save passes through is reached, and each recovers.
+    assert_eq!(
+        states,
+        std::collections::BTreeSet::from(
+            [
+                "none",
+                "empty",
+                "OriginalSources",
+                "SourceChanged",
+                "CandidateSourcesUnconfirmed",
+                "RegistrationUnconfirmed",
+                "RuntimeCommitUnconfirmed",
+                "SelectionExchangeUnconfirmed",
+                "SaveCommitUnconfirmed",
+            ]
+            .map(str::to_owned)
+        )
+    );
 }
 
 #[tokio::test]
@@ -1077,9 +1087,8 @@ async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication
             std::mem::ManuallyDrop::new(PublicationHarness::with_fixture(fixture).await);
         let h = &mut *h_guard;
         let phase = std::env::var(CHILD_PHASE).unwrap();
-        if phase == "sweep" {
-            std::fs::write(h.fixture.parent.join("sweep-ready"), b"").unwrap();
-        }
+        let exit_boundary = crate::tailscale::publication::exit_boundary;
+        exit_boundary();
         let preview = "1".repeat(32);
         h.open_journal(&preview);
         match phase.as_str() {
@@ -1090,17 +1099,21 @@ async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication
                 h.register_and_publish();
                 h.prepare_commit(7, b"mock-profile");
                 let config = tests::tailscale_config!(&h.text);
-                let candidate = h
+                let binding = h
                     .registration
                     .as_ref()
                     .unwrap()
                     .prepare_runtime_binding(&h.owner, &config, &h.fixture.active.state_dir)
-                    .unwrap()
+                    .unwrap();
+                exit_boundary();
+                let candidate = binding
                     .bind(&h.owner, &config, &h.fixture.active.state_dir)
                     .unwrap();
+                exit_boundary();
                 h.exchange_selection();
                 let active = h.fixture.parent.join("Active.conf");
                 std::fs::write(&active, b"[Rule]\nFINAL,DIRECT\n").unwrap();
+                exit_boundary();
                 let files = h.candidate_files.as_ref().unwrap();
                 let registration = h.registration.as_mut().unwrap();
                 h.journal
@@ -1112,13 +1125,25 @@ async fn restart_inspection_after_process_exit_preserves_unconfirmed_publication
                         &h.plan,
                         files,
                         (&active, 7),
-                        &|| Ok(()),
+                        &|| {
+                            exit_boundary();
+                            Ok(())
+                        },
                     )
                     .unwrap();
+                exit_boundary();
                 assert!(registration.rollback().is_err());
                 assert!(registration.discard().is_err());
                 candidate.state_directory(&h.fixture.active).unwrap();
                 assert_eq!(held(&h.fixture), EditorTailscaleJournalState::InUse);
+                if phase == "sweep" {
+                    let passed = exit_boundary();
+                    std::fs::write(
+                        h.fixture.parent.join("sweep-boundaries"),
+                        passed.to_string(),
+                    )
+                    .unwrap();
+                }
                 // Keep the committed registration and its leases alive at abrupt exit.
                 unsafe { libc::_exit(73) }
             }

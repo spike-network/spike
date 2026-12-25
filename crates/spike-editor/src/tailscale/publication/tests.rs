@@ -134,6 +134,7 @@ impl PublicationHarness {
 
     pub(crate) fn open_journal(&mut self, preview: &str) -> String {
         self.create_unpopulated_journal(preview);
+        super::exit_boundary();
         let journal = self.journal.as_mut().unwrap();
         journal.populate().unwrap();
         let id = journal.id().unwrap().to_owned();
@@ -185,9 +186,11 @@ impl PublicationHarness {
             assert_eq!(self.candidates.len(), 1);
             std::fs::rename(&self.owner, &held).unwrap();
             self.held_original = Some(held);
+            super::exit_boundary();
         }
         for file in &self.candidates {
             std::fs::rename(&file.path, &file.target).unwrap();
+            super::exit_boundary();
         }
     }
 
@@ -198,7 +201,9 @@ impl PublicationHarness {
             &self.transaction,
         )
         .unwrap();
+        super::exit_boundary();
         registration.populate(&self.staged).unwrap();
+        super::exit_boundary();
         self.journal
             .as_mut()
             .unwrap()
@@ -228,6 +233,7 @@ impl PublicationHarness {
     pub(crate) fn exchange_selection(&mut self) {
         let registration = self.registration.as_mut().unwrap();
         let handoff = registration.prepare_previous_runtime_handoff().unwrap();
+        super::exit_boundary();
         self.journal
             .as_mut()
             .unwrap()
@@ -236,7 +242,10 @@ impl PublicationHarness {
                 &handoff,
                 &self.plan,
                 self.candidate_files.as_ref().unwrap(),
-                &|| Ok(()),
+                &|| {
+                    super::exit_boundary();
+                    Ok(())
+                },
             )
             .unwrap();
         self.handoff = Some(handoff);

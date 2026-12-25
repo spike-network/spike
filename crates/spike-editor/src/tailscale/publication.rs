@@ -1024,6 +1024,8 @@ impl PreparedPublication {
             .sync_all()
             .map_err(|_| anyhow!("Sync publication metadata failed"))?;
         self.sync_directories()?;
+        #[cfg(all(test, unix))]
+        exit_boundary();
         self.verify()
     }
 
@@ -1071,6 +1073,23 @@ impl PreparedPublication {
         self.cleaned = true;
         Ok(())
     }
+}
+
+/// A durable boundary of a save for the abrupt-exit sweep. With
+/// `SPIKE_PUBLICATION_EXIT_TEST_AT` set the process counts the boundaries it
+/// passes and returns how many; set to a number it exits at that boundary
+/// without running destructors, leaving what the save made durable so far.
+#[cfg(all(test, unix))]
+pub(crate) fn exit_boundary() -> usize {
+    static PASSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(at) = std::env::var_os("SPIKE_PUBLICATION_EXIT_TEST_AT") else {
+        return 0;
+    };
+    let passed = PASSED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if at.to_str().and_then(|at| at.parse().ok()) == Some(passed) {
+        unsafe { libc::_exit(73) }
+    }
+    passed + 1
 }
 
 #[cfg(all(test, unix))]
