@@ -780,6 +780,7 @@ growth and a failing workload can be correlated without parsing console text.
 3. Wait for the service-specific readiness condition before exercising Spike.
 4. Keep the `DockerService` guard in scope and call `stop()` when the test needs to assert captured logs. Panic paths are still cleaned by `Drop`.
 5. Put Docker tests behind the `interop-tests` feature and mark them ignored. Run them explicitly from a dedicated Linux job; do not add registry access to the default test job.
+6. Put a new suite under `crates/spike-app/tests/interop/proxy/` for a proxy protocol or `interop/tunnel/` for a tunnel, and declare it as a `[[test]]` in `crates/spike-app/Cargo.toml`. The declared name is the `--test` target the jobs and soak registry use.
 
 ## Runtime controls
 

@@ -128,3 +128,287 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 [[bench]]
 name = "relay_throughput"
 harness = false
+
+[[test]]
+name = "capture_plan_cli"
+path = "tests/capture/capture_plan_cli.rs"
+
+[[test]]
+name = "capture_recovery_cli"
+path = "tests/capture/capture_recovery_cli.rs"
+
+[[test]]
+name = "dns_hijack"
+path = "tests/capture/dns_hijack.rs"
+
+[[test]]
+name = "tproxy_cli"
+path = "tests/capture/tproxy_cli.rs"
+
+[[test]]
+name = "tproxy_linux"
+path = "tests/capture/tproxy_linux.rs"
+
+[[test]]
+name = "tun_cli"
+path = "tests/capture/tun_cli.rs"
+
+[[test]]
+name = "tun_device_linux"
+path = "tests/capture/tun_device_linux.rs"
+
+[[test]]
+name = "tun_dns_linux"
+path = "tests/capture/tun_dns_linux.rs"
+
+[[test]]
+name = "tun_loop_linux"
+path = "tests/capture/tun_loop_linux.rs"
+
+[[test]]
+name = "tun_macos"
+path = "tests/capture/tun_macos.rs"
+
+[[test]]
+name = "tun_route_linux"
+path = "tests/capture/tun_route_linux.rs"
+
+[[test]]
+name = "tun_route_macos"
+path = "tests/capture/tun_route_macos.rs"
+
+[[test]]
+name = "tun_tcp_linux"
+path = "tests/capture/tun_tcp_linux.rs"
+
+[[test]]
+name = "tun_udp_linux"
+path = "tests/capture/tun_udp_linux.rs"
+
+[[test]]
+name = "connection_cli"
+path = "tests/control/connection_cli.rs"
+
+[[test]]
+name = "control_bind"
+path = "tests/control/control_bind.rs"
+
+[[test]]
+name = "control_cors"
+path = "tests/control/control_cors.rs"
+
+[[test]]
+name = "control_tls"
+path = "tests/control/control_tls.rs"
+
+[[test]]
+name = "control_ui"
+path = "tests/control/control_ui.rs"
+
+[[test]]
+name = "control_unix"
+path = "tests/control/control_unix.rs"
+
+[[test]]
+name = "refresh_model"
+path = "tests/control/refresh_model.rs"
+
+[[test]]
+name = "spike_api"
+path = "tests/control/spike_api.rs"
+
+[[test]]
+name = "status_cli"
+path = "tests/control/status_cli.rs"
+
+[[test]]
+name = "device_control"
+path = "tests/policy/device_control.rs"
+
+[[test]]
+name = "dns_cli"
+path = "tests/policy/dns_cli.rs"
+
+[[test]]
+name = "fake_ip_reload"
+path = "tests/policy/fake_ip_reload.rs"
+
+[[test]]
+name = "geoip_cli"
+path = "tests/policy/geoip_cli.rs"
+
+[[test]]
+name = "group_cli"
+path = "tests/policy/group_cli.rs"
+
+[[test]]
+name = "group_state"
+path = "tests/policy/group_state.rs"
+
+[[test]]
+name = "management_cli"
+path = "tests/policy/management_cli.rs"
+
+[[test]]
+name = "provider_refresh"
+path = "tests/policy/provider_refresh.rs"
+
+[[test]]
+name = "remote_include"
+path = "tests/policy/remote_include.rs"
+
+[[test]]
+name = "rule_cli"
+path = "tests/policy/rule_cli.rs"
+
+[[test]]
+name = "http_inspect"
+path = "tests/proxy/http_inspect.rs"
+
+[[test]]
+name = "http_persistence"
+path = "tests/proxy/http_persistence.rs"
+
+[[test]]
+name = "http_upgrade"
+path = "tests/proxy/http_upgrade.rs"
+
+[[test]]
+name = "listener_security"
+path = "tests/proxy/listener_security.rs"
+
+[[test]]
+name = "port_forwarding"
+path = "tests/proxy/port_forwarding.rs"
+
+[[test]]
+name = "proxy_auth"
+path = "tests/proxy/proxy_auth.rs"
+
+[[test]]
+name = "reject_extensions"
+path = "tests/proxy/reject_extensions.rs"
+
+[[test]]
+name = "compat_cli"
+path = "tests/runtime/compat_cli.rs"
+
+[[test]]
+name = "doctor_cli"
+path = "tests/runtime/doctor_cli.rs"
+
+[[test]]
+name = "effective_cli"
+path = "tests/runtime/effective_cli.rs"
+
+[[test]]
+name = "logging_cli"
+path = "tests/runtime/logging_cli.rs"
+
+[[test]]
+name = "reload_cli"
+path = "tests/runtime/reload_cli.rs"
+
+[[test]]
+name = "run_precedence"
+path = "tests/runtime/run_precedence.rs"
+
+[[test]]
+name = "runtime_boundaries"
+path = "tests/runtime/runtime_boundaries.rs"
+
+[[test]]
+name = "runtime_limits"
+path = "tests/runtime/runtime_limits.rs"
+
+[[test]]
+name = "unix_signals"
+path = "tests/runtime/unix_signals.rs"
+
+[[test]]
+name = "version_cli"
+path = "tests/runtime/version_cli.rs"
+
+[[test]]
+name = "interop_dns"
+path = "tests/interop/interop_dns.rs"
+
+[[test]]
+name = "interop_external"
+path = "tests/interop/interop_external.rs"
+
+[[test]]
+name = "interop_harness"
+path = "tests/interop/interop_harness.rs"
+
+[[test]]
+name = "interop_anytls"
+path = "tests/interop/proxy/interop_anytls.rs"
+
+[[test]]
+name = "interop_h2_connect"
+path = "tests/interop/proxy/interop_h2_connect.rs"
+
+[[test]]
+name = "interop_h2_connect_udp"
+path = "tests/interop/proxy/interop_h2_connect_udp.rs"
+
+[[test]]
+name = "interop_hysteria2"
+path = "tests/interop/proxy/interop_hysteria2.rs"
+
+[[test]]
+name = "interop_mtproto"
+path = "tests/interop/proxy/interop_mtproto.rs"
+
+[[test]]
+name = "interop_shadow_tls"
+path = "tests/interop/proxy/interop_shadow_tls.rs"
+
+[[test]]
+name = "interop_shadowsocks"
+path = "tests/interop/proxy/interop_shadowsocks.rs"
+
+[[test]]
+name = "interop_snell"
+path = "tests/interop/proxy/interop_snell.rs"
+
+[[test]]
+name = "interop_snell_v6"
+path = "tests/interop/proxy/interop_snell_v6.rs"
+
+[[test]]
+name = "interop_standard_proxy"
+path = "tests/interop/proxy/interop_standard_proxy.rs"
+
+[[test]]
+name = "interop_trojan"
+path = "tests/interop/proxy/interop_trojan.rs"
+
+[[test]]
+name = "interop_tuic"
+path = "tests/interop/proxy/interop_tuic.rs"
+
+[[test]]
+name = "interop_vmess"
+path = "tests/interop/proxy/interop_vmess.rs"
+
+[[test]]
+name = "interop_masque"
+path = "tests/interop/tunnel/interop_masque.rs"
+
+[[test]]
+name = "interop_ssh"
+path = "tests/interop/tunnel/interop_ssh.rs"
+
+[[test]]
+name = "interop_tailscale"
+path = "tests/interop/tunnel/interop_tailscale.rs"
+
+[[test]]
+name = "interop_trust_tunnel"
+path = "tests/interop/tunnel/interop_trust_tunnel.rs"
+
+[[test]]
+name = "interop_wireguard"
+path = "tests/interop/tunnel/interop_wireguard.rs"

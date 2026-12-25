@@ -1,23 +1,16 @@
 //! Static guard for the isolated privileged TUN CI layer.
 
-use std::path::Path;
+#[path = "support/app_tests.rs"]
+mod app_tests;
 
 const WORKFLOW: &str = include_str!("../.github/workflows/ci.yml");
 const ENDURANCE_SCRIPT: &str = include_str!("../scripts/privileged-capture-endurance.sh");
 
 /// `(target name, source)` for every privileged Linux capture test target.
 fn privileged_targets() -> Vec<(String, String)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/spike-app/tests");
-    let mut targets: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .filter_map(|path| {
-            let target = path.file_stem()?.to_str()?.to_owned();
-            target
-                .ends_with("_linux")
-                .then(|| (target, std::fs::read_to_string(&path).unwrap()))
-        })
+    let mut targets: Vec<_> = app_tests::app_test_targets()
+        .into_iter()
+        .filter(|(target, _)| target.ends_with("_linux"))
         .collect();
     targets.sort();
     assert!(

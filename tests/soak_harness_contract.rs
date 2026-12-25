@@ -1,10 +1,14 @@
+#[path = "support/app_tests.rs"]
+mod app_tests;
+
+use app_tests::app_test_targets;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::process::Command;
 
 const HARNESS: &str = include_str!("../scripts/interop-soak.sh");
 const BUNDLE_BUILDER: &str = include_str!("../scripts/build-interop-soak-bundle.sh");
-const SHADOWSOCKS_TESTS: &str = include_str!("../crates/spike-app/tests/interop_shadowsocks.rs");
+const SHADOWSOCKS_TESTS: &str =
+    include_str!("../crates/spike-app/tests/interop/proxy/interop_shadowsocks.rs");
 
 /// `suite|family|feature|test_target|test_name|workloads` entries.
 fn case_registry() -> Vec<Vec<&'static str>> {
@@ -26,11 +30,11 @@ fn case_registry() -> Vec<Vec<&'static str>> {
         .collect()
 }
 
-fn app_test_source(target: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/spike-app/tests")
-        .join(format!("{target}.rs"));
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+fn app_test_source(name: &str) -> String {
+    app_test_targets()
+        .into_iter()
+        .find_map(|(target, source)| (target == name).then_some(source))
+        .unwrap_or_else(|| panic!("the app manifest declares no test target `{name}`"))
 }
 
 fn readonly_value(name: &str) -> String {
@@ -192,15 +196,11 @@ fn bundled_tests_resolve_paths_at_runtime() {
         .collect();
     targets.sort_unstable();
     targets.dedup();
-    let privileged =
-        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/spike-app/tests"))
-            .unwrap()
-            .filter_map(|entry| {
-                let name = entry.unwrap().file_name().into_string().unwrap();
-                name.strip_suffix("_linux.rs")
-                    .map(|stem| format!("{stem}_linux"))
-            })
-            .collect::<Vec<_>>();
+    let privileged = app_test_targets()
+        .into_iter()
+        .map(|(target, _)| target)
+        .filter(|target| target.ends_with("_linux"))
+        .collect::<Vec<_>>();
     assert!(
         !privileged.is_empty(),
         "no privileged Linux test targets found"
