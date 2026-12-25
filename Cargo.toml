@@ -20,12 +20,12 @@ members = [
   "crates/spike-control-types",
   "crates/spike-control-client",
   "crates/spike-transport",
-  "crates/spike-shadowsocks",
-  "crates/spike-vmess",
-  "crates/spike-snell",
-  "crates/spike-trojan",
-  "crates/spike-anytls",
-  "crates/spike-quic",
+  "crates/protocols/spike-shadowsocks",
+  "crates/protocols/spike-vmess",
+  "crates/protocols/spike-snell",
+  "crates/protocols/spike-trojan",
+  "crates/protocols/spike-anytls",
+  "crates/protocols/spike-quic",
   "crates/spike-app",
   "crates/spike-apply",
   "crates/spike-ffi",
@@ -44,12 +44,12 @@ default-members = [
   "crates/spike-control-types",
   "crates/spike-control-client",
   "crates/spike-transport",
-  "crates/spike-shadowsocks",
-  "crates/spike-vmess",
-  "crates/spike-snell",
-  "crates/spike-trojan",
-  "crates/spike-anytls",
-  "crates/spike-quic",
+  "crates/protocols/spike-shadowsocks",
+  "crates/protocols/spike-vmess",
+  "crates/protocols/spike-snell",
+  "crates/protocols/spike-trojan",
+  "crates/protocols/spike-anytls",
+  "crates/protocols/spike-quic",
   "crates/spike-app",
   "crates/spike-apply",
   "crates/spike-win-service",
@@ -98,12 +98,12 @@ spike-profile-files = { path = "crates/spike-profile-files" }
 spike-state = { path = "crates/spike-state" }
 spike-control-types = { path = "crates/spike-control-types", features = ["anyhow"] }
 spike-transport = { path = "crates/spike-transport" }
-spike-shadowsocks = { path = "crates/spike-shadowsocks" }
-spike-vmess = { path = "crates/spike-vmess" }
-spike-snell = { path = "crates/spike-snell" }
-spike-trojan = { path = "crates/spike-trojan" }
-spike-anytls = { path = "crates/spike-anytls" }
-spike-quic = { path = "crates/spike-quic" }
+spike-shadowsocks = { path = "crates/protocols/spike-shadowsocks" }
+spike-vmess = { path = "crates/protocols/spike-vmess" }
+spike-snell = { path = "crates/protocols/spike-snell" }
+spike-trojan = { path = "crates/protocols/spike-trojan" }
+spike-anytls = { path = "crates/protocols/spike-anytls" }
+spike-quic = { path = "crates/protocols/spike-quic" }
 anyhow = "1"
 cap-std = "4.0.3"
 axum = "0.8.9"
@@ -272,9 +272,9 @@ windows-sys = { version = "0.61.2", features = [
 brotli = "9"
 tempfile = "3"
 criterion = "0.8"
-spike-snell = { path = "crates/spike-snell", features = ["test-support"] }
-spike-anytls = { path = "crates/spike-anytls", features = ["test-support"] }
-spike-quic = { path = "crates/spike-quic", features = ["test-support"] }
+spike-snell = { path = "crates/protocols/spike-snell", features = ["test-support"] }
+spike-anytls = { path = "crates/protocols/spike-anytls", features = ["test-support"] }
+spike-quic = { path = "crates/protocols/spike-quic", features = ["test-support"] }
 spike-transport = { path = "crates/spike-transport", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 

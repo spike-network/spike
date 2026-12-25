@@ -1,9 +1,9 @@
 [package]
-name = "spike-vmess"
+name = "spike-shadowsocks"
 publish = false
 version.workspace = true
 edition = "2024"
-description = "VMess framing and cryptography for Spike"
+description = "Shadowsocks framing and cryptography for Spike"
 license = "MIT"
 rust-version = "1.100.1"
 repository = "https://github.com/spike-network/spike"
@@ -14,19 +14,26 @@ default = []
 bench-internals = []
 
 [dependencies]
-aes = "0.9"
 anyhow = "1"
-crc32fast = "1"
-hmac = "0.13"
+aes = "0.9"
+aws-lc-rs = { version = "1", default-features = false, features = ["non-fips", "alloc", "prebuilt-nasm"] }
+base64 = "0.23"
+bytes = "1"
+chacha20 = { version = "0.10", features = ["legacy", "xchacha"] }
+cipher = "0.5"
+ctr = "0.10"
+hkdf = "0.13"
 md-5 = "0.11"
 rand = "0.10"
+rc4 = "0.2"
 ring = { version = "0.17", default-features = false }
-sha2 = "0.11"
-spike-transport = { path = "../spike-transport" }
+salsa20 = "0.11"
+sha1 = "0.11"
+spike-transport = { path = "../../spike-transport" }
 tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+blake3 = "1"
 
 [dev-dependencies]
 aes-gcm = { version = "0.11", features = ["aes"] }
 chacha20poly1305 = "0.11"
-hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

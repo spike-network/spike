@@ -1,9 +1,9 @@
 [package]
-name = "spike-snell"
+name = "spike-vmess"
 publish = false
 version.workspace = true
 edition = "2024"
-description = "Snell framing and cryptography for Spike"
+description = "VMess framing and cryptography for Spike"
 license = "MIT"
 rust-version = "1.100.1"
 repository = "https://github.com/spike-network/spike"
@@ -12,24 +12,21 @@ repository = "https://github.com/spike-network/spike"
 default = []
 # Exposes private framing/crypto hot paths for criterion benches only.
 bench-internals = []
-# Exposes raw framing only for core's protocol fixture tests.
-test-support = []
 
 [dependencies]
+aes = "0.9"
 anyhow = "1"
-blake2 = "0.11"
-bytes = "1"
-getrandom = "0.4"
+crc32fast = "1"
+hmac = "0.13"
+md-5 = "0.11"
 rand = "0.10"
 ring = { version = "0.17", default-features = false }
-spike-transport = { path = "../spike-transport" }
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+sha2 = "0.11"
+spike-transport = { path = "../../spike-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
 
 [dev-dependencies]
 aes-gcm = { version = "0.11", features = ["aes"] }
-argon2 = { version = "0.6", default-features = false, features = [
-  "alloc",
-  "password-hash",
-] }
 chacha20poly1305 = "0.11"
+hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
