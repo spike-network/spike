@@ -149,12 +149,15 @@ async fn run_reference(variable: &str, version: &str) {
             .spawn()
             .unwrap(),
     );
+    // The reference announces no readiness, so its listener is the signal.
+    // Each round only yields; the caller's timeout bounds a reference that
+    // never serves.
     loop {
         assert!(process.0.try_wait().unwrap().is_none(), "reference exited");
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
     }
     // The default (`auto`) template, then the Chromium template.
     for suffix in ["", ", client-fingerprint=chromium-155"] {
