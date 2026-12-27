@@ -8,6 +8,10 @@ use super::output::{Output, RULE, SUB_RULE, fits_line, line_of, section_name};
 use super::yaml::{Node, YamlError};
 use crate::profile::rule_schema::{domain_regex_error, geosite_category, quote_rule_value};
 
+// Match the logical-rule validation depth. YAML nesting limits do not
+// cover expressions packed into a single scalar or text-provider line.
+const MAX_LOGICAL_DEPTH: usize = 16;
+
 /// Rule types whose condition reads the same in a profile.
 const SAME: &[&str] = &[
     "DOMAIN",
@@ -253,6 +257,7 @@ fn rule(text: &str, context: &Context<'_>) -> Result<Converted, String> {
             )),
         ),
     };
+    let policy = quote_rule_value(&policy);
     let Some((kind, payload)) = matcher else {
         return Ok(Converted::Rule {
             line: format!("FINAL,{policy}"),
@@ -298,7 +303,11 @@ fn sub_rule(fields: &[&str], lists: &HashMap<String, String>) -> Result<Converte
         .and_then(|rest| rest.strip_suffix(')'))
         .ok_or("the condition must be in parentheses")?;
     Ok(Converted::Rule {
-        line: format!("SUB-RULE,({}),{list}", nested(condition)?),
+        line: format!(
+            "SUB-RULE,({}),{}",
+            nested(condition, MAX_LOGICAL_DEPTH)?,
+            quote_rule_value(list)
+        ),
         note: None,
     })
 }
@@ -343,11 +352,15 @@ fn geosite(payload: &str) -> Result<String, String> {
         return Err("negated `GEOSITE` categories are not supported".into());
     }
     geosite_category(payload)?;
-    Ok(format!("GEOSITE,{payload}"))
+    Ok(format!("GEOSITE,{}", quote_rule_value(payload)))
 }
 
 /// The profile condition of one rule, without its target.
 fn condition(kind: &str, payload: &str) -> Result<String, String> {
+    condition_at(kind, payload, MAX_LOGICAL_DEPTH)
+}
+
+fn condition_at(kind: &str, payload: &str, remaining: usize) -> Result<String, String> {
     if payload.is_empty() {
         return Err("the value is missing".into());
     }
@@ -356,7 +369,7 @@ fn condition(kind: &str, payload: &str) -> Result<String, String> {
         return Err("`GEOIP,LAN` is supported only as a rule of its own".into());
     }
     if SAME.contains(&kind) {
-        return Ok(format!("{kind},{payload}"));
+        return Ok(format!("{kind},{}", quote_rule_value(payload)));
     }
     match kind {
         "SRC-IP-CIDR" => Ok(format!("SRC-IP,{payload}")),
@@ -368,7 +381,7 @@ fn condition(kind: &str, payload: &str) -> Result<String, String> {
             other => Err(format!("unknown network `{other}`")),
         },
         "DOMAIN-REGEX" => domain_regex(payload),
-        "AND" | "OR" | "NOT" => logical(kind, payload),
+        "AND" | "OR" | "NOT" => logical(kind, payload, remaining),
         "RULE-SET" | "GEOSITE" => Err(format!("`{kind}` is supported only as a rule of its own")),
         other => Err(format!("`{other}` rules are not supported")),
     }
@@ -408,7 +421,12 @@ fn ports(kind: &str, payload: &str) -> Result<String, String> {
 }
 
 /// `AND`, `OR` and `NOT` over parenthesized rules.
-fn logical(kind: &str, payload: &str) -> Result<String, String> {
+fn logical(kind: &str, payload: &str, remaining: usize) -> Result<String, String> {
+    if remaining == 0 {
+        return Err(format!(
+            "logical rules may nest at most {MAX_LOGICAL_DEPTH} levels"
+        ));
+    }
     let inner = payload
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
@@ -420,7 +438,7 @@ fn logical(kind: &str, payload: &str) -> Result<String, String> {
             .strip_prefix('(')
             .and_then(|rest| rest.strip_suffix(')'))
             .ok_or("each rule must be in parentheses")?;
-        parts.push(format!("({})", nested(part)?));
+        parts.push(format!("({})", nested(part, remaining - 1)?));
     }
     if parts.is_empty() || (kind == "NOT" && parts.len() != 1) {
         return Err(format!("`{kind}` has the wrong number of rules"));
@@ -430,11 +448,11 @@ fn logical(kind: &str, payload: &str) -> Result<String, String> {
 
 /// A rule without its target inside a logical rule or a `SUB-RULE`
 /// condition, written without its parentheses.
-fn nested(part: &str) -> Result<String, String> {
+fn nested(part: &str, remaining: usize) -> Result<String, String> {
     let fields = split(part);
     let kind = fields[0].trim().to_ascii_uppercase();
     let payload = fields.get(1).map_or("", |payload| payload.trim());
-    let mut condition = condition(&kind, payload)?;
+    let mut condition = condition_at(&kind, payload, remaining)?;
     for option in &fields[2.min(fields.len())..] {
         match option.trim().to_ascii_lowercase().as_str() {
             "no-resolve" if RESOLVING.contains(&kind.as_str()) => condition.push_str(",no-resolve"),
@@ -445,17 +463,43 @@ fn nested(part: &str) -> Result<String, String> {
     Ok(condition)
 }
 
-/// Splits on commas outside parentheses.
+/// Splits on commas outside parentheses. A DOMAIN-REGEX value may also
+/// contain commas in a quantifier or character class, or escaped as text.
 fn split(text: &str) -> Vec<&str> {
     let mut fields = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
+    let mut pattern = false;
+    let mut escaped = false;
+    let mut class = 0usize;
+    let mut repeat = false;
     for (index, c) in text.char_indices() {
+        if pattern {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' => {
+                    escaped = true;
+                    continue;
+                }
+                '[' => class += 1,
+                ']' => class = class.saturating_sub(1),
+                _ if class > 0 => continue,
+                '{' => repeat = true,
+                '}' => repeat = false,
+                ',' if repeat => continue,
+                _ => {}
+            }
+        }
         match c {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                fields.push(&text[start..index]);
+                let field = &text[start..index];
+                pattern = fields.is_empty() && field.trim().eq_ignore_ascii_case("DOMAIN-REGEX");
+                fields.push(field);
                 start = index + 1;
             }
             _ => {}
@@ -468,6 +512,70 @@ fn split(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_commas_stay_in_the_pattern_in_rules_and_providers() {
+        let yaml = r#"rule-providers:
+  patterns:
+    type: inline
+    behavior: classical
+    payload:
+      - 'DOMAIN-REGEX,^img[0-9]{1,3}\.example\.test$'
+rules:
+  - 'DOMAIN-REGEX,^ad[,0-9]{1,}\.example\.test$,REJECT'
+  - 'AND,((DOMAIN-REGEX,^cdn[0-9]{2,4}\.example\.test$),(NETWORK,UDP)),DIRECT'
+  - RULE-SET,patterns,REJECT
+  - MATCH,DIRECT
+"#;
+        let profile = crate::profile::parse_str(
+            yaml,
+            &crate::profile::ParseOptions {
+                yaml_config: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            profile.conversion_notes.is_empty(),
+            "{:?}",
+            profile.conversion_notes
+        );
+        let report = crate::profile::expand_profile_rules(&profile, &Default::default());
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let actual: Vec<_> = report
+            .rules
+            .iter()
+            .map(|r| (r.rule.value.as_deref(), r.rule.policy.as_deref()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (Some(r"^ad[,0-9]{1,}\.example\.test$"), Some("REJECT")),
+                (
+                    Some(r"((DOMAIN-REGEX,'^cdn[0-9]{2,4}\.example\.test$'),(PROTOCOL,UDP))"),
+                    Some("DIRECT")
+                ),
+                (Some(r"^img[0-9]{1,3}\.example\.test$"), Some("REJECT")),
+                (None, Some("DIRECT"))
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_logical_rules_have_a_limit_even_for_scalar_payloads() {
+        let mut line = "DOMAIN,example.test".to_string();
+        for _ in 0..MAX_LOGICAL_DEPTH {
+            line = format!("NOT,(({line}))");
+        }
+        assert_eq!(member(&line).unwrap(), line);
+        let deep = format!("NOT,(({line}))");
+        assert!(member(&deep).unwrap_err().contains("nest at most"));
+        let text = format!("rules:\n  - {deep},REJECT\n  - MATCH,DIRECT\n");
+        let converted = super::super::convert_config(&text).unwrap();
+        assert_eq!(converted.text, "[Rule]\nFINAL,DIRECT\n");
+        assert_eq!(converted.notes.len(), 1);
+        assert!(converted.notes[0].message.contains("nest at most"));
+    }
 
     #[test]
     fn converts_conditions() {

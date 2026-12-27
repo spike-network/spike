@@ -10,7 +10,7 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
-use crate::profile::parse::{host_set_reference, read_bounded_text};
+use crate::profile::parse::{host_set_reference, looks_like_url, read_bounded_text};
 use crate::profile::rule_schema::{
     ParsedRule, geosite_category, invalid_patterns, parse_rule_line, quote_rule_value,
     split_rule_csv, sub_rule_condition, validate_expanded_pre_matching_rule,
@@ -111,7 +111,7 @@ pub struct ExpandOptions {
     pub base_dir: PathBuf,
     /// Expand local files (default true).
     pub expand_local: bool,
-    /// Max nesting depth for RULE-SET including RULE-SET.
+    /// Max nesting depth for rule sets and, independently, sub-rule lists.
     pub max_depth: usize,
     /// Pre-fetched remote URL → body text (from runtime remote_cache).
     pub remote_texts: HashMap<String, String>,
@@ -127,7 +127,7 @@ pub struct ExpandOptions {
     pub max_source_bytes: usize,
     /// Maximum aggregate bytes accepted from unique set sources.
     pub max_total_source_bytes: usize,
-    /// Maximum aggregate bytes retained in emitted rule text and origins.
+    /// Maximum aggregate bytes of emitted rules, origins and sub-rule guards.
     pub max_expanded_rule_bytes: usize,
     /// Loaded `geosite-url` databases keyed by source: the URL as written or
     /// the canonical local path.
@@ -233,6 +233,8 @@ pub struct ExpandReport {
 struct ExpansionState {
     /// Set keys on the current expansion path, for cycle detection.
     stack: HashSet<String>,
+    /// Lowercase list name to section index, built on the first SUB-RULE.
+    sub_rules: Option<HashMap<String, usize>>,
     local_sources: HashMap<PathBuf, Arc<str>>,
     remote_sources: HashSet<String>,
     source_bytes: usize,
@@ -465,8 +467,7 @@ fn expand_one(
         return;
     };
 
-    let policy = rule.policy.clone();
-    if policy.is_none() {
+    let Some(policy) = rule.policy.as_deref() else {
         report.diagnostics.push(Diagnostic {
             severity: Severity::Error,
             message: format!("{} `{}` missing policy", rule.rtype, ref_name),
@@ -475,8 +476,8 @@ fn expand_one(
             section: Some("Rule".into()),
         });
         return;
-    }
-    let policy = policy.unwrap();
+    };
+    let policy = quote_rule_value(policy);
     let expanded_start = report.rules.len();
 
     // Built-ins
@@ -982,7 +983,26 @@ fn push_expanded_rule(
         return;
     }
     expanded.guard.clone_from(&state.guard);
-    let bytes = expanded_rule_bytes(&expanded);
+    if reserve_expansion(
+        report,
+        state,
+        options,
+        expanded_rule_bytes(&expanded),
+        expanded.line,
+        expanded.file.as_deref(),
+    ) {
+        report.rules.push(expanded);
+    }
+}
+
+fn reserve_expansion(
+    report: &mut ExpandReport,
+    state: &mut ExpansionState,
+    options: &ExpandOptions,
+    bytes: usize,
+    line: Option<usize>,
+    file: Option<&Path>,
+) -> bool {
     let next_bytes = state.expanded_rule_bytes.saturating_add(bytes);
     if next_bytes > options.max_expanded_rule_bytes {
         state.budget_exhausted = true;
@@ -992,14 +1012,14 @@ fn push_expanded_rule(
                 "ruleset expansion budget exceeded (max {} bytes)",
                 options.max_expanded_rule_bytes
             ),
-            line: expanded.line,
-            file: expanded.file,
+            line,
+            file: file.map(Path::to_path_buf),
             section: Some("Rule".into()),
         });
-        return;
+        return false;
     }
     state.expanded_rule_bytes = next_bytes;
-    report.rules.push(expanded);
+    true
 }
 
 fn expanded_rule_bytes(expanded: &ExpandedRule) -> usize {
@@ -1088,7 +1108,7 @@ fn expand_set_body_line(
         Ok(mut sub) => {
             // Body lines inherit the set line's policy and merge its flags.
             if sub.policy.is_none() {
-                sub.policy = Some(policy.to_string());
+                sub.policy = Some(crate::profile::rule_schema::unquote_token(policy));
             }
             for flag in flags {
                 if !sub.flags.iter().any(|x| x.eq_ignore_ascii_case(flag)) {
@@ -1262,6 +1282,7 @@ fn expand_geosite(
     }
     let start = report.rules.len();
     let origin = format!("geosite:{category}");
+    let target = quote_rule_value(&policy);
     for domain in domains {
         if state.budget_exhausted {
             break;
@@ -1269,7 +1290,7 @@ fn expand_geosite(
         let rtype = domain.kind.rule_type();
         let child = ParsedRule {
             rtype: rtype.to_owned(),
-            raw: format!("{rtype},{},{policy}", quote_rule_value(&domain.value)),
+            raw: format!("{rtype},{},{target}", quote_rule_value(&domain.value)),
             value: Some(domain.value),
             policy: Some(policy.clone()),
             flags: rule.flags.clone(),
@@ -1349,14 +1370,29 @@ fn expand_sub_rule(
         ));
         return;
     };
-    let Some(entries) = find_sub_rule(profile, name) else {
+    // Set members cannot enter a sub-rule list, so only sub-rule names
+    // can be on the expansion stack here. Keep set depth independent.
+    if state.stack.len() >= options.max_depth {
+        state.budget_exhausted = true;
+        report.diagnostics.push(diagnostic(
+            Severity::Error,
+            format!("SUB-RULE expansion depth exceeded for `{name}`"),
+        ));
+        return;
+    }
+    let lists = state
+        .sub_rules
+        .get_or_insert_with(|| sub_rule_index(profile));
+    let lower = name.to_ascii_lowercase();
+    let Some(&index) = lists.get(&lower) else {
         report.diagnostics.push(diagnostic(
             Severity::Error,
             format!("sub-rule list `{name}` is not defined"),
         ));
         return;
     };
-    let key = format!("sub-rule:{}", name.to_ascii_lowercase());
+    let entries = &profile.sections[index].entries;
+    let key = format!("sub-rule:{lower}");
     if !state.stack.insert(key.clone()) {
         report.diagnostics.push(diagnostic(
             Severity::Error,
@@ -1365,7 +1401,18 @@ fn expand_sub_rule(
         return;
     }
 
-    let outer = state.guard.clone();
+    // Even a tree of empty lists can fan out without emitting a single
+    // rule. Charge each guard once, before copying its condition strings.
+    let mut guard_bytes = name.len()
+        + condition.len()
+        + state.guard.as_ref().map_or(0, |guard| {
+            guard.conditions.iter().map(String::len).sum::<usize>()
+        });
+    if !reserve_expansion(report, state, options, guard_bytes, Some(line), file) {
+        state.stack.remove(&key);
+        return;
+    }
+    let outer = state.guard.take();
     let mut conditions = outer
         .as_ref()
         .map(|guard| guard.conditions.clone())
@@ -1415,14 +1462,29 @@ fn expand_sub_rule(
             report,
             state,
         );
+        if state.budget_exhausted {
+            break;
+        }
         // Once a nested condition matches, its list decides: when none of its
         // rules match, the rest of this list is skipped as well.
         if item.rtype.eq_ignore_ascii_case("SUB-RULE")
             && sub_rule_condition(&item).is_ok()
             && let Some(nested) = item.value.as_deref()
         {
+            let excluded = format!("(NOT,({}))", nested.trim());
+            guard_bytes += excluded.len();
+            if !reserve_expansion(
+                report,
+                state,
+                options,
+                guard_bytes,
+                Some(*item_line),
+                item_file.as_deref(),
+            ) {
+                break;
+            }
             let mut conditions = guard.conditions.clone();
-            conditions.push(format!("(NOT,({}))", nested.trim()));
+            conditions.push(excluded);
             guard = Arc::new(RuleGuard {
                 list: guard.list.clone(),
                 conditions,
@@ -1433,16 +1495,18 @@ fn expand_sub_rule(
     state.stack.remove(&key);
 }
 
-fn find_sub_rule<'a>(profile: &'a Profile, name: &str) -> Option<&'a [Entry]> {
-    profile
-        .sections_named("Sub Rule")
-        .find(|section| {
-            section
-                .arg
-                .as_deref()
-                .is_some_and(|arg| arg.trim().eq_ignore_ascii_case(name))
-        })
-        .map(|section| section.entries.as_slice())
+fn sub_rule_index(profile: &Profile) -> HashMap<String, usize> {
+    let mut lists = HashMap::new();
+    for (index, section) in profile.sections.iter().enumerate() {
+        if section.name.eq_ignore_ascii_case("Sub Rule")
+            && let Some(name) = &section.arg
+        {
+            lists
+                .entry(name.trim().to_ascii_lowercase())
+                .or_insert(index);
+        }
+    }
+    lists
 }
 
 /// How a `RULE-SET` source is written as a payload list.
@@ -1657,11 +1721,6 @@ fn resolve_path(base_dir: &Path, parent_file: Option<&Path>, ref_name: &str) -> 
         }
     }
     base_dir.join(p)
-}
-
-fn looks_like_url(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("http://") || l.starts_with("https://")
 }
 
 fn is_comment_or_empty(s: &str) -> bool {

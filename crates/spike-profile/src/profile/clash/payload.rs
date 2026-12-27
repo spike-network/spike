@@ -7,6 +7,7 @@
 
 use super::rule;
 use super::yaml::{self, Node, YamlError};
+use crate::profile::rule_schema::quote_rule_value;
 use std::net::IpAddr;
 
 /// One item of a payload list.
@@ -149,7 +150,7 @@ fn domain(text: &str) -> Result<String, String> {
     }
     Ok(match kind {
         "DOMAIN-WILDCARD" => format!("DOMAIN-WILDCARD,*.{name}"),
-        _ => format!("{kind},{name}"),
+        _ => format!("{kind},{}", quote_rule_value(name)),
     })
 }
 

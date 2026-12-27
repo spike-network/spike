@@ -180,6 +180,8 @@ YAML 配置、节点列表和规则集的锚点与别名共用解析限制。展
 
 导入与配置文件操作会跟踪 `sub-rules` 内的本地规则集。YAML 和 text 格式的 payload 都是叶子资源，内容不会再被当成嵌套文件引用。配置作为自身的节点来源时，保留的原名与安装后的文件分别计入 128 个文件、32 MiB 总量限制。`file_errors` 同样接受 YAML 整份配置。
 
+YAML 逻辑规则（包括文本 payload）最多嵌套 16 层。子规则列表独立使用规则集的深度上限（默认 16），条件复制也计入展开预算。正则量词、字符类与转义中的逗号保留在模式内，名为 `no-resolve` 等修饰符的策略与列表仍按名称处理。`type: file` 的规则集不能用 HTTP(S) 地址代替本地路径。
+
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|
 | `port` / `socks-port` / `mixed-port` | `http-listen` / `socks5-listen` / `mixed-port`。未开 `allow-lan` 时监听 `127.0.0.1`；开启时监听 `bind-address`（缺省或 `*` 为全部地址，IPv6 加方括号，非 IP 告警后用全部地址），并写出 `proxy-restricted-to-lan = true`（Spike 的局域网监听要求限制在私有地址或设置密码）。只有 `mixed-port` 时它仍在回环地址上，开启 `allow-lan` 会告警 |

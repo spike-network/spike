@@ -5,6 +5,7 @@
 
 use crate::profile::ast::{Entry, Profile, is_builtin_reject_policy};
 use crate::profile::diag::{Diagnostic, DiagnosticSite, SchemaStrictness, Severity};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -966,14 +967,14 @@ pub fn geosite_category(value: &str) -> Result<(String, Vec<String>), String> {
 
 /// A rule value as written in a rule line: quoted when it holds a character
 /// that would split it into fields or read as a parameter.
-pub fn quote_rule_value(value: &str) -> String {
-    if !value.contains([',', '(', ')', '=', '"', '\'']) {
-        value.to_owned()
+pub fn quote_rule_value(value: &str) -> Cow<'_, str> {
+    if !value.contains([',', '(', ')', '=', '"', '\'']) && !is_flag_modifier(value) {
+        Cow::Borrowed(value)
     } else if !value.contains('\'') {
-        format!("'{value}'")
+        Cow::Owned(format!("'{value}'"))
     } else {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
+        Cow::Owned(format!("\"{escaped}\""))
     }
 }
 

@@ -1279,6 +1279,64 @@ fn sub_rule_lists_expand_in_place_under_their_conditions() {
 }
 
 #[test]
+fn sub_rule_depth_is_bounded_independently_of_rule_set_depth() {
+    let profile = crate::profile::parse_physical_str(
+        "[Rule]\n\
+         SUB-RULE,(PROTOCOL,TCP),outer\n\
+         [Sub Rule outer]\n\
+         RULE-SET,child,DIRECT\n\
+         SUB-RULE,(DEST-PORT,443),inner\n\
+         [Sub Rule inner]\n\
+         FINAL,REJECT\n\
+         [Ruleset child]\n\
+         DOMAIN,example.test\n",
+    )
+    .unwrap();
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            max_depth: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.rules.len(), 1);
+    assert_eq!(report.rules[0].rule.rtype, "DOMAIN");
+    assert_eq!(report.diagnostics.len(), 1);
+    let error = &report.diagnostics[0];
+    assert_eq!(error.severity, Severity::Error);
+    assert_eq!(error.line, Some(5));
+    assert!(error.message.contains("SUB-RULE expansion depth exceeded"));
+}
+
+#[test]
+fn empty_sub_rule_branches_also_consume_the_expansion_budget() {
+    let profile = crate::profile::parse_physical_str(
+        "[Rule]\n\
+         SUB-RULE,(PROTOCOL,TCP),outer\n\
+         [Sub Rule outer]\n\
+         SUB-RULE,(DEST-PORT,443),empty\n\
+         SUB-RULE,(DEST-PORT,80),empty\n\
+         [Sub Rule empty]\n",
+    )
+    .unwrap();
+    let baseline = expand_profile_rules(&profile, &ExpandOptions::default());
+    assert!(baseline.rules.is_empty() && baseline.diagnostics.is_empty());
+    let report = expand_profile_rules(
+        &profile,
+        &ExpandOptions {
+            max_expanded_rule_bytes: 128,
+            ..Default::default()
+        },
+    );
+    assert!(report.rules.is_empty());
+    assert_eq!(report.diagnostics.len(), 1);
+    let error = &report.diagnostics[0];
+    assert_eq!(error.severity, Severity::Error);
+    assert_eq!(error.line, Some(5));
+    assert!(error.message.contains("expansion budget exceeded"));
+}
+
+#[test]
 fn sub_rule_references_that_cannot_be_entered_are_errors() {
     let profile = crate::profile::parse_physical_str(
         "[Sub Rule loop-a]\n\

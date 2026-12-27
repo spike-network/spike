@@ -328,6 +328,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- YAML rules preserve regex commas and positional names that resemble
+  modifiers. Logical rules and sub-rule expansion enforce nesting limits,
+  including lists that emit no rules. A file rule provider cannot turn
+  into a remote download.
+
 - YAML imports include local rule providers referenced from sub-rules.
   Payload items no longer create spurious file dependencies. Copies retained
   under two names both count toward import limits. File validation now uses

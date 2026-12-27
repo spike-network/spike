@@ -8,6 +8,8 @@ use super::payload;
 use super::rule::SetUse;
 use super::yaml::{Node, YamlError};
 use crate::profile::definition::encode_token;
+use crate::profile::parse::looks_like_url;
+use crate::profile::rule_schema::quote_rule_value;
 use std::collections::{HashMap, HashSet};
 
 /// Rule set names the profile resolves before its own sections.
@@ -60,8 +62,14 @@ impl RuleSets {
                         }
                     }
                 };
+                let encoded = encode_token(&reference)?;
+                let reference = if encoded == reference {
+                    quote_rule_value(&reference)
+                } else {
+                    encoded.into()
+                };
                 Ok(SetUse::Rule {
-                    condition: format!("RULE-SET,{}", encode_token(&reference)?),
+                    condition: format!("RULE-SET,{reference}"),
                     params: params.clone(),
                 })
             }
@@ -160,10 +168,18 @@ fn provider(
                 params,
             }
         }
-        "file" => Set::Source {
-            reference: Source::File(fields.require("path")?.trim().to_string()),
-            params: format.to_string(),
-        },
+        "file" => {
+            let path = fields.require("path")?.trim();
+            // A RULE-SET reference chooses its transport by the reference
+            // alone. Never promote a file provider to a remote download.
+            if looks_like_url(path) {
+                return Err("the `path` must be a local file".into());
+            }
+            Set::Source {
+                reference: Source::File(path.to_string()),
+                params: format.to_string(),
+            }
+        }
         "inline" => {
             let items = fields.get("payload").map_or(Ok(Vec::new()), |node| {
                 payload::items(node).map_err(|error| error.message)
@@ -217,6 +233,54 @@ fn section_name(name: &str, taken: &mut HashSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_providers_cannot_become_remote_downloads() {
+        for scheme in ["http", "HTTPS"] {
+            let yaml = format!(
+                "rule-providers:\n  mock: {{type: file, behavior: domain, path: '{scheme}://example.test/mock.yaml'}}\n\
+                 rules:\n  - RULE-SET,mock,REJECT\n  - MATCH,DIRECT\n"
+            );
+            let converted = super::super::convert_config(&yaml).unwrap();
+            assert_eq!(converted.text, "[Rule]\nFINAL,DIRECT\n");
+            assert_eq!(converted.notes.len(), 2);
+            assert!(converted.notes[0].message.contains("must be a local file"));
+            assert!(converted.notes[1].message.contains("is left out"));
+        }
+    }
+
+    #[test]
+    fn modifier_names_remain_positional_fields_through_set_expansion() {
+        let yaml = "proxies:\n  - {name: no-resolve, type: http, server: 192.0.2.1, port: 80}\n\
+                    rule-providers:\n  dns-failed: {type: inline, behavior: domain, payload: [pre-matching]}\n\
+                    sub-rules:\n  include-children: [\"RULE-SET,dns-failed,no-resolve\"]\n\
+                    rules:\n  - SUB-RULE,(DOMAIN,extended-matching),include-children\n  - MATCH,no-resolve\n";
+        let profile = crate::profile::parse_str(
+            yaml,
+            &crate::profile::ParseOptions {
+                yaml_config: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            profile.conversion_notes.is_empty(),
+            "{:?}",
+            profile.conversion_notes
+        );
+        let report = crate::profile::expand_profile_rules(&profile, &Default::default());
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(report.rules.len(), 2);
+        let first = &report.rules[0];
+        assert_eq!(first.rule.value.as_deref(), Some("pre-matching"));
+        let guard = first.guard.as_ref().unwrap();
+        assert_eq!(guard.list, "include-children");
+        assert_eq!(guard.conditions, ["(DOMAIN,'extended-matching')"]);
+        for rule in &report.rules {
+            assert_eq!(rule.rule.policy.as_deref(), Some("no-resolve"));
+            assert!(rule.rule.flags.is_empty());
+        }
+    }
 
     #[test]
     fn inline_names_stay_apart_from_built_in_sets() {
