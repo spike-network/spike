@@ -1075,8 +1075,8 @@ impl PolicyTable {
         editor: bool,
     ) -> Result<PolicyPathReport> {
         use crate::runtime::provider::policy_path::{
-            apply_external_modifiers, load_policy_path_text_with_policy, name_matches_filter,
-            parse_policy_list, policy_list_is_malformed, uniquify_name,
+            apply_external_modifiers, checked_policy_list, load_policy_path_text_with_policy,
+            name_matches_filter, uniquify_name,
         };
 
         let mut report = PolicyPathReport::default();
@@ -1108,8 +1108,11 @@ impl PolicyTable {
                     load_opts,
                     fetch_policy,
                 )
-                .await;
-                let malformed = matches!(&result, Ok((text, _)) if policy_list_is_malformed(text));
+                .await.map(|(text, source)| {
+                    let binding = (blake3::hash(text.as_bytes()), text.len());
+                    (checked_policy_list(&text), source, binding)
+                });
+                let malformed = matches!(&result, Ok((list, ..)) if list.malformed);
                 if malformed
                     && let Some(generation) = &fetch_policy.cache_generation {
                     generation.record_provider_load("policy-path", &path,
@@ -1142,21 +1145,11 @@ impl PolicyTable {
                         error,
                     });
                 }
-                (group_name, gdef, display_path, result, malformed)
+                (group_name, gdef, display_path, result)
             })
         }))
         .buffered(POLICY_PATH_LOAD_CONCURRENCY);
-        let mut loads = Vec::new();
         let mut source_bytes = 0usize;
-        while let Some(load) = pending.next().await {
-            if editor && let Ok((text, _)) = &load.3 {
-                source_bytes = source_bytes.saturating_add(text.len());
-                if source_bytes > 64 * 1024 * 1024 {
-                    bail!("Editor policy sources exceed the size limit");
-                }
-            }
-            loads.push(load);
-        }
         let mut contents = BTreeMap::new();
 
         let mut known_names: HashSet<String> = self
@@ -1172,15 +1165,19 @@ impl PolicyTable {
             .collect();
         let mut next_name_suffixes = HashMap::new();
 
-        for (group_name, gdef, display_path, result, malformed) in loads {
+        // Consume in group order without retaining every decoded subscription.
+        while let Some((group_name, gdef, display_path, result)) = pending.next().await {
             match result {
-                Ok((text, source)) => {
-                    contents.insert(
-                        group_name.clone(),
-                        (blake3::hash(text.as_bytes()), text.len()),
-                    );
-                    let list = parse_policy_list(&text);
-                    if list.is_empty() && malformed {
+                Ok((parsed, source, binding)) => {
+                    if editor {
+                        source_bytes = source_bytes.saturating_add(binding.1);
+                        if source_bytes > 64 * 1024 * 1024 {
+                            bail!("Editor policy sources exceed the size limit");
+                        }
+                    }
+                    contents.insert(group_name.clone(), binding);
+                    let list = parsed.proxies;
+                    if list.is_empty() && parsed.malformed {
                         report.errors.push(format!(
                             "{group_name}: {display_path}: provider returned a malformed policy list"
                         ));

@@ -328,6 +328,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Policy lists are parsed once per load. An empty [Proxy] section no
+  longer turns settings in other sections into proxy definitions.
+
 - YAML profiles, proxy lists and rule sets check the depth and size of
   expanded aliases before copying them. Large merged mappings no longer
   compare each key with every earlier key.

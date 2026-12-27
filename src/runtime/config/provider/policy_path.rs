@@ -136,80 +136,73 @@ fn parse_proxy_sections(
 }
 
 /// Parse policy-path text into proxy definitions.
-pub fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
-    if let Some(list) = yaml_policy_list(text) {
-        return list.unwrap_or_default();
-    }
-    // Full profile with [Proxy]?
-    if let Some(Ok(profile)) = parse_proxy_sections(text) {
-        let mut out = Vec::new();
-        for section in profile.sections_named("Proxy") {
-            for entry in &section.entries {
-                if let crate::profile::Entry::Named { name, body, .. } = entry {
-                    out.push(ExternalProxy::new(name.clone(), body.clone()));
-                }
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-
-    let mut out = Vec::new();
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if is_full_line_comment(trimmed) {
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        // Skip section headers
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            continue;
-        }
-        // Do NOT strip `#` on the full line first — node names often contain `#2`.
-        // Only strip trailing comments on the body after the first `=`.
-        if let Some((name, body)) = split_proxy_line(trimmed) {
-            let (body, _) = strip_inline_comment(&body);
-            let body = body.trim();
-            if body.is_empty() {
-                continue;
-            }
-            out.push(ExternalProxy::new(name, body.to_string()));
-        }
-    }
-    out
+#[cfg(test)]
+fn parse_policy_list(text: &str) -> Vec<ExternalProxy> {
+    checked_policy_list(text).proxies
 }
 
-/// Return whether a non-empty provider body contains data that cannot be
-/// interpreted as a policy list. Blank and comment-only lists are valid empty
-/// providers; arbitrary response bodies must not silently become empty lists.
-pub(crate) fn policy_list_is_malformed(text: &str) -> bool {
-    if let Some(list) = yaml_policy_list(text) {
-        return list.is_err();
+#[derive(Default)]
+pub(crate) struct ParsedList {
+    pub proxies: Vec<ExternalProxy>,
+    pub malformed: bool,
+}
+
+/// Keep the format verdict and the definitions from the same parse. In
+/// particular, a bad YAML document differs from a valid, empty proxy list
+/// and from a list containing individual unsupported entries.
+pub(crate) fn checked_policy_list(text: &str) -> ParsedList {
+    let mut list = ParsedList::default();
+    if let Some(yaml) = yaml_policy_list(text) {
+        list.malformed = yaml.is_err();
+        list.proxies = yaml.unwrap_or_default();
+        return list;
     }
     if let Some(profile) = parse_proxy_sections(text) {
         let Ok(profile) = profile else {
-            return true;
+            list.malformed = true;
+            return list;
         };
-        return profile.sections_named("Proxy").any(|section| {
-            section.entries.iter().any(|entry| {
-                !matches!(
-                    entry,
-                    crate::profile::Entry::Named { .. } | crate::profile::Entry::Comment { .. }
-                )
-            })
-        });
+        for section in profile.sections_named("Proxy") {
+            for entry in &section.entries {
+                match entry {
+                    crate::profile::Entry::Named { name, body, .. } => {
+                        list.proxies
+                            .push(ExternalProxy::new(name.clone(), body.clone()));
+                    }
+                    crate::profile::Entry::Comment { .. } => {}
+                    _ => list.malformed = true,
+                }
+            }
+        }
+        return list;
     }
 
-    text.lines().any(|raw| {
+    for raw in text.lines() {
         let trimmed = raw.trim();
-        !trimmed.is_empty()
-            && !is_full_line_comment(trimmed)
-            && !(trimmed.starts_with('[') && trimmed.ends_with(']'))
-            && split_proxy_line(trimmed).is_none()
-    })
+        if is_full_line_comment(trimmed)
+            || trimmed.is_empty()
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
+            continue;
+        }
+        // Node names often contain `#2`. Only strip comments after the first `=`.
+        if let Some((name, body)) = split_proxy_line(trimmed) {
+            let (body, _) = strip_inline_comment(&body);
+            let body = body.trim();
+            if !body.is_empty() {
+                list.proxies
+                    .push(ExternalProxy::new(name, body.to_string()));
+            }
+        } else {
+            list.malformed = true;
+        }
+    }
+    list
+}
+
+/// Blank and comment-only lists are valid empty providers.
+pub(crate) fn policy_list_is_malformed(text: &str) -> bool {
+    checked_policy_list(text).malformed
 }
 
 /// Split `Name = body` / `Name=body` on the first `=`.
@@ -455,6 +448,21 @@ mod tests {
         assert!(policy_list_is_malformed(
             "[Rule]\nFINAL,DIRECT\n[Proxy]\nnot a proxy line\n"
         ));
+    }
+
+    #[test]
+    fn checked_lists_do_not_reinterpret_other_sections_or_discard_good_items() {
+        let empty = checked_policy_list("[General]\nloglevel = notify\n[Proxy]\n# empty\n");
+        assert!(!empty.malformed);
+        assert!(empty.proxies.is_empty());
+
+        let mixed = checked_policy_list("bad line\nMock = http, 192.0.2.1, 8080\n");
+        assert!(mixed.malformed);
+        assert_eq!(mixed.proxies.len(), 1);
+
+        let bad = checked_policy_list("proxies: [\nMock = http, 192.0.2.1, 8080\n");
+        assert!(bad.malformed);
+        assert!(bad.proxies.is_empty());
     }
 
     #[test]
