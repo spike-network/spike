@@ -273,12 +273,27 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
         };
         group_names.push(claimed);
     }
-    for (key, _) in providers {
-        let Some(name) = key.text().map(str::trim) else {
+    let mut sources = Vec::with_capacity(providers.len());
+    for (key, spec) in providers {
+        let Some(name) = key.text().map(str::trim).filter(|name| !name.is_empty()) else {
+            out.note(
+                key.line,
+                GROUP,
+                "a proxy provider without a name is left out",
+            );
             continue;
         };
+        if names.providers.contains_key(name) {
+            out.note(
+                key.line,
+                GROUP,
+                format!("the proxy provider `{name}` is defined twice; the second is left out"),
+            );
+            continue;
+        }
         let claimed = names.claim(name);
         names.set_provider(name, Some(claimed));
+        sources.push((key.line, name, spec));
     }
 
     resolve_dialers(&mut pending, &mut names, out);
@@ -302,15 +317,12 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
     }
 
     let mut hidden = Vec::new();
-    for (key, spec) in providers {
-        let Some(name) = key.text().map(str::trim) else {
-            continue;
-        };
+    for (source_line, name, spec) in sources {
         match provider(name, spec, &mut names, &mut sections, out) {
-            Ok(line) => hidden.push((key.line, line)),
+            Ok(line) => hidden.push((source_line, line)),
             Err(reason) => {
                 out.note(
-                    key.line,
+                    source_line,
                     GROUP,
                     format!("the proxy provider `{name}` is left out: {reason}"),
                 );
@@ -547,7 +559,7 @@ fn provider(
     let mut proxies = Vec::new();
     match kind.as_str() {
         "http" => {
-            params.push(param("policy-path", fields.require("url")?.trim())?);
+            params.push(param("policy-path", fields.provider_url()?)?);
             // The cache file of the download.
             fields.ignore(["path"]);
             if let Some(interval) = fields.number("interval")?.filter(|interval| *interval > 0) {
@@ -556,7 +568,7 @@ fn provider(
             list_options(name, &mut fields, names, &mut params, out)?;
         }
         "file" => {
-            params.push(param("policy-path", fields.require("path")?.trim())?);
+            params.push(param("policy-path", fields.provider_path()?)?);
             list_options(name, &mut fields, names, &mut params, out)?;
         }
         "inline" => {
@@ -1232,6 +1244,47 @@ rules: ["MATCH,branch"]
                 .map(|note| note.line)
                 .collect::<Vec<_>>(),
             [2, 4, 5, 8, 9]
+        );
+    }
+
+    #[test]
+    fn providers_preserve_transport_and_use_the_first_normalized_name() {
+        let converted = super::super::convert_config(
+            r#"proxy-providers:
+  remote: {type: http, url: mock.yaml}
+  local: {type: file, path: 'HTTPS://example.test/mock-secret'}
+  empty: {type: http, url: 'https://'}
+  ok: {type: file, path: mock.yaml}
+  ' ok ': {type: file, path: other.yaml}
+proxy-groups:
+  - {name: Pick, type: select, use: [remote, local, empty]}
+  - {name: Valid, type: select, use: [ok]}
+"#,
+        )
+        .unwrap();
+        assert!(converted.text.contains("Pick = select, REJECT"));
+        assert!(
+            converted
+                .text
+                .contains("Valid = select, include-other-group=ok")
+        );
+        assert!(
+            converted
+                .text
+                .contains("ok = select, policy-path=mock.yaml, hidden=true")
+        );
+        assert_eq!(converted.text.matches("policy-path=").count(), 1);
+        assert!(
+            converted
+                .notes
+                .iter()
+                .all(|note| !note.message.contains("mock-secret"))
+        );
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|note| note.message.contains("defined twice"))
         );
     }
 

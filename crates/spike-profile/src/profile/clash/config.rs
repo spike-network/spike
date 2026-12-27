@@ -90,6 +90,14 @@ pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
             "`geox-url.geosite` is not set; `GEOSITE` rules read the default database",
         );
     }
+    // A subscription error or a rule payload can itself be a YAML mapping.
+    // Do not install it as an otherwise empty profile ending in FINAL,DIRECT.
+    if !top.has_recognized_key() {
+        return Err(YamlError {
+            line: root.line,
+            message: "no recognized configuration settings in this YAML document".into(),
+        });
+    }
     for (line, message) in top.unread() {
         out.note(line, GENERAL, message);
     }
@@ -1178,6 +1186,21 @@ rules:
         ] {
             assert!(!is_yaml_config(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn rejects_other_yaml_mappings_instead_of_fabricating_a_direct_profile() {
+        for text in [
+            "error: mock-secret",
+            "payload: [example.test]",
+            "status: false",
+        ] {
+            let err = convert_config(text).err().unwrap();
+            assert!(err.message.contains("no recognized configuration"));
+            assert!(!err.message.contains("mock-secret"));
+        }
+        assert!(convert_config("mock-extra: true\nproxies: []").is_ok());
+        assert!(convert_config("rules: []").is_ok());
     }
 
     #[test]

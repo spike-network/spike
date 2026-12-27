@@ -41,6 +41,33 @@ impl<'a> Fields<'a> {
         self.node.get(key).filter(|value| !value.is_null())
     }
 
+    /// Whether at least one of the settings read was present in the mapping.
+    pub(super) fn has_recognized_key(&self) -> bool {
+        self.node
+            .entries()
+            .unwrap_or_default()
+            .iter()
+            .any(|(key, _)| key.scalar().is_some_and(|key| self.used.contains(key)))
+    }
+
+    // Both policy-path and RULE-SET infer transport from the reference.
+    // A mismatched field must not change a download into a local read or vice versa.
+    pub(super) fn provider_url(&mut self) -> Result<&'a str, String> {
+        let url = self.require("url")?.trim();
+        if !crate::profile::parse::looks_like_url(url) || url::Url::parse(url).is_err() {
+            return Err("the `url` must be an HTTP or HTTPS address".into());
+        }
+        Ok(url)
+    }
+
+    pub(super) fn provider_path(&mut self) -> Result<&'a str, String> {
+        let path = self.require("path")?.trim();
+        if crate::profile::parse::looks_like_url(path) {
+            return Err("the `path` must be a local file".into());
+        }
+        Ok(path)
+    }
+
     /// Counts fields as read: options that have no effect on the definition.
     pub(super) fn ignore(&mut self, keys: impl IntoIterator<Item = &'static str>) {
         self.used.extend(keys);

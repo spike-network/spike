@@ -975,6 +975,21 @@ rules:
     }
 
     #[test]
+    fn subscription_errors_do_not_install_as_direct_profiles() {
+        let fixture = Fixture::new();
+        let error = plan_downloaded_profile(
+            "https://config.example.test/mock.yaml",
+            "error: mock-secret\n",
+            &fixture.0,
+        )
+        .err()
+        .unwrap();
+        let message = format!("{error:#}");
+        assert!(message.contains("no recognized configuration"), "{message}");
+        assert!(!message.contains("mock-secret"));
+    }
+
+    #[test]
     fn installed_yaml_profiles_have_no_includes_to_prefetch() {
         let fixture = Fixture::new();
         let has_remote_includes = |path: &Path| {

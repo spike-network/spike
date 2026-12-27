@@ -8,7 +8,6 @@ use super::payload;
 use super::rule::SetUse;
 use super::yaml::{Node, YamlError};
 use crate::profile::definition::encode_token;
-use crate::profile::parse::looks_like_url;
 use crate::profile::rule_schema::quote_rule_value;
 use std::collections::{HashMap, HashSet};
 
@@ -153,10 +152,7 @@ fn provider(
     };
     let set = match kind.as_str() {
         "http" => {
-            let url = fields.require("url")?.trim();
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                return Err("the `url` must be an HTTP or HTTPS address".into());
-            }
+            let url = fields.provider_url()?;
             // The cache file of the download.
             fields.ignore(["path"]);
             let params = match fields.number("interval")?.filter(|interval| *interval > 0) {
@@ -168,18 +164,10 @@ fn provider(
                 params,
             }
         }
-        "file" => {
-            let path = fields.require("path")?.trim();
-            // A RULE-SET reference chooses its transport by the reference
-            // alone. Never promote a file provider to a remote download.
-            if looks_like_url(path) {
-                return Err("the `path` must be a local file".into());
-            }
-            Set::Source {
-                reference: Source::File(path.to_string()),
-                params: format.to_string(),
-            }
-        }
+        "file" => Set::Source {
+            reference: Source::File(fields.provider_path()?.to_string()),
+            params: format.to_string(),
+        },
         "inline" => {
             let items = fields.get("payload").map_or(Ok(Vec::new()), |node| {
                 payload::items(node).map_err(|error| error.message)
