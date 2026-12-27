@@ -72,11 +72,23 @@ impl ManagedConfig {
     }
 
     pub fn still_managed(text: &str) -> bool {
-        text.lines().any(|line| {
-            line.trim()
-                .to_ascii_uppercase()
-                .starts_with("#!MANAGED-CONFIG")
-        })
+        Self::managed_value(text).is_some()
+    }
+
+    fn managed_value(text: &str) -> Option<&str> {
+        if crate::profile::is_yaml_config(text) {
+            return super::parse::yaml_managed_headers(text)
+                .next()
+                .map(|(_, value)| value);
+        }
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| line.to_ascii_uppercase().starts_with("#!MANAGED-CONFIG"))?;
+        Some(
+            line.split_once(|ch: char| ch.is_ascii_whitespace())
+                .map_or("", |(_, rest)| rest),
+        )
     }
 
     pub fn apply_downloaded_text(dest: &std::path::Path, text: &str) -> Result<bool> {
@@ -110,16 +122,9 @@ impl ManagedConfig {
     /// Managed settings from raw profile text without a full parse.
     #[doc(hidden)]
     pub fn from_profile_text(text: &str) -> Result<Self> {
-        let line = text
-            .lines()
-            .map(str::trim)
-            .find(|line| line.to_ascii_uppercase().starts_with("#!MANAGED-CONFIG"))
-            .context("managed profile is missing #!MANAGED-CONFIG")?;
-        let value = line
-            .split_once(|ch: char| ch.is_ascii_whitespace())
-            .map(|(_, rest)| rest)
-            .unwrap_or("");
-        Self::parse(value)
+        Self::parse(
+            Self::managed_value(text).context("managed profile is missing #!MANAGED-CONFIG")?,
+        )
     }
 }
 
@@ -176,6 +181,61 @@ mod tests {
         assert_eq!(parsed.url, "https://config.example.test/a.conf");
         assert_eq!(parsed.interval, Duration::from_secs(90));
         assert!(parsed.strict);
+    }
+
+    #[test]
+    fn yaml_managed_header_survives_conversion_and_local_copy_removes_only_the_header() {
+        let body = "rules: [\"MATCH,DIRECT\"]\n# !MANAGED-CONFIG mock\n#!MANAGED-CONFIG mock\nnotes: |\n  #!MANAGED-CONFIG mock\n";
+        let text = format!(
+            "\u{feff}# mock\n#!MANAGED-CONFIG https://config.example.test/a.yaml interval=90 strict=true # mock\n{body}"
+        );
+        let parse = |source| {
+            crate::profile::parse_str(
+                source,
+                &crate::profile::ParseOptions {
+                    yaml_config: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let profile = parse(&text);
+        assert_eq!(profile.meta.len(), 1);
+        assert_eq!(profile.meta[0].line, 2);
+        let managed = ManagedConfig::from_profile(&profile).unwrap().unwrap();
+        assert_eq!(managed.url, "https://config.example.test/a.yaml");
+        assert_eq!(managed.interval, Duration::from_secs(90));
+        assert!(managed.strict);
+        assert_eq!(ManagedConfig::from_profile_text(&text).unwrap(), managed);
+        assert!(ManagedConfig::validate_downloaded_text(&text).unwrap());
+        let copy = crate::profile::local_profile_copy(&text).unwrap();
+        assert_eq!(copy, format!("\u{feff}# mock\n{body}"));
+        assert!(!ManagedConfig::validate_downloaded_text(&copy).unwrap());
+        assert!(
+            ManagedConfig::from_profile(&parse(&copy))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn yaml_only_accepts_explicit_managed_headers() {
+        for header in [
+            "# !MANAGED-CONFIG mock",
+            "#!MANAGED-CONFIGURATION mock",
+            "  #!MANAGED-CONFIG mock",
+        ] {
+            let text = format!("{header}\nrules: []\n");
+            assert!(!ManagedConfig::still_managed(&text));
+            assert!(
+                crate::profile::profile_source_metadata(&text)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(
+            ManagedConfig::validate_downloaded_text("#!MANAGED-CONFIG mock\nrules: []\n").is_err()
+        );
     }
 
     #[test]

@@ -328,6 +328,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- An explicit managed header at the start of a YAML profile now survives
+  conversion. Header-like comments in the body and multiline values do not
+  opt the profile into updates.
+
 - Policy lists are parsed once per load. An empty [Proxy] section no
   longer turns settings in other sections into proxy definitions.
 

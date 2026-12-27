@@ -429,6 +429,7 @@ impl Context {
         let mut profile = self
             .parse_document(&converted.text, file, 0, None, None, None)
             .map_err(|error| error.with_line(source_line))?;
+        profile.meta = yaml_metadata(input, file);
         for section in &mut profile.sections {
             section.line = source_line(section.line);
             for entry in &mut section.entries {
@@ -1046,6 +1047,40 @@ fn parse_include_directive(code: &str) -> Option<Vec<String>> {
     Some(paths)
 }
 
+/// Only an explicit, unindented header in the YAML preamble opts into
+/// managed updates. Later comments and block scalar contents are data.
+pub(super) fn yaml_managed_headers(source: &str) -> impl Iterator<Item = (usize, &str)> {
+    source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(source)
+        .lines()
+        .enumerate()
+        .take_while(|(_, line)| {
+            let line = line.trim();
+            line.is_empty()
+                || line.starts_with(['#', '%'])
+                || line == "---"
+                || line.starts_with("--- ")
+        })
+        .filter_map(|(index, raw)| {
+            let line = strip_inline_comment(raw.strip_prefix("#!")?).0;
+            let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            key.eq_ignore_ascii_case("MANAGED-CONFIG")
+                .then_some((index + 1, value.trim()))
+        })
+}
+
+fn yaml_metadata(source: &str, file: &Path) -> Vec<Meta> {
+    yaml_managed_headers(source)
+        .map(|(line, value)| Meta {
+            key: "MANAGED-CONFIG".into(),
+            value: value.to_string(),
+            line,
+            file: Some(file.to_path_buf()),
+        })
+        .collect()
+}
+
 /// Read metadata without parsing sections or resolving includes, even if other
 /// lines have syntax errors. Uses the same directive lexer as the full parser.
 pub fn profile_source_metadata(source: &str) -> Result<Vec<Meta>, String> {
@@ -1053,6 +1088,9 @@ pub fn profile_source_metadata(source: &str) -> Result<Vec<Meta>, String> {
         return Err(format!(
             "profile document exceeds {MAX_PROFILE_DOCUMENT_BYTES} bytes"
         ));
+    }
+    if crate::profile::clash::is_yaml_config(source) {
+        return Ok(yaml_metadata(source, Path::new("<string>")));
     }
     Ok(source
         .lines()

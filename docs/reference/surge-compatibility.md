@@ -176,6 +176,8 @@ include 路径解析先分离行条件：前置 `#!REQUIREMENT`、尾随 `#!REQU
 
 YAML 配置、节点列表和规则集的锚点与别名共用解析限制。展开后最多嵌套 256 层，每份文档最多构造 200 万个值（含锚点缓存与别名副本），复制的标量文本合计最多 32 MiB。超限会在复制前给出所在行的错误。
 
+托管更新只识别 YAML 首个配置键之前顶格的 `#!MANAGED-CONFIG` 指令，支持文件开头的 BOM。转换、检查更新和创建本地副本使用相同的判定。正文注释及多行字符串中的同名内容不会开启托管更新。
+
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|
 | `port` / `socks-port` / `mixed-port` | `http-listen` / `socks5-listen` / `mixed-port`。未开 `allow-lan` 时监听 `127.0.0.1`；开启时监听 `bind-address`（缺省或 `*` 为全部地址，IPv6 加方括号，非 IP 告警后用全部地址），并写出 `proxy-restricted-to-lan = true`（Spike 的局域网监听要求限制在私有地址或设置密码）。只有 `mixed-port` 时它仍在回环地址上，开启 `allow-lan` 会告警 |
