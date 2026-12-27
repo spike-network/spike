@@ -6,10 +6,46 @@
 //! keys are resolved; the number of nodes, including alias copies, is bounded.
 
 use granit_parser::{Event, Parser, ScalarStyle};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-/// Upper bound on nodes in one document, alias copies included.
+const MAX_DEPTH: usize = 256;
 const MAX_NODES: usize = 2_000_000;
+/// Extra scalar storage for anchors and aliases, independent of source size.
+const MAX_COPIED_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default, Copy, Clone)]
+struct Size {
+    nodes: usize,
+    bytes: usize,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Budget {
+    nodes: usize,
+    copied_bytes: usize,
+}
+
+impl Budget {
+    // Reserve the full subtree before copying it, including the copy held
+    // for a newly declared anchor. Aliases can add depth without a frame.
+    fn reserve(&mut self, size: Size, depth: usize, line: usize) -> Result<(), YamlError> {
+        if depth + size.depth > MAX_DEPTH {
+            return Err(too_deep(line));
+        }
+        self.nodes += size.nodes;
+        self.copied_bytes += size.bytes;
+        if self.nodes > MAX_NODES || self.copied_bytes > MAX_COPIED_BYTES {
+            return Err(YamlError {
+                line,
+                message: format!(
+                    "the YAML document expands beyond {MAX_NODES} values or {MAX_COPIED_BYTES} copied bytes"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Node {
@@ -112,15 +148,32 @@ impl Node {
         }
     }
 
-    fn count(&self) -> usize {
-        1 + match &self.kind {
-            Kind::Scalar { .. } => 0,
-            Kind::Seq(items) => items.iter().map(Node::count).sum(),
-            Kind::Map(entries) => entries
-                .iter()
-                .map(|(key, value)| key.count() + value.count())
-                .sum(),
+    fn size(&self) -> Size {
+        let mut size = Size {
+            nodes: 1,
+            ..Size::default()
+        };
+        let mut add = |child: &Node| {
+            let child = child.size();
+            size.nodes += child.nodes;
+            size.bytes += child.bytes;
+            size.depth = size.depth.max(child.depth);
+        };
+        match &self.kind {
+            Kind::Scalar { text, .. } => {
+                size.bytes = text.len();
+                return size;
+            }
+            Kind::Seq(items) => items.iter().for_each(add),
+            Kind::Map(entries) => {
+                for (key, value) in entries {
+                    add(key);
+                    add(value);
+                }
+            }
         }
+        size.depth += 1;
+        size
     }
 }
 
@@ -145,8 +198,8 @@ pub(crate) fn load(text: &str) -> Result<Option<Node>, YamlError> {
     let options = granit_parser::options! { emit_comments: false };
     let mut parser = Parser::new_from_str_with_options(text, options);
     let mut stack: Vec<Frame> = Vec::new();
-    let mut anchors: HashMap<usize, Node> = HashMap::new();
-    let mut nodes = 0usize;
+    let mut anchors: HashMap<usize, (Node, Size)> = HashMap::new();
+    let mut budget = Budget::default();
     let mut root = None;
     let mut documents = 0usize;
     loop {
@@ -161,7 +214,8 @@ pub(crate) fn load(text: &str) -> Result<Option<Node>, YamlError> {
             None => break,
         };
         let line = span.start.line().max(1);
-        let node = match event {
+        let alias = matches!(event, Event::Alias(_));
+        let (node, anchor) = match event {
             Event::StreamStart | Event::Comment(..) | Event::DocumentEnd => continue,
             Event::StreamEnd => break,
             Event::DocumentStart(..) => {
@@ -185,22 +239,17 @@ pub(crate) fn load(text: &str) -> Result<Option<Node>, YamlError> {
                         plain: style == ScalarStyle::Plain && !tagged_text,
                     },
                 };
-                if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
-                }
-                node
+                (node, anchor)
             }
             Event::Alias(anchor) => {
-                let mut node = anchors.get(&anchor).cloned().ok_or_else(|| YamlError {
+                let (saved, size) = anchors.get(&anchor).ok_or_else(|| YamlError {
                     line,
                     message: "unknown YAML alias".into(),
                 })?;
-                nodes = nodes.saturating_add(node.count());
-                if nodes > MAX_NODES {
-                    return Err(too_large(line));
-                }
+                budget.reserve(*size, stack.len(), line)?;
+                let mut node = saved.clone();
                 node.line = line;
-                node
+                (node, 0)
             }
             Event::SequenceStart(_, anchor, _) => {
                 push_frame(
@@ -228,49 +277,54 @@ pub(crate) fn load(text: &str) -> Result<Option<Node>, YamlError> {
                 )?;
                 continue;
             }
-            Event::SequenceEnd | Event::MappingEnd => {
-                let (node, anchor) = match stack.pop() {
-                    Some(Frame::Seq {
+            Event::SequenceEnd | Event::MappingEnd => match stack.pop() {
+                Some(Frame::Seq {
+                    line,
+                    anchor,
+                    items,
+                }) => (
+                    Node {
                         line,
-                        anchor,
-                        items,
-                    }) => (
-                        Node {
-                            line,
-                            kind: Kind::Seq(items),
-                        },
-                        anchor,
-                    ),
-                    Some(Frame::Map {
+                        kind: Kind::Seq(items),
+                    },
+                    anchor,
+                ),
+                Some(Frame::Map {
+                    line,
+                    anchor,
+                    entries,
+                    ..
+                }) => (
+                    Node {
                         line,
-                        anchor,
-                        entries,
-                        ..
-                    }) => (
-                        Node {
-                            line,
-                            kind: Kind::Map(merge_keys(entries)?),
-                        },
-                        anchor,
-                    ),
-                    None => {
-                        return Err(YamlError {
-                            line,
-                            message: "unbalanced YAML structure".into(),
-                        });
-                    }
-                };
-                if anchor != 0 {
-                    anchors.insert(anchor, node.clone());
+                        kind: Kind::Map(merge_keys(entries)?),
+                    },
+                    anchor,
+                ),
+                None => {
+                    return Err(YamlError {
+                        line,
+                        message: "unbalanced YAML structure".into(),
+                    });
                 }
-                node
-            }
+            },
             // Events a later parser version adds carry no data kept here.
             _ => continue,
         };
-        nodes += 1;
-        if nodes > MAX_NODES {
-            return Err(too_large(line));
+        if !alias {
+            budget.reserve(
+                Size {
+                    nodes: 1,
+                    ..Size::default()
+                },
+                stack.len(),
+                line,
+            )?;
+        }
+        if anchor != 0 {
+            let size = node.size();
+            budget.reserve(size, stack.len(), node.line)?;
+            anchors.insert(anchor, (node.clone(), size));
         }
         match stack.last_mut() {
             Some(Frame::Seq { items, .. }) => items.push(node),
@@ -304,20 +358,17 @@ pub(crate) fn load(text: &str) -> Result<Option<Node>, YamlError> {
 
 fn push_frame(stack: &mut Vec<Frame>, frame: Frame, line: usize) -> Result<(), YamlError> {
     // The parser bounds nesting; this keeps the tree shallow enough to walk.
-    if stack.len() >= 256 {
-        return Err(YamlError {
-            line,
-            message: "YAML nesting is too deep".into(),
-        });
+    if stack.len() >= MAX_DEPTH {
+        return Err(too_deep(line));
     }
     stack.push(frame);
     Ok(())
 }
 
-fn too_large(line: usize) -> YamlError {
+fn too_deep(line: usize) -> YamlError {
     YamlError {
         line,
-        message: format!("the YAML document expands to more than {MAX_NODES} values"),
+        message: "YAML nesting is too deep".into(),
     }
 }
 
@@ -360,12 +411,13 @@ fn merge_keys(entries: Vec<(Node, Node)>) -> Result<Vec<(Node, Node)>, YamlError
             merged.push((key, value));
         }
     }
+    let mut seen: HashSet<_> = merged
+        .iter()
+        .map(|(key, _)| key.scalar().map(str::to_owned))
+        .collect();
     for source in sources {
         for (key, value) in source {
-            let exists = merged
-                .iter()
-                .any(|(existing, _): &(Node, Node)| existing.scalar() == key.scalar());
-            if !exists {
+            if seen.insert(key.scalar().map(str::to_owned)) {
                 merged.push((key, value));
             }
         }
@@ -409,6 +461,37 @@ mod tests {
         let reference = doc.get("ref").unwrap();
         assert_eq!(reference.line, 5);
         assert_eq!(scalar(reference.get("type").unwrap()), "ss");
+    }
+
+    #[test]
+    fn checks_expanded_alias_depth_and_copy_cost() {
+        let mut yaml = String::from("a0: &a0 [x]\n");
+        for level in 1..MAX_DEPTH {
+            yaml.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+        }
+        let err = load(&yaml).unwrap_err();
+        assert_eq!(err.line, MAX_DEPTH);
+        assert!(err.message.contains("too deep"));
+
+        let map = load("a: [bc, 'é']").unwrap().unwrap();
+        let size = map.size();
+        assert_eq!((size.nodes, size.bytes, size.depth), (5, 5, 2));
+        let mut budget = Budget {
+            copied_bytes: MAX_COPIED_BYTES - size.bytes,
+            ..Budget::default()
+        };
+        budget.reserve(size, 0, 1).unwrap();
+        assert_eq!(budget.reserve(size, 0, 2).unwrap_err().line, 2);
+    }
+
+    #[test]
+    fn merge_keeps_first_source_and_explicit_values() {
+        let doc = load("<<: [{a: first, b: first}, {a: second, c: last}]\nb: explicit")
+            .unwrap()
+            .unwrap();
+        assert_eq!(scalar(doc.get("a").unwrap()), "first");
+        assert_eq!(scalar(doc.get("b").unwrap()), "explicit");
+        assert_eq!(scalar(doc.get("c").unwrap()), "last");
     }
 
     #[test]

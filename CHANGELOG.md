@@ -328,6 +328,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- YAML profiles, proxy lists and rule sets check the depth and size of
+  expanded aliases before copying them. Large merged mappings no longer
+  compare each key with every earlier key.
+
 - Rule set files drop the inline comment of a member line, written after whitespace as `// …`,
   `# …` or `; …`, the same way inline `[Ruleset]` sections and rule lines do. The comment was
   previously kept as part of the member's value or last parameter.
