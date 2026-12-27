@@ -1,7 +1,7 @@
 //! The profile text a YAML configuration converts to, written section by
 //! section with the YAML line of each line, and the notes on what changed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::yaml::{Node, YamlError};
 use crate::profile::comment::strip_inline_comment;
@@ -39,6 +39,7 @@ struct Section {
 /// The profile being written, with the YAML line of each line.
 pub(super) struct Output {
     sections: Vec<Section>,
+    indices: HashMap<String, usize>,
     notes: Vec<Note>,
     /// The YAML line of the first `GEOSITE` rule or rule set item.
     geosite: Option<usize>,
@@ -46,17 +47,28 @@ pub(super) struct Output {
 
 impl Output {
     pub(super) fn new() -> Self {
-        Self {
-            sections: [GENERAL, PROXY, GROUP, RULE, HOST]
-                .map(|name| Section {
-                    name: name.into(),
-                    header: None,
-                    lines: Vec::new(),
-                })
-                .into(),
+        let mut out = Self {
+            sections: Vec::new(),
+            indices: HashMap::new(),
             notes: Vec::new(),
             geosite: None,
+        };
+        for name in [GENERAL, PROXY, GROUP, RULE, HOST] {
+            out.section(name);
         }
+        out
+    }
+
+    fn section(&mut self, name: &str) -> &mut Section {
+        if let Some(&index) = self.indices.get(name) {
+            return &mut self.sections[index];
+        }
+        self.indices.insert(name.into(), self.sections.len());
+        self.sections.push_mut(Section {
+            name: name.into(),
+            header: None,
+            lines: Vec::new(),
+        })
     }
 
     /// Adds a line to a section; a section not seen before follows the others.
@@ -64,26 +76,12 @@ impl Output {
         if section != GENERAL && text.starts_with("GEOSITE,") {
             self.geosite.get_or_insert(line);
         }
-        match self.sections.iter_mut().find(|known| known.name == section) {
-            Some(known) => known.lines.push((line, text)),
-            None => self.sections.push(Section {
-                name: section.into(),
-                header: None,
-                lines: vec![(line, text)],
-            }),
-        }
+        self.section(section).lines.push((line, text));
     }
 
     /// Adds a section that is written even if no line is added to it.
     pub(super) fn open(&mut self, section: &str, line: usize) {
-        match self.sections.iter_mut().find(|known| known.name == section) {
-            Some(known) => known.header = Some(known.header.unwrap_or(line)),
-            None => self.sections.push(Section {
-                name: section.into(),
-                header: Some(line),
-                lines: Vec::new(),
-            }),
-        }
+        self.section(section).header.get_or_insert(line);
     }
 
     /// The YAML line of the first `GEOSITE` rule or rule set item written.

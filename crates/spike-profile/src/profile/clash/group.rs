@@ -31,6 +31,7 @@ pub(super) struct Names {
     /// Provider name → hidden group name, in the same way.
     providers: HashMap<String, Option<String>>,
     taken: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
     /// Profile names of the configuration's own proxies, in order.
     proxies: Vec<String>,
     /// Whether the profile also lists the proxies of inline providers.
@@ -56,14 +57,17 @@ impl Names {
         } else {
             base
         };
-        let mut candidate = base.clone();
-        let mut count = 2;
-        while self.taken.contains(&candidate) {
-            candidate = format!("{base} {count}");
-            count += 1;
+        if self.taken.insert(base.clone()) {
+            return base;
         }
-        self.taken.insert(candidate.clone());
-        candidate
+        let next = self.next_suffix.entry(base.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{base} {next}");
+            *next += 1;
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
     }
 
     pub(super) fn target(&self, name: &str) -> Target {
@@ -493,26 +497,38 @@ fn convert_proxy(item: &Node) -> Result<ConvertedProxy, String> {
 /// Leaves out proxies whose `dialer-proxy` is not available, until every
 /// remaining one names an available policy.
 fn resolve_dialers(pending: &mut Vec<Pending>, names: &mut Names, out: &mut Output) {
-    loop {
-        let missing = pending.iter().position(|proxy| {
-            proxy
-                .dialer
-                .as_deref()
-                .is_some_and(|dialer| !matches!(names.target(dialer), Target::Policy(_)))
-        });
-        let Some(index) = missing else { return };
-        let proxy = pending.remove(index);
+    // Propagate a missing hop to its dependents once. Removing one proxy
+    // and rescanning the list is quadratic for a forward chain.
+    let mut dependents: HashMap<&str, Vec<&Pending>> = HashMap::new();
+    let mut missing = Vec::new();
+    for proxy in pending.iter() {
+        if let Some(dialer) = proxy.dialer.as_deref() {
+            if matches!(names.target(dialer), Target::Policy(_)) {
+                dependents.entry(dialer).or_default().push(proxy);
+            } else {
+                missing.push(proxy);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    while let Some(proxy) = missing.pop() {
         out.note(
             proxy.line,
             PROXY,
             format!(
                 "the proxy `{}` is left out: its `dialer-proxy` `{}` is not available",
                 proxy.yaml_name,
-                proxy.dialer.unwrap_or_default()
+                proxy.dialer.as_deref().unwrap_or_default()
             ),
         );
         names.set_policy(&proxy.yaml_name, None);
+        if let Some(children) = dependents.remove(proxy.yaml_name.as_str()) {
+            missing.extend(children);
+        }
     }
+    pending.retain(|proxy| matches!(names.policies.get(&proxy.yaml_name), Some(Some(_))));
 }
 
 /// A hidden group with a provider's proxies: one that loads them from a list,
@@ -945,12 +961,13 @@ fn proxy_group_params(
         out.note(item.line, GROUP, format!("proxy group `{name}`: {message}"));
     };
     let mut params = vec![kind.clone()];
+    let mut seen = HashSet::new();
     let mut listed = 0;
     for member in fields.list("proxies")? {
         listed += 1;
         match names.target(member) {
             Target::Policy(policy) => {
-                if !params[1..].contains(&policy) {
+                if seen.insert(policy.clone()) {
                     params.push(policy);
                 }
             }
@@ -971,11 +988,12 @@ fn proxy_group_params(
     if all_providers {
         providers.extend(names.provider_groups());
     }
+    let mut seen_providers: HashSet<_> = providers.iter().cloned().collect();
     for provider in fields.list("use")? {
         listed += 1;
         match names.provider(provider) {
             Some(group) => {
-                if !providers.iter().any(|known| known == group) {
+                if seen_providers.insert(group.to_string()) {
                     providers.push(group.to_string());
                 }
             }
@@ -1003,7 +1021,7 @@ fn proxy_group_params(
                     .as_ref()
                     .is_some_and(|pattern| matches(pattern, proxy)),
             };
-            if kept && !params[1..].contains(proxy) {
+            if kept && seen.insert(proxy.clone()) {
                 params.push(proxy.clone());
             }
         }
@@ -1107,6 +1125,7 @@ fn relay(
         return Err("the group has no members".into());
     }
     let mut chain: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for member in listed {
         let member = member.trim();
         // The configuration dials these members as no hop at all.
@@ -1121,7 +1140,7 @@ fn relay(
         if matches!(policy.as_str(), "REJECT" | "REJECT-DROP") {
             return Err(format!("the member `{member}` rejects every connection"));
         }
-        if chain.contains(&policy) {
+        if !seen.insert(policy.clone()) {
             return Err(format!("the member `{member}` is listed twice"));
         }
         // A group's `underlying-proxy` applies to its proxies only, so a
@@ -1180,8 +1199,40 @@ mod tests {
         let mut names = Names::new();
         assert_eq!(names.claim("A"), "A");
         assert_eq!(names.claim("A"), "A 2");
+        assert_eq!(names.claim("A 3"), "A 3");
+        assert_eq!(names.claim("A"), "A 4");
+        assert_eq!(names.claim("a"), "a");
         assert_eq!(names.claim("REJECT-TINYGIF"), "REJECT-TINYGIF 2");
         assert_eq!(names.claim("="), "Policy");
+    }
+
+    #[test]
+    fn unavailable_dialers_propagate_without_reordering_survivors() {
+        let converted = super::super::convert_config(
+            r#"proxies:
+  - {name: first, type: http, server: 192.0.2.1, port: 80, dialer-proxy: middle}
+  - {name: kept, type: http, server: 192.0.2.2, port: 80}
+  - {name: middle, type: http, server: 192.0.2.3, port: 80, dialer-proxy: gone}
+  - {name: branch, type: http, server: 192.0.2.4, port: 80, dialer-proxy: middle}
+  - {name: last, type: http, server: 192.0.2.5, port: 80, dialer-proxy: kept}
+proxy-groups:
+  - {name: Pick, type: select, proxies: [last, kept, last, first]}
+rules: ["MATCH,branch"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            converted.text,
+            "[Proxy]\nkept = http, 192.0.2.2, 80\nlast = http, 192.0.2.5, 80, underlying-proxy=kept\n[Proxy Group]\nPick = select, last, kept\n[Rule]\nFINAL,REJECT\n"
+        );
+        assert_eq!(
+            converted
+                .notes
+                .iter()
+                .map(|note| note.line)
+                .collect::<Vec<_>>(),
+            [2, 4, 5, 8, 9]
+        );
     }
 
     #[test]

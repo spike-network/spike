@@ -328,6 +328,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Converting YAML profiles now indexes group membership, generated sections
+  and missing dialer dependencies while preserving configuration order.
+
 - YAML rules preserve regex commas and positional names that resemble
   modifiers. Logical rules and sub-rule expansion enforce nesting limits,
   including lists that emit no rules. A file rule provider cannot turn
