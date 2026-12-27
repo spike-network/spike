@@ -511,7 +511,7 @@ fn effective_outbounds(profile: &Profile) -> Result<Vec<EffectiveOutbound>> {
 }
 
 fn compile_groups(profile: &Profile) -> Result<HashMap<String, GroupDef>> {
-    let leaf_names: Vec<_> = profile.proxy_names().into_keys().collect();
+    let leaf_names = crate::runtime::policy::declared_proxy_names(profile);
     let mut groups = HashMap::new();
     for section in profile.sections_named("Proxy Group") {
         for entry in &section.entries {
@@ -1180,6 +1180,32 @@ mod tests {
     use super::*;
     use crate::profile::{ParseOptions, parse_file};
     use std::path::PathBuf;
+
+    #[test]
+    fn yaml_group_members_follow_declaration_order_in_preview_and_runtime() {
+        let profile = crate::profile::parse_str(
+            r#"proxies:
+  - {name: mock-z, type: http, server: 192.0.2.1, port: 80}
+  - {name: mock-a, type: http, server: 192.0.2.2, port: 80}
+  - {name: mock-b, type: http, server: 192.0.2.3, port: 80}
+proxy-groups:
+  - {name: mock-group, type: select, proxies: [mock-b], include-all-proxies: true}
+rules: ["MATCH,mock-group"]
+"#,
+            &ParseOptions {
+                yaml_config: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = ["mock-b", "mock-z", "mock-a"];
+        assert_eq!(
+            compile_groups(&profile).unwrap()["mock-group"].members,
+            expected
+        );
+        let table = crate::runtime::policy::PolicyTable::from_profile(&profile).unwrap();
+        assert_eq!(table.find_group("mock-group").unwrap().members, expected);
+    }
 
     #[test]
     fn effective_http_listener_authentication_is_per_address_and_redacted() {

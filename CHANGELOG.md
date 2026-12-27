@@ -328,6 +328,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- Runtime and effective configuration agree on declaration order for
+  include-all-proxies. If providers supply the same proxy name, ownership
+  now follows group declaration order across reloads.
+
 - YAML conversion now bounds generated rule and warning text, inline
   provider staging and regular-expression replacements before retaining
   oversized output.

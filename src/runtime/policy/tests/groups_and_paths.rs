@@ -706,6 +706,41 @@ async fn policy_path_progress_is_reported_before_the_batch_finishes() {
 }
 
 #[tokio::test]
+async fn yaml_providers_scope_duplicate_members_in_declaration_order() {
+    let profile = parse_str(
+        r#"proxy-providers:
+  mock-z: {type: file, path: policy-path/nodes.list}
+  mock-a: {type: file, path: policy-path/nodes.list}
+proxy-groups:
+  - {name: mock-group, type: select, use: [mock-z, mock-a, mock-z]}
+rules: ["MATCH,mock-group"]
+"#,
+        &ParseOptions {
+            yaml_config: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut table = PolicyTable::from_profile(&profile).unwrap();
+    let report = table
+        .load_policy_paths(
+            &profile,
+            crate::runtime::provider::policy_path::PolicyPathLoadOptions {
+                base_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("testdata/fixtures/synthetic"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(report.ok());
+    assert_eq!(
+        table.find_group("mock-group").unwrap().members,
+        ["NodeA", "NodeB", "mock-a/NodeA", "mock-a/NodeB"]
+    );
+}
+
+#[tokio::test]
 async fn policy_path_names_are_scoped_away_from_group_collisions() {
     let profile = parse_str(
         r#"

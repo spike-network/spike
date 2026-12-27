@@ -703,6 +703,21 @@ fn register_policy_name(
     )
 }
 
+/// The order of declarations determines the initial selection. Preview
+/// and runtime must not derive it from different map iteration orders.
+pub(super) fn declared_proxy_names(profile: &Profile) -> Vec<String> {
+    profile
+        .sections_named("Proxy")
+        .flat_map(|section| &section.entries)
+        .filter_map(|entry| match entry {
+            Entry::Named { name, .. } if !BUILTIN_POLICIES.contains(&name.as_str()) => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl PolicyTable {
     pub fn from_profile(profile: &Profile) -> Result<Self> {
         let keystore = KeystoreStore::from_profile(profile)?;
@@ -739,11 +754,7 @@ impl PolicyTable {
         }
 
         // Expand include-all-proxies etc. when building groups
-        let leaf_names: Vec<String> = leaves
-            .keys()
-            .filter(|k| !BUILTIN_POLICIES.contains(&k.as_str()))
-            .cloned()
-            .collect();
+        let leaf_names = declared_proxy_names(profile);
 
         let mut groups: HashMap<String, GroupDef> = HashMap::new();
         let mut group_order = Vec::new();
@@ -1083,10 +1094,9 @@ impl PolicyTable {
 
         // Snapshot groups that need loading (name + path meta)
         let to_load: Vec<(String, GroupDef)> = self
-            .groups
-            .iter()
-            .filter(|(_, g)| g.policy_path.is_some())
-            .map(|(n, g)| (n.clone(), g.clone()))
+            .ordered_groups()
+            .filter(|group| group.policy_path.is_some())
+            .map(|group| (group.name.clone(), group.clone()))
             .collect();
 
         if editor && to_load.len() > 512 {
@@ -1646,14 +1656,14 @@ fn expand_group_members(
     groups: &HashMap<String, GroupDef>,
     expanded: &mut HashMap<String, Vec<String>>,
     stack: &mut Vec<String>,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let Some((canonical_name, group)) = groups.get_key_value(name) else {
         return Err(UserError::new(&codes::PROFILE_INCLUDE_OTHER_GROUP_UNKNOWN)
             .arg("group", name)
             .into());
     };
-    if let Some(members) = expanded.get(canonical_name) {
-        return Ok(members.clone());
+    if expanded.contains_key(canonical_name) {
+        return Ok(());
     }
     if let Some(cycle_start) = stack
         .iter()
@@ -1666,33 +1676,32 @@ fn expand_group_members(
             .into());
     }
 
-    let direct_members = group.direct_members.clone();
-    let included_groups = group.include_other_groups.clone();
-    let filter = group.policy_regex_filter.clone();
     stack.push(canonical_name.clone());
+    for included in &group.include_other_groups {
+        expand_group_members(included, groups, expanded, stack).with_context(|| {
+            format!("proxy group `{canonical_name}` include-other-group `{included}`")
+        })?;
+    }
+    stack.pop();
 
-    let mut members = direct_members;
-    for included_name in included_groups {
-        let included_members = expand_group_members(&included_name, groups, expanded, stack)
-            .with_context(|| {
-                format!("proxy group `{canonical_name}` include-other-group `{included_name}`")
-            })?;
-        for member in included_members {
-            if !crate::runtime::provider::policy_path::name_matches_filter(
-                &member,
-                filter.as_deref(),
-            ) {
-                continue;
-            }
-            if !members.contains(&member) {
-                members.push(member);
+    let mut members = group.direct_members.clone();
+    if !group.include_other_groups.is_empty() {
+        let mut seen: HashSet<_> = group.direct_members.iter().collect();
+        for included in &group.include_other_groups {
+            for member in &expanded[included] {
+                if seen.insert(member)
+                    && crate::runtime::provider::policy_path::name_matches_filter(
+                        member,
+                        group.policy_regex_filter.as_deref(),
+                    )
+                {
+                    members.push(member.clone());
+                }
             }
         }
     }
-
-    stack.pop();
-    expanded.insert(canonical_name.clone(), members.clone());
-    Ok(members)
+    expanded.insert(canonical_name.clone(), members);
+    Ok(())
 }
 
 // Canonical group ordering avoids HashMap iteration affecting observations.

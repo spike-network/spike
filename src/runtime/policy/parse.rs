@@ -67,15 +67,16 @@ pub(in crate::runtime) fn group_def_from_parsed(
     // include-all-proxies=true
     if param_true(&g.params, "include-all-proxies") {
         let filter = param(&g.params, "policy-regex-filter");
-        for ln in leaf_names {
-            if members.contains(ln) {
-                continue;
-            }
-            if !crate::runtime::provider::policy_path::name_matches_filter(ln, filter) {
-                continue;
-            }
-            members.push(ln.clone());
-        }
+        let mut seen: HashSet<_> = members.iter().collect();
+        let extra = leaf_names
+            .iter()
+            .filter(|name| {
+                seen.insert(*name)
+                    && crate::runtime::provider::policy_path::name_matches_filter(name, filter)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        members.extend(extra);
     }
 
     let include_other_groups = param(&g.params, "include-other-group")
