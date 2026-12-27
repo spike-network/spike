@@ -184,6 +184,8 @@ YAML 逻辑规则（包括文本 payload）最多嵌套 16 层。子规则列表
 
 整份 YAML 至少要有一个可识别的配置键。只有错误消息或 `payload` 的文档不能作为直连配置安装。`proxy-providers` 和 `rule-providers` 的 `http` 来源必须填写有效的 HTTP(S) 地址，`file` 来源不能指向 HTTP(S)。名称去掉首尾空白后重复的节点来源只保留第一个并告警。
 
+解析 `dns.nameserver`、`default-nameserver` 和 `nameserver-policy` 的服务器地址时，警告只报告选项或格式问题，不回显地址、路径、参数或片段。
+
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|
 | `port` / `socks-port` / `mixed-port` | `http-listen` / `socks5-listen` / `mixed-port`。未开 `allow-lan` 时监听 `127.0.0.1`；开启时监听 `bind-address`（缺省或 `*` 为全部地址，IPv6 加方括号，非 IP 告警后用全部地址），并写出 `proxy-restricted-to-lan = true`（Spike 的局域网监听要求限制在私有地址或设置密码）。只有 `mixed-port` 时它仍在回环地址上，开启 `allow-lan` 会告警 |

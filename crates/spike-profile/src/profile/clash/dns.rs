@@ -21,9 +21,7 @@ fn server(raw: &str) -> Result<(Server, Option<String>), String> {
     let (address, note) = match raw.split_once('#') {
         Some((address, _)) => (
             address.trim(),
-            Some(format!(
-                "the `#` options of DNS server `{raw}` are not supported and are ignored"
-            )),
+            Some("the `#` options of a DNS server are not supported and are ignored".into()),
         ),
         None => (raw, None),
     };
@@ -38,7 +36,7 @@ fn server(raw: &str) -> Result<(Server, Option<String>), String> {
             "tcp" | "https" | "http" | "tls" | "quic" | "h3" => {
                 Ok((Server::Encrypted(address.to_string()), note))
             }
-            _ => Err(format!("DNS server `{raw}` is not supported")),
+            _ => Err("the DNS server scheme is not supported".into()),
         };
     }
     plain(address).map(|server| (server, note))
@@ -49,7 +47,7 @@ fn plain(address: &str) -> Result<Server, String> {
     if address.parse::<IpAddr>().is_ok() || address.parse::<SocketAddr>().is_ok() {
         Ok(Server::Plain(address.to_string()))
     } else {
-        Err(format!("DNS server `{address}` must be an IP address"))
+        Err("the plain DNS server must be an IP address".into())
     }
 }
 
@@ -185,9 +183,7 @@ fn servers(dns: &mut Fields<'_>, node: &Node, out: &mut Output) -> Result<(), Ya
                             out.note(
                                 line,
                                 GENERAL,
-                                format!(
-                                    "`default-nameserver` `{raw}` is not an IP address and is ignored"
-                                ),
+                                "a `default-nameserver` entry is not an IP address and is ignored",
                             );
                             continue;
                         }
@@ -426,6 +422,30 @@ mod tests {
         assert!(note.unwrap().contains("`#` options"));
         assert!(server("dhcp://en0").is_err());
         assert!(server("dns.example.test").is_err());
+    }
+
+    #[test]
+    fn server_diagnostics_never_echo_endpoints_or_options() {
+        let converted = super::super::convert_config(
+            r#"dns:
+  default-nameserver: ["https://dns.example.test/mock-secret"]
+  nameserver:
+    - "https://dns.example.test/mock-secret?key=mock-secret#mock-secret"
+    - "unknown://mock-user:mock-pass@dns.example.test/mock-secret"
+  nameserver-policy:
+    example.test: ["udp://mock-secret", "192.0.2.1"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(converted.notes.len(), 4);
+        for note in converted.notes {
+            assert!(!note.message.contains("mock-"));
+            assert!(!note.message.contains("dns.example.test"));
+        }
+        assert!(converted.text.contains(
+            "encrypted-dns-server = https://dns.example.test/mock-secret?key=mock-secret\n"
+        ));
+        assert!(converted.text.contains("example.test = server:192.0.2.1"));
     }
 
     #[test]

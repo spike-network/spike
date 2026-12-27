@@ -328,6 +328,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- YAML DNS conversion warnings no longer include resolver URLs,
+  credentials, query strings or fragment options.
+
 - Unrecognized YAML responses such as subscription error messages no
   longer install as direct-only profiles. Proxy and rule providers must
   reference the declared kind of source.
