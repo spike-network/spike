@@ -186,6 +186,8 @@ YAML 逻辑规则（包括文本 payload）最多嵌套 16 层。子规则列表
 
 解析 `dns.nameserver`、`default-nameserver` 和 `nameserver-policy` 的服务器地址时，警告只报告选项或格式问题，不回显地址、路径、参数或片段。
 
+转换过程中，生成的配置行与警告文本合计不得超过 32 MiB，单份配置仍按原有 8 MiB 上限检查。内联节点来源的临时节点数据与正则改名的中间结果受单份配置大小约束。转换总量超限会拒绝整份配置，单个来源无法转换则按不可用来源处理并告警。
+
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|
 | `port` / `socks-port` / `mixed-port` | `http-listen` / `socks5-listen` / `mixed-port`。未开 `allow-lan` 时监听 `127.0.0.1`；开启时监听 `bind-address`（缺省或 `*` 为全部地址，IPv6 加方括号，非 IP 告警后用全部地址），并写出 `proxy-restricted-to-lan = true`（Spike 的局域网监听要求限制在私有地址或设置密码）。只有 `mixed-port` 时它仍在回环地址上，开启 `allow-lan` 会告警 |

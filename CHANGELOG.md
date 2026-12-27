@@ -328,6 +328,10 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- YAML conversion now bounds generated rule and warning text, inline
+  provider staging and regular-expression replacements before retaining
+  oversized output.
+
 - YAML DNS conversion warnings no longer include resolver URLs,
   credentials, query strings or fragment options.
 

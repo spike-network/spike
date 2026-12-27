@@ -101,7 +101,7 @@ pub(crate) fn convert_config(text: &str) -> Result<Converted, YamlError> {
     for (line, message) in top.unread() {
         out.note(line, GENERAL, message);
     }
-    Ok(out.finish())
+    out.finish()
 }
 
 /// Listeners, logging and databases; whether `geox-url.geosite` is set.

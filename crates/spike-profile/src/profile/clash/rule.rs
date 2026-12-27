@@ -54,6 +54,7 @@ pub(super) fn convert(
         lists: &lists.names,
     };
     for (name, section, items) in &lists.lists {
+        out.check()?;
         let target = List {
             section: &format!("{SUB_RULE} {section}"),
             notes: SUB_RULE,
@@ -105,6 +106,9 @@ fn rules(items: &[Node], list: &List<'_>, context: &Context<'_>, out: &mut Outpu
         prefix,
     } = *list;
     for (index, item) in items.iter().enumerate() {
+        if out.check().is_err() {
+            break;
+        }
         if item.is_null() {
             continue;
         }

@@ -7,8 +7,10 @@ use super::proxy;
 use super::yaml::{Kind, Node, YamlError};
 use crate::profile::BUILTIN_POLICIES;
 use crate::profile::definition::clean_name;
-use fancy_regex::Regex;
+use crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES;
+use fancy_regex::{Expander, Regex};
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Write};
 
 /// Names the configuration reserves for built-in policies.
 const RESERVED: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
@@ -318,6 +320,7 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
 
     let mut hidden = Vec::new();
     for (source_line, name, spec) in sources {
+        out.check()?;
         match provider(name, spec, &mut names, &mut sections, out) {
             Ok(line) => hidden.push((source_line, line)),
             Err(reason) => {
@@ -335,6 +338,7 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
         .filter(|item| !item.is_null())
         .zip(group_names)
     {
+        out.check()?;
         let Some(name) = name else { continue };
         let yaml_name = item
             .get("name")
@@ -670,6 +674,27 @@ struct Rename {
     suffix: String,
 }
 
+/// Regex expansion can repeat a capture many times per match. Enforce the
+/// limit during expansion, before an intermediate name is allocated in full.
+struct NameBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for NameBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Rename {
     fn read(overrides: &mut Fields<'_>) -> Result<Self, String> {
         let mut rename = Self::default();
@@ -692,14 +717,39 @@ impl Rename {
         Ok(rename)
     }
 
-    fn apply(&self, name: &str) -> String {
+    fn apply(&self, name: &str, limit: usize) -> Result<String, String> {
+        let too_long = || "expanded proxy names exceed the profile size limit".to_string();
+        let limit = limit
+            .checked_sub(self.prefix.len() + self.suffix.len())
+            .ok_or_else(too_long)?;
         let mut name = name.to_string();
         for (pattern, target) in &self.patterns {
-            if let Ok(renamed) = pattern.try_replacen(&name, 0, target.as_str()) {
-                name = renamed.into_owned();
+            let mut output = NameBuffer {
+                bytes: Vec::new(),
+                limit,
+            };
+            let mut last = 0;
+            for captures in pattern.captures_iter(name.as_str()) {
+                let captures =
+                    captures.map_err(|_| "the proxy name pattern could not be evaluated")?;
+                let found = captures.get(0).expect("the whole match");
+                output
+                    .write_all(&name.as_bytes()[last..found.start()])
+                    .map_err(|_| too_long())?;
+                Expander::default()
+                    .write_expansion(&mut output, target, &captures)
+                    .map_err(|_| too_long())?;
+                last = found.end();
             }
+            output
+                .write_all(&name.as_bytes()[last..])
+                .map_err(|_| too_long())?;
+            name = String::from_utf8(output.bytes).expect("matches and replacements are UTF-8");
         }
-        format!("{}{name}{}", self.prefix, self.suffix)
+        if name.len() > limit {
+            return Err(too_long());
+        }
+        Ok(format!("{}{name}{}", self.prefix, self.suffix))
     }
 }
 
@@ -847,7 +897,13 @@ fn inline_proxies(
     // Notes that only the overridden options cause, reported once.
     let mut shared: Vec<(usize, String)> = Vec::new();
     let mut proxies = Vec::new();
+    // The provider is staged before its group can be emitted. Bound the
+    // staging area as well as the final profile.
+    let mut remaining = MAX_PROFILE_DOCUMENT_BYTES;
     for index in order {
+        if out.check().is_err() {
+            break;
+        }
         let item = &payload[index];
         let yaml_name = proxy::proxy_name(item).unwrap_or_default();
         let converted = if overridden.is_empty() {
@@ -903,8 +959,18 @@ fn inline_proxies(
                 continue;
             }
         };
-        let renamed = rename.apply(yaml_name);
+        let body_bytes = match &kind {
+            PendingKind::Proxy(body) => body.len(),
+            PendingKind::WireGuard(lines) => lines.iter().map(String::len).sum(),
+        };
+        remaining = remaining
+            .checked_sub(body_bytes + underlying.as_ref().map_or(0, String::len))
+            .ok_or("the inline provider exceeds the profile size limit")?;
+        let renamed = rename.apply(yaml_name, remaining)?;
         let name = names.claim(&renamed);
+        remaining = remaining
+            .checked_sub(name.len())
+            .ok_or("the inline provider exceeds the profile size limit")?;
         if name != renamed {
             note(
                 out,
@@ -1286,6 +1352,22 @@ proxy-groups:
                 .iter()
                 .any(|note| note.message.contains("defined twice"))
         );
+    }
+
+    #[test]
+    fn provider_renames_bound_capture_expansion_and_affixes() {
+        let mut rename = Rename {
+            prefix: "p-".into(),
+            suffix: "-s".into(),
+            patterns: vec![(Regex::new("(ab)").unwrap(), "$1$1".into())],
+        };
+        assert_eq!(rename.apply("abab", 12).unwrap(), "p-abababab-s");
+        assert!(rename.apply("abab", 11).is_err());
+        assert!(rename.apply("ab", 3).is_err());
+        rename
+            .patterns
+            .push((Regex::new("a").unwrap(), "mock".into()));
+        assert!(rename.apply("abab", 16).is_err());
     }
 
     #[test]

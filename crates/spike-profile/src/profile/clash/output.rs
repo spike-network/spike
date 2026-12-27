@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::yaml::{Node, YamlError};
 use crate::profile::comment::strip_inline_comment;
+use crate::profile::parse::MAX_PROFILE_EXPANDED_BYTES;
 
 /// Profile text converted from a YAML configuration.
 pub(crate) struct Converted {
@@ -40,6 +41,9 @@ struct Section {
 pub(super) struct Output {
     sections: Vec<Section>,
     indices: HashMap<String, usize>,
+    // A small source can repeat a long URL, name or warning many times.
+    remaining: usize,
+    overflow: Option<usize>,
     notes: Vec<Note>,
     /// The YAML line of the first `GEOSITE` rule or rule set item.
     geosite: Option<usize>,
@@ -50,6 +54,8 @@ impl Output {
         let mut out = Self {
             sections: Vec::new(),
             indices: HashMap::new(),
+            remaining: MAX_PROFILE_EXPANDED_BYTES,
+            overflow: None,
             notes: Vec::new(),
             geosite: None,
         };
@@ -71,8 +77,33 @@ impl Output {
         })
     }
 
+    fn reserve(&mut self, line: usize, bytes: usize) -> bool {
+        if let Some(rest) = self.remaining.checked_sub(bytes) {
+            self.remaining = rest;
+            true
+        } else {
+            self.overflow.get_or_insert(line);
+            self.remaining = 0;
+            false
+        }
+    }
+
+    /// Stop producers early. No partial output may reach the profile parser.
+    pub(super) fn check(&self) -> Result<(), YamlError> {
+        if let Some(line) = self.overflow {
+            return Err(YamlError {
+                line,
+                message: format!("YAML conversion exceeds {MAX_PROFILE_EXPANDED_BYTES} bytes"),
+            });
+        }
+        Ok(())
+    }
+
     /// Adds a line to a section; a section not seen before follows the others.
     pub(super) fn push(&mut self, section: &str, line: usize, text: String) {
+        if !self.reserve(line, text.len() + 1) {
+            return;
+        }
         if section != GENERAL && text.starts_with("GEOSITE,") {
             self.geosite.get_or_insert(line);
         }
@@ -90,14 +121,18 @@ impl Output {
     }
 
     pub(super) fn note(&mut self, line: usize, section: &'static str, message: impl Into<String>) {
-        self.notes.push(Note {
-            line,
-            section,
-            message: message.into(),
-        });
+        let message = message.into();
+        if self.reserve(line, message.len()) {
+            self.notes.push(Note {
+                line,
+                section,
+                message,
+            });
+        }
     }
 
-    pub(super) fn finish(self) -> Converted {
+    pub(super) fn finish(self) -> Result<Converted, YamlError> {
+        self.check()?;
         let mut text = String::new();
         let mut lines = Vec::new();
         for section in self.sections {
@@ -119,7 +154,7 @@ impl Output {
         }
         let mut notes = self.notes;
         notes.sort_by_key(|note| note.line);
-        Converted { text, lines, notes }
+        Ok(Converted { text, lines, notes })
     }
 }
 
@@ -181,4 +216,22 @@ pub(super) fn line_of(node: &Node, key: &str) -> usize {
     node.entries()
         .and_then(|entries| entries.iter().find(|(name, _)| name.scalar() == Some(key)))
         .map_or(node.line, |(name, _)| name.line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_never_returns_a_partial_profile_after_overflow() {
+        let mut out = Output::new();
+        out.remaining = 8;
+        out.push(RULE, 1, "a".into());
+        out.note(2, RULE, "123456");
+        assert!(out.check().is_ok());
+        out.push(RULE, 3, "FINAL,DIRECT".into());
+        out.note(4, RULE, "extra");
+        assert_eq!(out.notes.len(), 1);
+        assert_eq!(out.finish().err().unwrap().line, 3);
+    }
 }

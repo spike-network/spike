@@ -89,6 +89,7 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<RuleSets
     };
     let mut sets = RuleSets::default();
     for (key, spec) in providers {
+        out.check()?;
         let Some(name) = key.text().map(str::trim).filter(|name| !name.is_empty()) else {
             out.note(key.line, RULE, "a rule provider without a name is left out");
             continue;
@@ -174,6 +175,9 @@ fn provider(
             })?;
             let mut lines = Vec::new();
             for item in items {
+                if out.check().is_err() {
+                    break;
+                }
                 match item.body {
                     Ok(body) if fits_line(&body) => lines.push((item.line, body)),
                     Ok(_) => out.note(
@@ -195,8 +199,9 @@ fn provider(
                 Set::Empty
             } else {
                 let section = section_name(name, inline);
+                let header = format!("Ruleset {section}");
                 for (line, body) in lines {
-                    out.push(&format!("Ruleset {section}"), line, body);
+                    out.push(&header, line, body);
                 }
                 Set::Source {
                     reference: Source::Inline(section),

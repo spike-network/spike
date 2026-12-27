@@ -4,6 +4,9 @@ use super::fields::Fields;
 use super::output::{GENERAL, HOST, Output, field_error, fits_line, line_of};
 use super::yaml::{Node, YamlError};
 use std::net::{IpAddr, SocketAddr};
+use std::rc::Rc;
+
+type HostEntry = (usize, String, Rc<str>);
 
 /// A DNS server of a YAML configuration.
 #[derive(Debug, PartialEq, Eq)]
@@ -66,12 +69,15 @@ fn domain_patterns(domain: &str) -> Vec<String> {
 
 /// Host entries: exact names keep their order before wildcards, which go
 /// from the most specific, as the YAML lookup prefers the closest match.
-fn host_lines(entries: Vec<(usize, String, String)>, out: &mut Output) {
+fn host_lines(entries: Vec<HostEntry>, out: &mut Output) {
     let (exact, mut wildcard): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .partition(|(_, pattern, _)| !pattern.contains(['*', '?']));
     wildcard.sort_by_key(|(_, pattern, _)| std::cmp::Reverse(pattern.len()));
     for (line, pattern, value) in exact.into_iter().chain(wildcard) {
+        if out.check().is_err() {
+            break;
+        }
         let entry = format!("{pattern} = {value}");
         if fits_line(&entry) && !pattern.contains([',', '=', ' ']) {
             out.push(HOST, line, entry);
@@ -145,8 +151,9 @@ pub(super) fn convert(
                     );
                     continue;
                 }
+                let value: Rc<str> = values.join(", ").into();
                 for pattern in domain_patterns(domain) {
-                    hosts.push((key.line, pattern, values.join(", ")));
+                    hosts.push((key.line, pattern, Rc::clone(&value)));
                 }
             }
         } else if !entries.is_empty() {
@@ -319,10 +326,7 @@ fn fake_ip(dns: &mut Fields<'_>, node: &Node, out: &mut Output) -> Result<(), Ya
     Ok(())
 }
 
-fn nameserver_policy(
-    dns: &mut Fields<'_>,
-    out: &mut Output,
-) -> Result<Vec<(usize, String, String)>, YamlError> {
+fn nameserver_policy(dns: &mut Fields<'_>, out: &mut Output) -> Result<Vec<HostEntry>, YamlError> {
     let mut hosts = Vec::new();
     let Some(policy) = dns.get("nameserver-policy") else {
         return Ok(hosts);
@@ -375,7 +379,7 @@ fn nameserver_policy(
             );
             continue;
         }
-        let target = targets.join(", ");
+        let target: Rc<str> = format!("server:{}", targets.join(", ")).into();
         for domain in domains
             .split(',')
             .map(str::trim)
@@ -392,7 +396,7 @@ fn nameserver_policy(
                 continue;
             }
             for pattern in domain_patterns(domain) {
-                hosts.push((key.line, pattern, format!("server:{target}")));
+                hosts.push((key.line, pattern, Rc::clone(&target)));
             }
         }
     }

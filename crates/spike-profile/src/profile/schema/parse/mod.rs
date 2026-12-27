@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const MAX_PROFILE_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PROFILE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+pub(in crate::profile) const MAX_PROFILE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parser options.
 #[derive(Debug, Clone)]
