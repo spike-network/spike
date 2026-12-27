@@ -328,6 +328,11 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- YAML imports include local rule providers referenced from sub-rules.
+  Payload items no longer create spurious file dependencies. Copies retained
+  under two names both count toward import limits. File validation now uses
+  the same YAML conversion as whole-document edits.
+
 - An explicit managed header at the start of a YAML profile now survives
   conversion. Header-like comments in the body and multiline values do not
   opt the profile into updates.

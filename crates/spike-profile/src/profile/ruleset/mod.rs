@@ -1454,20 +1454,23 @@ enum PayloadForm {
     Text,
 }
 
-/// Whether a `RULE-SET` rule declares its source a payload list written one
-/// item per line.
-fn declares_payload_text(rule: &ParsedRule) -> bool {
-    rule.rtype.eq_ignore_ascii_case("RULE-SET")
-        && rule.params.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("payload-format") && value.trim().eq_ignore_ascii_case("text")
-        })
+impl ParsedRule {
+    /// Whether this rule declares a text payload list. Its items cannot
+    /// introduce nested rule-set dependencies.
+    pub fn declares_payload_text(&self) -> bool {
+        self.rtype.eq_ignore_ascii_case("RULE-SET")
+            && self.params.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("payload-format")
+                    && value.trim().eq_ignore_ascii_case("text")
+            })
+    }
 }
 
 /// How a `RULE-SET` source is a payload list rather than rule lines: as its
 /// rule declares, or as YAML when the first line that is not blank or a
 /// comment is `payload:`.
 fn payload_form(rule: &ParsedRule, text: &str) -> Option<PayloadForm> {
-    if declares_payload_text(rule) {
+    if rule.declares_payload_text() {
         Some(PayloadForm::Text)
     } else if rule.rtype.eq_ignore_ascii_case("RULE-SET") && crate::profile::clash::is_payload(text)
     {
@@ -1486,7 +1489,7 @@ fn note_unread_payload_format(
     file: Option<&Path>,
     report: &mut ExpandReport,
 ) {
-    if declares_payload_text(rule) {
+    if rule.declares_payload_text() {
         report.diagnostics.push(Diagnostic {
             severity: Severity::Warning,
             message: format!(

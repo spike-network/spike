@@ -650,7 +650,10 @@ pub(super) fn dispatch(request: Request) -> Result<Value> {
             Ok(json!({ "source": source }))
         }
         Request::FileErrors { path } => {
-            let profile = spike_core::profile::parse_file(&path, &ParseOptions::default())?;
+            let profile = spike_core::profile::parse_file(
+                &path,
+                &crate::section::preview::document_options(),
+            )?;
             let errors = crate::section::preview::document_errors(&profile);
             Ok(json!({ "errors": errors }))
         }

@@ -593,7 +593,11 @@ fn yaml_documents_are_checked_as_the_profiles_they_convert_to() {
     let directory = crate::TestDir::new("spike-ffi-yaml-document");
     let path = directory.join("Config.conf");
     let cache = directory.join("cache");
+    let file_errors = json!({"command":"file_errors", "path":path}).to_string();
+    std::fs::write(&path, &broken).unwrap();
+    assert!(request(&file_errors).is_err());
     std::fs::write(&path, original).unwrap();
+    assert_eq!(request(&file_errors).unwrap()["errors"], json!([]));
     let namespace = json!({"command":"file_editor_namespace_info", "path":path});
     assert_eq!(
         request(&namespace.to_string()).unwrap()["requires_cached_validation"],

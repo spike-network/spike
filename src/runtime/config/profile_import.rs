@@ -86,47 +86,44 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
         );
         let relative = portable_path(base, &set)?;
         let bytes = read_file(&set)?;
-        let text = std::str::from_utf8(&bytes).context("ruleset is not UTF-8")?;
-        for line in text.lines() {
-            let line = profile::strip_inline_comment(line.trim()).0;
-            if line.is_empty() || profile::is_full_line_comment(line) {
-                continue;
-            }
-            if let Ok(rule) = profile::parse_rule_line(line)
-                && rule.rtype.eq_ignore_ascii_case("RULE-SET")
-                && let Some(reference) = rule.value
-            {
-                add_set(
-                    &module_profile,
-                    base,
-                    Some(&set),
-                    &reference,
-                    true,
-                    (&mut paths, &mut sets),
-                    true,
-                )?;
-            }
-        }
+        collect_nested_sets(
+            &module_profile,
+            base,
+            &set,
+            &bytes,
+            (&mut paths, &mut sets),
+            true,
+        )?;
         insert_snapshot(&mut snapshots, relative, bytes, &mut total)?;
     }
-    // A YAML file installed under its `.conf` name keeps its own name only
-    // when one of its resources reads it.
-    let root_is_resource = !paths.insert(path.clone());
     for file in paths {
         let relative = portable_path(base, &file)?;
         let bytes = read_file(&file)?;
         insert_snapshot(&mut snapshots, relative, bytes, &mut total)?;
     }
+    ensure!(
+        main_file == source_name || !snapshots.contains_key(&main_file),
+        "the configuration uses `{}`, the name it would be installed under; rename one of them before importing",
+        main_file.display()
+    );
+    // Count both names against the limits when a provider reads the YAML
+    // source and the same bytes must also be installed as a .conf profile.
+    insert_snapshot(
+        &mut snapshots,
+        main_file.clone(),
+        read_file(&path)?,
+        &mut total,
+    )?;
     // Detect source and include-graph changes before handing a snapshot to UI.
     let second = profile::parse_file(&path, &options)?;
     let (second_module_profile, second_module_sources) =
         profile::profile_local_module_import(second.clone(), &path, &options)?;
     ensure!(
-        serde_json::to_value(&first)? == serde_json::to_value(&second)?,
+        serde_json::to_vec(&first)? == serde_json::to_vec(&second)?,
         "profile sources changed during import planning"
     );
     ensure!(
-        serde_json::to_value(&module_profile)? == serde_json::to_value(&second_module_profile)?
+        serde_json::to_vec(&module_profile)? == serde_json::to_vec(&second_module_profile)?
             && second_module_sources
                 .iter()
                 .all(|file| portable_path(base, file)
@@ -134,24 +131,15 @@ pub fn plan_profile_import(path: &Path) -> Result<ProfileImportPlan> {
         "module sources changed during import planning"
     );
     for (relative, expected) in &snapshots {
+        let source = if relative == &main_file {
+            &path
+        } else {
+            &base.join(relative)
+        };
         ensure!(
-            read_file(&base.join(relative))? == *expected,
+            read_file(source)? == *expected,
             "profile sources changed during import planning"
         );
-    }
-    if main_file != source_name {
-        ensure!(
-            !snapshots.contains_key(&main_file),
-            "the configuration uses `{}`, the name it would be installed under; rename one of them before importing",
-            main_file.display()
-        );
-        let root = if root_is_resource {
-            snapshots.get(&source_name).cloned()
-        } else {
-            snapshots.remove(&source_name)
-        }
-        .context("profile import snapshot is missing its configuration")?;
-        snapshots.insert(main_file.clone(), root);
     }
     Ok(ProfileImportPlan {
         main_file,
@@ -177,9 +165,7 @@ pub fn plan_downloaded_profile(
         text.len() as u64 <= MAX_FILE_BYTES,
         "downloaded profile exceeds 8 MiB"
     );
-    if profile::ManagedConfig::still_managed(text) {
-        profile::ManagedConfig::validate_downloaded_text(text)?;
-    }
+    profile::ManagedConfig::validate_downloaded_text(text)?;
     // Includes resolve against the profile folder, or are fetched, once the
     // installed profile is loaded; only the downloaded document is checked here.
     profile::parse_str(
@@ -239,19 +225,20 @@ fn collect_resources(
     for section in &profile.sections {
         for entry in &section.entries {
             match (section.name.as_str(), entry) {
-                ("Rule" | "Ruleset", Entry::List { value, file, .. }) => {
+                ("Rule" | "Sub Rule" | "Ruleset", Entry::List { value, file, .. }) => {
                     let rule = profile::parse_rule_line(value).map_err(|error| anyhow!(error))?;
                     if matches!(
                         rule.rtype.to_ascii_uppercase().as_str(),
                         "RULE-SET" | "DOMAIN-SET"
-                    ) && let Some(reference) = rule.value
+                    ) && let Some(reference) = rule.value.as_deref()
                     {
                         add_set(
                             namespace,
                             base,
                             file.as_deref(),
-                            &reference,
-                            rule.rtype.eq_ignore_ascii_case("RULE-SET"),
+                            reference,
+                            rule.rtype.eq_ignore_ascii_case("RULE-SET")
+                                && !rule.declares_payload_text(),
                             (paths, sets),
                             relocating,
                         )?;
@@ -297,6 +284,41 @@ fn collect_resources(
             "Map Local resource is outside the profile directory"
         );
         paths.insert(path);
+    }
+    Ok(())
+}
+
+fn collect_nested_sets(
+    namespace: &Profile,
+    base: &Path,
+    set: &Path,
+    bytes: &[u8],
+    (paths, sets): (&mut BTreeSet<PathBuf>, &mut Vec<PathBuf>),
+    relocating: bool,
+) -> Result<()> {
+    let text = std::str::from_utf8(bytes).context("ruleset is not UTF-8")?;
+    if profile::is_payload_list(text) {
+        return Ok(());
+    }
+    for line in text.lines() {
+        let line = profile::strip_inline_comment(line.trim()).0;
+        if line.is_empty() || profile::is_full_line_comment(line) {
+            continue;
+        }
+        if let Ok(rule) = profile::parse_rule_line(line)
+            && rule.rtype.eq_ignore_ascii_case("RULE-SET")
+            && let Some(reference) = rule.value.as_deref()
+        {
+            add_set(
+                namespace,
+                base,
+                Some(set),
+                reference,
+                !rule.declares_payload_text(),
+                (paths, sets),
+                relocating,
+            )?;
+        }
     }
     Ok(())
 }
@@ -387,8 +409,8 @@ pub fn local_profile_dependencies(path: &Path) -> Result<LocalProfileDependencie
     let (second_merged, second_modules) =
         profile::profile_local_module_import(second.clone(), path, &options)?;
     ensure!(
-        serde_json::to_value(&first)? == serde_json::to_value(&second)?
-            && serde_json::to_value(&merged)? == serde_json::to_value(&second_merged)?
+        serde_json::to_vec(&first)? == serde_json::to_vec(&second)?
+            && serde_json::to_vec(&merged)? == serde_json::to_vec(&second_merged)?
             && modules == second_modules,
         "profile dependencies changed during discovery"
     );
@@ -454,27 +476,14 @@ pub fn resolved_local_profile_dependencies(
             "profile dependencies exceed the file limit"
         );
         let bytes = read_file(&set)?;
-        let text = std::str::from_utf8(&bytes).context("ruleset is not UTF-8")?;
-        for line in text.lines() {
-            let line = profile::strip_inline_comment(line.trim()).0;
-            if line.is_empty() || profile::is_full_line_comment(line) {
-                continue;
-            }
-            if let Ok(rule) = profile::parse_rule_line(line)
-                && rule.rtype.eq_ignore_ascii_case("RULE-SET")
-                && let Some(reference) = rule.value
-            {
-                add_set(
-                    namespace,
-                    base,
-                    Some(&set),
-                    &reference,
-                    true,
-                    (&mut paths, &mut sets),
-                    false,
-                )?;
-            }
-        }
+        collect_nested_sets(
+            namespace,
+            base,
+            &set,
+            &bytes,
+            (&mut paths, &mut sets),
+            false,
+        )?;
         insert_snapshot(&mut documents, set, bytes, &mut total)?;
     }
     ensure!(
@@ -879,6 +888,46 @@ mod tests {
         assert!(plan_profile_import(&root).is_err());
         let root = fixture.write("broken.yaml", b"mixed-port: [\n");
         assert!(plan_profile_import(&root).is_err());
+    }
+
+    #[test]
+    fn sub_rules_collect_provider_files_without_following_payload_items() {
+        let fixture = Fixture::new();
+        let root = fixture.write(
+            "config.yaml",
+            br#"rule-providers:
+  local: {type: file, behavior: classical, format: text, path: rules.txt}
+sub-rules:
+  secure:
+    - RULE-SET,local,REJECT
+rules:
+  - SUB-RULE,(DST-PORT,443),secure
+  - MATCH,DIRECT
+"#,
+        );
+        // A text payload cannot recursively include another rule set.
+        let payload = b"DOMAIN,example.test\nRULE-SET,missing.list\n";
+        let resource = fixture.write("rules.txt", payload);
+        let files = decoded(plan_profile_import(&root).unwrap());
+        assert_eq!(files[Path::new("rules.txt")], payload);
+        let dependencies = local_profile_dependencies(&root).unwrap();
+        assert!(dependencies.paths.contains(&resource));
+        assert!(!dependencies.documents.contains_key(&resource));
+    }
+
+    #[test]
+    fn yaml_install_counts_the_profile_and_its_original_provider_file() {
+        let fixture = Fixture::new();
+        let mut source = "proxy-providers:\n  nodes: {type: file, path: self.yaml}\n".to_owned();
+        for index in 1..MAX_FILES {
+            let name = format!("mock-{index}.yaml");
+            fixture.write(&name, b"proxies: []\n");
+            source.push_str(&format!("  p{index}: {{type: file, path: {name}}}\n"));
+        }
+        source.push_str("rules: [\"MATCH,DIRECT\"]\n");
+        let root = fixture.write("self.yaml", source.as_bytes());
+        let error = plan_profile_import(&root).err().unwrap().to_string();
+        assert!(error.contains("file limit"), "{error}");
     }
 
     #[test]

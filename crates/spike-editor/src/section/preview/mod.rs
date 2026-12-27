@@ -10,7 +10,7 @@ pub use crate::file::management::file_editor_namespace_info;
 
 pub use core::document_errors;
 pub(crate) use core::{
-    CachedSources, fingerprint_bytes, input_fingerprints, load_cached_sources,
+    CachedSources, document_options, fingerprint_bytes, input_fingerprints, load_cached_sources,
     prepare_bound_editor_modules, resource_expand_options, resource_expansions,
     validate_editor_section,
 };

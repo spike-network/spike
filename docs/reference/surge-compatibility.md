@@ -178,6 +178,8 @@ YAML 配置、节点列表和规则集的锚点与别名共用解析限制。展
 
 托管更新只识别 YAML 首个配置键之前顶格的 `#!MANAGED-CONFIG` 指令，支持文件开头的 BOM。转换、检查更新和创建本地副本使用相同的判定。正文注释及多行字符串中的同名内容不会开启托管更新。
 
+导入与配置文件操作会跟踪 `sub-rules` 内的本地规则集。YAML 和 text 格式的 payload 都是叶子资源，内容不会再被当成嵌套文件引用。配置作为自身的节点来源时，保留的原名与安装后的文件分别计入 128 个文件、32 MiB 总量限制。`file_errors` 同样接受 YAML 整份配置。
+
 | YAML 设置 | 转换结果与限制 |
 |-----------|----------------|
 | `port` / `socks-port` / `mixed-port` | `http-listen` / `socks5-listen` / `mixed-port`。未开 `allow-lan` 时监听 `127.0.0.1`；开启时监听 `bind-address`（缺省或 `*` 为全部地址，IPv6 加方括号，非 IP 告警后用全部地址），并写出 `proxy-restricted-to-lan = true`（Spike 的局域网监听要求限制在私有地址或设置密码）。只有 `mixed-port` 时它仍在回环地址上，开启 `allow-lan` 会告警 |
