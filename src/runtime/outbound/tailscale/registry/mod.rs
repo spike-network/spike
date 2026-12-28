@@ -952,7 +952,7 @@ pub(crate) mod tests {
         child.wait().await.unwrap();
         assert!(alive, "mock daemon must still own its inherited descriptor");
         assert!(retained, "host descriptor close released a live child lock");
-        drop(identity.acquire_writer().unwrap());
+        drop(released_writer(&identity));
     }
 
     #[tokio::test]
@@ -994,6 +994,8 @@ pub(crate) mod tests {
         let (locked, released) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) };
+            // Unlocked before closing, so no child forked meanwhile keeps it.
+            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
             drop(lock);
             let _ = locked.send(result);
         });

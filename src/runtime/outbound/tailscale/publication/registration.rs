@@ -178,13 +178,9 @@ pub(crate) mod tests {
         std::fs::rename(&pending, &retired).unwrap();
         for old in [&first, &second] {
             assert_eq!(old.state_directory(&fixture.active).unwrap(), old_directory);
-            drop(
-                old.registered_identity
-                    .as_ref()
-                    .unwrap()
-                    .acquire_writer()
-                    .unwrap(),
-            );
+            drop(registry::tests::released_writer(
+                old.registered_identity.as_ref().unwrap(),
+            ));
         }
         assert!(candidate.state_directory(&fixture.active).is_err());
         assert!(
@@ -276,7 +272,7 @@ pub(crate) mod tests {
             );
             drop(writer);
             if let Some(identity) = &active.registered_identity {
-                drop(identity.acquire_writer().unwrap());
+                drop(registry::tests::released_writer(identity));
             }
             let prepared = registration
                 .prepare_runtime_binding(&owner, &config, &fixture.active.state_dir)
