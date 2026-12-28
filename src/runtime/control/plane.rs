@@ -412,7 +412,7 @@ impl ControlPlane {
     #[doc(hidden)]
     pub fn read_editor_network_revision(&self) -> Result<crate::runtime::EditorNetworkRevision> {
         anyhow::ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos", windows)),
+            super::editor_network::EDITOR_NETWORK_SUPPORTED,
             "Editor network revisions are unsupported on this platform"
         );
         self.editor_network.capture()

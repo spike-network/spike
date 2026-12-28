@@ -72,7 +72,7 @@ pub(crate) mod observability;
 pub use network::{NetworkUnavailable, WINDOWS_TUN_ADAPTER};
 #[path = "config/ssid_setting.rs"]
 mod ssid_setting;
-pub use control::editor_network::EditorNetworkRevision;
+pub use control::editor_network::{EDITOR_NETWORK_SUPPORTED, EditorNetworkRevision};
 mod outbound;
 #[path = "core/panel.rs"]
 mod panel;

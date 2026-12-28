@@ -857,7 +857,7 @@ impl DraftControl<'_> {
             "Configuration runtime is stopping; retry after restart"
         );
         ensure!(
-            cfg!(any(target_os = "linux", target_os = "macos", windows)),
+            crate::runtime::EDITOR_NETWORK_SUPPORTED,
             "Editor network revisions are unsupported on this platform"
         );
         Ok(())

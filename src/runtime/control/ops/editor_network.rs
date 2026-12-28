@@ -3,6 +3,16 @@
 use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, Weak};
 
+/// Whether the runtime hears of every default-network change here, so an
+/// editor operation can be bound to the network it started on. Android hears
+/// of them from the app, which forwards its connectivity callbacks.
+pub const EDITOR_NETWORK_SUPPORTED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+));
+
 #[derive(Default)]
 struct State {
     generation: u64,

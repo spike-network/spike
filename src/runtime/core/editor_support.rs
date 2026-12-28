@@ -13,9 +13,9 @@ pub use crate::runtime::{
     OutboundMode, ProviderRefreshRequestError,
 };
 pub use crate::runtime::{
-    ControlPlane, EditorNetworkRevision, ProxyEditorStorage, ProxyEditorStorageLease,
-    RuntimeDirectories, WireGuardBlockChange, dns_script_names, inspect_host_mapping,
-    inspect_script_declaration, update_wireguard_editor_draft,
+    ControlPlane, EDITOR_NETWORK_SUPPORTED, EditorNetworkRevision, ProxyEditorStorage,
+    ProxyEditorStorageLease, RuntimeDirectories, WireGuardBlockChange, dns_script_names,
+    inspect_host_mapping, inspect_script_declaration, update_wireguard_editor_draft,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub mod capture {
