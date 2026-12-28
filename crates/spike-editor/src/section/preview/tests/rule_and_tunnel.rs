@@ -923,6 +923,15 @@ async fn cached_wireguard_copy_materializes_bound_remote_and_module_declarations
             })
             .collect::<Vec<_>>()
     };
+    // Open files keep their inodes allocated, so the restored files get new
+    // identities even where the file system reuses freed inode numbers.
+    let _replaced = plan
+        .plan
+        .documents
+        .iter()
+        .filter(|doc| doc.original != doc.source)
+        .map(|doc| fs::File::open(&doc.path).unwrap())
+        .collect::<Vec<_>>();
     let published = publish(false);
     verify_cached_named_tunnel_proxy_edit(&plan, Some(&published))
         .await
