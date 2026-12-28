@@ -435,7 +435,10 @@ impl CacheGeneration {
                 }
                 // Downloads replace files by rename. Hard links keep unchanged
                 // bodies and mtimes without copying large resources on each reload.
-                if fs::hard_link(entry.path(), to.join(name)).is_err() {
+                // Android forbids apps to link and audits each attempt.
+                if cfg!(target_os = "android")
+                    || fs::hard_link(entry.path(), to.join(name)).is_err()
+                {
                     copy_entry(&entry.path(), &to.join(name))
                         .context("copy previous remote cache entry")?;
                 }
