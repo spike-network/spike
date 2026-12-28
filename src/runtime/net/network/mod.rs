@@ -452,9 +452,18 @@ fn parse_macos_wifi_interface(output: &str, interface: &str) -> bool {
     false
 }
 
+/// Android forbids apps to read the route table and audits each attempt;
+/// there the host tells the core the gateways through the network context.
+fn route_table(path: &str) -> Option<String> {
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
 fn default_routes() -> (Vec<IpAddr>, Option<String>) {
     let mut candidates = Vec::new();
-    if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
+    if let Some(routes) = route_table("/proc/net/route") {
         for line in routes.lines().skip(1) {
             let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
             if fields.len() < 8 || fields[1] != "00000000" {
@@ -477,7 +486,7 @@ fn default_routes() -> (Vec<IpAddr>, Option<String>) {
             ));
         }
     }
-    if let Ok(routes) = std::fs::read_to_string("/proc/net/ipv6_route") {
+    if let Some(routes) = route_table("/proc/net/ipv6_route") {
         for line in routes.lines() {
             let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
             if fields.len() < 10 || fields[0].bytes().any(|byte| byte != b'0') || fields[1] != "00"
