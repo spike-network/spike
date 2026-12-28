@@ -332,9 +332,10 @@ mod tests {
             "console.log('before error'); throw new Error('mock-error');",
             "console.log('before error'); while (true) {}",
         ] {
-            let mut input = request("generic", text);
-            input.timeout = 0.1;
-            let result = runtime.evaluate_editor(input).await.unwrap();
+            let result = runtime
+                .evaluate_editor(request("generic", text))
+                .await
+                .unwrap();
             assert!(!result.ok);
             assert!(result.error.is_some());
             assert!(result.result.is_none());
