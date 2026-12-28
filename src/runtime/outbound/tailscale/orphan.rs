@@ -1,9 +1,10 @@
 //! Stops daemons left running by a host that died.
 //!
-//! Linux daemons die with their host, and Windows daemons with the job that
-//! contains them. macOS has no parent-death signal, so a daemon reparented to
-//! launchd keeps serving its state, and keeps a registered identity's
-//! inherited writer lock, until it is stopped.
+//! Linux daemons die with their host, Android daemons with the app's process
+//! group, which the system kills when the app dies, and Windows daemons with
+//! the job that contains them. macOS has no parent-death signal, so a daemon
+//! reparented to launchd keeps serving its state, and keeps a registered
+//! identity's inherited writer lock, until it is stopped.
 
 use std::ffi::OsStr;
 use std::path::Path;

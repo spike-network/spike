@@ -30,7 +30,10 @@ pub(super) fn rename_selection(
             },
         )
     };
-    #[cfg(target_os = "linux")]
+    // Android's app seccomp filter has allowed renameat2 since Android 8, but
+    // bionic wraps it only from API 30, so it is called directly as on Linux.
+    // A kernel or file system without it fails the call, and nothing moves.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -45,12 +48,12 @@ pub(super) fn rename_selection(
             },
         )
     };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = (fd, source, target, exchange);
         Err(anyhow!("Atomic identity selection exchange is unsupported"))
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     {
         ensure!(result == 0, "Atomic identity selection exchange failed");
         Ok(())
