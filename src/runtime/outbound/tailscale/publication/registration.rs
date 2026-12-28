@@ -962,7 +962,7 @@ fn child(parent: &Anchor, name: &str, exclusive: bool) -> Result<Anchor> {
 pub struct Registration {
     lifetime: Arc<()>,
     anchors: Vec<Anchor>,
-    lock: cap_std::fs::File,
+    lock: registry::ExclusiveLock,
     id: String,
     transaction: String,
     record_name: String,

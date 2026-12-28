@@ -4,9 +4,9 @@
 //! publication journal or preparation exists. Live compiled bindings and
 //! daemon writer locks always keep their identity.
 
-use super::{Anchor, Record, handoff, lock_writer, valid_hex};
+use super::{Anchor, ExclusiveLock, Record, handoff, lock_writer, valid_hex};
 use crate::runtime::outbound::tailscale::{TailscaleConfig, hex_prefix, identity::IdentityScope};
-use crate::runtime::private_fs::{self, Inspect as _, PrivateOpen as _};
+use crate::runtime::private_fs::{Inspect as _, PrivateOpen as _};
 use anyhow::{Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -62,7 +62,7 @@ pub struct Unused {
 struct Plan {
     records: Vec<String>,
     leftovers: Vec<String>,
-    identities: Vec<(String, Option<cap_std::fs::File>)>,
+    identities: Vec<(String, Option<ExclusiveLock>)>,
 }
 
 impl Plan {
@@ -205,7 +205,7 @@ struct Maintenance {
     _root: Anchor,
     registry: Anchor,
     identities: Option<Anchor>,
-    _lock: cap_std::fs::File,
+    _lock: ExclusiveLock,
 }
 
 enum Entry {
@@ -410,7 +410,7 @@ impl Maintenance {
 
 enum Writer {
     Held,
-    Free(Option<cap_std::fs::File>),
+    Free(Option<ExclusiveLock>),
 }
 
 /// Holds an identity's daemon writer lock so no daemon can start on it.
@@ -424,9 +424,9 @@ fn writer(identity: &Anchor) -> Result<Writer> {
         Err(_) => return Err(anyhow!("Identity writer lock unavailable")),
     };
     ensure!(file.stat()?.is_file(), "Identity writer lock is unsafe");
-    if !private_fs::try_lock(&file) {
+    let Some(file) = ExclusiveLock::try_take(file) else {
         return Ok(Writer::Held);
-    }
+    };
     let held = file.stat()?;
     let named = identity.stat_at("spike-writer.lock")?;
     ensure!(
@@ -545,6 +545,8 @@ mod tests {
         let remaining = inspect_unused(state, &referenced).unwrap();
         assert_eq!((remaining.identities, remaining.records), (0, 0));
         drop(binding);
+        // The daemon is a process of its own, so no fork here may keep its lock.
+        assert_eq!(unsafe { libc::flock(daemon.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(daemon);
         let released = inspect_unused(state, &referenced).unwrap();
         assert_eq!((released.identities, released.records), (2, 1));

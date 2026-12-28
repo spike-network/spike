@@ -217,8 +217,34 @@ impl Anchor {
     }
 }
 
+/// A lock this process takes for itself and never hands to a child.
+pub struct ExclusiveLock(cap_std::fs::File);
+
+impl ExclusiveLock {
+    fn try_take(file: cap_std::fs::File) -> Option<Self> {
+        private_fs::try_lock(&file).then_some(Self(file))
+    }
+}
+
+impl std::ops::Deref for ExclusiveLock {
+    type Target = cap_std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// A child another thread forks shares every descriptor until it execs, so
+/// closing alone would leave the lock held that long.
+#[cfg(unix)]
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        private_fs::unlock(&self.0);
+    }
+}
+
 /// Takes the registry writer lock shared by publication and maintenance.
-pub fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
+pub fn lock_writer(registry: &Anchor) -> Result<ExclusiveLock> {
     let lock = registry.open_with(
         "spike-publication.lock",
         cap_std::fs::OpenOptions::new()
@@ -240,11 +266,7 @@ pub fn lock_writer(registry: &Anchor) -> Result<cap_std::fs::File> {
             && info.ino() == named.ino(),
         "Registry writer lock is unsafe"
     );
-    ensure!(
-        private_fs::try_lock(&lock),
-        "Registry writer is already in use"
-    );
-    Ok(lock)
+    ExclusiveLock::try_take(lock).ok_or_else(|| anyhow!("Registry writer is already in use"))
 }
 
 /// The transient name a non-atomic selection exchange gives the displaced
@@ -876,6 +898,24 @@ pub(crate) mod tests {
         let path = fixture.parent.join(name);
         std::fs::write(&path, "mock-profile").unwrap();
         path
+    }
+
+    #[test]
+    fn registry_writer_lock_ends_with_its_holder_despite_forked_copies() {
+        let fixture = Fixture::new();
+        let directory = fixture.active.state_dir.join("mock-registry");
+        ensure_private_directory(&directory).unwrap();
+        let registry = Anchor::from_file(
+            directory.clone(),
+            cap_std::fs::File::from_std(std::fs::File::open(&directory).unwrap()),
+        )
+        .unwrap();
+        let writer = lock_writer(&registry).unwrap();
+        // A child forked meanwhile holds a copy like this one until it execs.
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        assert!(lock_writer(&registry).is_ok());
+        drop(forked);
     }
 
     #[tokio::test]

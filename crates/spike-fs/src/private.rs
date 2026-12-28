@@ -198,6 +198,13 @@ mod platform {
         unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
     }
 
+    /// Ends a lock taken through this descriptor, for every descriptor
+    /// duplicated or inherited from it too.
+    pub fn unlock(file: &impl AsRawFd) {
+        // SAFETY: the descriptor is open for the duration of the call.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+
     /// Create a `0700` directory below `parent`.
     pub fn create_private_dir(parent: &Dir, name: &str) -> io::Result<()> {
         let mut builder = DirBuilder::new();
