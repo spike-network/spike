@@ -422,13 +422,24 @@ async fn relay_error_reclaims_the_peer_after_its_in_flight_poll_returns() {
     // before dropping the peer stream.
     let (mut a_read, mut a_write) = tokio::io::split(failing);
     let (mut b_read, mut b_write) = tokio::io::split(blocking);
+    // The peer poll holds its worker until released, so the failing side
+    // spawned after it starts can only run on the other worker. Spawned
+    // together, both could land on one worker, where the failing side would
+    // spin forever waiting for a peer queued behind it.
+    let remote_to_client =
+        tokio::spawn(async move { copy_then_shutdown(&mut b_read, &mut a_write).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !started.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the peer poll should start");
     let tasks = RelayTasks {
         client_to_remote: tokio::spawn(async move {
             copy_then_shutdown(&mut a_read, &mut b_write).await
         }),
-        remote_to_client: tokio::spawn(async move {
-            copy_then_shutdown(&mut b_read, &mut a_write).await
-        }),
+        remote_to_client,
     };
     // The failing side returns only after the peer poll is in flight.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
