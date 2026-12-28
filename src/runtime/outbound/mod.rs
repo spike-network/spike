@@ -1396,7 +1396,21 @@ mod parse_tests {
 
     #[tokio::test]
     async fn resolved_addresses_do_not_fall_back_to_system_dns() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The IPv6 port stays bound without a listener, so no concurrent
+        // test can listen there and accept the dial meant to be refused.
+        let mut attempts = 0;
+        let (listener, _reserved) = loop {
+            let reserved = tokio::net::TcpSocket::new_v6()
+                .and_then(|socket| socket.bind("[::1]:0".parse().unwrap()).map(|()| socket));
+            let port = reserved
+                .as_ref()
+                .map_or(0, |socket| socket.local_addr().unwrap().port());
+            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                break (listener, reserved);
+            }
+            attempts += 1;
+            assert!(attempts < 20, "no port free for both families");
+        };
         let port = listener.local_addr().unwrap().port();
         let opts = DialOptions {
             ipv6: true,
