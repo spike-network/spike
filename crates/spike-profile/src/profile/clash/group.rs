@@ -95,6 +95,16 @@ impl Names {
         self.policies.contains_key(name)
     }
 
+    /// Whether the policy `name` is in the profile rather than left out.
+    fn keeps(&self, name: &str) -> bool {
+        matches!(self.policies.get(name), Some(Some(_)))
+    }
+
+    /// Whether the configuration already defines a provider named `name`.
+    fn defines_provider(&self, name: &str) -> bool {
+        self.providers.contains_key(name)
+    }
+
     /// Records the profile name of a policy, or `None` when it is left out.
     fn set_policy(&mut self, name: &str, profile: Option<String>) {
         self.policies.insert(name.to_string(), profile);
@@ -285,7 +295,7 @@ pub(super) fn convert(top: &mut Fields<'_>, out: &mut Output) -> Result<Names, Y
             );
             continue;
         };
-        if names.providers.contains_key(name) {
+        if names.defines_provider(name) {
             out.note(
                 key.line,
                 GROUP,
@@ -544,7 +554,7 @@ fn resolve_dialers(pending: &mut Vec<Pending>, names: &mut Names, out: &mut Outp
             missing.extend(children);
         }
     }
-    pending.retain(|proxy| matches!(names.policies.get(&proxy.yaml_name), Some(Some(_))));
+    pending.retain(|proxy| names.keeps(&proxy.yaml_name));
 }
 
 /// A hidden group with a provider's proxies: one that loads them from a list,
