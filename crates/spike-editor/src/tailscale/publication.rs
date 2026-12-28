@@ -261,6 +261,16 @@ fn build_source_guards(
         .collect()
 }
 
+/// A child another thread forks shares the journal descriptor until it
+/// execs, so closing it alone would leave the journal locked, and its
+/// publication in use, that long.
+#[cfg(unix)]
+impl Drop for PreparedPublication {
+    fn drop(&mut self) {
+        private_fs::unlock(&self.file);
+    }
+}
+
 impl PreparedPublication {
     fn prepared_record(&self, missing: &str) -> Result<PreparedRecord> {
         serde_json::Deserializer::from_slice(&self.bytes)

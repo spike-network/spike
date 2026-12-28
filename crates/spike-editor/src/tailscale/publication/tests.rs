@@ -287,9 +287,11 @@ fn await_journal_unlocked(path: &Path) {
     };
     let (unlocked, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // A shared lock waits out every exclusive holder; dropping the file
-        // releases it before the caller inspects.
+        // A shared lock waits out every exclusive holder. It is ended before
+        // the file closes: another test's fork may share this descriptor too,
+        // and would hold the lock against the caller's inspection.
         let _ = file.lock_shared();
+        let _ = file.unlock();
         drop(file);
         let _ = unlocked.send(());
     });

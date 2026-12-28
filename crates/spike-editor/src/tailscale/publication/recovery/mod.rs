@@ -1065,7 +1065,7 @@ fn inspect(
     use EditorTailscaleJournalState::*;
     let journal = &anchors[2];
     let name = format!("{id}.json");
-    let Ok(mut file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
+    let Ok(file) = private_file(journal, &name, MAX_JOURNAL_BYTES as u64) else {
         return Ok((InvalidJournal, false));
     };
     if !private_fs::try_lock(&file) {
@@ -1079,6 +1079,7 @@ fn inspect(
             false,
         ));
     }
+    let mut file = LockedJournal(file);
     let state = classify(anchors, id, &mut file, budget)?;
     if state != OriginalSources {
         return Ok((state, false));
@@ -1306,12 +1307,44 @@ fn staging_references(decoded: &DecodedJournal) -> Vec<(&Path, [u64; 2])> {
         .collect()
 }
 
+/// A publication journal locked through this descriptor. A child another
+/// thread forks shares the descriptor until it execs, so closing it alone
+/// would leave the journal locked, and its publication in use, that long.
+struct LockedJournal(cap_std::fs::File);
+
+impl LockedJournal {
+    fn try_take(file: cap_std::fs::File) -> Option<Self> {
+        private_fs::try_lock(&file).then_some(Self(file))
+    }
+}
+
+impl std::ops::Deref for LockedJournal {
+    type Target = cap_std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LockedJournal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LockedJournal {
+    fn drop(&mut self) {
+        private_fs::unlock(&self.0);
+    }
+}
+
 fn discard_unpublished_in(
     anchors: &[Anchor],
     id: &str,
     budget: &mut Budget<'_>,
     execute: bool,
-    locked: Option<cap_std::fs::File>,
+    locked: Option<LockedJournal>,
 ) -> Result<bool> {
     let journal = &anchors[2];
     let name = format!("{id}.json");
@@ -1322,8 +1355,7 @@ fn discard_unpublished_in(
         Some(file) => file,
         None => {
             let file = private_file(journal, &name, MAX_JOURNAL_BYTES as u64)?;
-            ensure!(private_fs::try_lock(&file), "Publication journal is in use");
-            file
+            LockedJournal::try_take(file).ok_or_else(|| anyhow!("Publication journal is in use"))?
         }
     };
     let (observed, mut bytes) = read(&mut file, MAX_JOURNAL_BYTES as u64, budget, true)?;

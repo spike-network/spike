@@ -1366,7 +1366,7 @@ async fn unpublished_discard_preserves_live_shared_changed_and_publishing_materi
     std::fs::remove_file(&path).unwrap();
     let id = h.open_journal(&preview);
     let path = h.journal_path();
-    let bytes = h.journal.take().unwrap().bytes;
+    let bytes = h.journal.take().unwrap().bytes.clone();
     let mut other = PreparedPublication::create(
         &h.fixture.active.state_dir,
         &h.staged,
