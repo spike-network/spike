@@ -16,6 +16,17 @@ fn profile(section: &str) -> Profile {
     .unwrap()
 }
 
+/// Loopback a test peer reaches a listen port through. A dual-stack port is
+/// picked among free IPv6 ports only, so the same IPv4 loopback port can
+/// belong to a concurrent test's socket.
+fn listen_loopback(local: SocketAddr) -> IpAddr {
+    if local.is_ipv6() {
+        Ipv6Addr::LOCALHOST.into()
+    } else {
+        Ipv4Addr::LOCALHOST.into()
+    }
+}
+
 #[test]
 fn compiles_multi_peer_routes_keys_dns_and_client_id() {
     let source = profile(&format!(
@@ -1331,13 +1342,14 @@ async fn passive_responder_records_last_handshake_and_ready_status() {
         let PeerTransport::Listen { endpoint, .. } = &transports[0] else {
             panic!("expected listen transport");
         };
-        let port = endpoint.local_addr().unwrap().port();
+        let local = endpoint.local_addr().unwrap();
         let session = WireGuardSession::start(config, transports, EcnMode::Off, None)
             .await
             .unwrap();
 
-        let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let server = (Ipv4Addr::LOCALHOST, port);
+        let loopback = listen_loopback(local);
+        let client_socket = UdpSocket::bind((loopback, 0)).await.unwrap();
+        let server = (loopback, local.port());
         let mut client = Tunn::new(client_private, server_public, None, None, 25, None);
         let mut output = vec![0_u8; 2048];
         let TunnResult::WriteToNetwork(initiation) =

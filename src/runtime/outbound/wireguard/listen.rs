@@ -475,14 +475,21 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_share_a_port_and_the_newest_receives() {
-        let first = ListenEndpoint::bind(0, UdpTrafficContext::default())
-            .await
-            .unwrap();
-        let port = first.local_addr().unwrap().port();
-        drop(first);
-        let endpoint = ListenEndpoint::bind(port, UdpTrafficContext::default())
-            .await
-            .unwrap();
+        // Port 0 picks a dual-stack port among free IPv6 ports only, so the
+        // IPv4 datagram below could reach a concurrent test's loopback socket.
+        // Binding a known port is refused unless both families leave it free.
+        let mut attempts = 0;
+        let (port, endpoint) = loop {
+            let port = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| socket.local_addr())
+                .unwrap()
+                .port();
+            if let Ok(endpoint) = ListenEndpoint::bind(port, UdpTrafficContext::default()).await {
+                break (port, endpoint);
+            }
+            attempts += 1;
+            assert!(attempts < 5, "no port free for both families");
+        };
         let shared = ListenEndpoint::bind(port, UdpTrafficContext::default())
             .await
             .unwrap();

@@ -51,14 +51,15 @@ async fn listen_port_accepts_a_peer_and_replies_to_its_address() {
     let PeerTransport::Listen { endpoint, .. } = &transports[1] else {
         panic!("expected a listen transport");
     };
-    let port = endpoint.local_addr().unwrap().port();
+    let local = endpoint.local_addr().unwrap();
     let session = WireGuardSession::start(config, transports, EcnMode::Off, Some(slot))
         .await
         .unwrap();
 
-    let client_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let loopback = listen_loopback(local);
+    let client_socket = UdpSocket::bind((loopback, 0)).await.unwrap();
     let client_address = client_socket.local_addr().unwrap();
-    let server = (Ipv4Addr::LOCALHOST, port);
+    let server = (loopback, local.port());
     let mut tunnel = Tunn::new(client_private, server_public, None, None, 5, None);
     let mut received = vec![0_u8; 2048];
     let mut output = vec![0_u8; 2048];
