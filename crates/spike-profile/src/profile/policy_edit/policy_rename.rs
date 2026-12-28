@@ -199,7 +199,7 @@ pub(in crate::profile) fn rename_policy_source(
             result_bytes = result_bytes
                 .checked_sub(raw.len())
                 .and_then(|bytes| bytes.checked_add(updated.len()))
-                .filter(|bytes| *bytes <= crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES)
+                .filter(|bytes| *bytes <= crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES)
                 .ok_or("renamed profile exceeds the document size limit")?;
             lines[index] = updated;
         }
@@ -351,7 +351,7 @@ fn reserve_replacement(bytes: &mut usize, old: usize, new: usize) -> Result<(), 
     *bytes = bytes
         .checked_sub(old)
         .and_then(|bytes| bytes.checked_add(new))
-        .filter(|bytes| *bytes <= crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES)
+        .filter(|bytes| *bytes <= crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES)
         .ok_or("renamed policy references exceed the document size limit")?;
     Ok(())
 }

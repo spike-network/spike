@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::yaml::{Node, YamlError};
 use crate::profile::comment::strip_inline_comment;
-use crate::profile::parse::MAX_PROFILE_EXPANDED_BYTES;
+use crate::profile::document::MAX_PROFILE_EXPANDED_BYTES;
 
 /// Profile text converted from a YAML configuration.
 pub(crate) struct Converted {

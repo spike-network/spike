@@ -10,7 +10,8 @@
 
 use crate::profile::ast::{Entry, Profile};
 use crate::profile::diag::{Diagnostic, Severity};
-use crate::profile::parse::{host_set_reference, looks_like_url, read_bounded_text};
+use crate::profile::document::looks_like_url;
+use crate::profile::parse::{host_set_reference, read_bounded_text};
 use crate::profile::rule_schema::{
     ParsedRule, geosite_category, invalid_patterns, parse_rule_line, quote_rule_value,
     split_rule_csv, sub_rule_condition, validate_expanded_pre_matching_rule,

@@ -69,7 +69,7 @@ pub fn plan_file_policy_delete(
 ) -> Result<PolicyFileRenamePlan, String> {
     let local_source = crate::profile::parse::read_bounded_text(
         selected_path,
-        crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+        crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
     )
     .map_err(|error| error.to_string())?;
     let local = parse_physical_str(&local_source).map_err(|error| error.to_string())?;
@@ -221,7 +221,7 @@ fn plan_file_rename(
     for path in &paths {
         let source = crate::profile::parse::read_bounded_text(
             path,
-            crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+            crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
         )
         .map_err(|error| error.to_string())?;
         total = total
@@ -246,7 +246,7 @@ fn plan_file_rename(
     for (path, source) in &snapshots {
         let current = crate::profile::parse::read_bounded_text(
             path,
-            crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+            crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
         )
         .map_err(|error| error.to_string())?;
         if &current != source {

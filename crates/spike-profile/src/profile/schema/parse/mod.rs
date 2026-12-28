@@ -9,15 +9,15 @@ use crate::profile::comment::{
     is_full_line_comment, requirement_excludes_current_platform, split_requirement,
     strip_inline_comment,
 };
+use crate::profile::document::{
+    MAX_PROFILE_DOCUMENT_BYTES, MAX_PROFILE_EXPANDED_BYTES, looks_like_url,
+};
 use spike_control_types::error::{ErrorCode, UserError, codes};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-
-pub const MAX_PROFILE_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-pub(in crate::profile) const MAX_PROFILE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 
 /// Parser options.
 #[derive(Debug, Clone)]
@@ -977,11 +977,6 @@ pub fn resolve_remote_include_url(parent: Option<&str>, path: &str) -> Result<St
         return Err("URL scheme must be HTTP or HTTPS".to_string());
     }
     Ok(url.to_string())
-}
-
-pub(in crate::profile) fn looks_like_url(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 pub fn resolve_include_path(base_dir: &Path, parent_file: &Path, path_str: &str) -> PathBuf {

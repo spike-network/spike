@@ -540,7 +540,7 @@ pub fn edit_keystore_profile_entry(
             result.replace_range(start..start + entry.raw_line.len(), "");
         }
     }
-    if result.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
+    if result.len() > crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES {
         return Err("edited profile exceeds the document size limit".into());
     }
     keystore_profile_entries(&result)?;

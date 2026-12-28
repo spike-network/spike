@@ -96,7 +96,7 @@ pub fn profile_section_source_catalog(
     for (path, source) in &visitor.snapshots {
         let current = crate::profile::parse::read_bounded_text(
             path,
-            crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+            crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
         )
         .map_err(|error| error.to_string())?;
         if &current != source {
@@ -289,7 +289,7 @@ impl Visitor<'_> {
         }
         let source = crate::profile::parse::read_bounded_text(
             &path,
-            crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+            crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
         )
         .map_err(|error| error.to_string())?;
         if !self.snapshots.contains_key(&path) {
@@ -367,7 +367,7 @@ impl Visitor<'_> {
         {
             if let Entry::Include { paths, .. } = entry {
                 for include in paths {
-                    if crate::profile::parse::looks_like_url(include) {
+                    if crate::profile::document::looks_like_url(include) {
                         self.has_remote_sources = true;
                         continue;
                     }

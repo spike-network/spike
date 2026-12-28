@@ -54,7 +54,7 @@ impl<'a> Fields<'a> {
     // A mismatched field must not change a download into a local read or vice versa.
     pub(super) fn provider_url(&mut self) -> Result<&'a str, String> {
         let url = self.require("url")?.trim();
-        if !crate::profile::parse::looks_like_url(url) || url::Url::parse(url).is_err() {
+        if !crate::profile::document::looks_like_url(url) || url::Url::parse(url).is_err() {
             return Err("the `url` must be an HTTP or HTTPS address".into());
         }
         Ok(url)
@@ -62,7 +62,7 @@ impl<'a> Fields<'a> {
 
     pub(super) fn provider_path(&mut self) -> Result<&'a str, String> {
         let path = self.require("path")?.trim();
-        if crate::profile::parse::looks_like_url(path) {
+        if crate::profile::document::looks_like_url(path) {
             return Err("the `path` must be a local file".into());
         }
         Ok(path)

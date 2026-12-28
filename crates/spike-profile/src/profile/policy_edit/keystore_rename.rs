@@ -180,7 +180,7 @@ pub(in crate::profile) fn rename_keystore_source(
             bytes = bytes
                 .checked_sub(raw.len())
                 .and_then(|size| size.checked_add(updated.len()))
-                .filter(|size| *size <= crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES)
+                .filter(|size| *size <= crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES)
                 .ok_or("renamed profile exceeds the document size limit")?;
             lines[entry.line() - 1] = updated;
         }

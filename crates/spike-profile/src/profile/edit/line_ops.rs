@@ -60,7 +60,7 @@ pub(in crate::profile) fn swap_physical_lines(
 }
 
 pub(in crate::profile) fn check_document_size(source: &str) -> Result<(), String> {
-    if source.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
+    if source.len() > crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES {
         return Err("edited profile exceeds the document size limit".into());
     }
     Ok(())

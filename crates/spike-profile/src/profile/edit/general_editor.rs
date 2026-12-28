@@ -607,7 +607,7 @@ fn reserve_size(bytes: &mut usize, old: usize, new: usize) -> Result<(), String>
     *bytes = bytes
         .checked_sub(old)
         .and_then(|bytes| bytes.checked_add(new))
-        .filter(|bytes| *bytes <= crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES)
+        .filter(|bytes| *bytes <= crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES)
         .ok_or("edited profile exceeds the document size limit")?;
     Ok(())
 }

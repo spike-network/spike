@@ -296,7 +296,7 @@ fn body_include(body: &str) -> BodyInclude {
 fn read(path: &Path) -> Result<String, String> {
     crate::profile::parse::read_bounded_text(
         path,
-        crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES,
+        crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES,
     )
     .map_err(|error| format!("cannot read {}: {error}", path.display()))
 }

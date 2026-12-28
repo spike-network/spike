@@ -17,6 +17,8 @@ mod device;
 mod dhcp_editor;
 #[path = "model/diag.rs"]
 mod diag;
+#[path = "schema/document.rs"]
+mod document;
 #[path = "edit/domain_set_editor.rs"]
 mod domain_set_editor;
 #[path = "schema/general.rs"]
@@ -137,6 +139,7 @@ pub use dhcp_editor::{
     validate_dhcp_editor_profile,
 };
 pub use diag::{Diagnostic, Severity, ValidationReport};
+pub use document::MAX_PROFILE_DOCUMENT_BYTES;
 pub use domain_set_editor::{
     DomainSetEntry, DomainSetMutation, RuleResourceEntry, domain_set_entries,
     edit_domain_set_entry, serialize_domain_set_definition,
@@ -224,8 +227,8 @@ pub use module::{
 pub use named_section_editor::delete_named_profile_section;
 pub use panel::{PanelContent, PanelDefinition, PanelStyle};
 pub use parse::{
-    MAX_PROFILE_DOCUMENT_BYTES, ParseError, ParseOptions, host_set_reference, parse_file,
-    parse_physical_str, parse_str, profile_source_metadata, profile_text,
+    ParseError, ParseOptions, host_set_reference, parse_file, parse_physical_str, parse_str,
+    profile_source_metadata, profile_text,
 };
 #[doc(hidden)]
 pub use parse::{

@@ -7,7 +7,7 @@ use super::proxy;
 use super::yaml::{Kind, Node, YamlError};
 use crate::profile::BUILTIN_POLICIES;
 use crate::profile::definition::clean_name;
-use crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES;
+use crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES;
 use fancy_regex::{Expander, Regex};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};

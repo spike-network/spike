@@ -170,7 +170,7 @@ pub(in crate::profile) fn remove_policy_references(
         changed += 1;
     }
     let updated = lines.concat();
-    if updated.len() > crate::profile::parse::MAX_PROFILE_DOCUMENT_BYTES {
+    if updated.len() > crate::profile::document::MAX_PROFILE_DOCUMENT_BYTES {
         return Err("Ponte cleanup exceeds the document size limit".into());
     }
     Ok((updated, changed))
