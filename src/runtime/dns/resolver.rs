@@ -2,6 +2,7 @@ use super::direct_http::DirectDohClient;
 use super::*;
 
 mod capture;
+use capture::fresh_system_answers;
 mod query;
 mod upstream;
 
@@ -897,7 +898,8 @@ impl DnsResolver {
         }
 
         if self.cfg.use_system_resolvers {
-            if self.cfg.capture_dns.is_some() {
+            // Android has no resolv.conf; its system path picks the servers.
+            if self.cfg.capture_dns.is_some() || cfg!(target_os = "android") {
                 return self.system_message(query).await;
             }
             match system_dns_servers() {
@@ -960,7 +962,9 @@ impl DnsResolver {
                 HostResolverEndpoint::ForceSystem if self.cfg.capture_dns.is_some() => {
                     self.force_system_message(query).await
                 }
-                HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
+                HostResolverEndpoint::System
+                    if self.cfg.fake_ip_enabled && !cfg!(target_os = "android") =>
+                {
                     race_first_response(
                         system_dns_servers()?
                             .into_iter()

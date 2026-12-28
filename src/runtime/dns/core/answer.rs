@@ -936,6 +936,14 @@ where
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DNS upstream list is empty")))
 }
 
+/// The servers the system resolver uses, for plain queries to them: on
+/// Android the ones the app reports, refused while Private DNS is on.
+#[cfg(target_os = "android")]
+pub(crate) fn system_dns_servers() -> Result<Vec<SocketAddr>> {
+    super::android_wire::plain_servers()
+}
+
+#[cfg(not(target_os = "android"))]
 pub(crate) fn system_dns_servers() -> Result<Vec<SocketAddr>> {
     let contents = std::fs::read_to_string("/etc/resolv.conf")
         .context("read /etc/resolv.conf for raw DNS relay")?;

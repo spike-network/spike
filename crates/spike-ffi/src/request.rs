@@ -181,6 +181,21 @@ pub enum PanicProbeMode {
     BlockingThread,
 }
 
+/// The network beneath an Android VPN, as `set_system_network` reports it.
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemNetwork {
+    /// `Network.getNetworkHandle()`.
+    pub handle: u64,
+    /// The DNS servers of the network's link properties.
+    #[serde(default)]
+    pub servers: Vec<std::net::IpAddr>,
+    /// `LinkProperties.isPrivateDnsActive()`, false before Android 9.
+    #[serde(default)]
+    pub private_dns: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeRequest {
@@ -470,6 +485,12 @@ pub enum RuntimeRequest {
     NetworkChanged,
     SetNetworkContext {
         context: Option<spike_core::profile::SubnetNetwork>,
+    },
+    /// The network beneath the VPN and its DNS, for system DNS queries
+    /// (Android, which keeps both from apps); `None` when there is none.
+    #[cfg(target_os = "android")]
+    SetSystemNetwork {
+        network: Option<SystemNetwork>,
     },
     ProfileDiff,
     ScriptLog {
@@ -1020,6 +1041,17 @@ pub(crate) async fn serve(plane: Arc<ControlPlane>, request: RuntimeRequest) -> 
         #[cfg(target_os = "android")]
         RuntimeRequest::NetworkChanged => {
             plane.notify_host_network_change().await;
+            Ok(json!({}))
+        }
+        #[cfg(target_os = "android")]
+        RuntimeRequest::SetSystemNetwork { network } => {
+            spike_core::runtime::set_android_system_network(network.map(|network| {
+                spike_core::runtime::AndroidSystemNetwork {
+                    handle: network.handle,
+                    servers: network.servers,
+                    private_dns: network.private_dns,
+                }
+            }));
             Ok(json!({}))
         }
         RuntimeRequest::SetNetworkContext { context } => json_result(

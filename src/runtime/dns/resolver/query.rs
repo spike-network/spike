@@ -358,8 +358,7 @@ impl DnsResolver {
         let started = Instant::now();
         let name = "dns-delay.invalid";
         let query = build_probe_query(name).map_err(|error| error.to_string())?;
-        let response = self
-            .relay_message(&query, name)
+        let response = fresh_system_answers(self.relay_message(&query, name))
             .await
             .map_err(|error| error.to_string())?;
         validate_dns_response_for_relay(&query, &response, false)

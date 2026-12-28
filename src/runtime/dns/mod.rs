@@ -13,6 +13,9 @@
 //! `always-real-ip`: hosts that must never use fake-IP answers (hijack path).
 //! `hijack-dns`: serve UDP/TCP DNS and intercept matching captured flows.
 
+#[cfg(any(target_os = "android", test))]
+#[path = "system/android_wire.rs"]
+mod android_wire;
 #[path = "core/answer.rs"]
 mod answer;
 #[path = "core/cache.rs"]
@@ -48,6 +51,8 @@ pub(crate) mod tproxy_socket;
 #[path = "network/transports.rs"]
 mod transports;
 
+#[cfg(target_os = "android")]
+pub use android_wire::{AndroidSystemNetwork, set_android_system_network};
 pub(crate) use answer::*;
 pub(crate) use capture::{CaptureDnsContext, CaptureDnsRegistration};
 use connector_context::clear_interface_endpoints;

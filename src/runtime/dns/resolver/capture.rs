@@ -138,8 +138,53 @@ impl DnsResolver {
     async fn system_message_io(&self, query: &[u8]) -> Result<Vec<u8>> {
         match &self.cfg.capture_dns {
             Some(context) => context.system_message(query).await,
+            #[cfg(target_os = "android")]
+            None => self.android_system_message(query).await,
+            #[cfg(not(target_os = "android"))]
             None => system_resolver_message(query).await,
         }
+    }
+
+    /// The system resolver on the network the Android host reports, or that
+    /// network's servers before Android 10. An answer that arrives after the
+    /// network changed is dropped.
+    #[cfg(target_os = "android")]
+    async fn android_system_message(&self, query: &[u8]) -> Result<Vec<u8>> {
+        use super::super::android_wire::{self, Route};
+
+        let route = android_wire::route()?;
+        let response = match &route {
+            Route::System { handle, .. } => {
+                let handle = *handle;
+                let fresh = FRESH_SYSTEM_ANSWER.try_with(|()| ()).is_ok();
+                let owned = query.to_vec();
+                let mut response = tokio::time::timeout(
+                    QUERY_TIMEOUT + Duration::from_secs(1),
+                    tokio::task::spawn_blocking(move || {
+                        android_wire::send(handle, &owned, fresh, QUERY_TIMEOUT)
+                    }),
+                )
+                .await
+                .context("system resolver query timed out")?
+                .context("system resolver task failed")??;
+                if response.len() < 2 {
+                    bail!("system DNS response is too short");
+                }
+                response[0..2].copy_from_slice(&query[0..2]);
+                response
+            }
+            Route::Servers { servers, .. } => race_first_response(
+                servers
+                    .iter()
+                    .filter(|server| self.cfg.ipv6 || server.is_ipv4())
+                    .map(|server| self.relay_plain_io(*server, query)),
+            )
+            .await
+            .context("system DNS servers failed")?,
+        };
+        route.ensure_current()?;
+        validate_dns_response_for_relay(query, &response, false)?;
+        Ok(response)
     }
 
     pub(in crate::runtime::dns) async fn force_system_addresses(
@@ -168,6 +213,9 @@ impl DnsResolver {
         if self.cfg.capture_dns.is_some() {
             bail!("force-syslib wire queries are not safe while system DNS points to the TUN stub");
         }
+        #[cfg(target_os = "android")]
+        return self.android_system_message(query).await;
+        #[cfg(not(target_os = "android"))]
         system_resolver_message(query).await
     }
 
@@ -262,6 +310,18 @@ impl DnsResolver {
     }
 }
 
+tokio::task_local! {
+    /// Set while a delay measurement runs, so the system resolver does not
+    /// answer from its cache where it can be told not to (Android).
+    static FRESH_SYSTEM_ANSWER: ();
+}
+
+/// Runs `future` with system resolver answers taken fresh, not cached.
+pub(in crate::runtime::dns) async fn fresh_system_answers<F: Future>(future: F) -> F::Output {
+    FRESH_SYSTEM_ANSWER.scope((), future).await
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) async fn system_resolver_message(query: &[u8]) -> Result<Vec<u8>> {
     let query = query.to_vec();
     tokio::time::timeout(

@@ -255,6 +255,8 @@ pub use control::socket::{
 pub use control::{ControlPlane, DashboardAssets};
 pub use directories::{DirectoryOverrides, RuntimeDirectories};
 pub use dns::inspect_host_mapping;
+#[cfg(target_os = "android")]
+pub use dns::{AndroidSystemNetwork, set_android_system_network};
 pub use effective_config::{
     EFFECTIVE_CONFIG_SCHEMA_VERSION, EffectiveConfig, EffectiveConfigOptions, EffectiveDirectories,
     EffectiveDns, EffectiveEncryptedDns, EffectiveGroup, EffectiveListener, EffectiveOutbound,

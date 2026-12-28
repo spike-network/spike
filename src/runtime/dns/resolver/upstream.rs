@@ -1003,7 +1003,11 @@ impl DnsResolver {
                 HostResolverEndpoint::ForceSystem if self.cfg.capture_dns.is_some() => {
                     self.force_system_addresses(host, self.cfg.ipv6).await
                 }
-                HostResolverEndpoint::System if self.cfg.fake_ip_enabled => {
+                // Android's own lookup already runs on the network beneath
+                // the VPN, and keeps Private DNS.
+                HostResolverEndpoint::System
+                    if self.cfg.fake_ip_enabled && !cfg!(target_os = "android") =>
+                {
                     let servers = system_dns_servers()?;
                     let outcome = race_first_nonempty(
                         servers
