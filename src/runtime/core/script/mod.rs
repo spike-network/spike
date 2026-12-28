@@ -992,9 +992,12 @@ mod tests {
     async fn binary_response_body_at_the_default_limit_round_trips() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path();
+        // Data of the script's own stays alive while the body is returned,
+        // so the copies the body needs must not consume the base heap.
         std::fs::write(
             dir.join("binary.js"),
-            "var body = $response.body;\n\
+            "var own = new Uint8Array(4 * 1024 * 1024);\n\
+             var body = $response.body;\n\
              if (!(body instanceof Uint8Array)) { $done({abort:true}); }\n\
              body[0] ^= 0xff;\n\
              $done({body: $request.url.endsWith('/view') ? body.subarray(1, 4) : body.buffer});\n",

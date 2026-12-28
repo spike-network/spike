@@ -25,9 +25,11 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 const MAX_HEAP: usize = 16 * 1024 * 1024;
-/// Heap allowed per byte of `max-size` on top of `MAX_HEAP`, so a body at the
-/// limit fits with its encoded copy, a decoded copy, and the returned result.
-const BODY_HEAP_FACTOR: usize = 4;
+/// Heap allowed per byte of `max-size` on top of `MAX_HEAP`. Returning a body
+/// at the limit holds its decoded bytes alongside three base64 copies, each a
+/// third larger: the one `$done` keeps, and the quoted and serialized ones
+/// `JSON.stringify` builds from it.
+const BODY_HEAP_FACTOR: usize = 5;
 const MAX_STACK: usize = 256 * 1024;
 const MAX_CONCURRENT: usize = 4;
 const MAX_HTTP_IN_FLIGHT: usize = 20;
