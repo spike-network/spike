@@ -283,6 +283,88 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn dashboard_polls_reuse_loopback_connections_and_recheck_each_request() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpStream;
+
+        fn get(socket: &mut BufReader<TcpStream>, path: &str, headers: &str, status: u16) {
+            write!(
+                socket.get_mut(),
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n\r\n"
+            )
+            .unwrap();
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert!(line.starts_with(&format!("HTTP/1.1 {status} ")), "{line}");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            socket.read_exact(&mut body).unwrap();
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile.conf");
+        std::fs::write(&profile, "[Rule]\nFINAL,DIRECT\n").unwrap();
+        let port = reserve_port();
+        let config = json!({
+            "profile_path": profile,
+            "disable_default_mixed_listener": true,
+            "dashboard_api_port": port,
+            "dashboard_api_token": "mock-secret",
+            "cache_dir": root.path().join("cache"),
+            "state_dir": root.path().join("state"),
+            "runtime_dir": root.path().join("runtime"),
+        });
+        let runtime = EmbeddedRuntime::create(&config.to_string()).unwrap();
+        let ready = parse(&runtime.wait_ready(Some(Duration::from_secs(10))));
+        assert_eq!(ready["ok"], true, "{ready}");
+        let connect = || {
+            let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            BufReader::new(socket)
+        };
+        let auth = "X-Key: mock-secret";
+        let summary = "/spike/refresh/summary";
+        let mut socket = connect();
+        get(&mut socket, summary, auth, 200);
+        get(&mut socket, "/spike/connections/changes", auth, 200);
+        get(&mut socket, summary, "X-Key: mock-pass", 401);
+        assert!(socket.fill_buf().unwrap().is_empty());
+
+        let mut socket = connect();
+        get(
+            &mut socket,
+            summary,
+            &format!("{auth}\r\nConnection: close"),
+            200,
+        );
+        assert!(socket.fill_buf().unwrap().is_empty());
+
+        let mut socket = connect();
+        get(&mut socket, summary, auth, 200);
+        get(&mut socket, "/health", auth, 200);
+        assert!(socket.fill_buf().unwrap().is_empty());
+
+        let mut idle = connect();
+        get(&mut idle, summary, auth, 200);
+        runtime.shutdown();
+        assert!(runtime.wait_stopped(Duration::from_secs(5)));
+        assert!(idle.fill_buf().unwrap().is_empty());
+    }
+
+    #[test]
     fn rust_host_uses_the_c_abi_envelopes() {
         let root = std::env::temp_dir().join(format!(
             "spike-ffi-embedded-{}-{}",

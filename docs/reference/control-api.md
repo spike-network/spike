@@ -1028,6 +1028,15 @@ connection's `policy` stays the policy the rule matched.
 a front end does not have to re-read whole lists on a timer. Existing
 endpoints and fields keep their behavior; everything here is additive.
 
+On the private loopback listener of the macOS app, the native Dashboard can
+reuse HTTP/1.1 connections for successful GET requests to `/spike/refresh/summary`,
+`/spike/connections/changes`, `/spike/http-capture` and `/spike/http-capture/changes`.
+Each request must still authenticate with `X-Key`. Requests with an `Origin`
+header or `Connection: close` close the connection after the response. Idle
+connections count toward the control connection limit and expire after the
+10-second header read timeout. Standalone listeners, Unix sockets and TLS
+listeners retain their existing behavior.
+
 1. **Summaries** are cheap and can be read every second.
    `GET /spike/refresh/summary` returns `runtime_revision`,
    `event_namespace`, `event_sequence`, a `connections` summary and an

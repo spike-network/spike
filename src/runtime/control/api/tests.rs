@@ -1,3 +1,48 @@
+#[tokio::test(start_paused = true)]
+async fn dashboard_poll_releases_its_permit_on_idle_timeout_or_listener_exit() {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let app = AxumRouter::new()
+        .route(
+            "/spike/refresh/summary",
+            get(|| async { control_response("ok".into_response()) }),
+        )
+        .layer(middleware::from_fn(dashboard_poll_response));
+    let permits = Arc::new(Semaphore::new(1));
+    for stop in [false, true] {
+        let shutdown = CancellationToken::new();
+        let (mut client, server) = tokio::io::duplex(1024);
+        serve_control_connection(server, &app, &permits, None, Some(shutdown.clone())).await;
+        client
+            .write_all(b"GET /spike/refresh/summary HTTP/1.1\r\nHost: localhost\r\nX-Key: mock-secret\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = [0; 2];
+        reader.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"ok");
+        assert_eq!(permits.available_permits(), 0);
+        if stop {
+            shutdown.cancel();
+        } else {
+            tokio::time::advance(CONTROL_READ_TIMEOUT).await;
+        }
+        let _permit = tokio::time::timeout(Duration::from_secs(1), permits.acquire())
+            .await
+            .expect("idle socket should release its control slot")
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn browser_clients_can_observe_runtime_identity_for_refresh_feedback() {
     use super::*;

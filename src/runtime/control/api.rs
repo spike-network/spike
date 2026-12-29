@@ -10,6 +10,7 @@ use super::*;
 use compat_handlers::*;
 use handlers::*;
 use streams::*;
+use tokio_util::sync::CancellationToken;
 
 /// Extended control API.
 const MAX_CONTROL_HEADER_BYTES: usize = 32 * 1024;
@@ -50,7 +51,20 @@ pub async fn serve_control_api(
         require_local_host,
         scheme: if tls.is_some() { "https" } else { "http" },
     };
-    let app = control_router(state.clone());
+    let mut app = control_router(state.clone());
+    // Only the private, authenticated loopback listener used by the Mac app.
+    // The CLI, web dashboard, Unix sockets and TLS keep their existing framing.
+    let dashboard = (cfg!(target_os = "macos")
+        && state.plane.embedded_host
+        && addr.ip().is_loopback()
+        && state.password.is_some()
+        && !web_dashboard
+        && tls.is_none())
+    .then(CancellationToken::new);
+    let _close_on_exit = dashboard.clone().map(CancellationToken::drop_guard);
+    if dashboard.is_some() {
+        app = app.layer(middleware::from_fn(dashboard_poll_response));
+    }
     let max_connections = connection_permits.available_permits();
     info!(
         %addr,
@@ -84,6 +98,7 @@ pub async fn serve_control_api(
                             &app,
                             permit,
                             Some(security_ban::ControlPeer(peer.ip().to_canonical())),
+                            None,
                         )
                         .await
                     }
@@ -97,6 +112,10 @@ pub async fn serve_control_api(
                 &app,
                 &connection_permits,
                 Some(security_ban::ControlPeer(peer.ip().to_canonical())),
+                dashboard
+                    .as_ref()
+                    .filter(|_| peer.ip().is_loopback())
+                    .cloned(),
             )
             .await
         }
@@ -141,7 +160,7 @@ pub async fn serve_control_api_unix(
                 continue;
             }
         };
-        serve_control_connection(socket, &app, &connection_permits, None).await;
+        serve_control_connection(socket, &app, &connection_permits, None, None).await;
     }
 }
 
@@ -157,6 +176,7 @@ async fn serve_control_connection<Socket>(
     app: &AxumRouter,
     connection_permits: &Arc<Semaphore>,
     peer: Option<security_ban::ControlPeer>,
+    dashboard: Option<CancellationToken>,
 ) where
     Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -171,7 +191,7 @@ async fn serve_control_connection<Socket>(
             return;
         }
     };
-    serve_control_connection_with_permit(socket, app, permit, peer).await;
+    serve_control_connection_with_permit(socket, app, permit, peer, dashboard).await;
 }
 
 async fn serve_control_connection_with_permit<Socket>(
@@ -179,6 +199,7 @@ async fn serve_control_connection_with_permit<Socket>(
     app: &AxumRouter,
     permit: tokio::sync::OwnedSemaphorePermit,
     peer: Option<security_ban::ControlPeer>,
+    dashboard: Option<CancellationToken>,
 ) where
     Socket: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -197,14 +218,61 @@ async fn serve_control_connection_with_permit<Socket>(
         let mut builder = hyper::server::conn::http1::Builder::new();
         builder
             .half_close(true)
-            .keep_alive(false)
+            .keep_alive(dashboard.is_some())
             .max_buf_size(MAX_CONTROL_HEADER_BYTES)
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(CONTROL_READ_TIMEOUT);
-        if let Err(error) = builder.serve_connection(io, service).await {
+        let connection = builder.serve_connection(io, service);
+        tokio::pin!(connection);
+        let result = if let Some(shutdown) = dashboard {
+            tokio::select! {
+                result = &mut connection => result,
+                () = shutdown.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            }
+        } else {
+            connection.await
+        };
+        if let Err(error) = result {
             tracing::debug!(%error, "control API connection closed");
         }
     });
+}
+
+// This is outside the normal router so every request still passes through
+// control_guard. Only successful native polling reads may keep their socket.
+async fn dashboard_poll_response(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let poll = request.version() == hyper::Version::HTTP_11
+        && request.method() == Method::GET
+        && headers.contains_key("x-key")
+        && !headers.contains_key(axum::http::header::ORIGIN)
+        && headers
+            .get_all(CONNECTION)
+            .iter()
+            .all(|value| value.as_bytes().eq_ignore_ascii_case(b"keep-alive"))
+        && matches!(
+            uri.path(),
+            "/spike/refresh/summary"
+                | "/spike/connections/changes"
+                | "/spike/http-capture"
+                | "/spike/http-capture/changes"
+        );
+    let mut response = next.run(request).await;
+    if poll && response.status() == StatusCode::OK {
+        response.headers_mut().remove(CONNECTION);
+    } else {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 fn native_control_routes() -> AxumRouter<ControlApiState> {

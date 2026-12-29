@@ -112,6 +112,10 @@ the runtime `GatewayPlan`. Core does not depend on the client; Rust callers use
 `spike-control-client`, whose status returns `ControlGatewayPlan` with the same
 JSON fields and no runtime compilation methods.
 
+The private macOS Dashboard listener supports HTTP/1.1 connection reuse for
+[authenticated refresh polls](docs/reference/control-api.md#refresh-model).
+Standalone Control API listeners retain their existing connection behavior.
+
 Clients outside Rust should derive or check their decoders against
 `crates/spike-control-types/control-types.schema.json`, a JSON Schema (draft
 2020-12) generated from those types under the optional `schema` feature. It
