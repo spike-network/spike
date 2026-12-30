@@ -889,7 +889,7 @@ fn ipv4_only_tun_drops_ipv6_icmp_and_tcp_syn_without_dispatching() {
     assert_eq!(dual_stack.shared.lock().unwrap().flows.len(), 1);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[tokio::test]
 async fn icmp_forwarder_drops_ipv6_echo_without_socket_and_checks_gateway() {
     use crate::profile::{ParseOptions, parse_str};
@@ -1471,7 +1471,7 @@ fn poll_delay_returns_zero_for_immediately_due_timers() {
     assert_eq!(state.poll_delay(now), Duration::from_millis(1));
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn icmp_socket_binding_skips_redundant_setsockopt_and_reopens_on_unbind_eperm() {
     use std::cell::Cell;
@@ -1573,7 +1573,7 @@ fn icmp_socket_binding_skips_redundant_setsockopt_and_reopens_on_unbind_eperm() 
     assert_eq!(reopen_calls.get(), 1);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn icmp_socket_binding_rebinds_on_ifindex_change_and_send_error_invalidation() {
     use std::cell::Cell;
@@ -1762,7 +1762,7 @@ fn icmp_socket_binding_rebinds_on_ifindex_change_and_send_error_invalidation() {
         .unwrap();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn icmp_socket_rebind_between_interfaces_reopens_on_eperm_without_corrupting_state() {
     use std::cell::Cell;
@@ -1909,7 +1909,7 @@ fn icmp_socket_rebind_between_interfaces_reopens_on_eperm_without_corrupting_sta
         .unwrap();
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[test]
 fn icmp_destination_unreachable_keeps_healthy_binding_and_rebinds_on_change() {
     use std::cell::Cell;

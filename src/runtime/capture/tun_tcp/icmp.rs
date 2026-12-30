@@ -12,7 +12,7 @@ pub(super) struct PendingIcmpEcho {
 }
 
 impl TunIcmpRuntime {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     pub(super) fn start<S: CaptureSnapshot>(
         incoming: mpsc::Receiver<TunIcmpPacket>,
         outbound: mpsc::Sender<Vec<u8>>,
@@ -54,25 +54,10 @@ impl TunIcmpRuntime {
         }))
     }
 
-    /// Android's VPN service has no ICMP forwarder yet: the TUN runs
-    /// without one, and echo requests are dropped, rather than the
-    /// device getting no VPN at all.
-    #[cfg(target_os = "android")]
-    pub(super) fn start<S: CaptureSnapshot>(
-        _incoming: mpsc::Receiver<TunIcmpPacket>,
-        _outbound: mpsc::Sender<Vec<u8>>,
-        _state: Arc<ArcSwap<S>>,
-        _mtu: usize,
-        _ipv6_enabled: bool,
-    ) -> Result<Option<Self>> {
-        tracing::warn!("TUN ICMP forwarding is not available on Android; ICMP packets are dropped");
-        Ok(None)
-    }
-
     #[cfg(not(any(
         target_os = "linux",
-        target_os = "macos",
         target_os = "android",
+        target_os = "macos",
         windows
     )))]
     pub(super) fn start<S: CaptureSnapshot>(
@@ -82,7 +67,7 @@ impl TunIcmpRuntime {
         _mtu: usize,
         _ipv6_enabled: bool,
     ) -> Result<Option<Self>> {
-        bail!("TUN ICMP forwarding is supported only on Linux, macOS and Windows")
+        bail!("TUN ICMP forwarding is supported only on Linux, Android, macOS and Windows")
     }
 
     pub(super) async fn shutdown(self) -> Result<()> {
@@ -90,13 +75,13 @@ impl TunIcmpRuntime {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn is_icmp_permission_error(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied
         || matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn is_icmp_permission_anyhow_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -104,7 +89,7 @@ fn is_icmp_permission_anyhow_error(error: &anyhow::Error) -> bool {
         .any(is_icmp_permission_error)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn is_icmp_interface_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -115,7 +100,7 @@ pub(super) fn is_icmp_interface_error(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn is_icmp_destination_unreachable_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -126,7 +111,7 @@ pub(super) fn is_icmp_destination_unreachable_error(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn is_icmp_binding_invalidation_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -134,7 +119,7 @@ pub(super) fn is_icmp_binding_invalidation_error(error: &anyhow::Error) -> bool 
         .any(is_icmp_interface_error)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn is_icmp_destination_unreachable_anyhow_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -142,7 +127,7 @@ fn is_icmp_destination_unreachable_anyhow_error(error: &anyhow::Error) -> bool {
         .any(is_icmp_destination_unreachable_error)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn try_open_icmp_socket(
     domain: libc::c_int,
     protocol: libc::c_int,
@@ -162,7 +147,7 @@ fn try_open_icmp_socket(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn is_fatal_icmp_socket_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -175,7 +160,7 @@ fn is_fatal_icmp_socket_error(error: &anyhow::Error) -> bool {
         })
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn open_icmp_socket(
     domain: libc::c_int,
     protocol: libc::c_int,
@@ -186,7 +171,7 @@ pub(super) fn open_icmp_socket(
     use std::os::fd::{FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let socket_type = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
     #[cfg(target_os = "macos")]
     let socket_type = libc::SOCK_DGRAM;
@@ -209,7 +194,7 @@ pub(super) fn open_icmp_socket(
         .with_context(|| format!("register {description} ping socket"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct IcmpForwarderDrops {
@@ -221,7 +206,7 @@ pub(super) struct IcmpForwarderDrops {
     pub(super) no_ipv6_socket: usize,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
     incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
@@ -235,17 +220,17 @@ pub(super) async fn run_icmp_forwarder<S: CaptureSnapshot>(
         .map(|_| ())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 const ICMP_IFINDEX_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 fn resolve_interface_index(interface_name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(interface_name).ok()?;
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (index != 0).then_some(index)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SocketBindingState {
     Unbound,
@@ -259,14 +244,14 @@ enum SocketBindingState {
     },
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) struct BoundIcmpSocket<T = tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     socket: T,
     binding: SocketBindingState,
     warned_rebind_eperm: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl<T> BoundIcmpSocket<T> {
     pub(super) fn new(socket: T) -> Self {
         Self {
@@ -463,7 +448,7 @@ impl<T> BoundIcmpSocket<T> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 impl BoundIcmpSocket<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     async fn send_echo(&self, destination: IpAddr, payload: &[u8]) -> Result<()> {
         send_icmp_echo(&self.socket, destination, payload).await
@@ -474,7 +459,7 @@ impl BoundIcmpSocket<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) async fn run_icmp_forwarder_inner<S: CaptureSnapshot>(
     mut incoming: mpsc::Receiver<TunIcmpPacket>,
     outbound: mpsc::Sender<Vec<u8>>,
@@ -667,7 +652,7 @@ pub(super) fn bind_icmp_socket(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn bind_icmp_socket_name(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     _destination: IpAddr,
@@ -757,7 +742,7 @@ pub(super) fn bind_icmp_socket_name(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) async fn send_icmp_echo(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     destination: IpAddr,
@@ -821,7 +806,7 @@ pub(super) async fn send_icmp_echo(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) async fn receive_icmp_echo(
     socket: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
     buffer: &mut [u8],
