@@ -29,6 +29,9 @@ mod operation;
 #[path = "runtime/outcome.rs"]
 mod outcome;
 #[cfg(unix)]
+#[path = "publish/prepared.rs"]
+mod prepared;
+#[cfg(unix)]
 #[path = "journal/private_file.rs"]
 mod private_file;
 #[cfg(unix)]

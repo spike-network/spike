@@ -131,6 +131,50 @@ esac
 }
 
 #[test]
+fn preparation_is_non_disruptive_and_install_does_not_redownload() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    let old = bytes(&fixture, "bin/mock-binary");
+    let state = fixture.terminal(&submit(&fixture, "core-prepare", Some("9.8.7")));
+    assert_eq!(state["phase"], "prepared", "{state}");
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), old);
+    assert!(!fixture.path("state/core/recovery").exists());
+    assert!(!fixture.path("state/core/spike.rollback").exists());
+    assert_eq!(
+        fixture.reply(&["update-status"], 0)["core"]["prepared"],
+        "9.8.7"
+    );
+    fixture.script("curl", "touch \"$MOCK_ROOT/retried\"; exit 1");
+    let install = |v| fixture.terminal(&submit(&fixture, "core-install", Some(v)));
+    assert_eq!(install("prepared:9.8.8")["result"], "failed");
+    assert_eq!(install("prepared:9.8.7")["result"], "succeeded");
+    assert!(!fixture.path("retried").exists());
+    assert_ne!(bytes(&fixture, "bin/mock-binary"), old);
+    assert_eq!(bytes(&fixture, "state/core/spike.rollback"), old);
+    assert_eq!(fixture.reply(&["update-status"], 0)["core"]["prepared"], "");
+}
+
+#[test]
+fn install_rejects_a_modified_prepared_binary_before_executing_it() {
+    let fixture = transaction_fixture();
+    write_legacy_engine(&fixture);
+    make_core_release(&fixture, true);
+    let old = bytes(&fixture, "bin/mock-binary");
+    let prepare = submit(&fixture, "core-prepare", Some("9.8.7"));
+    assert_eq!(fixture.terminal(&prepare)["phase"], "prepared");
+    fs::write(
+        fixture.path("core-prepared/payload"),
+        "#!/bin/sh\ntouch \"$MOCK_ROOT/executed\"\n",
+    )
+    .unwrap();
+    let install = submit(&fixture, "core-install", Some("prepared:9.8.7"));
+    assert_eq!(fixture.terminal(&install)["result"], "failed");
+    assert!(!fixture.path("executed").exists());
+    assert_eq!(bytes(&fixture, "bin/mock-binary"), old);
+}
+
+#[test]
 fn core_install_and_rollback_swap_only_the_engine_and_preserve_a_stopped_service() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);

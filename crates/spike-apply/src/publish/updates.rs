@@ -48,7 +48,7 @@ impl Product {
         }
     }
 
-    fn channel(self) -> String {
+    pub(crate) fn channel(self) -> String {
         value(&format!("{}_release_channel", self.name()), None, "stable")
     }
 
@@ -56,7 +56,7 @@ impl Product {
         self.allowed(&self.channel(), version).map(|_| ())
     }
 
-    fn allowed(self, channel: &str, version: &str) -> Result<Version, &'static str> {
+    pub(crate) fn allowed(self, channel: &str, version: &str) -> Result<Version, &'static str> {
         let invalid = match self {
             Self::Core => "invalid Core version",
             Self::Luci => "invalid LuCI version",
@@ -120,7 +120,7 @@ impl Product {
         json!({
             "installed": installed, "channel":channel, "checked_at":cache.checked_at,
             "latest":cache.latest, "available":available, "published_at":cache.published_at,
-            "notes":cache.notes, "failed":cache.failed, "prepared":"",
+            "notes":cache.notes, "failed":cache.failed, "prepared":self.prepared(paths,&channel),
             "recovery_pending": paths.journal_present(&format!("{}/recovery", self.name())).unwrap_or(true),
             "rollback_available": match self {
                 Self::Core => read_regular(&crate::core_journal::slot_path(paths)).is_ok(),

@@ -238,7 +238,7 @@ fn run_action(
     if action == "check-updates" {
         return crate::updates::check(session);
     }
-    if matches!(action, "core-install" | "core-rollback") {
+    if matches!(action, "core-prepare" | "core-install" | "core-rollback") {
         return crate::core_transition::run(session, action, argument);
     }
     if action == "capture-recover" {
@@ -354,7 +354,9 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
         "apply" | "start" | "stop" | "restart" | "reload" | "uci-apply" | "core-rollback"
         | "capture-recover" | "config-recover" | "profile-recover" => {}
         "check-updates" if argument.is_empty() => {}
-        "core-install" => crate::updates::Product::Core.validate(argument)?,
+        "core-prepare" => crate::updates::Product::Core.validate(argument)?,
+        "core-install" => crate::updates::Product::Core
+            .validate(argument.strip_prefix("prepared:").unwrap_or(argument))?,
         "subscription" | "subscription-rollback" => {
             if argument.is_empty()
                 || !argument

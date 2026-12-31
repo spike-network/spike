@@ -12,6 +12,7 @@ use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::{Record, ResultState};
 use crate::system::{flag, value};
+use crate::updates::Product;
 use crate::{proof, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
@@ -29,13 +30,23 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         .load()
         .message("Reading the applied configuration failed")?;
     crate::subscription::replay(session, "")?;
-    let (candidate, version) = if action == "core-install" {
-        release::download(session, argument)?
-    } else {
+    let (candidate, version) = if action == "core-rollback" {
         rollback_candidate(session)?
+    } else if let Some(version) = argument.strip_prefix("prepared:") {
+        let candidate = Product::Core.verified(paths, version)?;
+        let actual = release::binary_version(&candidate)
+            .message("The prepared update is missing or invalid")?;
+        (candidate, actual)
+    } else {
+        if action == "core-prepare" {
+            Product::Core
+                .clear(paths)
+                .message("The prepared update is missing or invalid")?;
+        }
+        release::download(session, argument)?
     };
 
-    let preflight_error = if action == "core-install" {
+    let preflight_error = if action != "core-rollback" {
         "Candidate Core preflight failed; the runtime was not changed"
     } else {
         "Rollback Core preflight failed; the runtime was not changed"
@@ -59,12 +70,16 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         .and_then(|()| session.plan_profile_at(&candidate_profile, Some(&input), Some(&candidate)))
         .message(preflight_error)?;
     check_interrupted()?;
+    if action == "core-prepare" {
+        return Product::Core.save(session, argument, &candidate);
+    }
     let journal =
         CoreJournal::prepare(paths, session.operation_id(), running).message(preflight_error)?;
     let result = activate(session, &journal, &candidate, &candidate_profile, &input);
     if let Err(error) = result {
         return recover_activation_failure(session, &error);
     }
+    let _ = Product::Core.clear(paths);
     let message = if action == "core-install" {
         "Core installed successfully"
     } else {
