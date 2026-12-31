@@ -55,10 +55,42 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
             }
         }
     }
+    // prepare() already creates control/core. Import the legacy rollback
+    // file individually, after recovery admission and under this same lease.
+    if migrate_rollback(paths, &legacy).is_err() {
+        return Reply::error(1, "the legacy Core rollback slot could not be migrated");
+    }
     match replace_self(destination) {
         Ok(()) => Reply::new(0, json!({"ok":true})),
         Err(_) => Reply::error(1, "coordinator activation failed"),
     }
+}
+
+fn migrate_rollback(paths: &Paths, legacy: &Path) -> io::Result<()> {
+    let target = crate::core_journal::slot_path(paths);
+    if crate::journal::exists(&target)? {
+        return Ok(());
+    }
+    let core = legacy.join("core");
+    for dir in [legacy, core.as_path()] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    let source = core.join("spike.rollback");
+    if !crate::journal::exists(&source)? {
+        return Ok(());
+    }
+    let binary = read_regular(&source)?;
+    if binary.metadata()?.len() == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    crate::private_file::create_new(&target, binary, 0o755)?;
+    fs::File::open(paths.state.join("core"))?.sync_all()?;
+    crate::private_file::unlink(&source)
 }
 
 fn replace_self(destination: &Path) -> io::Result<()> {

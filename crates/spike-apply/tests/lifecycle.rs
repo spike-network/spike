@@ -12,6 +12,29 @@ use serde_json::{Value, json};
 use common::*;
 
 #[test]
+fn activation_migrates_only_a_missing_rollback_slot_after_recovery_admission() {
+    let fixture = Fixture::new();
+    let destination = fixture.path("spike-apply");
+    let args = ["activate-coordinator", destination.to_str().unwrap()];
+    let core = fixture.path("state-root/control/core");
+    let previous = core.join("spike.rollback");
+    let target = fixture.path("state/core/spike.rollback");
+    fs::create_dir_all(core.join("recovery")).unwrap();
+    fs::write(&previous, "mock-legacy").unwrap();
+    assert_eq!(fixture.reply(&args, 4)["recovery_required"], true);
+    assert!(!target.exists());
+    assert!(previous.exists());
+    fs::remove_dir(core.join("recovery")).unwrap();
+    assert_eq!(fixture.reply(&args, 0)["ok"], true);
+    assert_eq!(fs::read(&target).unwrap(), b"mock-legacy");
+    assert!(!previous.exists());
+    fs::write(&previous, "mock-older").unwrap();
+    assert_eq!(fixture.reply(&args, 0)["ok"], true);
+    assert_eq!(fs::read(&target).unwrap(), b"mock-legacy");
+    assert_eq!(fs::read(&previous).unwrap(), b"mock-older");
+}
+
+#[test]
 fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
     use std::io::Read;
 
