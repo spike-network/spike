@@ -443,6 +443,14 @@ export function Dashboard() {
     [loadGroups],
   );
 
+  const recordStartedGroupTask = useCallback(
+    (task: GroupTestTask) => {
+      adoptGroupTaskNamespace(task.task_namespace);
+      return recordGroupTask(task);
+    },
+    [adoptGroupTaskNamespace, recordGroupTask],
+  );
+
   const activeGroupTaskIds = useMemo(
     () =>
       Object.values(groupTasks)
@@ -1084,8 +1092,7 @@ export function Dashboard() {
       );
       if (connectionEpoch.current !== epoch) return;
       if (result?.mode === "async" && result.task) {
-        adoptGroupTaskNamespace(result.task.task_namespace);
-        recordGroupTask(result.task);
+        recordStartedGroupTask(result.task);
         return;
       }
       if (result?.mode === "legacy" && result.results) {
@@ -1095,7 +1102,7 @@ export function Dashboard() {
         await loadGroups();
       }
     },
-    [connection, mutate, adoptGroupTaskNamespace, recordGroupTask, loadGroups],
+    [connection, mutate, recordStartedGroupTask, loadGroups],
   );
 
   const cancelGroupTest = useCallback(
@@ -1398,10 +1405,7 @@ export function Dashboard() {
             onCancel={cancelGroupTest}
             connection={connection}
             revision={overview.groups.revision}
-            onTask={(task) => {
-              adoptGroupTaskNamespace(task.task_namespace);
-              return recordGroupTask(task);
-            }}
+            onTask={recordStartedGroupTask}
           />
         ) : tab === "connections" ? (
           <ConnectionsView connections={overview.connections} busy={busy} onKill={killConnection} />

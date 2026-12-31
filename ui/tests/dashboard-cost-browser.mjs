@@ -155,11 +155,12 @@ const vite = await createServer({
         }
         if (relative === "app/dashboard.tsx") {
           source = `import { Profiler } from "react";\n${source}`;
+          const groupView = /<GroupsView\b[\s\S]*?\/>/;
+          assert.match(source, groupView, "dashboard must mount the measured group view");
           source = source.replace(
-            "<GroupsView",
-            `<Profiler id="groups" onRender={() => { globalThis.__groupCommits = (globalThis.__groupCommits ?? 0) + 1; }}><GroupsView`,
+            groupView,
+            `<Profiler id="groups" onRender={() => { globalThis.__groupCommits = (globalThis.__groupCommits ?? 0) + 1; }}>$&</Profiler>`,
           );
-          source = source.replace(/onCancel=\{cancelGroupTest\}\s*\/>/, "$&</Profiler>");
         }
         return source;
       },
@@ -273,6 +274,7 @@ try {
   hold = false;
   for (const release of pending.splice(0)) release();
   await until(() => activeGroups === 0 && activeMetrics === 0);
+  if (!baseline) await until(() => counts["/spike/groups"] > heldReads && activeGroups === 0);
   await page.waitForTimeout(100);
   report.followupGroups = counts["/spike/groups"] - heldReads;
   if (!baseline) assert.equal(report.followupGroups, 1, "invalidations need one follow-up");
@@ -311,7 +313,7 @@ try {
       }
       return { pending, aborted, error };
     });
-    assert.deepEqual(batchFailure, { pending: 0, aborted: 7, error: "mock mandatory failure" });
+    assert.deepEqual(batchFailure, { pending: 0, aborted: 8, error: "mock mandatory failure" });
     await page.evaluate(() => {
       window.__fixtureHidden = true;
       Object.defineProperty(document, "hidden", {
