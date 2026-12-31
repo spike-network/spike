@@ -17,6 +17,7 @@ impl ControlPlane {
             plan = GatewayPlan::compile(&snapshot.profile, &GatewayConfig::default()).ok();
         }
         if let Some(plan) = &mut plan {
+            plan.capture_ipv6_enabled = self.transparent.capture_ipv6_enabled;
             plan.last_error = error;
         }
         plan

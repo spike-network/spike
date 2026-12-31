@@ -973,6 +973,9 @@ async fn run_with_shutdown_source(
         }
         None => (Vec::new(), Vec::new()),
     };
+    // Use the opened device or bound listeners. The Profile's automatic IPv6
+    // setting alone cannot tell which families this process actually captures.
+    let capture_ipv6 = active_capture_ipv6(active_tun_config.as_ref(), tproxy_plan.as_ref());
     let tun_routes = match (opts.routes, active_tun_config) {
         (Some(config), Some(tun)) => Some(Arc::new(StdMutex::new(TunRouteManager::activate(
             &opts.profile,
@@ -1058,7 +1061,8 @@ async fn run_with_shutdown_source(
                 linux_tproxy,
                 gateway_config,
                 reload_config,
-            ),
+            )
+            .with_capture_ipv6(capture_ipv6),
             readiness: Arc::clone(&readiness),
             listeners: live_listeners,
             log_filter,
@@ -1881,6 +1885,14 @@ fn capture_outbound_interface(
         let _ = auto_route;
         Ok(None)
     }
+}
+
+fn active_capture_ipv6(
+    tun: Option<&TunDeviceConfig>,
+    tproxy: Option<&crate::runtime::TproxyPlan>,
+) -> Option<bool> {
+    tun.map(|device| device.ipv6_address.is_some())
+        .or_else(|| tproxy.map(|plan| plan.ipv6_enabled))
 }
 
 fn compile_runtime_tproxy_plan(

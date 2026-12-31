@@ -173,8 +173,9 @@ TPROXY can change routes and firewall rules. Preview them with
 `spike tproxy-plan -f ./profile.conf --json`. Include the startup gateway
 interfaces and client CIDRs in both plans. For TUN, pass the device name, MTU
 and `--tun-auto-route`. For TPROXY, pass `--mode` and any `--dns-redirect-port`.
-The operator enables IP forwarding
-on a Linux gateway.
+The operator enables IP forwarding on a Linux gateway. Before redirecting
+IPv6 DNS, check both `gateway.ipv6_forwarding_enabled` (client admission)
+and `gateway.capture_ipv6_enabled` (active capture) in `/spike/status`.
 
 ## Learn more
 

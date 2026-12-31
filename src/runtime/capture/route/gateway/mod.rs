@@ -356,6 +356,9 @@ pub struct GatewayPlan {
     pub client_cidrs: Vec<String>,
     #[serde(default)]
     pub ipv6_forwarding_enabled: bool,
+    /// IPv6 capability of the active TUN or TPROXY capture, independent of client admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ipv6_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -460,6 +463,7 @@ impl GatewayPlan {
                 .map(|prefix| prefix.to_string())
                 .collect(),
             ipv6_forwarding_enabled,
+            capture_ipv6_enabled: None,
             last_error: None,
         })
     }

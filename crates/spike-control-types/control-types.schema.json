@@ -1250,6 +1250,13 @@
     "ControlGatewayPlan": {
       "description": "Pure wire representation of the effective gateway policy.",
       "properties": {
+        "capture_ipv6_enabled": {
+          "description": "IPv6 capability of the active TUN or TPROXY capture, independent of client admission.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "client_cidrs": {
           "items": {
             "type": "string"

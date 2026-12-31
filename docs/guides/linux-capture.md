@@ -56,6 +56,11 @@ IPv6 邻居解析本版不支持。本机来源永远没有 MAC。现有 100ms/4
 
 ### Linux CLI
 
+运行时 `/spike/status` 的 `gateway.capture_ipv6_enabled` 表示实际 TUN 设备或 TPROXY
+监听器是否启用了 IPv6。即使 `gateway.ipv6_forwarding_enabled` 为 true，准入网段也可能
+包含当前未捕获的地址族。重定向 IPv6 DNS 时应同时确认两项为 true，并按接口和客户端网段
+限制来源。旧版 Core 或静态计划省略捕获能力字段，不能据此确认 IPv6 捕获已开启。
+
 TUN auto-route 与 TPROXY 使用同一组 Spike 原生 CLI 边界：
 
 | 参数/配置 | 默认 | 行为 |

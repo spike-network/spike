@@ -34,6 +34,7 @@ fn status_body(schema_version: u32) -> Vec<u8> {
             client_restriction: GatewayClientRestriction::Lan,
             client_cidrs: vec!["192.0.2.0/24".into()],
             ipv6_forwarding_enabled: true,
+            capture_ipv6_enabled: Some(false),
             last_error: None,
         }),
         provider_refresh: None,
@@ -354,6 +355,22 @@ fn group_selection_basis_is_additive_for_legacy_responses() {
     value.as_object_mut().unwrap().remove("selection_basis");
     let legacy: ControlGroup = serde_json::from_value(value).unwrap();
     assert_eq!(legacy.selection_basis, None);
+}
+
+#[test]
+fn status_distinguishes_disabled_ipv6_capture_from_unknown_legacy_capability() {
+    let mut value: Value =
+        serde_json::from_slice(&status_body(CONTROL_STATUS_SCHEMA_VERSION)).unwrap();
+    let status: ControlStatus = serde_json::from_value(value.clone()).unwrap();
+    let gateway = status.gateway.unwrap();
+    assert!(gateway.ipv6_forwarding_enabled);
+    assert_eq!(gateway.capture_ipv6_enabled, Some(false));
+    value["gateway"]
+        .as_object_mut()
+        .unwrap()
+        .remove("capture_ipv6_enabled");
+    let legacy: ControlStatus = serde_json::from_value(value).unwrap();
+    assert_eq!(legacy.gateway.unwrap().capture_ipv6_enabled, None);
 }
 
 #[test]

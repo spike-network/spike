@@ -674,6 +674,7 @@ test_support_fields! {
         tproxy: Option<Arc<StdMutex<LinuxTproxyManager>>>,
         gateway_config: ArcSwapOption<GatewayRuntimeConfig>,
         gateway_error: StdMutex<Option<String>>,
+        capture_ipv6_enabled: Option<bool>,
         reload_config: ReloadRuntimeConfig,
     }
 }
@@ -897,9 +898,15 @@ impl TransparentControl {
                 tproxy,
                 gateway_config: ArcSwapOption::from(gateway_config.map(Arc::new)),
                 gateway_error: StdMutex::new(None),
+                capture_ipv6_enabled: None,
                 reload_config,
             }
         }
+    }
+
+    pub(crate) fn with_capture_ipv6(mut self, enabled: Option<bool>) -> Self {
+        self.capture_ipv6_enabled = enabled;
+        self
     }
 
     fn gateway_config(&self) -> Option<Arc<GatewayRuntimeConfig>> {

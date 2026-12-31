@@ -2,6 +2,46 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
+fn active_capture_ipv6_uses_the_resolved_capture_family_with_dual_stack_admission() {
+    assert_eq!(active_capture_ipv6(None, None), None);
+    for (mode, enabled) in [("off", false), ("always", true)] {
+        let profile = crate::profile::parse_str(
+            &format!("[General]\nipv6-vif={mode}\n[Rule]\nFINAL,DIRECT\n"),
+            &Default::default(),
+        )
+        .unwrap();
+        let gateway = crate::runtime::GatewayPlan::compile(
+            &profile,
+            &GatewayConfig {
+                interfaces: vec!["mock-lan".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            gateway
+                .client_cidrs
+                .iter()
+                .any(|prefix| prefix.contains(':'))
+        );
+        assert_eq!(gateway.capture_ipv6_enabled, None);
+        let tun = TunDeviceConfig::default()
+            .resolve_profile_ipv6(&profile)
+            .unwrap();
+        let tproxy = compile_runtime_tproxy_plan(
+            &profile,
+            Path::new("mock.conf"),
+            TproxyConfig::default(),
+            &gateway,
+            1000,
+        )
+        .unwrap();
+        assert_eq!(active_capture_ipv6(Some(&tun), None), Some(enabled));
+        assert_eq!(active_capture_ipv6(None, Some(&tproxy)), Some(enabled));
+    }
+}
+
+#[test]
 fn tun_stopped_error_keeps_the_driver_cause_and_says_how_to_recover() {
     let error = tun_stopped_error(Some(anyhow::anyhow!("write Linux TUN packet")));
     assert_eq!(
