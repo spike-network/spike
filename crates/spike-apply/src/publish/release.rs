@@ -10,20 +10,33 @@ use serde::Deserialize;
 use crate::configuration::{IoMessage, Session};
 use crate::digest::sha256;
 use crate::lease::read_regular;
-use crate::private_file::{directory, remove, sibling_write};
+use crate::private_file::{directory, remove};
 use crate::snapshot::valid_digest;
 use crate::system::value;
 
-const API: &str = "https://api.github.com";
-const REPOSITORY: &str = "spike-network/spike";
+use crate::updates::Product;
+
+pub(crate) const API: &str = "https://api.github.com";
 const MANIFEST: &str = "RELEASE-MANIFEST.json";
 const MAX_ARCHIVE: u64 = 64 << 20;
 const MAX_UNPACKED: u64 = 128 << 20;
 
 #[derive(Deserialize)]
-struct Metadata {
-    tag_name: String,
+pub(crate) struct Metadata {
+    pub(crate) tag_name: String,
+    #[serde(default)]
+    pub(crate) draft: bool,
+    pub(crate) prerelease: Option<bool>,
+    pub(crate) published_at: Option<String>,
+    pub(crate) body: Option<String>,
     assets: Vec<Asset>,
+}
+
+impl Metadata {
+    pub(crate) fn installable(&self, product: Product, package: &str) -> bool {
+        trusted_asset(self, product, MANIFEST).is_some()
+            && trusted_asset(self, product, &format!("{package}.tar.gz")).is_some()
+    }
 }
 
 #[derive(Deserialize)]
@@ -60,175 +73,253 @@ pub(crate) fn download(
 
 fn download_inner(session: &mut Session<'_>, version: &str) -> Result<(PathBuf, String), String> {
     const ERROR: &str = "Core download or release verification failed";
-    if !valid_version(version) {
-        return Err(ERROR.into());
-    }
-    let target = target().ok_or(ERROR)?;
-    let dir = session.work_path("core");
-    directory(&dir).message(ERROR)?;
-    let config = dir.join("curl.conf");
-    let source = value("core_download_source", None, "direct");
-    prepare_curl(session, &config, &source).message(ERROR)?;
-    let package = format!("spike-v{version}-{target}");
-    let filename = format!("{package}.tar.gz");
-    let tag = format!("v{version}");
-
-    session.progress(
-        "downloading_metadata",
-        "Downloading release metadata from GitHub",
-    )?;
-    let metadata = dir.join("release.json");
-    fetch(
-        &config,
-        &format!("{API}/repos/{REPOSITORY}/releases/tags/{tag}"),
-        &metadata,
-        2 << 20,
-        90,
-        "application/vnd.github+json",
-    )
-    .message(ERROR)?;
-    let release: Metadata = decode(&metadata).message(ERROR)?;
-    if release.tag_name != tag {
-        return Err(ERROR.into());
-    }
-    let manifest_asset = trusted_asset(&release, MANIFEST).ok_or(ERROR)?;
-    let archive_asset = trusted_asset(&release, &filename).ok_or(ERROR)?;
-
-    session.progress(
-        "downloading_manifest",
-        "Downloading the trusted release manifest",
-    )?;
-    let manifest = dir.join(MANIFEST);
-    fetch(
-        &config,
-        &manifest_asset.url,
-        &manifest,
-        1 << 20,
-        90,
-        "application/octet-stream",
-    )
-    .message(ERROR)?;
-    let release_manifest: Manifest = decode(&manifest).message(ERROR)?;
-    let expected = artifact(&release_manifest, &tag, version, target, &filename).ok_or(ERROR)?;
-    let url = if source == "ghfast" {
-        let browser = archive_asset.browser_download_url.as_deref().ok_or(ERROR)?;
-        if browser != format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{filename}")
-        {
-            return Err(ERROR.into());
-        }
-        format!("https://ghfast.top/{browser}")
-    } else {
-        archive_asset.url.clone()
-    };
-
-    session.progress("downloading_core", "Downloading the release archive")?;
-    let archive = dir.join(&filename);
-    fetch(
-        &config,
-        &url,
-        &archive,
-        MAX_ARCHIVE,
-        600,
-        "application/octet-stream",
-    )
-    .message(ERROR)?;
-    remove(&config).message(ERROR)?;
-    session.progress(
-        "verifying_core",
-        "Verifying checksum, archive and executable version",
-    )?;
-    if sha256(read_regular(&archive).message(ERROR)?).message(ERROR)? != expected {
-        return Err(ERROR.into());
-    }
-    let candidate = dir.join("spike");
+    let (package, archive) = verified_archive(session, Product::Core, version)?;
+    let candidate = session.work_path("core/spike");
     extract(&archive, &format!("{package}/spike"), &candidate).message(ERROR)?;
     let actual = binary_version(&candidate).message(ERROR)?;
     if !actual.starts_with(&format!("spike {version} (")) {
         return Err(ERROR.into());
     }
-    for path in [&metadata, &manifest, &archive] {
-        remove(path).message(ERROR)?;
-    }
+    remove(&archive).message(ERROR)?;
     Ok((candidate, actual))
 }
 
-fn prepare_curl(session: &Session<'_>, config: &Path, source: &str) -> io::Result<()> {
-    let token = value("core_github_token", None, "");
-    if !matches!(source, "direct" | "spike" | "ghfast")
-        || !token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        || (source == "ghfast" && !token.is_empty())
+pub(crate) fn verified_archive(
+    session: &mut Session<'_>,
+    product: Product,
+    version: &str,
+) -> Result<(String, PathBuf), String> {
+    let error = match product {
+        Product::Core => "Core download or release verification failed",
+        Product::Luci => "LuCI download or release verification failed",
+    };
+    product.validate(version)?;
+    let target = product.target().ok_or(error)?;
+    let repo = product.repo();
+    let dir = session.work_path("core");
+    directory(&dir).message(error)?;
+    let transfer = Transfer::new(session).message(error)?;
+    let package = product.package(version, target);
+    let filename = format!("{package}.tar.gz");
+    let tag = format!("v{version}");
+    session.progress(
+        "downloading_metadata",
+        "Downloading release metadata from GitHub",
+    )?;
+    let metadata = dir.join("release.json");
+    transfer
+        .fetch(
+            &format!("{API}/repos/{repo}/releases/tags/{tag}"),
+            &metadata,
+            2 << 20,
+            90,
+            "application/vnd.github+json",
+        )
+        .message(error)?;
+    let release: Metadata = decode(&metadata).message(error)?;
+    if release.tag_name != tag
+        || release.draft
+        || release
+            .prerelease
+            .is_some_and(|pre| pre != version.split('+').next().unwrap_or("").contains('-'))
     {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return Err(error.into());
     }
-    let mut contents = String::from(
-        "silent\nshow-error\nfail\nlocation\nconnect-timeout = 20\nretry = 2\nuser-agent = \"spike-openwrt\"\n",
-    );
-    use std::fmt::Write;
-    if !token.is_empty() {
-        let _ = writeln!(contents, "header = \"Authorization: Bearer {token}\"");
+    let manifest_asset = trusted_asset(&release, product, MANIFEST).ok_or(error)?;
+    let archive_asset = trusted_asset(&release, product, &filename).ok_or(error)?;
+    session.progress(
+        "downloading_manifest",
+        "Downloading the trusted release manifest",
+    )?;
+    let manifest = dir.join(MANIFEST);
+    transfer
+        .fetch(
+            &manifest_asset.url,
+            &manifest,
+            1 << 20,
+            90,
+            "application/octet-stream",
+        )
+        .message(error)?;
+    let release_manifest: Manifest = decode(&manifest).message(error)?;
+    let expected = artifact(&release_manifest, &tag, version, target, &filename).ok_or(error)?;
+    let url = if transfer.mirror {
+        let browser = archive_asset.browser_download_url.as_deref().ok_or(error)?;
+        if browser != format!("https://github.com/{repo}/releases/download/{tag}/{filename}") {
+            return Err(error.into());
+        }
+        format!("https://ghfast.top/{browser}")
+    } else {
+        archive_asset.url.clone()
+    };
+    match product {
+        Product::Core => session.progress("downloading_core", "Downloading the release archive")?,
+        Product::Luci => {
+            session.progress("downloading_luci", "Downloading the LuCI release archive")?
+        }
     }
-    if source == "spike" {
-        let port = value("mixed_port", None, "6152");
-        if !session.has_running_pids()?
-            || port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
+    let archive = dir.join(&filename);
+    transfer
+        .fetch(
+            &url,
+            &archive,
+            if product == Product::Core {
+                MAX_ARCHIVE
+            } else {
+                8 << 20
+            },
+            600,
+            "application/octet-stream",
+        )
+        .message(error)?;
+    match product {
+        Product::Core => session.progress(
+            "verifying_core",
+            "Verifying checksum, archive and executable version",
+        )?,
+        Product::Luci => session.progress("validating_luci", "Validating the LuCI update")?,
+    }
+    if sha256(read_regular(&archive).message(error)?).message(error)? != expected {
+        return Err(error.into());
+    }
+    Ok((package, archive))
+}
+
+pub(crate) struct Transfer {
+    config: String,
+    proxy: Option<String>,
+    fallback: bool,
+    mirror: bool,
+}
+
+impl Transfer {
+    pub(crate) fn new(session: &Session<'_>) -> io::Result<Self> {
+        let source = value("core_download_source", None, "auto");
+        let token = value("core_github_token", None, "");
+        if !matches!(source.as_str(), "auto" | "direct" | "spike" | "ghfast")
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || (source == "ghfast" && !token.is_empty())
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let _ = writeln!(contents, "proxy = \"http://127.0.0.1:{port}\"");
-        let auth = value("proxy_auth", None, "");
-        if auth.chars().any(char::is_control) {
-            return Err(io::ErrorKind::InvalidInput.into());
+        let mut config = String::from(
+            "silent\nfail\nlocation\nconnect-timeout = 15\nuser-agent = \"spike-openwrt\"\n",
+        );
+        if !token.is_empty() {
+            config.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
         }
-        if !auth.is_empty() {
-            let escaped = auth.replace('\\', "\\\\").replace('"', "\\\"");
-            let _ = writeln!(contents, "proxy-user = \"{escaped}\"");
-        }
+        let proxy = match source.as_str() {
+            "spike" => Some(active_proxy(session)?),
+            "auto" => active_proxy(session).ok(),
+            _ => None,
+        };
+        Ok(Self {
+            config,
+            proxy,
+            fallback: source == "auto",
+            mirror: source == "ghfast",
+        })
     }
-    sibling_write(config, contents.as_bytes())
+
+    pub(crate) fn fetch(
+        &self,
+        url: &str,
+        path: &Path,
+        limit: u64,
+        seconds: u16,
+        accept: &str,
+    ) -> io::Result<()> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let attempt = |proxy: Option<&str>| -> io::Result<Option<i32>> {
+            remove(path)?;
+            let mut child = Command::new("curl")
+                .args([
+                    "--disable",
+                    "--config",
+                    "-",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--max-filesize",
+                    &limit.to_string(),
+                    "--max-time",
+                    &seconds.to_string(),
+                    "--header",
+                    &format!("Accept: {accept}"),
+                    "--output",
+                ])
+                .arg(path)
+                .arg(url)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()?;
+            // Avoid credentials in argv, the operation log and on-disk staging.
+            let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+            let write = input.write_all(self.config.as_bytes()).and_then(|()| {
+                input.write_all(
+                    proxy
+                        .unwrap_or("proxy = \"\"\nnoproxy = \"*\"\n")
+                        .as_bytes(),
+                )
+            });
+            drop(input);
+            let status = child.wait()?;
+            write?;
+            Ok(status.code())
+        };
+        let mut code = attempt(self.proxy.as_deref())?;
+        if self.fallback
+            && self.proxy.is_some()
+            && matches!(
+                code,
+                Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97)
+            )
+        {
+            code = attempt(None)?;
+        }
+        if code != Some(0) || read_regular(path)?.metadata()?.len() > limit {
+            return Err(io::Error::other("asset transfer was incomplete"));
+        }
+        Ok(())
+    }
 }
 
-fn fetch(
-    config: &Path,
-    url: &str,
-    path: &Path,
-    limit: u64,
-    seconds: u16,
-    accept: &str,
-) -> io::Result<()> {
-    let status = Command::new("curl")
-        .arg("--disable")
-        .arg("--config")
-        .arg(config)
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-filesize",
-        ])
-        .arg(limit.to_string())
-        .arg("--max-time")
-        .arg(seconds.to_string())
-        .arg("--header")
-        .arg(format!("Accept: {accept}"))
-        .arg("--output")
-        .arg(path)
-        .arg(url)
-        .status()?;
-    if !status.success() || read_regular(path)?.metadata()?.len() > limit {
-        return Err(io::Error::other("Core asset transfer was incomplete"));
+fn active_proxy(session: &Session<'_>) -> io::Result<String> {
+    let active = session.baseline_path("active.uci");
+    if !session.has_running_pids()? || !active.is_file() {
+        return Err(io::ErrorKind::NotConnected.into());
     }
-    Ok(())
+    let port = value("mixed_port", Some(&active), "")
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut config = format!("noproxy = \"\"\nproxy = \"http://127.0.0.1:{port}\"\n");
+    let auth = value("proxy_auth", Some(&active), "");
+    if auth.chars().any(char::is_control) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if !auth.is_empty() {
+        let escaped = auth.replace('\\', "\\\\").replace('"', "\\\"");
+        config.push_str(&format!("proxy-user = \"{escaped}\"\n"));
+    }
+    Ok(config)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_reader(read_regular(path)?)?)
 }
 
-fn trusted_asset<'a>(metadata: &'a Metadata, filename: &str) -> Option<&'a Asset> {
+fn trusted_asset<'a>(
+    metadata: &'a Metadata,
+    product: Product,
+    filename: &str,
+) -> Option<&'a Asset> {
     let mut matching = metadata
         .assets
         .iter()
@@ -236,7 +327,7 @@ fn trusted_asset<'a>(metadata: &'a Metadata, filename: &str) -> Option<&'a Asset
     let asset = matching.next()?;
     let id = asset
         .url
-        .strip_prefix(&format!("{API}/repos/{REPOSITORY}/releases/assets/"))?;
+        .strip_prefix(&format!("{API}/repos/{}/releases/assets/", product.repo()))?;
     if matching.next().is_some() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -306,7 +397,7 @@ pub(crate) fn binary_version(binary: &Path) -> io::Result<String> {
     Ok(version.into())
 }
 
-fn target() -> Option<&'static str> {
+pub(crate) fn target() -> Option<&'static str> {
     match std::env::consts::ARCH {
         "x86_64" => Some("x86_64-unknown-linux-musl"),
         "aarch64" => Some("aarch64-unknown-linux-musl"),

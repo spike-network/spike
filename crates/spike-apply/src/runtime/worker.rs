@@ -235,6 +235,9 @@ fn run_action(
 
     crate::journal::discard_staging(&session.paths().state)
         .message("Cleaning up abandoned apply staging failed")?;
+    if action == "check-updates" {
+        return crate::updates::check(session);
+    }
     if matches!(action, "core-install" | "core-rollback") {
         return crate::core_transition::run(session, action, argument);
     }
@@ -350,34 +353,8 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
     match action {
         "apply" | "start" | "stop" | "restart" | "reload" | "uci-apply" | "core-rollback"
         | "capture-recover" | "config-recover" | "profile-recover" => {}
-        "core-install" => {
-            if !crate::release::valid_version(argument) {
-                return Err("invalid Core version");
-            }
-            let channel: String = Command::new("uci")
-                .args(["-q", "get", "spike.main.core_release_channel"])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map_or_else(
-                    || "stable".into(),
-                    |output| {
-                        String::from_utf8_lossy(&output.stdout)
-                            .trim_end_matches('\n')
-                            .into()
-                    },
-                );
-            match channel.as_str() {
-                "stable" if argument.contains(['-', '+']) => {
-                    return Err("stable channel requires a stable Core version");
-                }
-                "beta" if argument.contains('+') => {
-                    return Err("beta channel does not accept build metadata");
-                }
-                "stable" | "beta" | "manual" => {}
-                _ => return Err("invalid Core release channel"),
-            }
-        }
+        "check-updates" if argument.is_empty() => {}
+        "core-install" => crate::updates::Product::Core.validate(argument)?,
         "subscription" | "subscription-rollback" => {
             if argument.is_empty()
                 || !argument

@@ -62,6 +62,9 @@ mod subscription;
 #[path = "publish/system.rs"]
 mod system;
 #[cfg(unix)]
+#[path = "publish/updates.rs"]
+mod updates;
+#[cfg(unix)]
 #[path = "runtime/worker.rs"]
 mod worker;
 
@@ -70,6 +73,7 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let paths = operation::Paths::from_env();
     let reply = match args.next().as_deref() {
+        Some("update-status") => updates::status(&paths),
         Some("activate-coordinator") => {
             let destination = args.next().unwrap_or_default();
             activation::activate(&paths, std::path::Path::new(&destination))

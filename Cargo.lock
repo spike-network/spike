@@ -4390,6 +4390,7 @@ dependencies = [
  "flate2",
  "hex",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

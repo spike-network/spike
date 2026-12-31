@@ -99,6 +99,7 @@ impl Fixture {
             .env("SPIKE_ETC", self.path("etc"))
             .env("SPIKE_STATE_ROOT", self.path("state-root"))
             .env("SPIKE_PROC", self.path("proc"))
+            .env("SPIKE_LUCI_ROOT", self.path("luci-root"))
             .env("SPIKE_BINARY", self.path("bin/mock-binary"))
             .env(
                 "SPIKE_CORE_RECOVERY_START",
