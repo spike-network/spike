@@ -16,17 +16,20 @@ import {
 } from "@/lib/spike-api";
 import { shortProfile } from "./dashboard-model";
 import { useModuleUpdates } from "./use-module-updates";
-import { useTranslate } from "./i18n";
+import { ErrorText, useControlLabel, useTranslate } from "./i18n";
 import { ReloadPreview } from "./dashboard-reload-preview";
 
-function formatManagedLabel(info: ManagedProfileInfo | null): string | null {
+function formatManagedLabel(
+  info: ManagedProfileInfo | null,
+  t: (source: string) => string,
+): string | null {
   if (!info) return null;
-  const parts = ["Managed"];
+  const parts = [t("Managed")];
   if (info.intervalSeconds != null) {
     parts.push(`${info.intervalSeconds}s`);
   }
-  if (info.strict === true) parts.push("strict");
-  if (info.strict === false) parts.push("relaxed");
+  if (info.strict === true) parts.push(t("strict"));
+  if (info.strict === false) parts.push(t("relaxed"));
   return parts.join(" · ");
 }
 
@@ -48,7 +51,7 @@ export function ProfileBar({
   }, [currentStem]);
   const [managed, setManaged] = useState<ManagedProfileInfo | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | Error>("");
   const [listError, setListError] = useState("");
   const [listLoading, setListLoading] = useState(true);
   const [listRead, setListRead] = useState(0);
@@ -101,20 +104,24 @@ export function ProfileBar({
       if (switched.error) throw new Error(switched.error);
       await onRuntimeChanged();
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Unable to switch profile");
+      setError(requestError instanceof Error ? requestError : "Unable to switch profile");
     } finally {
       setBusy(false);
     }
   };
 
-  const managedLabel = formatManagedLabel(managed);
+  const managedLabel = formatManagedLabel(managed, useTranslate());
 
   return (
     <section className="panel profile-bar" aria-label="Active profile">
       <div>
         <p className="eyebrow">ACTIVE PROFILE</p>
-        <strong>{shortProfile(status.profile)}</strong>
-        {managedLabel && <span className="managed-badge">{managedLabel}</span>}
+        <strong data-i18n-ignore>{shortProfile(status.profile)}</strong>
+        {managedLabel && (
+          <span className="managed-badge" data-i18n-ignore>
+            {managedLabel}
+          </span>
+        )}
       </div>
       <div className="profile-bar-actions">
         <select
@@ -148,7 +155,7 @@ export function ProfileBar({
       )}
       {error && (
         <p className="diagnostic-feedback is-error" role="alert">
-          {error}
+          <ErrorText error={error} />
         </p>
       )}
     </section>
@@ -165,19 +172,20 @@ export function ConfigView({
   onRuntimeChanged: () => Promise<void>;
 }) {
   const t = useTranslate();
+  const label = useControlLabel();
   const [exportText, setExportText] = useState("");
-  const [exportError, setExportError] = useState("");
+  const [exportError, setExportError] = useState<string | Error>("");
   const [modules, setModules] = useState<ControlModules | null>(null);
   const [moduleName, setModuleName] = useState("");
   const [moduleUrl, setModuleUrl] = useState("");
   const [moduleBusy, setModuleBusy] = useState("");
-  const [moduleError, setModuleError] = useState("");
+  const [moduleError, setModuleError] = useState<string | Error>("");
   const [scripts, setScripts] = useState<ControlScripts | null>(null);
   const [scriptText, setScriptText] = useState("$done({trigger: $trigger, cron: $cronexp});");
   const [mockType, setMockType] = useState("cron");
   const [scriptResult, setScriptResult] = useState("");
   const [scriptBusy, setScriptBusy] = useState("");
-  const [scriptError, setScriptError] = useState("");
+  const [scriptError, setScriptError] = useState<string | Error>("");
   const moduleUpdate = useModuleUpdates(connection, async (isCurrent) => {
     try {
       const result = await apiFetch<ControlModules>(connection, "/spike/modules");
@@ -201,7 +209,7 @@ export function ConfigView({
         if (!cancelled) setExportText(current.profile ?? "");
       } catch (error) {
         if (!cancelled) {
-          setExportError(error instanceof Error ? error.message : "Unable to export profile");
+          setExportError(error instanceof Error ? error : "Unable to export profile");
         }
       }
       try {
@@ -212,7 +220,7 @@ export function ConfigView({
         }
       } catch (error) {
         if (!cancelled) {
-          setModuleError(error instanceof Error ? error.message : "Unable to list modules");
+          setModuleError(error instanceof Error ? error : "Unable to list modules");
         }
       }
       try {
@@ -220,7 +228,7 @@ export function ConfigView({
         if (!cancelled) setScripts(result);
       } catch (error) {
         if (!cancelled) {
-          setScriptError(error instanceof Error ? error.message : "Unable to list scripts");
+          setScriptError(error instanceof Error ? error : "Unable to list scripts");
         }
       }
     })();
@@ -235,7 +243,7 @@ export function ConfigView({
     try {
       await moduleUpdate.start(body);
     } catch (error) {
-      setModuleError(error instanceof Error ? error.message : "Module update failed");
+      setModuleError(error instanceof Error ? error : "Module update failed");
     } finally {
       setModuleBusy("");
     }
@@ -254,7 +262,7 @@ export function ConfigView({
       if (result.error) setScriptError(result.error);
       else setScriptResult(JSON.stringify(result.result ?? result, null, 2));
     } catch (error) {
-      setScriptError(error instanceof Error ? error.message : "Script evaluation failed");
+      setScriptError(error instanceof Error ? error : "Script evaluation failed");
     } finally {
       setScriptBusy("");
     }
@@ -290,7 +298,11 @@ export function ConfigView({
             Copy
           </button>
         </div>
-        {exportError && <p className="diagnostic-feedback is-error">{exportError}</p>}
+        {exportError && (
+          <p className="diagnostic-feedback is-error">
+            <ErrorText error={exportError} />
+          </p>
+        )}
         <pre className="profile-export">{exportText || "—"}</pre>
       </section>
 
@@ -330,7 +342,11 @@ export function ConfigView({
             {moduleBusy === "install" ? "Installing…" : "Install"}
           </button>
         </form>
-        {moduleError && <p className="diagnostic-feedback is-error">{moduleError}</p>}
+        {moduleError && (
+          <p className="diagnostic-feedback is-error">
+            <ErrorText error={moduleError} />
+          </p>
+        )}
         {(moduleUpdate.phase || moduleUpdate.error) && (
           <div className="diagnostic-feedback" role="status">
             {moduleUpdate.phase && (
@@ -391,11 +407,11 @@ export function ConfigView({
             <tbody>
               {(modules?.modules ?? []).map((module) => (
                 <tr key={module.name}>
-                  <td>
+                  <td data-i18n-ignore>
                     {module.name}
                     <small className="module-url">{module.url}</small>
                   </td>
-                  <td>{module.source}</td>
+                  <td data-i18n-ignore>{label(module.source)}</td>
                   <td>{module.enabled ? "on" : "off"}</td>
                   <td className="module-actions">
                     <button
@@ -453,9 +469,9 @@ export function ConfigView({
             <tbody>
               {(scripts?.scripts ?? []).map((script) => (
                 <tr key={script.name}>
-                  <td>{script.name}</td>
-                  <td>{script.type}</td>
-                  <td>{script.cronexp ?? script.event_name ?? "—"}</td>
+                  <td data-i18n-ignore>{script.name}</td>
+                  <td data-i18n-ignore>{label(script.type)}</td>
+                  <td data-i18n-ignore>{script.cronexp ?? script.event_name ?? "—"}</td>
                   <td className="module-actions">
                     <button
                       className="button secondary small"
@@ -498,13 +514,13 @@ export function ConfigView({
           <label>
             <span>mock_type</span>
             <select value={mockType} onChange={(event) => setMockType(event.target.value)}>
-              <option value="cron">cron</option>
-              <option value="generic">generic</option>
-              <option value="http-request">http-request</option>
-              <option value="http-response">http-response</option>
-              <option value="rule">rule</option>
-              <option value="dns">dns</option>
-              <option value="event">event</option>
+              {["cron", "generic", "http-request", "http-response", "rule", "dns", "event"].map(
+                (type) => (
+                  <option key={type} value={type} data-i18n-ignore>
+                    {label(type)}
+                  </option>
+                ),
+              )}
             </select>
           </label>
           <label className="wide-field">
@@ -519,7 +535,11 @@ export function ConfigView({
             {scriptBusy === "text" ? "Evaluating…" : "Evaluate text"}
           </button>
         </form>
-        {scriptError && <p className="diagnostic-feedback is-error">{scriptError}</p>}
+        {scriptError && (
+          <p className="diagnostic-feedback is-error">
+            <ErrorText error={scriptError} />
+          </p>
+        )}
         {scriptResult && <pre className="script-result">{scriptResult}</pre>}
       </section>
     </div>

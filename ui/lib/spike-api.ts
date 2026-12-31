@@ -24,6 +24,8 @@ export class SpikeClientError extends Error {
     message: string,
     public readonly kind: SpikeClientErrorKind,
     public readonly status?: number,
+    public readonly code?: string,
+    public readonly args?: unknown,
   ) {
     super(message);
     this.name = "SpikeClientError";
@@ -110,6 +112,7 @@ export interface Connection {
   kind: string;
   ok: boolean;
   error?: string;
+  error_code?: string;
   started_unix_ms: number;
   duration_ms?: number;
   upload_bytes?: number;
@@ -220,10 +223,12 @@ export interface ControlGroupTestResult {
   ok: boolean;
   latency_ms?: number | null;
   error?: string | null;
+  error_code?: string;
   tested_at_unix_ms?: number | null;
   udp_ok?: boolean | null;
   udp_latency_ms?: number | null;
   udp_error?: string | null;
+  udp_error_code?: string;
 }
 
 export interface ControlGroupTestTask {
@@ -245,6 +250,7 @@ export interface ControlGroupTestTask {
   result_ok?: boolean;
   results: ControlGroupTestResult[];
   error?: string;
+  error_code?: string;
 }
 
 export interface ControlGroupTestTasks {
@@ -335,6 +341,7 @@ export interface ControlProviderRefreshItem {
   provider_id: string;
   status: "pending" | "running" | "succeeded" | "failed" | "skipped";
   error?: string;
+  error_code?: string;
   joined?: boolean;
 }
 
@@ -348,6 +355,8 @@ export interface ControlProviderRefreshTask {
   completed_at_unix_ms?: number;
   revision?: number;
   error?: string;
+  error_code?: string;
+  error_args?: Record<string, string>;
   provider_results?: ControlProviderRefreshItem[];
 }
 
@@ -561,6 +570,7 @@ export interface ControlPolicyProbeResult {
   ok: boolean;
   latency_ms?: number | null;
   error?: string | null;
+  error_code?: string;
 }
 
 export interface ControlPolicyProbe {
@@ -696,15 +706,25 @@ export async function apiFetch<T>(
     (options.method ?? "GET") === "GET";
   if (!response.ok && !readinessResponse) {
     let message = `Control API returned HTTP ${response.status}`;
+    let code: string | undefined;
+    let args: unknown;
     try {
-      const payload = (await response.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error) {
+      const payload = (await response.json()) as {
+        error?: unknown;
+        code?: unknown;
+        args?: unknown;
+      };
+      if (typeof payload?.error === "string" && payload.error) {
         message = payload.error.slice(0, 300);
+      }
+      if (typeof payload?.code === "string") {
+        code = payload.code;
+        args = payload.args;
       }
     } catch {
       // Keep the generic message for non-JSON error bodies.
     }
-    throw new SpikeClientError(message, "http", response.status);
+    throw new SpikeClientError(message, "http", response.status, code, args);
   }
   options.onRuntime?.(response.headers.get("spike-control-runtime-namespace"));
   return (await response.json()) as T;

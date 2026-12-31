@@ -1,4 +1,4 @@
-import { Message } from "./i18n";
+import { ErrorText, Message, useControlLabel } from "./i18n";
 import { useEffect, useMemo, useState } from "react";
 import { type ConnectionConfig } from "@/lib/connection";
 import { duration } from "@/lib/duration";
@@ -82,7 +82,7 @@ export function OverviewView({
           <div className="live-label">
             <span /> OPERATIONAL SNAPSHOT
           </div>
-          <h2>{shortProfile(status.profile)}</h2>
+          <h2 data-i18n-ignore>{shortProfile(status.profile)}</h2>
           <p>
             <Message
               text="Loaded {time} · revision {revision}"
@@ -287,7 +287,9 @@ export function OverviewView({
               <tbody>
                 {metrics.session_pools.map((pool) => (
                   <tr key={pool.name}>
-                    <td className="session-pool-name">{pool.name}</td>
+                    <td className="session-pool-name" data-i18n-ignore>
+                      {pool.name}
+                    </td>
                     <td>
                       <Message
                         text="{keys}/{maxKeys} keys · {sessions} sessions · {perKey}/key"
@@ -381,7 +383,9 @@ export function OverviewView({
             </div>
             <div>
               <dt>Profile</dt>
-              <dd title={status.profile}>{shortProfile(status.profile)}</dd>
+              <dd title={status.profile} data-i18n-ignore>
+                {shortProfile(status.profile)}
+              </dd>
             </div>
           </dl>
         </article>
@@ -413,6 +417,7 @@ export function ReadinessPanel({
   onRefresh: () => Promise<void>;
 }) {
   const [checking, setChecking] = useState(false);
+  const label = useControlLabel();
   const [refreshError, setRefreshError] = useState(false);
   const statusLabel = (status: string) =>
     status === "ready" ? "Ready" : status === "degraded" ? "Degraded" : "Not ready";
@@ -454,7 +459,12 @@ export function ReadinessPanel({
             }
           >
             {statusLabel(report.status)}
-            {report.revision == null ? "" : ` · revision ${report.revision}`}
+            {report.revision != null && (
+              <>
+                {" "}
+                · <Message text="revision {revision}" values={{ revision: report.revision }} />
+              </>
+            )}
           </p>
           <div className="table-wrap">
             <table>
@@ -469,9 +479,9 @@ export function ReadinessPanel({
               <tbody>
                 {report.checks.map((check) => (
                   <tr key={check.name}>
-                    <td data-i18n-ignore>{check.name}</td>
+                    <td data-i18n-ignore>{label(check.name)}</td>
                     <td>{statusLabel(check.status)}</td>
-                    <td data-i18n-ignore>{check.reason}</td>
+                    <td data-i18n-ignore>{label(check.reason)}</td>
                     <td>
                       {check.active ?? "—"} / {check.expected ?? "—"}
                     </td>
@@ -582,6 +592,7 @@ function ProviderRefreshPanel({
   onOpen: () => void;
 }) {
   const total = refresh.policy_providers + refresh.ruleset_providers;
+  const label = useControlLabel();
   return (
     <>
       <section className="panel provider-refresh-panel">
@@ -594,7 +605,7 @@ function ProviderRefreshPanel({
               values={{ policies: refresh.policy_providers, rulesets: refresh.ruleset_providers }}
             />
             {refresh.last_result ? (
-              <Message text=" · last {result}" values={{ result: refresh.last_result }} />
+              <Message text=" · last {result}" values={{ result: label(refresh.last_result) }} />
             ) : (
               ""
             )}
@@ -692,7 +703,7 @@ function ExternalResourcesDialog({
         <div className="external-resources-table-wrap">
           {taskError && (
             <p className="form-error" role="status">
-              <Message text={taskError} values={{}} />{" "}
+              <ErrorText error={taskError} />{" "}
               <button type="button" className="button secondary small" onClick={check}>
                 Check status
               </button>
@@ -701,7 +712,9 @@ function ExternalResourcesDialog({
           {loading ? (
             <p className="muted-copy">Loading providers…</p>
           ) : error ? (
-            <p className="form-error">{error}</p>
+            <p className="form-error">
+              <ErrorText error={error} />
+            </p>
           ) : (
             <table className="external-resources-table">
               <thead>
@@ -749,7 +762,9 @@ function ExternalResourcesDialog({
                           )}
                         </td>
                         <td className="provider-path" title={refreshError || provider.source}>
-                          <span className="provider-path-source">{provider.source}</span>
+                          <span className="provider-path-source" data-i18n-ignore>
+                            {provider.source}
+                          </span>
                           {refreshError && (
                             <span className="provider-error-line" title={refreshError}>
                               {summarizeProviderRefreshError(refreshError)}

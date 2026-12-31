@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { type OperationalEvent, dateTime } from "./dashboard-model";
 import { eventDestination, type EventDestination } from "./event-navigation";
 import { chronological, JournalActions, useJournalView } from "./journal-view";
+import { useControlLabel, useTranslate } from "./i18n";
 
 export function EventsView({
   events,
@@ -20,6 +21,8 @@ export function EventsView({
   const [severity, setSeverity] = useState("all");
   const [order, setOrder] = useState<"ascending" | "descending">("descending");
   const journal = useJournalView(events, journalKey, namespace);
+  const label = useControlLabel();
+  const t = useTranslate();
   const normalized = keyword.trim().toLocaleLowerCase();
   const filtered = useMemo(
     () =>
@@ -28,7 +31,13 @@ export function EventsView({
           if (severity !== "all" && event.severity !== severity) return false;
           return (
             !normalized ||
-            [event.category, event.kind, event.summary]
+            [
+              event.category,
+              event.kind,
+              event.summary,
+              label(event.category),
+              t(event.summary || event.kind),
+            ]
               .join(" ")
               .toLocaleLowerCase()
               .includes(normalized)
@@ -36,7 +45,7 @@ export function EventsView({
         }),
         order === "ascending",
       ),
-    [journal.records, normalized, severity, order],
+    [journal.records, normalized, severity, order, label, t],
   );
   return (
     <div className="view-stack">
@@ -88,10 +97,10 @@ export function EventsView({
             return (
               <article className={`event-row ${event.severity}`} key={event.sequence}>
                 <time>{dateTime(event.occurred_at_unix_ms, true)}</time>
-                <span>{event.category}</span>
+                <span data-i18n-ignore>{label(event.category)}</span>
                 <div>
-                  <strong data-i18n-ignore>{event.summary || event.kind}</strong>
-                  <small>{event.kind}</small>
+                  <strong data-i18n-ignore>{t(event.summary || event.kind)}</strong>
+                  <small data-i18n-ignore>{event.kind}</small>
                 </div>
                 {event.action && (
                   <button

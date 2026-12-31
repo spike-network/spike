@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { rolldown } from "rolldown";
+import { chineseControlLabel } from "../app/control-labels.ts";
 
 const bundle = await rolldown({
   input: new URL("../app/i18n.tsx", import.meta.url).pathname,
@@ -41,6 +43,20 @@ test("event UI labels and diagnostics are translated", () => {
   ]) {
     assert.notEqual(translate(source, "zh-CN"), source);
     assert.equal(translate(source, "en"), source);
+  }
+});
+
+test("the control event summaries and action labels have Chinese translations", async () => {
+  const source = await readFile(
+    new URL("../../src/runtime/platform/observability/events.rs", import.meta.url),
+    "utf8",
+  );
+  const classify = source.split("fn classify_event(")[1].split("#[cfg(test)]")[0];
+  const messages = [...classify.matchAll(/"([A-Z][^"\n]+)"/gu)].map((match) => match[1]);
+  assert.ok(messages.includes("Provider refresh completed"));
+  for (const message of messages) {
+    assert.notEqual(translate(message, "zh-CN"), message, message);
+    assert.equal(translate(message, "en"), message);
   }
 });
 
@@ -136,7 +152,7 @@ test("throughput controls, recovery and terminal statuses are translated", () =>
 test("dynamic messages localize before interpolation and preserve parameter data", () => {
   assert.equal(
     translate("Status: Ready\nPath: https://rules.example.test/a", "zh-CN"),
-    "状态：Ready\n路径：https://rules.example.test/a",
+    "状态：就绪\n路径：https://rules.example.test/a",
   );
   assert.equal(formatMessage("{count} records", { count: 3 }, "zh-CN"), "3 条记录");
   assert.equal(formatMessage("{count} records", { count: 3 }, "en"), "3 records");
@@ -154,4 +170,59 @@ test("dynamic messages localize before interpolation and preserve parameter data
     assert.doesNotMatch(result, new RegExp(noun));
     assert.doesNotMatch(result, /\{\w+\}/);
   }
+});
+
+test("provider tooltips localize values without translating names and paths", () => {
+  const tooltip =
+    "Status: Stale\nAvailability: available\nFreshness: stale\nType: RULESET\nSource: remote\nPath: Refresh\nGroup: Direct\nError: mock-failure\nLast updated: never";
+  assert.equal(translate(tooltip, "en"), tooltip);
+  assert.equal(
+    translate(tooltip, "zh-CN"),
+    "状态：已过期\n可用性：可用\n新鲜度：已过期\n类型：规则集\n来源：远程\n路径：Refresh\n策略组：Direct\n错误：mock-failure\n最后更新：从未更新",
+  );
+  for (const key of ["constructor", "__proto__", "toString", "mock-value"]) {
+    assert.equal(translate(key, "zh-CN"), key);
+    assert.equal(formatMessage(key, {}, "zh-CN"), key);
+    assert.equal(chineseControlLabel(key), key);
+  }
+});
+
+test("readiness, connection and provider enums have localized labels", () => {
+  for (const code of [
+    "snapshot",
+    "runtime",
+    "listeners",
+    "capture",
+    "providers",
+    "active_snapshot",
+    "snapshot_unavailable",
+    "runtime_starting",
+    "runtime_serving",
+    "runtime_shutting_down",
+    "listeners_not_configured",
+    "capture_not_configured",
+    "all_expected_listeners_active",
+    "all_expected_capture_active",
+    "expected_listeners_inactive",
+    "expected_capture_inactive",
+    "provider_refresh_not_configured",
+    "provider_refresh_failed",
+    "provider_resources_missing",
+    "provider_refresh_in_progress",
+    "provider_refresh_healthy",
+    "resolved",
+    "deferred",
+    "not_required",
+    "failed",
+    "matched",
+    "policy",
+    "underlying",
+    "success",
+    "error",
+    "allocated-deferred",
+    "hit-deferred",
+    "pool-full-real-fallback",
+    "stale-refreshing",
+  ])
+    assert.match(chineseControlLabel(code), /\p{Script=Han}/u, code);
 });

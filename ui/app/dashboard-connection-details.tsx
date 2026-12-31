@@ -3,6 +3,7 @@ import { type Connection } from "@/lib/spike-api";
 import { duration } from "@/lib/duration";
 import { dateTime } from "./dashboard-model";
 import { connectionFailureReason } from "./connection-presentation";
+import { useControlLabel } from "./i18n";
 
 const phaseNames: Record<string, string> = {
   rule_dns: "Rule evaluation (including DNS)",
@@ -25,6 +26,7 @@ export function ConnectionDetails({
   const expanded = savedExpanded ?? localExpanded;
   const setExpanded = onExpandedChange ?? setLocalExpanded;
   const process = connection.process;
+  const label = useControlLabel();
   const steps = connection.decision_trace?.route.group_steps ?? [];
   const timeline = connection.timeline ?? [];
   const phases = timeline.filter(
@@ -78,7 +80,7 @@ export function ConnectionDetails({
             {process?.lookup && (
               <>
                 <dt>Process lookup</dt>
-                <dd data-i18n-ignore>{process.lookup}</dd>
+                <dd data-i18n-ignore>{label(process.lookup)}</dd>
               </>
             )}
             <dt>Started</dt>
@@ -98,7 +100,7 @@ export function ConnectionDetails({
                   <li key={index}>
                     <span data-i18n-ignore>
                       {step.group} → {step.selected}
-                      {step.stage ? ` (${step.stage})` : ""}
+                      {step.stage ? ` (${label(step.stage)})` : ""}
                     </span>
                     {step.manual === true && (
                       <>
@@ -116,7 +118,11 @@ export function ConnectionDetails({
             <dl>
               {phases.map((event, index) => (
                 <div key={index}>
-                  <dt>{phaseNames[event.phase!] ?? event.phase}</dt>
+                  <dt>
+                    {Object.hasOwn(phaseNames, event.phase!)
+                      ? phaseNames[event.phase!]
+                      : event.phase}
+                  </dt>
                   <dd data-i18n-ignore>{(event.duration_us! / 1000).toFixed(1)} ms</dd>
                 </div>
               ))}

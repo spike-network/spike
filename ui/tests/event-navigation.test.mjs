@@ -5,7 +5,7 @@ import { eventDestination } from "../app/event-navigation.ts";
 
 test("all core event action targets have explicit client destinations", async () => {
   const source = await readFile(
-    new URL("../../src/runtime/control/events.rs", import.meta.url),
+    new URL("../../src/runtime/platform/observability/events.rs", import.meta.url),
     "utf8",
   );
   const targets = new Set(

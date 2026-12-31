@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Message } from "./i18n";
+import { ErrorText, Message, useControlLabel } from "./i18n";
 import { type Connection, type Overview } from "@/lib/spike-api";
 import { duration } from "@/lib/duration";
 import {
@@ -10,7 +10,6 @@ import {
   type ConnectionRate,
 } from "@/lib/rate";
 import { formatMemberType } from "./dashboard-model";
-import { connectionFailureReason } from "./connection-presentation";
 import { ConnectionDetails } from "./dashboard-connection-details";
 
 type Expansion = { details?: boolean; route?: boolean };
@@ -155,6 +154,7 @@ export function ConnectionTable({
   expansion?: Record<number, Expansion>;
   onExpansionChange?: (id: number, kind: keyof Expansion, open: boolean) => void;
 }) {
+  const label = useControlLabel();
   return (
     <section className="panel table-panel">
       <div className="panel-head">
@@ -186,7 +186,7 @@ export function ConnectionTable({
           <tbody>
             {connections.map((item) => {
               const live = liveIds.has(item.id);
-              const failure = !live && !item.ok ? connectionFailureReason(item.error) : "";
+              const failure = !live && !item.ok ? item.error : undefined;
               // Live connections show their current speed, finished ones their average.
               const rate = live
                 ? rates?.get(item.id)
@@ -195,7 +195,7 @@ export function ConnectionTable({
                 <tr key={item.id}>
                   <td className="mono">#{item.id}</td>
                   <td>
-                    <strong>
+                    <strong data-i18n-ignore>
                       {item.host}:{item.port}
                     </strong>
                     <small>{item.peer}</small>
@@ -220,6 +220,7 @@ export function ConnectionTable({
                       <details open={expansion ? (expansion[item.id]?.route ?? false) : undefined}>
                         <summary
                           className="mono subtle"
+                          data-i18n-ignore
                           onClick={
                             onExpansionChange
                               ? (event) => {
@@ -233,7 +234,7 @@ export function ConnectionTable({
                         </summary>
                         <small className="mono">
                           <Message text="rule {rule}" values={{ rule: item.decision_trace.rule }} />
-                          {` · DNS ${item.decision_trace.dns.mode}`}
+                          {` · DNS ${label(item.decision_trace.dns.mode)}`}
                           {item.decision_trace.dns.addresses.length
                             ? ` (${item.decision_trace.dns.addresses.join(", ")})`
                             : ""}
@@ -257,7 +258,11 @@ export function ConnectionTable({
                       <i />
                       {live ? "live" : item.ok ? "complete" : "failed"}
                     </span>
-                    {failure && <small data-i18n-ignore>{failure}</small>}
+                    {failure && (
+                      <small>
+                        <ErrorText error={failure} code={item.error_code} />
+                      </small>
+                    )}
                   </td>
                   {onKill && (
                     <td>

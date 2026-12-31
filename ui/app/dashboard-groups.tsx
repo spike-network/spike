@@ -1,4 +1,4 @@
-import { Message } from "./i18n";
+import { Message, useControlLabel, useErrorText } from "./i18n";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { type Group } from "@/lib/spike-api";
 import {
@@ -269,6 +269,7 @@ export const GroupsView = memo(function GroupsView({
                   activeJump === group.name ? " is-active" : ""
                 }${group.hidden ? " is-hidden" : ""}`}
                 title={group.selected ? `${group.name} · ${group.selected}` : group.name}
+                data-i18n-ignore
                 onClick={() => jumpToGroup(group.name)}
               >
                 <span className="group-jump-name" data-i18n-ignore>
@@ -348,6 +349,8 @@ function GroupGrid({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(storedExpandStates);
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
+  const label = useControlLabel();
+  const errorText = useErrorText();
   const groupLayoutKey = groups.map((group) => group.name).join("\u0000");
   const focusToken = focusRequest?.token ?? null;
   const focusName = focusRequest?.name ?? null;
@@ -597,26 +600,29 @@ function GroupGrid({
                   <div
                     className={`group-test-inline task-${task.status}`}
                     title={
-                      task.error ??
-                      (task.cancel_requested
-                        ? "Cancellation requested"
-                        : task.member
-                          ? `Testing ${task.member}`
-                          : isTerminalGroupTest(task.status)
-                            ? task.result_ok === false
-                              ? "Completed with probe failures"
-                              : "Probe task finished"
-                            : "Testing all members")
+                      task.error
+                        ? errorText(task.error, task.error_code)
+                        : task.cancel_requested
+                          ? "Cancellation requested"
+                          : task.member
+                            ? `Testing ${task.member}`
+                            : isTerminalGroupTest(task.status)
+                              ? task.result_ok === false
+                                ? "Completed with probe failures"
+                                : "Probe task finished"
+                              : "Testing all members"
                     }
                   >
-                    <span className="task-status">{task.status}</span>
+                    <span className="task-status" data-i18n-ignore>
+                      {label(task.status)}
+                    </span>
                     <span className="group-test-count">
                       {task.completed}/{task.total}
                     </span>
                     <div
                       className="group-test-track"
                       role="progressbar"
-                      aria-label={`Group test ${task.status}`}
+                      aria-label={`Group test ${label(task.status)}`}
                       aria-valuemin={0}
                       aria-valuemax={task.total}
                       aria-valuenow={task.completed}
@@ -754,7 +760,11 @@ function GroupGrid({
                                   ? `Retest ${member} (last ${latencyLabel}${result?.ok === false ? "" : " ms"})`
                                   : `Test ${member}`
                               }
-                              title={result?.error ?? lastResultTitle}
+                              title={
+                                result?.error
+                                  ? errorText(result.error, result.error_code)
+                                  : lastResultTitle
+                              }
                             >
                               {testing ? "…" : latencyLabel != null ? latencyLabel : "⚡"}
                             </button>

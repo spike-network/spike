@@ -7,6 +7,9 @@ import {
   useMemo,
   useState,
 } from "react";
+import { translateError, translateErrorCode } from "../lib/error-messages";
+import { chineseControlLabel } from "./control-labels";
+import { connectionFailureReason } from "./connection-presentation";
 
 export type Language = "en" | "zh-CN";
 
@@ -14,6 +17,54 @@ const LANGUAGE_STORAGE_KEY = "spike.eui.language";
 const LOCALIZED_ATTRIBUTES = ["aria-label", "data-tooltip", "placeholder", "title"] as const;
 
 const zhCN: Record<string, string> = {
+  "SPIKE CONTROL /": "SPIKE 控制台 /",
+  OVERVIEW: "总览",
+  GROUPS: "策略组",
+  CONNECTIONS: "连接",
+  CONFIG: "配置",
+  LOGS: "运行日志",
+  EVENTS: "运行事件",
+  DIAGNOSTICS: "诊断",
+  PANELS: "信息面板",
+  Managed: "托管",
+  strict: "严格",
+  relaxed: "宽松",
+  Stale: "已过期",
+  "POLICY-GROUP": "策略组",
+  RULESET: "规则集",
+  INCLUDE: "引用文件",
+  SCRIPT: "脚本",
+  DOMAINSET: "域名集",
+  "MAP-LOCAL": "本地映射",
+  "Runtime log entry": "运行日志条目",
+  "Runtime event": "运行事件",
+  "The core hit an internal error and stopped": "引擎遇到内部错误，已停止运行。",
+  "Runtime configuration reloaded": "引擎配置已重载",
+  "Runtime configuration reload failed": "引擎配置重载失败",
+  "Provider refresh started": "开始刷新外部资源",
+  "Provider refresh completed": "外部资源刷新完成",
+  "Policy group selection changed": "策略组选择已更改",
+  "Policy group resumed automatic selection": "策略组已恢复自动选择",
+  "Policy group test completed": "策略组测试完成",
+  "DNS cache flushed": "DNS 缓存已清空",
+  "Network environment changed": "网络环境已变化",
+  "Outbound mode changed": "出站模式已更改",
+  "Outbound mode fell back to rule routing": "出站模式已回退至规则模式",
+  "Tailscale auth key needs attention": "请检查 Tailscale 授权密钥",
+  "Tailscale node authorized": "Tailscale 节点已授权",
+  "LAN device override changed": "局域网设备覆盖设置已更改",
+  "Runtime feature changed": "引擎功能已更改",
+  "Virtual network interface stopped accepting packets": "虚拟网络接口已停止接收数据包",
+  "Script log entry": "脚本日志条目",
+  "Script notification": "脚本通知",
+  "Rule matched": "已匹配规则",
+  "Open overview": "打开总览",
+  "Open groups": "打开策略组",
+  "Open config": "打开配置",
+  "Open providers": "打开外部资源",
+  "Open connections": "打开连接",
+  "Open diagnostics": "打开诊断",
+  "Open logs": "打开日志",
   Cancel: "取消",
   "Reload preview": "重载预览",
   "Preview checks the active profile without applying changes. Reload profile is a separate action.":
@@ -223,7 +274,7 @@ const zhCN: Record<string, string> = {
   "{keys}/{maxKeys} keys · {sessions} sessions · {perKey}/key":
     "{keys}/{maxKeys} 个键 · {sessions} 个会话 · 每键 {perKey} 个",
   "{policies} policy · {rulesets} ruleset": "{policies} 个策略资源 · {rulesets} 个规则集",
-  " · last {result}": " · 上次结果 {result}",
+  " · last {result}": " · 上次刷新{result}",
   "Refresh task #{id}: {status}": "刷新任务 #{id}：{status}",
   "Refresh task is no longer available. Check provider status.":
     "刷新任务已不存在，请检查资源状态。",
@@ -375,6 +426,13 @@ const zhCN: Record<string, string> = {
   Hidden: "隐藏组",
   Hide: "隐藏",
   Smart: "智能",
+  Select: "手动选择",
+  "URL-Test": "自动测速",
+  Fallback: "故障转移",
+  "Load-Balance": "负载均衡",
+  Other: "其他",
+  Unknown: "未知",
+  OK: "成功",
   "Show all": "全部显示",
   Expand: "展开",
   "Expand all": "全部展开",
@@ -556,6 +614,8 @@ const zhCN: Record<string, string> = {
   Uninstall: "卸载",
   "No installed modules.": "没有已安装模块。",
   SCRIPTS: "脚本",
+  mock_type: "模拟触发类型",
+  script_text: "脚本内容",
   "Evaluate configured or temporary scripts": "执行已配置或临时脚本",
   "Named evaluate and cron-by-name use the current snapshot. Temporary text is not written to disk.":
     "按名称执行和按名称运行 cron 均使用当前快照；临时脚本文本不会写入磁盘。",
@@ -598,6 +658,7 @@ function translatePattern(value: string): string | null {
     Status: "状态",
     Availability: "可用性",
     Freshness: "新鲜度",
+    Error: "错误",
     Type: "类型",
     Source: "来源",
     Path: "路径",
@@ -606,7 +667,15 @@ function translatePattern(value: string): string | null {
     "Update interval": "更新间隔",
   };
   const field = value.match(/^([^:]+): (.*)$/u);
-  if (field && labels[field[1]]) return `${labels[field[1]]}：${field[2]}`;
+  if (field && Object.hasOwn(labels, field[1])) {
+    const [, key, raw] = field;
+    let label = raw;
+    if (key === "Status" || key === "Type") label = Object.hasOwn(zhCN, raw) ? zhCN[raw] : raw;
+    if (["Availability", "Freshness", "Source", "Last updated"].includes(key))
+      label = chineseControlLabel(raw);
+    if (key === "Error") label = translateError(raw) ?? raw;
+    return `${labels[key]}：${label}`;
+  }
   const replacements: Array<[RegExp, string]> = [
     [/^(\d+) fake-IP \/ (\d+) real-IP mappings$/u, "$1 个 fake-IP / $2 个真实 IP 映射"],
     [/^Terminate live connection #(.+)\?$/u, "终止活跃连接 #$1？"],
@@ -659,17 +728,6 @@ function translatePattern(value: string): string | null {
   for (const [pattern, replacement] of replacements) {
     if (pattern.test(value)) return value.replace(pattern, replacement);
   }
-  if (value.includes("\n")) {
-    return value
-      .replace(/^Status:/gmu, "状态：")
-      .replace(/^Type:/gmu, "类型：")
-      .replace(/^Error:/gmu, "错误：")
-      .replace(/^Source:/gmu, "来源：")
-      .replace(/^Path:/gmu, "路径：")
-      .replace(/^Group:/gmu, "策略组：")
-      .replace(/^Last updated:/gmu, "最后更新：")
-      .replace(/^Update interval:/gmu, "更新间隔：");
-  }
   return null;
 }
 
@@ -690,7 +748,9 @@ export function translate(source: string, language: Language): string {
   const trailing = source.match(/\s*$/u)?.[0] ?? "";
   const normalized = source.replace(/\s+/gu, " ").trim();
   if (!normalized) return source;
-  const translated = zhCN[normalized] ?? translatePattern(normalized);
+  const translated = Object.hasOwn(zhCN, normalized)
+    ? zhCN[normalized]
+    : (translateError(normalized) ?? translatePattern(normalized));
   return translated == null ? source : `${leading}${translated}${trailing}`;
 }
 
@@ -704,7 +764,7 @@ export function formatMessage(
   values: Record<string, string | number>,
   language: Language,
 ): string {
-  const template = zhCN[source] && language === "zh-CN" ? zhCN[source] : source;
+  const template = language === "zh-CN" && Object.hasOwn(zhCN, source) ? zhCN[source] : source;
   return template.replace(/\{(\w+)\}/g, (placeholder, key: string) =>
     Object.hasOwn(values, key) ? String(values[key]) : placeholder,
   );
@@ -721,9 +781,47 @@ export function Message({
   return <span data-i18n-ignore>{formatMessage(text, values, context?.language ?? "en")}</span>;
 }
 
+const unchanged = (value: string) => value;
+const translateChinese = (value: string) => translate(value, "zh-CN");
+
 export function useTranslate() {
-  const context = useContext(I18nContext);
-  return (source: string) => translate(source, context?.language ?? "en");
+  return useContext(I18nContext)?.language === "zh-CN" ? translateChinese : unchanged;
+}
+
+export function useControlLabel() {
+  return useContext(I18nContext)?.language === "zh-CN" ? chineseControlLabel : unchanged;
+}
+
+export function useErrorText() {
+  const language = useContext(I18nContext)?.language ?? "en";
+  return (message: string, code?: string | null, args?: unknown) => {
+    const localized = language === "zh-CN" ? translateErrorCode(code, args) : undefined;
+    const text =
+      localized ??
+      message
+        .split("\n")
+        .map((line) => translate(line, language))
+        .join("\n");
+    return connectionFailureReason(text);
+  };
+}
+
+export function ErrorText({
+  error,
+  code,
+  args,
+}: {
+  error: string | Error;
+  code?: string | null;
+  args?: unknown;
+}) {
+  const format = useErrorText();
+  const message = typeof error === "string" ? error : error.message;
+  if (error instanceof Error && "code" in error && typeof error.code === "string") {
+    code = error.code;
+    if ("args" in error) args = error.args;
+  }
+  return <span data-i18n-ignore>{format(message, code, args)}</span>;
 }
 
 function localizeText(node: Text, language: Language) {

@@ -33,7 +33,7 @@ import {
   loadOverview as loadOverviewFromApi,
   reconnectDelay,
 } from "@/lib/spike-api";
-import { LanguageSwitcher, Message, useTranslate } from "./i18n";
+import { ErrorText, LanguageSwitcher, Message, useTranslate } from "./i18n";
 import { ThemeSwitcher } from "./theme-switcher";
 import { RequestScope } from "@/lib/request-scope";
 import { RefreshQueue } from "@/lib/refresh-queue";
@@ -100,7 +100,7 @@ export function Dashboard() {
   const [phase, setPhase] = useState<ConnectionPhase>("boot");
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE_URL);
   const [secret, setSecret] = useState("");
-  const [authError, setAuthError] = useState("");
+  const [authError, setAuthError] = useState<string | Error>("");
   const [connection, setConnection] = useState<ConnectionConfig | null>(null);
   const [tab, setTab] = useState<Tab>("overview");
   const [providersOpen, setProvidersOpen] = useState(false);
@@ -111,7 +111,7 @@ export function Dashboard() {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [metrics, setMetrics] = useState<ControlMetrics | null>(null);
   const [runtimeRefresh] = useState(() => new RefreshQueue());
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | Error>("");
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
   const [probeResults, setProbeResults] = useState<Record<string, ProbeResult[]>>({});
@@ -182,7 +182,7 @@ export function Dashboard() {
           connectError instanceof SpikeClientError && connectError.kind === "unauthorized"
             ? "spike rejected the connection secret (HTTP 401)"
             : connectError instanceof Error
-              ? connectError.message
+              ? connectError
               : "Unable to connect to spike",
         );
         setPhase("setup");
@@ -236,7 +236,7 @@ export function Dashboard() {
             entries: [],
           };
         }
-        setError(logError instanceof Error ? logError.message : "Unable to load logs");
+        setError(logError instanceof Error ? logError : "Unable to load logs");
         return null;
       }
     },
@@ -271,7 +271,7 @@ export function Dashboard() {
       return payload;
     } catch (eventError) {
       if (!ticket.current() || namespace !== eventNamespace.current) return null;
-      setError(eventError instanceof Error ? eventError.message : "Unable to load events");
+      setError(eventError instanceof Error ? eventError : "Unable to load events");
       return null;
     }
   }, [connection, requests, adoptEventNamespace]);
@@ -327,7 +327,7 @@ export function Dashboard() {
         } catch (loadError) {
           if (!ticket.current() || namespace !== eventNamespace.current) return;
           groupHealthRefreshNeeded.current = true;
-          setError(loadError instanceof Error ? loadError.message : "Unable to load runtime");
+          setError(loadError instanceof Error ? loadError : "Unable to load runtime");
         }
       });
       if (ticket.current()) setRefreshing(false);
@@ -752,7 +752,7 @@ export function Dashboard() {
           } catch (streamError) {
             if (!signal.aborted) {
               if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
-                setError(streamError.message);
+                setError(streamError);
               }
               setLogStreamState("reconnecting");
             }
@@ -854,7 +854,7 @@ export function Dashboard() {
           } catch (streamError) {
             if (signal.aborted) return;
             if (streamError instanceof SpikeClientError && streamError.kind === "unauthorized") {
-              setError(streamError.message);
+              setError(streamError);
             }
             // Periodic snapshots remain the watchdog while the stream reconnects.
           }
@@ -917,9 +917,7 @@ export function Dashboard() {
                   return next;
                 });
               } else {
-                setError(
-                  pollError instanceof Error ? pollError.message : "Unable to update group test",
-                );
+                setError(pollError instanceof Error ? pollError : "Unable to update group test");
               }
             }
           }
@@ -958,7 +956,7 @@ export function Dashboard() {
     try {
       normalized = normalizeBaseUrl(baseUrl);
     } catch (urlError) {
-      setAuthError(urlError instanceof Error ? urlError.message : "Invalid API URL");
+      setAuthError(urlError instanceof Error ? urlError : "Invalid API URL");
       return;
     }
     setPhase("connecting");
@@ -1009,7 +1007,7 @@ export function Dashboard() {
       } catch (mutateError) {
         if (!ticket.current()) return null;
         if (busyTicket.current())
-          setError(mutateError instanceof Error ? mutateError.message : "Operation failed");
+          setError(mutateError instanceof Error ? mutateError : "Operation failed");
         return null;
       } finally {
         if (busyTicket.current()) setBusy("");
@@ -1232,7 +1230,11 @@ export function Dashboard() {
               <p>Connecting to spike Control API…</p>
             </div>
           )}
-          {authError && <p className="gate-error">{authError}</p>}
+          {authError && (
+            <p className="gate-error">
+              <ErrorText error={authError} />
+            </p>
+          )}
           <div className="security-note">
             <span>LOCAL SECRET</span>
             <p>Secret stored in this browser · localStorage</p>
@@ -1360,7 +1362,7 @@ export function Dashboard() {
         {error && (
           <div className="error-banner" role="alert">
             <strong>Control link interrupted</strong>
-            <span>{error}</span>
+            <ErrorText error={error} />
             <button className="button secondary small" onClick={disconnect}>
               Change connection
             </button>

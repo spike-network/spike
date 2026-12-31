@@ -37,8 +37,8 @@ export function useProviderResources(
   const key = `spike.eui.provider-refresh-task:${connection.baseUrl}`;
   const [providers, setProviders] = useState<ControlProvider[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [startError, setStartError] = useState("");
+  const [error, setError] = useState<string | Error>("");
+  const [startError, setStartError] = useState<string | Error>("");
   const [queryError, setQueryError] = useState("");
   const [serverRefreshing, setServerRefreshing] = useState(false);
   const [tasks, setTasks] = useState<Reference[]>(() => references(key));
@@ -112,7 +112,7 @@ export function useProviderResources(
       setError("");
     } catch (error) {
       if (epoch.current === generation && sequence.current === request) {
-        setError(error instanceof Error ? error.message : "Failed to load providers");
+        setError(error instanceof Error ? error : "Failed to load providers");
       }
     } finally {
       if (epoch.current === generation) setLoading(false);
@@ -253,7 +253,7 @@ export function useProviderResources(
       ]);
     } catch (error) {
       if (epoch.current === generation)
-        setStartError(error instanceof Error ? error.message : "Provider refresh failed");
+        setStartError(error instanceof Error ? error : "Provider refresh failed");
     } finally {
       if (epoch.current === generation) {
         setStarts((current) => {

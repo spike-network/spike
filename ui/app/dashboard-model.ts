@@ -58,7 +58,9 @@ export const GROUP_SELECTION_BASIS_LABELS: Record<string, string> = {
 };
 
 export function groupSelectionBasisLabel(basis?: string | null): string | null {
-  return basis ? (GROUP_SELECTION_BASIS_LABELS[basis] ?? null) : null;
+  return basis && Object.hasOwn(GROUP_SELECTION_BASIS_LABELS, basis)
+    ? GROUP_SELECTION_BASIS_LABELS[basis]
+    : null;
 }
 
 export interface GroupTestActionResponse {

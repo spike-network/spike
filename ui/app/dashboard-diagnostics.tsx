@@ -1,4 +1,4 @@
-import { Message, useTranslate } from "./i18n";
+import { ErrorText, useControlLabel, Message, useTranslate } from "./i18n";
 import { confirmAction } from "./confirm-dialog";
 import { ThroughputView } from "./dashboard-throughput";
 import { type FormEvent, useState } from "react";
@@ -18,6 +18,7 @@ import {
   type RouteContext,
   type RouteExplanation,
   formatMemberType,
+  groupSelectionBasisLabel,
 } from "./dashboard-model";
 
 export function DiagnosticsView({
@@ -46,20 +47,20 @@ export function DiagnosticsView({
   });
   const [routeResult, setRouteResult] = useState<RouteExplanation | null>(null);
   const [routeBusy, setRouteBusy] = useState(false);
-  const [routeError, setRouteError] = useState("");
+  const [routeError, setRouteError] = useState<string | Error>("");
   const [dnsName, setDnsName] = useState("");
   const [dnsType, setDnsType] = useState<"A" | "AAAA">("A");
   const [dnsClientMode, setDnsClientMode] = useState(false);
   const [dnsResult, setDnsResult] = useState<DnsQueryResult | null>(null);
   const [dnsBusy, setDnsBusy] = useState<"" | "query" | "flush" | "cache" | "delay">("");
-  const [dnsError, setDnsError] = useState("");
+  const [dnsError, setDnsError] = useState<string | Error>("");
   const [dnsNotice, setDnsNotice] = useState("");
   const [dnsCache, setDnsCache] = useState<ControlDnsCache | null>(null);
   const [dnsDelay, setDnsDelay] = useState<ControlDnsDelay | null>(null);
   const [probeUrl, setProbeUrl] = useState("http://127.0.0.1:9/");
   const [probeSelected, setProbeSelected] = useState<string[]>([]);
   const [probeBusy, setProbeBusy] = useState(false);
-  const [probeError, setProbeError] = useState("");
+  const [probeError, setProbeError] = useState<string | Error>("");
   const [probeResults, setProbeResults] = useState<ControlPolicyProbe | null>(null);
   const policyNames = (policies?.policies ?? [])
     .filter((policy) => policy.type.toLowerCase() !== "reject")
@@ -89,9 +90,7 @@ export function DiagnosticsView({
       });
     } catch (validationError) {
       setRouteResult(null);
-      setRouteError(
-        validationError instanceof Error ? validationError.message : "Invalid route context",
-      );
+      setRouteError(validationError instanceof Error ? validationError : "Invalid route context");
       setRouteBusy(false);
       return;
     }
@@ -103,9 +102,7 @@ export function DiagnosticsView({
       setRouteResult(result);
     } catch (requestError) {
       setRouteResult(null);
-      setRouteError(
-        requestError instanceof Error ? requestError.message : "Unable to explain route",
-      );
+      setRouteError(requestError instanceof Error ? requestError : "Unable to explain route");
     } finally {
       setRouteBusy(false);
     }
@@ -125,7 +122,7 @@ export function DiagnosticsView({
       });
     } catch (validationError) {
       setDnsResult(null);
-      setDnsError(validationError instanceof Error ? validationError.message : "Invalid DNS query");
+      setDnsError(validationError instanceof Error ? validationError : "Invalid DNS query");
       setDnsBusy("");
       return;
     }
@@ -137,7 +134,7 @@ export function DiagnosticsView({
       setDnsResult(result);
     } catch (requestError) {
       setDnsResult(null);
-      setDnsError(requestError instanceof Error ? requestError.message : "Unable to query DNS");
+      setDnsError(requestError instanceof Error ? requestError : "Unable to query DNS");
     } finally {
       setDnsBusy("");
     }
@@ -169,9 +166,7 @@ export function DiagnosticsView({
       setDnsCache(null);
       void onRuntimeChanged();
     } catch (requestError) {
-      setDnsError(
-        requestError instanceof Error ? requestError.message : "Unable to flush DNS state",
-      );
+      setDnsError(requestError instanceof Error ? requestError : "Unable to flush DNS state");
     } finally {
       setDnsBusy("");
     }
@@ -187,9 +182,7 @@ export function DiagnosticsView({
       setDnsNotice(`Loaded ${result.dnsCache?.length ?? 0} cached answers (bounded dump).`);
     } catch (requestError) {
       setDnsCache(null);
-      setDnsError(
-        requestError instanceof Error ? requestError.message : "Unable to dump DNS cache",
-      );
+      setDnsError(requestError instanceof Error ? requestError : "Unable to dump DNS cache");
     } finally {
       setDnsBusy("");
     }
@@ -211,9 +204,7 @@ export function DiagnosticsView({
       }
     } catch (requestError) {
       setDnsDelay(null);
-      setDnsError(
-        requestError instanceof Error ? requestError.message : "Unable to measure DNS delay",
-      );
+      setDnsError(requestError instanceof Error ? requestError : "Unable to measure DNS delay");
     } finally {
       setDnsBusy("");
     }
@@ -237,9 +228,7 @@ export function DiagnosticsView({
       if (result.error) setProbeError(result.error);
     } catch (requestError) {
       setProbeResults(null);
-      setProbeError(
-        requestError instanceof Error ? requestError.message : "Unable to probe policies",
-      );
+      setProbeError(requestError instanceof Error ? requestError : "Unable to probe policies");
     } finally {
       setProbeBusy(false);
     }
@@ -424,7 +413,7 @@ export function DiagnosticsView({
         </form>
         {routeError && (
           <p className="diagnostic-feedback is-error" role="alert">
-            {routeError}
+            <ErrorText error={routeError} />
           </p>
         )}
         {routeResult && <RouteExplanationResult result={routeResult} />}
@@ -475,7 +464,7 @@ export function DiagnosticsView({
         </form>
         {dnsError && (
           <p className="diagnostic-feedback is-error" role="alert">
-            {dnsError}
+            <ErrorText error={dnsError} />
           </p>
         )}
         {dnsNotice && (
@@ -587,7 +576,7 @@ export function DiagnosticsView({
                         );
                       }}
                     />
-                    <span>{name}</span>
+                    <span data-i18n-ignore>{name}</span>
                   </label>
                 ))
               )}
@@ -599,7 +588,7 @@ export function DiagnosticsView({
         </form>
         {probeError && (
           <p className="diagnostic-feedback is-error" role="alert">
-            {probeError}
+            <ErrorText error={probeError} />
           </p>
         )}
         {probeResults?.results && (
@@ -616,10 +605,12 @@ export function DiagnosticsView({
               <tbody>
                 {probeResults.results.map((row) => (
                   <tr key={row.policy}>
-                    <td>{row.policy}</td>
-                    <td className={row.ok ? "ok" : "failed"}>{row.ok ? "ok" : "failed"}</td>
+                    <td data-i18n-ignore>{row.policy}</td>
+                    <td className={row.ok ? "ok" : "failed"}>{row.ok ? "OK" : "failed"}</td>
                     <td>{row.latency_ms != null ? `${row.latency_ms} ms` : "—"}</td>
-                    <td>{row.error ?? "—"}</td>
+                    <td>
+                      {row.error ? <ErrorText error={row.error} code={row.error_code} /> : "—"}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -632,8 +623,8 @@ export function DiagnosticsView({
 }
 
 function RouteExplanationResult({ result }: { result: RouteExplanation }) {
-  const terminal =
-    result.resolution.builtin_action?.toUpperCase() ?? result.resolution.final_node ?? "Unresolved";
+  const label = useControlLabel();
+  const terminal = result.resolution.builtin_action?.toUpperCase() ?? result.resolution.final_node;
   const context = Object.entries(result.context).filter(
     ([, value]) => value !== undefined && value !== "",
   );
@@ -644,7 +635,7 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
           <span className={`result ${result.ok ? "ok" : "failed"}`}>
             <i /> {result.ok ? "resolved" : "unresolved"}
           </span>
-          <strong>{terminal}</strong>
+          <strong data-i18n-ignore={terminal ? true : undefined}>{terminal ?? "Unresolved"}</strong>
           <small>
             {result.resolution.outbound_type
               ? formatMemberType(result.resolution.outbound_type)
@@ -654,20 +645,22 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
         <Message text="revision {revision}" values={{ revision: result.revision }} />
       </div>
       {result.resolution.error && (
-        <p className="diagnostic-feedback is-error">{result.resolution.error}</p>
+        <p className="diagnostic-feedback is-error">
+          <ErrorText error={result.resolution.error} />
+        </p>
       )}
       <dl className="route-summary">
         <div>
           <dt>Matched rule</dt>
-          <dd>{result.matched_rule.id}</dd>
-          <small>
+          <dd data-i18n-ignore>{result.matched_rule.id}</dd>
+          <small data-i18n-ignore>
             {result.matched_rule.kind}
             {result.matched_rule.value ? ` · ${result.matched_rule.value}` : ""}
           </small>
         </div>
         <div>
           <dt>Rule policy</dt>
-          <dd>{result.rule_policy}</dd>
+          <dd data-i18n-ignore>{result.rule_policy}</dd>
           <small>
             {result.matched_rule.resolved_ip
               ? `resolved ${result.matched_rule.resolved_ip}`
@@ -691,15 +684,17 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
         {result.resolution.groups.length ? (
           result.resolution.groups.map((step, index) => (
             <div className="route-group-step" key={`${step.stage}-${step.name}-${index}`}>
-              <span className="stage-badge">{step.stage}</span>
+              <span className="stage-badge" data-i18n-ignore>
+                {label(step.stage)}
+              </span>
               <div>
-                <strong>{step.name}</strong>
+                <strong data-i18n-ignore>{step.name}</strong>
                 <small>{formatMemberType(step.kind)}</small>
               </div>
               <span className="route-arrow">→</span>
               <div>
-                <strong>{step.selected}</strong>
-                <small>{step.basis}</small>
+                <strong data-i18n-ignore>{step.selected}</strong>
+                <small>{groupSelectionBasisLabel(step.basis) ?? label(step.basis)}</small>
               </div>
             </div>
           ))
@@ -712,8 +707,8 @@ function RouteExplanationResult({ result }: { result: RouteExplanation }) {
         <dl>
           {context.map(([key, value]) => (
             <div key={key}>
-              <dt>{key.replaceAll("_", " ")}</dt>
-              <dd>{String(value)}</dd>
+              <dt data-i18n-ignore>{label(key).replaceAll("_", " ")}</dt>
+              <dd data-i18n-ignore>{String(value)}</dd>
             </div>
           ))}
         </dl>
@@ -742,7 +737,7 @@ function RouteChain({
       {values.length ? (
         <div className="route-chain">
           {values.map((value, index) => (
-            <span key={`${value}-${index}`}>
+            <span key={`${value}-${index}`} data-i18n-ignore>
               {value}
               {index < values.length - 1 && <i aria-hidden="true">→</i>}
             </span>
@@ -756,6 +751,7 @@ function RouteChain({
 }
 
 function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
+  const label = useControlLabel();
   return (
     <div className="diagnostic-result dns-result" aria-live="polite">
       <div className="dns-result-head">
@@ -763,7 +759,7 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
           <span className={`result ${result.ok ? "ok" : "failed"}`}>
             <i /> {result.ok ? "resolved" : "no answer"}
           </span>
-          <strong>
+          <strong data-i18n-ignore>
             {result.name} <small>{result.qtype}</small>
           </strong>
         </div>
@@ -771,8 +767,8 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
       </div>
       <div className="dns-facts">
         <span>{result.cached ? "CACHE HIT" : "LIVE LOOKUP"}</span>
-        <span>{result.mode}</span>
-        <span>{result.source}</span>
+        <span data-i18n-ignore>{label(result.mode)}</span>
+        <span data-i18n-ignore>{label(result.source)}</span>
       </div>
       <div className="dns-addresses">
         {result.addresses.length ? (
@@ -786,8 +782,8 @@ function DnsQueryResultView({ result }: { result: DnsQueryResult }) {
           <li key={`${step.stage}-${index}`}>
             <i />
             <div>
-              <strong>{step.stage}</strong>
-              <small>{step.status}</small>
+              <strong data-i18n-ignore>{label(step.stage)}</strong>
+              <small data-i18n-ignore>{label(step.status)}</small>
             </div>
             <span>{step.latency_ms} ms</span>
           </li>
