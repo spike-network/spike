@@ -677,19 +677,26 @@ pub(crate) fn preflight(paths: &Paths) -> Reply {
         dir: dir.path(),
         lease: None,
     };
-    let step = if validate_control_api(None).is_err() || host.render(None).is_err() {
+    // rpcd supplies the calling session's staged package through SPIKE_CONFIG.
+    // Pin it once just as for apply, including when invoked from the CLI.
+    let input = dir.path().join("spike");
+    let frozen = Some(input.as_path());
+    let step = if journal::copy(&paths.config, &input, 0o600).is_err()
+        || validate_control_api(frozen).is_err()
+        || host.render(frozen).is_err()
+    {
         "render"
     } else if host
         .check(
             &dir.path().join("candidate.conf"),
-            flag(&value("compat_strict", None, "0")),
+            flag(&value("compat_strict", frozen, "0")),
         )
         .is_err()
     {
         "check"
-    } else if host.plan(None).is_err() {
+    } else if host.plan(frozen).is_err() {
         "capture"
-    } else if host.doctor(None).is_err() {
+    } else if host.doctor(frozen).is_err() {
         "doctor"
     } else {
         ""

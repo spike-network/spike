@@ -168,6 +168,47 @@ fn doctor_uses_applied_arguments_and_only_trusts_the_managed_generation() {
 }
 
 #[test]
+fn standalone_preflight_uses_one_package_even_when_the_source_changes() {
+    let fixture = transaction_fixture();
+    fs::write(fixture.path("spike.uci"), "7432\n").unwrap();
+    fixture.script(
+        "mock-init",
+        r#"
+        [ "$1" = render_candidate ]
+        [ "$(cat "$SPIKE_CANDIDATE_UCI")" = 7432 ]
+        echo 7000 > "$SPIKE_CONFIG"
+        printf '[Rule]\nFINAL,DIRECT\n' > "$2"
+    "#,
+    );
+    fixture.script(
+        "uci",
+        r#"
+        case "$3" in
+            *.main.capture) echo tproxy ;;
+            *.main.compat_strict) echo 1 ;;
+            *.main.tproxy_port|*.main.mixed_port) cat "${3%.main.*}" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        printf '%s\n' "$*" >> "$MOCK_ROOT/trace"
+        echo '{"ok":true}'
+    "#,
+    );
+    assert_eq!(fixture.reply(&["preflight"], 0)["ok"], true);
+    let args = fs::read_to_string(fixture.path("trace")).unwrap();
+    for expected in ["--compat-strict", "--port 7432", "--mixed-port 7432"] {
+        assert!(args.contains(expected), "{args}");
+    }
+    assert!(!args.contains("7000"));
+    fs::remove_file(fixture.path("spike.uci")).unwrap();
+    assert_eq!(fixture.reply(&["preflight"], 1)["failed_step"], "render");
+}
+
+#[test]
 fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
     let fixture = transaction_fixture();
     let original = b"mock-enabled=1\nmock-capture=tproxy\n";
