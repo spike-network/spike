@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
-import { execFileSync } from "node:child_process";
+import { baseline, baselineSource } from "./baseline.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { until } from "./browser-helpers.mjs";
 
-const baseline = process.env.UI_BASELINE_REF;
 const streams = new Set();
 const counts = {};
 const pending = [];
@@ -132,7 +131,7 @@ const api = createHttpServer(async (req, res) => {
 });
 const measured = [
   "app/dashboard.tsx",
-  "app/dashboard-groups.tsx",
+  "app/groups/dashboard-groups.tsx",
   "app/globals.css",
   "lib/spike-api.ts",
 ];
@@ -145,10 +144,8 @@ const vite = await createServer({
       load(id) {
         const relative = measured.find((file) => id.endsWith(`/${file}`));
         if (!relative) return;
-        let source = baseline
-          ? execFileSync("git", ["show", `${baseline}:ui/${relative}`], { encoding: "utf8" })
-          : readFileSync(id, "utf8");
-        if (relative === "app/dashboard-groups.tsx") {
+        let source = baseline ? baselineSource(relative) : readFileSync(id, "utf8");
+        if (relative === "app/groups/dashboard-groups.tsx") {
           source = source.replace(
             "const [hiddenMode,",
             "globalThis.__groupRenders = (globalThis.__groupRenders ?? 0) + 1;\n  const [hiddenMode,",

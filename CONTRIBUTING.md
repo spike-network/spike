@@ -80,13 +80,13 @@ and review the schema diff.
 Library hosts supply static assets through `run_with_dashboard_assets`.
 The `run` wrapper starts the engine without application assets.
 
-- [Resource refreshes](ui/app/use-provider-resources.ts) run independently.
+- [Resource refreshes](ui/app/config/use-provider-resources.ts) run independently.
   Update All joins work in progress. Poll every 350 ms during updates and
   stop when idle. Retain up to 32 unresolved requests across dialog reopens.
   After three failed queries, retry the original status check without
-  resubmitting the update. Show [success](ui/app/provider-feedback.ts) for
+  resubmitting the update. Show [success](ui/app/config/provider-feedback.ts) for
   three seconds only after activation.
-- On a [profile list](ui/app/dashboard-config.tsx) read failure, retain the
+- On a [profile list](ui/app/config/dashboard-config.tsx) read failure, retain the
   last list and disable switching until a retry succeeds. Clear it on a
   connection change and discard late responses.
 - [Overview](ui/app/dashboard-overview.tsx) separates HTTP connectivity from

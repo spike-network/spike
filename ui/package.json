@@ -11,7 +11,7 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "typecheck": "tsc --noEmit",
-    "contract:check": "node --test tests/*.test.mjs",
+    "contract:check": "node --test \"tests/**/*.test.mjs\"",
     "browser:check": "node tests/dashboard-browser.mjs",
     "browser:group-tasks": "node tests/group-task-browser.mjs",
     "browser:cost": "node tests/dashboard-cost-browser.mjs",

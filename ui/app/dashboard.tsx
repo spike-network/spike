@@ -38,14 +38,14 @@ import { ThemeSwitcher } from "./theme-switcher";
 import { RequestScope } from "@/lib/request-scope";
 import { RefreshQueue } from "@/lib/refresh-queue";
 import { ConnectionFeed, sameRevisions, type RefreshSummary } from "@/lib/connection-feed";
-import { EventsView } from "./dashboard-events";
-import { type EventDestination } from "./event-navigation";
-import { LogsView } from "./dashboard-logs";
-import { ConnectionsView } from "./dashboard-connections";
-import { ConfigView } from "./dashboard-config";
-import { DiagnosticsView } from "./dashboard-diagnostics";
+import { EventsView } from "./activity/dashboard-events";
+import { type EventDestination } from "./activity/event-navigation";
+import { LogsView } from "./activity/dashboard-logs";
+import { ConnectionsView } from "./connections/dashboard-connections";
+import { ConfigView } from "./config/dashboard-config";
+import { DiagnosticsView } from "./diagnostics/dashboard-diagnostics";
 import { PanelsView } from "./dashboard-panels";
-import { GroupsView } from "./dashboard-groups";
+import { GroupsView } from "./groups/dashboard-groups";
 import { OverviewView } from "./dashboard-overview";
 import {
   type ConnectionPhase,

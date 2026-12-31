@@ -10,8 +10,8 @@ import {
   type Overview,
   type ProviderRefreshStatus,
 } from "@/lib/spike-api";
-import { ConnectionTable } from "./dashboard-connections";
-import { ProfileBar } from "./dashboard-config";
+import { ConnectionTable } from "./connections/dashboard-connections";
+import { ProfileBar } from "./config/dashboard-config";
 import {
   type ExternalProvider,
   type RuntimeModeChoice,
@@ -22,9 +22,9 @@ import {
   outboundPolicyNames,
   shortProfile,
 } from "./dashboard-model";
-import { summarizeProviderRefreshError } from "./provider-refresh";
-import { providerIsRefreshing } from "./provider-feedback";
-import { useProviderResources } from "./use-provider-resources";
+import { summarizeProviderRefreshError } from "./config/provider-refresh";
+import { providerIsRefreshing } from "./config/provider-feedback";
+import { useProviderResources } from "./config/use-provider-resources";
 
 export function OverviewView({
   providersOpen,

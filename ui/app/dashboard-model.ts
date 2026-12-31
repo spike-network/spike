@@ -18,7 +18,7 @@ import {
   mergeProbeResultsByMember,
   resolveMemberProbeResult,
   shouldAcceptGroupTask,
-} from "./group-test-state";
+} from "./groups/group-test-state";
 
 export { formatRate } from "@/lib/rate";
 

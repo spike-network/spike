@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
-import { execFileSync } from "node:child_process";
+import { baseline, baselineSource } from "./baseline.mjs";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 import { until } from "./browser-helpers.mjs";
@@ -170,7 +170,6 @@ const api = createHttpServer(async (req, res) => {
   const payload = payloads[url.pathname];
   reply(res, payload ?? {}, payload ? 200 : 404);
 });
-const baseline = process.env.UI_BASELINE_REF;
 const vite = await createServer({
   server: { host: "127.0.0.1", port: 0 },
   plugins: baseline
@@ -179,10 +178,7 @@ const vite = await createServer({
           name: "baseline-dashboard",
           enforce: "pre",
           load(id) {
-            if (id.endsWith("/app/dashboard.tsx"))
-              return execFileSync("git", ["show", `${baseline}:ui/app/dashboard.tsx`], {
-                encoding: "utf8",
-              });
+            if (id.endsWith("/app/dashboard.tsx")) return baselineSource("app/dashboard.tsx");
           },
         },
       ]
