@@ -331,7 +331,7 @@ impl Transfer {
 }
 
 fn active_proxy(session: &Session<'_>) -> io::Result<String> {
-    let (address, auth) = session.update_proxy()?;
+    let (address, auth) = crate::update_proxy::resolve(session.paths())?;
     let mut config = format!("noproxy = \"\"\nproxy = \"http://{address}\"\n");
     if !auth.is_empty() {
         let escaped = auth.replace('\\', "\\\\").replace('"', "\\\"");

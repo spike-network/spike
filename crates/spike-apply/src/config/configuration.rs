@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 
 use crate::journal::{self, Config};
 use crate::lease::{read_line, read_regular};
+use crate::listener::Identity;
 use crate::operation::{Record, ResultState, epoch};
 use crate::private_file::directory;
-use crate::system::{self, Host, Identity, flag, value};
+use crate::system::{self, Host, flag, value};
 use crate::{proof, publication, snapshot, source};
 
 pub(crate) struct Session<'a> {
@@ -103,10 +104,6 @@ impl<'a> Session<'a> {
 
     pub(crate) fn has_running_pids(&self) -> io::Result<bool> {
         Ok(!self.host.pids()?.is_empty())
-    }
-
-    pub(crate) fn update_proxy(&self) -> io::Result<(std::net::SocketAddr, String)> {
-        self.host.update_proxy()
     }
 
     pub(crate) fn check_profile(&self, path: &Path, strict: bool) -> io::Result<()> {
@@ -550,8 +547,7 @@ impl<'a> Session<'a> {
         }
         if action == "reload" {
             self.bound = Some(
-                self.host
-                    .identity()
+                Identity::current()
                     .message("The runtime connection could not be bound before reload")?,
             );
         }
@@ -597,11 +593,7 @@ impl<'a> Session<'a> {
                     self.record.action_taken = "restart".into();
                 }
                 Err(_) => {
-                    if self
-                        .host
-                        .identity()
-                        .is_ok_and(|current| current == *identity)
-                    {
+                    if Identity::current().is_ok_and(|current| current == *identity) {
                         self.record.action_taken = "none".into();
                     }
                     return Err("Reload preview rejected the candidate".into());

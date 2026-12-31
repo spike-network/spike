@@ -2,9 +2,9 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -14,24 +14,15 @@ use serde_json::{Value, json};
 
 use crate::journal;
 use crate::lease::{self, Lease};
+use crate::listener::{self, Identity, process_bytes, runtime_dir};
 use crate::operation::{Paths, Reply, env_path};
 use crate::publication;
 use crate::source::uci;
-
-#[path = "update_proxy.rs"]
-mod update_proxy;
 
 pub(crate) struct Host<'a> {
     pub(crate) paths: &'a Paths,
     pub(crate) dir: &'a Path,
     pub(crate) lease: Option<&'a Lease<'a>>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Identity {
-    generation: String,
-    namespace: String,
-    gateway: bool,
 }
 
 enum Diagnosis {
@@ -243,7 +234,7 @@ impl Host<'_> {
             command.arg("--gateway");
         }
         let owner = if binary.is_none() {
-            self.listener_owner()
+            listener::owner(self.paths)
         } else {
             None
         };
@@ -251,45 +242,11 @@ impl Host<'_> {
             command.arg("--allow-listener-owner-pid").arg(pid);
         }
         let outcome = self.capture(&mut command, "doctor.json");
-        if owner.is_some() && owner != self.listener_owner() {
+        if owner.is_some() && owner != listener::owner(self.paths) {
             let _ = fs::remove_file(self.dir.join("doctor.json"));
             return Err(io::ErrorKind::NotConnected.into());
         }
         outcome
-    }
-
-    fn listener_owner(&self) -> Option<(String, Identity)> {
-        // A process name alone does not establish service ownership. Bind the
-        // executable and command line to the private startup generation.
-        let pids = self.pids().ok()?;
-        let [pid] = pids.as_slice() else {
-            return None;
-        };
-        let identity = self.identity().ok()?;
-        let process = self.paths.proc.join(pid);
-        let exe = fs::metadata(process.join("exe")).ok()?;
-        let binary = fs::metadata(&self.paths.binary).ok()?;
-        if (exe.dev(), exe.ino()) != (binary.dev(), binary.ino()) {
-            return None;
-        }
-        let cmdline = process_bytes(&process.join("cmdline")).ok()?;
-        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-        let effective = self.paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
-        if !args.windows(3).any(|a| {
-            a == [
-                b"run".as_slice(),
-                b"--file",
-                effective.as_os_str().as_encoded_bytes(),
-            ]
-        }) || !args.windows(2).any(|a| {
-            a == [
-                b"--api-client-generation".as_slice(),
-                identity.generation.as_bytes(),
-            ]
-        }) {
-            return None;
-        }
-        Some((pid.to_owned(), identity))
     }
 
     pub(crate) fn pids(&self) -> io::Result<Vec<String>> {
@@ -416,14 +373,14 @@ impl Host<'_> {
         interruptible: bool,
     ) -> Result<(), String> {
         for elapsed in 0..bounded(&value("apply_ready_timeout", frozen, "120"), 120, 10, 600) {
-            if let Ok(identity) = self.identity()
+            if let Ok(identity) = Identity::current()
                 && self
                     .api(&identity, "GET", "/spike/ready", "ready.json.tmp")
                     .is_ok()
                 && let Ok(ready) = read_json(&self.dir.join("ready.json.tmp"))
                 && ready["ok"] == true
                 && matches!(ready["status"].as_str(), Some("ready" | "degraded"))
-                && self.gateway_ready(&identity).is_ok()
+                && identity.gateway_ready().is_ok()
                 && fs::rename(self.dir.join("ready.json.tmp"), self.dir.join("ready.json")).is_ok()
             {
                 return Ok(());
@@ -456,92 +413,8 @@ impl Host<'_> {
         Err("Spike did not become ready before the deadline".into())
     }
 
-    pub(crate) fn identity(&self) -> io::Result<Identity> {
-        let runtime = runtime_dir();
-        let stopping = env_path("SPIKE_STOPPING_FILE", runtime.join("service-stopping"));
-        if journal::exists(&stopping)? {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        let context = json_from(&mut lease::read_regular(
-            &runtime.join("service-context.json"),
-        )?)?;
-        let mut file = lease::read_regular(&runtime.join("control.sock.client.json"))?;
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no side effects or input preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o7777 != 0o600
-            || metadata.nlink() != 1
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let client = json_from(&mut file)?;
-        let generation = context["generation"]
-            .as_str()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        let namespace = client["event_namespace"]
-            .as_str()
-            .ok_or(io::ErrorKind::InvalidData)?;
-        if context["version"] != 1
-            || !valid_generation(generation)
-            || bit(&context["enabled"]).is_none()
-            || bit(&context["gateway_enabled"]).is_none()
-            || !matches!(context["capture"].as_str(), Some("none" | "tun" | "tproxy"))
-            || !present_string(&context["gateway_interface"])
-            || !present_string(&context["tun_name"])
-            || client["format"] != "spike-local-control-client"
-            || client["schema_version"] != 1
-            || client["startup_generation"] != generation
-            || client["socket"].as_str().map(Path::new)
-                != Some(runtime.join("control.sock").as_path())
-            || namespace.len() > 128
-            || namespace.is_empty()
-            || !namespace
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let gateway = bit(&context["enabled"]) == Some(true)
-            && bit(&context["gateway_enabled"]) == Some(true)
-            && context["capture"] != "none";
-        Ok(Identity {
-            generation: generation.into(),
-            namespace: namespace.into(),
-            gateway,
-        })
-    }
-
-    fn gateway_ready(&self, identity: &Identity) -> io::Result<()> {
-        let runtime = runtime_dir();
-        let lock = runtime.join("service-context.lock");
-        let guard = lease::read_regular(&lock)?;
-        publication::wait_for_lock(&guard)?;
-        let bound = guard.metadata()?;
-        let named = lease::read_regular(&lock)?.metadata()?;
-        if bound.dev() != named.dev() || bound.ino() != named.ino() || self.identity()? != *identity
-        {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        if identity.gateway {
-            let ready = env_path(
-                "SPIKE_GATEWAY_GUARD_READY",
-                "/run/spike/gateway-guard.ready",
-            );
-            let mut marker = String::new();
-            lease::read_regular(&ready)?
-                .take(512)
-                .read_to_string(&mut marker)?;
-            if marker.trim_end_matches('\n')
-                != format!("{} {}", identity.generation, identity.namespace)
-            {
-                return Err(io::ErrorKind::NotConnected.into());
-            }
-        }
-        Ok(())
-    }
-
     fn api(&self, identity: &Identity, method: &str, url: &str, report: &str) -> io::Result<()> {
-        if self.identity()? != *identity {
+        if Identity::current()? != *identity {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let program = env_path("SPIKE_API", "/usr/libexec/spike-api");
@@ -550,13 +423,10 @@ impl Host<'_> {
         } else {
             Command::new(program)
         };
-        command
-            .args([method, url])
-            .env("SPIKE_RUNTIME_DIR", runtime_dir())
-            .env("SPIKE_RUNTIME_GENERATION", &identity.generation)
-            .env("SPIKE_RUNTIME_NAMESPACE", &identity.namespace);
+        command.args([method, url]);
+        identity.bind_api(&mut command);
         self.capture(&mut command, report)?;
-        if self.identity()? != *identity {
+        if Identity::current()? != *identity {
             return Err(io::ErrorKind::NotConnected.into());
         }
         Ok(())
@@ -594,17 +464,6 @@ impl Host<'_> {
     }
 }
 
-fn process_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    lease::read_regular(path)?
-        .take(65_537)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 65_536 || (!bytes.is_empty() && bytes.last() != Some(&0)) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
-}
-
 pub(crate) fn doctor(paths: &Paths, gateway: bool) -> Reply {
     let failed = || Reply::error(1, "Could not diagnose the managed configuration");
     if paths.prepare().is_err() {
@@ -639,7 +498,7 @@ impl Host<'_> {
     // procd can start the first generation before an apply snapshot exists.
     // Replay only its listener options, never the mutable desired package.
     fn diagnose_startup(&self, profile: &Path, gateway: bool) -> io::Result<()> {
-        let owner = self.listener_owner().ok_or(io::ErrorKind::NotConnected)?;
+        let owner = listener::owner(self.paths).ok_or(io::ErrorKind::NotConnected)?;
         let (pid, identity) = &owner;
         let context = read_json(&runtime_dir().join("service-context.json"))?;
         let expected = &context["startup_profile_sha256"];
@@ -703,11 +562,11 @@ impl Host<'_> {
                 }
             }
         }
-        if self.listener_owner().as_ref() != Some(&owner) {
+        if listener::owner(self.paths).as_ref() != Some(&owner) {
             return Err(io::ErrorKind::NotConnected.into());
         }
         let result = self.capture(&mut command, "doctor.json");
-        if self.listener_owner().as_ref() != Some(&owner) || *expected != digest()? {
+        if listener::owner(self.paths).as_ref() != Some(&owner) || *expected != digest()? {
             let _ = fs::remove_file(self.dir.join("doctor.json"));
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -834,44 +693,12 @@ pub(crate) fn preflight(paths: &Paths) -> Reply {
     )
 }
 
-fn valid_generation(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn bit(value: &Value) -> Option<bool> {
-    match (value.as_str(), value.as_u64()) {
-        (Some("0"), _) | (_, Some(0)) => Some(false),
-        (Some("1"), _) | (_, Some(1)) => Some(true),
-        _ => None,
-    }
-}
-
-fn present_string(value: &Value) -> bool {
-    value.as_str().is_some_and(|value| !value.is_empty())
-}
-
-fn runtime_dir() -> PathBuf {
-    env_path("SPIKE_RUNTIME", "/run/spike")
-}
-
 fn current_binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/libexec/spike-apply"))
 }
 
 fn read_json(path: &Path) -> io::Result<Value> {
     Ok(serde_json::from_reader(lease::read_regular(path)?)?)
-}
-
-fn json_from(reader: &mut impl Read) -> io::Result<Value> {
-    let mut bytes = Vec::new();
-    reader.take(65_537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65_536 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn success(code: std::process::ExitStatus) -> io::Result<()> {

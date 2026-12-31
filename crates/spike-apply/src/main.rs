@@ -26,6 +26,9 @@ mod journal;
 #[path = "runtime/lease.rs"]
 mod lease;
 #[cfg(unix)]
+#[path = "runtime/listener.rs"]
+mod listener;
+#[cfg(unix)]
 #[path = "publish/luci.rs"]
 mod luci;
 #[cfg(unix)]
@@ -76,6 +79,9 @@ mod subscription;
 #[cfg(unix)]
 #[path = "publish/system.rs"]
 mod system;
+#[cfg(unix)]
+#[path = "publish/update_proxy.rs"]
+mod update_proxy;
 #[cfg(unix)]
 #[path = "publish/updates.rs"]
 mod updates;
