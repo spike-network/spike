@@ -1867,6 +1867,11 @@ history-format transition.
 
 ## Event and log cursors
 
+Use `GET /spike/events?exclude_logs=true&limit=30` to read the latest 30
+operational events even during a log burst. The filter excludes the log
+journal before pagination and gap detection. The default snapshot still
+combines both journals. The log endpoint and streaming endpoints are unchanged.
+
 Event/log snapshots and entries expose `event_namespace`, which identifies one
 runtime event journal. It is unchanged by profile reload, but changes when the
 daemon restarts. Treat a cursor as `(event_namespace, sequence)`, not as a sequence

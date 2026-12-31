@@ -688,9 +688,12 @@ pub(super) async fn control_events(
             query.after,
             query.namespace.as_deref(),
             query.limit,
-            query.kind.as_deref(),
-            query.category.as_deref(),
-            query.severity.as_deref(),
+            crate::runtime::observability::events::EventFilter {
+                kind: query.kind.as_deref(),
+                category: query.category.as_deref(),
+                severity: query.severity.as_deref(),
+                exclude_logs: query.exclude_logs,
+            },
         ),
     )
 }

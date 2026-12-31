@@ -22,6 +22,14 @@ const MAX_LOG_FIELDS: usize = 64;
 const MAX_LOG_VALUE_BYTES: usize = 2048;
 const MAX_LOG_MESSAGE_BYTES: usize = 4096;
 
+#[derive(Default)]
+pub(crate) struct EventFilter<'a> {
+    pub kind: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub severity: Option<&'a str>,
+    pub exclude_logs: bool,
+}
+
 /// Published events are immutable: the journal, broadcast subscribers, and the
 /// publisher share one allocation instead of each holding a deep copy.
 #[derive(Debug)]
@@ -130,7 +138,14 @@ impl RuntimeEventLog {
     }
 
     pub fn snapshot(&self, after: u64, limit: usize, kind: Option<&str>) -> ControlEvents {
-        self.snapshot_filtered(after, limit, kind, None, None)
+        self.snapshot_filtered(
+            after,
+            limit,
+            EventFilter {
+                kind,
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn script_records(
@@ -204,12 +219,17 @@ impl RuntimeEventLog {
         &self,
         after: u64,
         limit: usize,
-        kind: Option<&str>,
-        category: Option<&str>,
-        severity: Option<&str>,
+        filter: EventFilter<'_>,
     ) -> ControlEvents {
+        let EventFilter {
+            kind,
+            category,
+            severity,
+            exclude_logs,
+        } = filter;
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let include_logs = kind.is_none_or(|kind| kind == "log")
+        let include_logs = !exclude_logs
+            && kind.is_none_or(|kind| kind == "log")
             && category.is_none_or(|category| category == "log");
         let include_events = kind.is_none_or(|kind| kind != "log")
             && category.is_none_or(|category| category != "log");
@@ -463,7 +483,7 @@ pub mod bench {
                 self.log
                     .snapshot_filtered_reference(after, 16, kind, None, None)
             } else {
-                self.log.snapshot_filtered(after, 16, kind, None, None)
+                self.log.snapshot(after, 16, kind)
             };
             snapshot
                 .next_sequence
@@ -834,6 +854,37 @@ fn truncate(mut value: String, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn excluding_logs_keeps_operational_events_and_their_cursor_during_log_bursts() {
+        let journal = super::RuntimeEventLog::new(64);
+        let first = journal.publish("mock-start", serde_json::json!({}));
+        let second = journal.publish("mock-update", serde_json::json!({}));
+        for _ in 0..130 {
+            journal.publish_log(
+                "info".into(),
+                "mock".into(),
+                "mock-line".into(),
+                Default::default(),
+            );
+        }
+        assert_eq!(journal.snapshot(0, 1, None).events[0].kind, "log");
+        for cursor in [0, first.sequence] {
+            let page = journal.snapshot_filtered(
+                cursor,
+                1,
+                super::EventFilter {
+                    exclude_logs: true,
+                    ..Default::default()
+                },
+            );
+            assert!(!page.truncated);
+            assert_eq!(page.oldest_sequence, first.sequence);
+            assert_eq!(page.events.len(), 1);
+            assert_eq!(page.events[0].sequence, second.sequence);
+            assert_eq!(page.next_sequence, page.sequence);
+        }
+    }
+
+    #[test]
     fn journal_identity_is_stable_but_not_reused_by_another_runtime() {
         let old = super::RuntimeEventLog::new(64);
         let new = super::RuntimeEventLog::new(64);
@@ -944,7 +995,7 @@ mod tests {
         let log = RuntimeEventLog::new(64);
         for after in [0, 1, u64::MAX] {
             assert_eq!(
-                serde_json::to_value(log.snapshot_filtered(after, 1, None, None, None)).unwrap(),
+                serde_json::to_value(log.snapshot(after, 1, None)).unwrap(),
                 serde_json::to_value(log.snapshot_filtered_reference(after, 1, None, None, None))
                     .unwrap()
             );
@@ -976,8 +1027,16 @@ mod tests {
                 ] {
                     for category in [None, Some("log"), Some("provider"), Some("runtime")] {
                         for severity in [None, Some("info"), Some("error"), Some("warning")] {
-                            let actual =
-                                log.snapshot_filtered(after, limit, kind, category, severity);
+                            let actual = log.snapshot_filtered(
+                                after,
+                                limit,
+                                super::EventFilter {
+                                    kind,
+                                    category,
+                                    severity,
+                                    ..Default::default()
+                                },
+                            );
                             let expected = log.snapshot_filtered_reference(
                                 after, limit, kind, category, severity,
                             );

@@ -898,6 +898,7 @@ fn parse_retest_active(value: &Value) -> Result<bool, &'static str> {
 
 #[derive(Debug)]
 struct ControlEventQuery {
+    exclude_logs: bool,
     after: u64,
     namespace: Option<String>,
     limit: usize,
@@ -926,6 +927,7 @@ impl ControlEventQuery {
             .filter(|severity| !severity.is_empty())
             .map(ToOwned::to_owned);
         Self {
+            exclude_logs: query_param(query, "exclude_logs") == Some("true"),
             after,
             namespace: query_param(query, "namespace")
                 .filter(|value| !value.is_empty())

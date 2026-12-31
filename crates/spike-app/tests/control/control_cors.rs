@@ -1545,6 +1545,14 @@ fn event_cursor_recovers_across_real_daemon_restart() {
         set_mode("rule");
     }
     let fresh = snapshot("/spike/events?limit=1");
+    let operational = snapshot("/spike/events?exclude_logs=true&limit=3");
+    let rows = operational["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|entry| entry["kind"] != "log"));
+    assert_eq!(
+        snapshot("/spike/events?kind=log&exclude_logs=true")["events"],
+        serde_json::json!([])
+    );
     let namespace = fresh["event_namespace"].as_str().unwrap();
     assert_ne!(old, namespace);
     assert!(fresh["sequence"].as_u64().unwrap() > 1);

@@ -563,13 +563,10 @@ impl ControlPlane {
         after: u64,
         namespace: Option<&str>,
         limit: usize,
-        kind: Option<&str>,
-        category: Option<&str>,
-        severity: Option<&str>,
+        filter: crate::runtime::observability::events::EventFilter<'_>,
     ) -> crate::runtime::ControlEvents {
         let (after, _) = self.events.resolve_cursor(after, namespace);
-        self.events
-            .snapshot_filtered(after, limit, kind, category, severity)
+        self.events.snapshot_filtered(after, limit, filter)
     }
     pub(in crate::runtime::control) fn event_logs(
         &self,
