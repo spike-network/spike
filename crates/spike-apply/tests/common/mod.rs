@@ -204,6 +204,7 @@ pub fn transaction_fixture() -> Fixture {
         case "$2:$3" in
             get:*.main.enabled) file="${3%.main.enabled}"; [ "$file" != spike ] || file="$MOCK_ROOT/spike.uci"; head -n 1 "$file" ;;
             -X:show) echo "spike.mock_subscription=subscription" ;;
+            get:*.mock_subscription.url) echo "https://subscription.example.test/mock" ;;
             get:*.main.profile) printf '%s\n' example.conf ;;
             set:spike.main.enabled=*) printf '%s\n' "${3##*=}" > "$MOCK_ROOT/uci-next" ;;
             commit:spike) mv "$MOCK_ROOT/uci-next" "$MOCK_ROOT/spike.uci" ;;

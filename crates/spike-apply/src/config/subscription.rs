@@ -32,6 +32,8 @@ struct Intent {
     timestamp: u64,
     size_bytes: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validator_key: Option<String>,
     result: Option<String>,
     rotate_previous: Option<u8>,
 }
@@ -79,6 +81,23 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     let state = paths.state_root.join("subscriptions").join(section);
     let stage = session.work_path("subscription-stage");
     let rollback = session.action() == "subscription-rollback";
+    // A validator is only reusable for the same frozen URL, section and
+    // destination. Persist a digest, never a second copy of the URL.
+    let validator_key = if rollback {
+        None
+    } else {
+        crate::source::uci(&format!("spike.{section}.url"), Some(&input))
+            .ok()
+            .filter(|url| !url.is_empty())
+            .map(|url| crate::digest::sha256(format!("{section}\0{name}\0{url}").as_bytes()))
+            .transpose()
+            .message("Preparing the subscription identity failed")?
+    };
+    let expected = validator_key
+        .as_ref()
+        .filter(|key| read_line(&state.join("validator_key")).is_ok_and(|value| &value == *key))
+        .and_then(|_| read_line(&state.join("sha256")).ok())
+        .filter(|hash| snapshot::valid_digest(hash));
     let result = if rollback {
         session.progress("validating", "Validating the previous subscription Profile")?;
         let previous = state.join("previous.conf");
@@ -99,6 +118,10 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
         let status = Command::new(paths.etc.join("scripts/update-subscription.sh"))
             .env("SPIKE_APPLY_MANAGED", "1")
             .env("SPIKE_SUBSCRIPTION_STAGE", &stage)
+            .env(
+                "SPIKE_SUBSCRIPTION_SHA256",
+                expected.as_deref().unwrap_or_default(),
+            )
             .env("PROFILE_DIR", &root)
             .env(
                 "SUBSCRIPTION_STATE_ROOT",
@@ -145,6 +168,21 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
     }
     let digest =
         crate::digest::sha256(&mut content).message("Reading subscription content failed")?;
+    if result == "unchanged" {
+        // An identical HTTP 200 carries fresh evidence even on a cache miss.
+        // A 304 has no body, so it must agree with the prior committed digest.
+        let verified = match read_regular(&stage.join("identical.conf")) {
+            Ok(file) => crate::digest::sha256(file).is_ok_and(|hash| hash == digest),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                expected.as_ref() == Some(&digest)
+            }
+            Err(_) => false,
+        };
+        if !verified {
+            let _ = failure(paths, &state, "validation_failed");
+            return Err("The local subscription Profile no longer matches the download".into());
+        }
+    }
     let commit_dir = stage.join("commit");
     directory(&commit_dir).message("Preparing subscription snapshot failed")?;
     if !rollback {
@@ -173,6 +211,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
             timestamp: epoch(),
             size_bytes,
             sha256: digest,
+            validator_key,
             result: Some(result),
             rotate_previous: Some(u8::from(rotate)),
         };
@@ -340,6 +379,10 @@ fn read_intent(baseline: &Path) -> io::Result<Option<(Intent, Record)>> {
     if !valid_id(&intent.operation_id)
         || !proof::valid_section(&intent.section)
         || !snapshot::valid_digest(&intent.sha256)
+        || intent
+            .validator_key
+            .as_deref()
+            .is_some_and(|v| !snapshot::valid_digest(v))
         || proof::marker_name(&record.action).is_none()
         || record.phase != "committed"
         || record.result != ResultState::Succeeded
@@ -418,6 +461,14 @@ fn finalize(
             }
         }
         write(state, "last_attempt", &timestamp)?;
+    }
+    if let Some(key) = &intent.validator_key
+        && !rollback
+    {
+        write(state, "validator_key", key)?;
+    } else {
+        // Rollbacks and legacy snapshots have no verifiable origin.
+        crate::private_file::unlink(&state.join("validator_key"))?;
     }
     write(state, "last_result", result)?;
     // This marker is the final proof that the state can be projected as complete.

@@ -11,6 +11,49 @@ use serde_json::{Value, json};
 use common::*;
 
 #[test]
+fn unchanged_requires_the_previous_digest_or_a_matching_fresh_body() {
+    let fixture = transaction_fixture();
+    stage_subscription_download(&fixture);
+    let run = || fixture.terminal(&submit(&fixture, "subscription", Some("mock_subscription")));
+    assert_eq!(run()["result"], "succeeded");
+    let state = fixture.path("state-root/subscriptions/mock_subscription");
+    let target = fixture.path("etc/profiles/mock_subscription.conf");
+    let hash = fs::read(state.join("sha256")).unwrap();
+    let key = fs::read_to_string(state.join("validator_key")).unwrap();
+    assert_eq!(key.trim().len(), 64);
+    assert!(!key.contains("https"));
+    fs::write(
+        fixture.path("etc/scripts/update-subscription.sh"),
+        r#"#!/bin/sh
+set -eu
+mkdir "$SPIKE_SUBSCRIPTION_STAGE/state"
+echo "$SPIKE_SUBSCRIPTION_SHA256" > "$MOCK_ROOT/conditional"
+echo unchanged > "$SPIKE_SUBSCRIPTION_STAGE/state/last_result"
+for key in etag last_modified upload download total expire; do
+    echo > "$SPIKE_SUBSCRIPTION_STAGE/state/$key"
+done
+if [ -e "$MOCK_ROOT/fresh" ]; then
+    cp "$PROFILE_DIR/mock_subscription.conf" "$SPIKE_SUBSCRIPTION_STAGE/identical.conf"
+fi
+"#,
+    )
+    .unwrap();
+    fs::write(&target, "[Rule]\nFINAL,REJECT\n").unwrap();
+    assert_eq!(run()["result"], "failed");
+    assert_eq!(fs::read(state.join("sha256")).unwrap(), hash);
+    fs::write(state.join("validator_key"), "a".repeat(64)).unwrap();
+    assert_eq!(run()["result"], "failed");
+    assert_eq!(bytes(&fixture, "conditional"), b"\n");
+    fs::write(fixture.path("fresh"), "").unwrap();
+    assert_eq!(run()["subscription_result"], "unchanged");
+    assert_ne!(fs::read(state.join("sha256")).unwrap(), hash);
+    assert_eq!(
+        fs::read_to_string(state.join("validator_key")).unwrap(),
+        key
+    );
+}
+
+#[test]
 fn subscription_and_rollback_reject_colliding_frozen_names_before_mutation() {
     let fixture = transaction_fixture();
     fixture.script(
