@@ -166,7 +166,10 @@ Start with a loopback listener. A public proxy listener requires proxy
 authentication or an explicit LAN restriction. TUN auto-routing and managed
 TPROXY can change routes and firewall rules. Preview them with
 `spike capture-plan -f ./profile.conf --json` or
-`spike tproxy-plan -f ./profile.conf --json`. The operator enables IP forwarding
+`spike tproxy-plan -f ./profile.conf --json`. Include the startup gateway
+interfaces and client CIDRs in both plans. For TUN, pass the device name, MTU
+and `--tun-auto-route`. For TPROXY, pass `--mode` and any `--dns-redirect-port`.
+The operator enables IP forwarding
 on a Linux gateway.
 
 ## Learn more

@@ -5,7 +5,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use spike_control_client::{ControlApiClient, ControlAuth, ControlClientError};
 use spike_core::profile::{ParseOptions, Severity, ValidateOptions, validate};
 use spike_core::runtime::{
-    CapturePlanReport, ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE,
+    CapturePlanIssue, CapturePlanReport, ControlSocketConfig, DEFAULT_CONTROL_SOCKET_MODE,
     DEFAULT_CONTROL_SOCKET_NAME, DEFAULT_LINUX_ROUTE_PRIORITY, DEFAULT_LINUX_ROUTE_TABLE,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONTROL_CONNECTIONS, DEFAULT_SHUTDOWN_DEADLINE,
     DEFAULT_TCP_IDLE_TIMEOUT, DEFAULT_TPROXY_MARK, DEFAULT_TPROXY_PORT, DEFAULT_TPROXY_ROUTE_TABLE,
@@ -199,6 +199,17 @@ enum Commands {
     CapturePlan {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
+        /// Validate the device name used at startup
+        #[arg(long)]
+        tun_name: Option<String>,
+        /// Validate the device MTU used at startup
+        #[arg(long)]
+        tun_mtu: Option<u32>,
+        /// Enable managed routes for gateway admission
+        #[arg(long)]
+        tun_auto_route: bool,
+        #[command(flatten)]
+        gateway: GatewayArgs,
         /// Print the stable capture-plan report as JSON
         #[arg(long)]
         json: bool,
@@ -216,6 +227,9 @@ enum Commands {
     TproxyPlan {
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
+        /// Select managed or externally owned capture rules
+        #[arg(long, value_enum, default_value_t = TproxyModeArg::Managed)]
+        mode: TproxyModeArg,
         /// Transparent TCP/UDP listener port
         #[arg(long, default_value_t = DEFAULT_TPROXY_PORT)]
         port: u16,
@@ -1412,7 +1426,14 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 Ok(ExitCode::from(1))
             }
         }
-        Commands::CapturePlan { file, json } => {
+        Commands::CapturePlan {
+            file,
+            tun_name,
+            tun_mtu,
+            tun_auto_route,
+            gateway,
+            json,
+        } => {
             directories.validate_for_profile(&file)?;
             let profile = match load_profile_sync(
                 &file,
@@ -1430,7 +1451,33 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     return Ok(ExitCode::from(1));
                 }
             };
-            let report = CapturePlanReport::compile(&profile);
+            let mut report = CapturePlanReport::compile(&profile);
+            let mut device = TunDeviceConfig::default();
+            if let Some(name) = tun_name {
+                device.name = name;
+            }
+            if let Some(mtu) = tun_mtu {
+                device.mtu = mtu;
+            }
+            let gateway = gateway.into_config();
+            let validation = device.validate().and_then(|()| {
+                if !gateway.interfaces.is_empty() && !tun_auto_route {
+                    return Err("TUN gateway interfaces require --tun-auto-route".into());
+                }
+                GatewayPlan::compile(&profile, &gateway)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            });
+            if let Err(message) = validation {
+                report.ok = false;
+                report.plan = None;
+                report.issues.push(CapturePlanIssue {
+                    key: "tun".into(),
+                    line: 0,
+                    value: "runtime options".into(),
+                    message,
+                });
+            }
             if raw_requested(json) {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1453,6 +1500,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         }
         Commands::TproxyPlan {
             file,
+            mode,
             port,
             dns_redirect_port,
             mark,
@@ -1489,7 +1537,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     mark,
                     route_table,
                     rule_priority,
-                    mode: TproxyMode::Managed,
+                    mode: mode.into(),
                 },
                 &gateway,
                 uid.unwrap_or_else(current_effective_uid),

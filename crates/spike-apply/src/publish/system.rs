@@ -116,19 +116,41 @@ impl Host<'_> {
         };
         let staged = crate::check_root::Input::new(self.paths, candidate)?;
         command.arg(kind).arg("-f").arg(staged.path()).arg("--json");
+        let gateway = flag(&value("gateway_enabled", frozen, "0"));
         if kind == "tproxy-plan" {
-            command
-                .arg("--port")
-                .arg(value("tproxy_port", frozen, "6154"));
-            if flag(&value("gateway_enabled", frozen, "0")) {
-                for (field, name) in [
-                    ("gateway_interface", "--gateway-interface"),
-                    ("gateway_client_cidr", "--gateway-client-cidr"),
-                ] {
-                    for piece in value(field, frozen, "").split_ascii_whitespace() {
-                        command.args([name, piece]);
-                    }
+            let mode = value("tproxy_mode", frozen, "managed");
+            let port = value("tproxy_port", frozen, "6154");
+            command.args(["--port", &port, "--mode", &mode]);
+            match mode.as_str() {
+                "managed" => {
+                    // Match the dedicated DNS listener in the init service.
+                    command.args(["--dns-redirect-port", "5353"]);
                 }
+                "manual" => {}
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            }
+        } else {
+            command
+                .arg("--tun-name")
+                .arg(value("tun_name", frozen, "spike0"))
+                .arg("--tun-mtu")
+                .arg(value("tun_mtu", frozen, "1500"));
+            if flag(&value("tun_auto_route", frozen, "1")) {
+                command.arg("--tun-auto-route");
+            } else if gateway {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        if gateway {
+            let interfaces = value("gateway_interface", frozen, "br-lan");
+            if interfaces.trim().is_empty() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            for name in interfaces.split_ascii_whitespace() {
+                command.args(["--gateway-interface", name]);
+            }
+            for cidr in value("gateway_client_cidr", frozen, "").split_ascii_whitespace() {
+                command.args(["--gateway-client-cidr", cidr]);
             }
         }
         self.capture(&mut command, report)

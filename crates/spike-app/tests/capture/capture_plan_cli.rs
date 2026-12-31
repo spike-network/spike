@@ -183,3 +183,34 @@ fn gateway_doctor_fails_an_invalid_capture_plan() {
     assert_eq!(check["status"], "fail");
     assert!(!check["remediation"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn capture_plan_validates_the_same_device_and_gateway_arguments_as_run() {
+    let root = TempRoot::new("gateway-input", "[Rule]\nFINAL,DIRECT\n");
+    for (options, expected) in [
+        (vec!["--gateway-interface", "mock-lan"], false),
+        (vec!["--gateway-client-cidr", "192.0.2.0/24"], false),
+        (vec!["--tun-mtu", "0"], false),
+        (vec!["--tun-name", "bad/name"], false),
+        (
+            vec![
+                "--tun-auto-route",
+                "--gateway-interface",
+                "mock-lan",
+                "--gateway-client-cidr",
+                "192.0.2.0/24",
+            ],
+            true,
+        ),
+    ] {
+        let output = command(&root, "capture-plan")
+            .args(&options)
+            .args(["--json", "-f"])
+            .arg(root.profile())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), expected, "{options:?}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["ok"], expected);
+    }
+}

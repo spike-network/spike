@@ -374,3 +374,31 @@ fn gateway_flags_require_capture_and_tun_auto_route() {
             .contains("TUN gateway interfaces require --tun-auto-route")
     );
 }
+
+#[test]
+fn tproxy_plan_rejects_dns_on_a_shared_port_or_external_rules() {
+    let root = TempRoot::new(
+        "dns-conflict",
+        "[General]\nhijack-dns = *:5353\n[Rule]\nFINAL,DIRECT\n",
+    );
+    for (mode, port) in [("managed", "5353"), ("manual", "6154")] {
+        let output = root
+            .command("tproxy-plan")
+            .args([
+                "--mode",
+                mode,
+                "--port",
+                port,
+                "--dns-redirect-port",
+                "5353",
+                "--json",
+                "-f",
+            ])
+            .arg(root.profile())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["issues"][0]["key"], "tproxy");
+    }
+}

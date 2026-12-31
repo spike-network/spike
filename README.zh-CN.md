@@ -124,7 +124,7 @@ http-api-web-dashboard = true
 | 通过 TUN 或 TPROXY 接管本机或网关流量 | [Linux 流量接管](docs/guides/linux-capture.md) |
 | 用 Codex 核验升级包并准备回滚方案 | [部署技能](https://github.com/spike-network/spike/blob/main/.agents/skills/spike-deploy/SKILL.md) |
 
-建议先只监听回环地址。对外开放代理端口时，必须配置代理认证或明确限制为仅允许局域网访问。TUN 自动路由和托管的 TPROXY 会改动路由或防火墙规则，可以先用 `spike capture-plan -f ./profile.conf --json` 或 `spike tproxy-plan -f ./profile.conf --json` 预览。Linux 网关的 IP 转发需由管理员开启。
+建议先只监听回环地址。对外开放代理端口时，必须配置代理认证或明确限制为仅允许局域网访问。TUN 自动路由和托管的 TPROXY 会改动路由或防火墙规则，可以先用 `spike capture-plan -f ./profile.conf --json` 或 `spike tproxy-plan -f ./profile.conf --json` 预览。预览时请传入与启动相同的网关接口和客户端网段。TUN 可指定设备名、MTU 和 `--tun-auto-route`，TPROXY 可指定 `--mode` 与 `--dns-redirect-port`。Linux 网关的 IP 转发需由管理员开启。
 
 ## 延伸阅读
 

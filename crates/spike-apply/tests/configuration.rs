@@ -167,7 +167,7 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
     assert!(trace.lines().any(|line| {
         line.starts_with("tproxy-plan ")
             && line.ends_with(
-                "--port 7432 --gateway-interface mock-lan --gateway-client-cidr 192.0.2.0/24",
+                "--port 7432 --mode managed --dns-redirect-port 5353 --gateway-interface mock-lan --gateway-client-cidr 192.0.2.0/24",
             )
     }));
     assert!(
@@ -190,6 +190,49 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
             .trim(),
         ""
     );
+}
+
+#[test]
+fn capture_conflicts_are_rejected_before_stopping_the_old_service() {
+    for mode in ["tun", "tproxy"] {
+        let fixture = transaction_fixture();
+        assert_eq!(
+            fixture.terminal(&submit(&fixture, "start", None))["result"],
+            "succeeded"
+        );
+        fs::write(fixture.path("spike.uci"), mode).unwrap();
+        fixture.script(
+            "uci",
+            r#"
+            case "$3" in
+                *.main.enabled|*.main.gateway_enabled) echo 1 ;;
+                *.main.capture) cat "${3%.main.*}" ;;
+                *.main.tun_auto_route) echo 0 ;;
+                *.main.tproxy_port) echo 5353 ;;
+                *) exit 1 ;;
+            esac
+        "#,
+        );
+        fixture.script(
+            "mock-ctl",
+            r#"
+            case "$*" in
+                "tproxy-plan "*"--port 5353 --mode managed --dns-redirect-port 5353"*) exit 1 ;;
+            esac
+            echo '{"ok":true}'
+        "#,
+        );
+        let state = fixture.terminal(&submit(&fixture, "apply", None));
+        assert_eq!(state["result"], "failed", "{mode}: {state}");
+        assert_eq!(state["action_taken"], "none");
+        assert!(fixture.path("running").exists());
+        assert!(
+            !fs::read_to_string(fixture.path("init.log"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "stop")
+        );
+    }
 }
 
 #[test]
