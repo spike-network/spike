@@ -60,7 +60,7 @@ fn make_core_release(fixture: &Fixture, trusted: bool) {
     make_core_release_with_control(
         fixture,
         trusted,
-        r#"{"features":{"local_client_config":1,"runtime_precondition":1}}"#,
+        r#"{"ok":true,"minimum_supported_api_version":1,"api_version":1,"features":{"local_client_config":1,"runtime_precondition":1}}"#,
     );
 }
 
@@ -733,7 +733,11 @@ fn core_recovery_keeps_its_backup_on_stop_failure_and_settles_after_restore() {
 fn incompatible_core_candidate_is_rejected_before_preflight_or_service_changes() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);
-    make_core_release_with_control(&fixture, true, r#"{"features":{"local_client_config":1}}"#);
+    make_core_release_with_control(
+        &fixture,
+        true,
+        r#"{"ok":true,"minimum_supported_api_version":1,"api_version":1,"features":{"local_client_config":1}}"#,
+    );
     let baseline = submit(&fixture, "start", None);
     assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
     let snapshot = bytes(&fixture, "state/active.snapshot");
@@ -745,6 +749,13 @@ fn incompatible_core_candidate_is_rejected_before_preflight_or_service_changes()
     );
     let operation = submit(&fixture, "core-install", Some("9.8.7"));
     assert_eq!(fixture.terminal(&operation)["result"], "failed");
+    make_core_release_with_control(
+        &fixture,
+        true,
+        r#"{"ok":true,"minimum_supported_api_version":2,"api_version":2,"features":{"local_client_config":1,"runtime_precondition":1}}"#,
+    );
+    let incompatible = submit(&fixture, "core-prepare", Some("9.8.7"));
+    assert_eq!(fixture.terminal(&incompatible)["result"], "failed");
     assert!(fixture.path("running").is_file());
     assert!(!fixture.path("state/core/recovery").exists());
     assert!(!fixture.path("unexpected-preflight").exists());

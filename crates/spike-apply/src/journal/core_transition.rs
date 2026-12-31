@@ -57,8 +57,8 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         "Validating the active configuration with the candidate Core",
     )?;
     let (candidate_profile, input) = profile(session, running)?;
-    if !supports_control(&candidate) {
-        eprintln!("Core lacks managed local client configuration support");
+    if !supports_control(&candidate, action == "core-rollback") {
+        eprintln!("Core does not support the required management API");
         return Err(preflight_error.into());
     }
     session
@@ -136,7 +136,7 @@ fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf
     Ok((candidate, input))
 }
 
-fn supports_control(binary: &Path) -> bool {
+fn supports_control(binary: &Path, rollback: bool) -> bool {
     Command::new(binary)
         .arg("api-info")
         .output()
@@ -144,6 +144,17 @@ fn supports_control(binary: &Path) -> bool {
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
         .is_some_and(|info| {
+            // Permit legacy rollback slots that predate version reporting.
+            let legacy = rollback
+                && info.get("api_version").is_none()
+                && info.get("minimum_supported_api_version").is_none();
+            if !legacy
+                && (info["ok"] != true
+                    || info["minimum_supported_api_version"].as_u64() != Some(1)
+                    || info["api_version"].as_u64().is_none_or(|v| v < 1))
+            {
+                return false;
+            }
             let features = &info["features"];
             ["local_client_config", "runtime_precondition"]
                 .iter()

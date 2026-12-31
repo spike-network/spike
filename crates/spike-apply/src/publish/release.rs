@@ -48,6 +48,8 @@ struct Asset {
 
 #[derive(Deserialize)]
 struct Manifest {
+    schema_version: Option<u32>,
+    commit: Option<String>,
     tag: String,
     version: String,
     artifacts: Vec<Artifact>,
@@ -77,7 +79,10 @@ fn download_inner(session: &mut Session<'_>, version: &str) -> Result<(PathBuf, 
     let candidate = session.work_path("core/spike");
     extract(&archive, &format!("{package}/spike"), &candidate).message(ERROR)?;
     let actual = binary_version(&candidate).message(ERROR)?;
-    if !actual.starts_with(&format!("spike {version} (")) {
+    if !actual.starts_with(&format!("spike {version} ("))
+        || crate::updates::dev_revision(version)
+            .is_some_and(|sha| actual != format!("spike {version} ({sha})"))
+    {
         return Err(ERROR.into());
     }
     remove(&archive).message(ERROR)?;
@@ -331,8 +336,20 @@ fn artifact<'a>(
     target: &str,
     filename: &str,
 ) -> Option<&'a str> {
-    if manifest.tag != tag || manifest.version != version {
+    if manifest.tag != tag
+        || manifest.version != version
+        || manifest.schema_version.is_some_and(|s| s != 1)
+    {
         return None;
+    }
+    if let Some(short) = crate::updates::dev_revision(version) {
+        let commit = manifest.commit.as_deref()?;
+        if !commit.starts_with(short)
+            || commit.len() != 40
+            || !commit.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return None;
+        }
     }
     let mut matches = manifest
         .artifacts
@@ -341,6 +358,32 @@ fn artifact<'a>(
     let artifact = matches.next()?;
     (matches.next().is_none() && artifact.filename == filename && valid_digest(&artifact.sha256))
         .then_some(artifact.sha256.as_str())
+}
+
+#[test]
+fn development_archives_must_match_the_tag_revision() {
+    let version = "0.1.0-20261231195930-3dc506c7";
+    let tag = format!("v{version}");
+    let mut manifest = Manifest {
+        schema_version: Some(1),
+        commit: Some(format!("3dc506c7{}", "0".repeat(32))),
+        tag: tag.clone(),
+        version: version.into(),
+        artifacts: vec![Artifact {
+            target: "luci-all".into(),
+            filename: "mock-archive".into(),
+            sha256: "1".repeat(64),
+        }],
+    };
+    let valid = |m: &Manifest| artifact(m, &tag, version, "luci-all", "mock-archive").is_some();
+    assert!(valid(&manifest));
+    manifest.schema_version = Some(2);
+    assert!(!valid(&manifest));
+    manifest.schema_version = Some(1);
+    manifest.commit = Some("0".repeat(40));
+    assert!(!valid(&manifest));
+    manifest.commit = None;
+    assert!(!valid(&manifest));
 }
 
 fn extract(archive: &Path, wanted: &str, destination: &Path) -> io::Result<()> {

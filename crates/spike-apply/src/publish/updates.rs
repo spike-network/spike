@@ -73,7 +73,7 @@ impl Product {
             "beta" if !parsed.build.is_empty() => {
                 Err("beta channel does not accept build metadata")
             }
-            "beta" if development(&parsed).is_some() => {
+            "beta" if dev_parts(&parsed).is_some() => {
                 Err("beta channel does not accept development builds")
             }
             "dev" if development(&parsed).is_none() => {
@@ -134,9 +134,8 @@ pub(crate) fn luci_root() -> PathBuf {
     env_path("SPIKE_LUCI_ROOT", "/")
 }
 
-// Fixed-width UTC+8 calendar stamps sort chronologically. Git ids are identity,
-// never an ordering key, including the rare case of two builds in one second.
-fn development(v: &Version) -> Option<u64> {
+// Reserve the entire shape, including impossible dates, outside the beta channel.
+fn dev_parts(v: &Version) -> Option<(&str, &str)> {
     let (stamp, sha) = v.pre.split_once('-')?;
     if !v.build.is_empty()
         || !matches!(stamp.len(), 12 | 14)
@@ -148,6 +147,19 @@ fn development(v: &Version) -> Option<u64> {
     {
         return None;
     }
+    Some((stamp, sha))
+}
+
+pub(crate) fn dev_revision(version: &str) -> Option<&str> {
+    let parsed = Version::parse(version).ok()?;
+    dev_parts(&parsed)?;
+    version.rsplit_once('-').map(|(_, revision)| revision)
+}
+
+// Fixed-width UTC+8 calendar stamps sort chronologically. Git ids are identity,
+// never an ordering key, including the rare case of two builds in one second.
+fn development(v: &Version) -> Option<u64> {
+    let (stamp, _) = dev_parts(v)?;
     let number = stamp.parse::<u64>().ok()? * if stamp.len() == 12 { 100 } else { 1 };
     let year = number / 10_000_000_000;
     let days = match number / 100_000_000 % 100 {
@@ -319,6 +331,11 @@ mod tests {
         }
         assert!(product.allowed("stable", dev).is_err());
         assert!(product.allowed("beta", dev).is_err());
+        assert!(
+            product
+                .allowed("beta", "0.1.0-20260229195930-3dc506c7")
+                .is_err()
+        );
         let newer_than = |a: &str, b: &str| newer(&Version::parse(a).unwrap(), b);
         assert!(newer_than(dev, "0.1.0-202612311959-ffffffff"));
         assert!(!newer_than(dev, "0.1.0-20261231195930-00000000"));

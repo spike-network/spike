@@ -19,7 +19,7 @@ spike-apply update-status
 
 ## Core 下载、预检与安装
 
-先运行 `spike-apply submit core-prepare 0.1.0`。成功的操作状态为 `prepared`，候选留在私有运行目录，每个组件只保留一个，重新启动设备会丢失。预检验证可执行文件版本、管理 API 特性、配置和启动计划。在此阶段不停止当前服务。
+先运行 `spike-apply submit core-prepare 0.1.0`。成功的操作状态为 `prepared`，候选留在私有运行目录，每个组件只保留一个，重新启动设备会丢失。预检验证可执行文件版本、管理 API v1 兼容性和必要特性、配置和启动计划。开发版还会核对标签、清单的提交号和引擎报告的提交号。在此阶段不停止当前服务。
 
 确认后运行 `spike-apply submit core-install prepared:0.1.0`。安装会重新比对通道、版本、候选摘要，按当前已应用快照重新执行配置预检。丢失或被改动的候选不能触发另一次下载。需要独占监听端口的主机检查仍在停止旧进程后执行。替换、重启和就绪检查沿用 Core 恢复日志，失败恢复旧引擎。可用 `spike-apply submit core-rollback` 恢复上一个版本。旧脚本仍可用 `core-install 0.1.0` 一步下载、预检并安装。
 
