@@ -4,7 +4,6 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -43,17 +42,11 @@ fn digest(path: &Path) -> io::Result<String> {
 // A release from before self-update must never replace the only coordinator
 // capable of rolling it back. Launch candidates before touching the active file.
 fn probe(path: &Path, expected: Option<&str>) -> io::Result<()> {
-    let output = Command::new(path)
-        .arg("coordinator-info")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    let report: Value = serde_json::from_slice(&output.stdout)?;
+    let report: Value = serde_json::from_slice(&crate::probe::output(path, "coordinator-info")?)?;
     let version = report["version"]
         .as_str()
         .ok_or(io::ErrorKind::InvalidData)?;
-    if !output.status.success()
-        || report["ok"] != true
+    if report["ok"] != true
         || report["coordinator_api"] != PROTOCOL
         || report["target"].as_str() != release::target()
         || release::target().is_none()
@@ -65,14 +58,8 @@ fn probe(path: &Path, expected: Option<&str>) -> io::Result<()> {
     }
     release::checked_version(path, "spike-apply", version)?;
     // Exercise the read-only command used by LuCI, not just a version string.
-    let status = Command::new(path)
-        .arg("update-status")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    let data: Value = serde_json::from_slice(&status.stdout)?;
-    if !status.status.success()
-        || data["ok"] != true
+    let data: Value = serde_json::from_slice(&crate::probe::output(path, "update-status")?)?;
+    if data["ok"] != true
         || data["apply"]["installed"] != version
         || !["apply", "core", "luci"]
             .iter()

@@ -41,6 +41,9 @@ mod prepared;
 #[path = "journal/private_file.rs"]
 mod private_file;
 #[cfg(unix)]
+#[path = "publish/probe.rs"]
+mod probe;
+#[cfg(unix)]
 #[path = "config/profile.rs"]
 mod profile;
 #[cfg(unix)]

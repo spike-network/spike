@@ -31,6 +31,14 @@ esac
         env!("CARGO_BIN_EXE_spike-apply")
     );
     let mock = match broken {
+        "cancel" => mock.replace(
+            "update-status) echo",
+            "update-status) kill -TERM \"$PPID\"; exec sleep 30; echo",
+        ),
+        "oversize" => mock.replace(
+            "coordinator-info) echo",
+            "coordinator-info) printf '%70000s' ''; echo",
+        ),
         "wrong-version" => mock.replace(VERSION, "9.8.8"),
         "wrong-target" => mock.replace(&target, "mock-other"),
         "old" => mock.replace("\"coordinator_api\":1", "\"coordinator_api\":0"),
@@ -203,8 +211,27 @@ fn coordinator_reclaims_only_its_abandoned_regular_sibling_files() {
 }
 
 #[test]
+fn coordinator_schema_probe_does_not_spawn_the_installed_engine() {
+    let f = fixture("");
+    f.script("mock-binary", "touch \"$MOCK_ROOT/engine-probed\"; exit 1");
+    let id = submit(&f, "apply-prepare", Some(VERSION));
+    assert_eq!(f.terminal(&id)["phase"], "prepared");
+    assert!(!f.path("engine-probed").exists());
+    // A normal status query still checks the actual installed version.
+    f.reply(&["update-status"], 0);
+    assert!(f.path("engine-probed").exists());
+}
+
+#[test]
 fn incompatible_coordinators_never_become_installable() {
-    for case in ["wrong-version", "wrong-target", "old", "incompatible"] {
+    for case in [
+        "wrong-version",
+        "wrong-target",
+        "old",
+        "incompatible",
+        "oversize",
+        "cancel",
+    ] {
         let f = fixture(case);
         let old = bytes(&f, ACTIVE);
         let op = submit(&f, "apply-prepare", Some(VERSION));

@@ -137,12 +137,9 @@ fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf
 }
 
 fn supports_control(binary: &Path, rollback: bool) -> bool {
-    Command::new(binary)
-        .arg("api-info")
-        .output()
+    crate::probe::output(binary, "api-info")
         .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
+        .and_then(|out| serde_json::from_slice::<Value>(&out).ok())
         .is_some_and(|info| {
             // Permit legacy rollback slots that predate version reporting.
             let legacy = rollback

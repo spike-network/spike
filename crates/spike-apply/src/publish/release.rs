@@ -450,15 +450,11 @@ pub(crate) fn extract(archive: &Path, wanted: &str, destination: &Path) -> io::R
 }
 
 pub(crate) fn binary_version(binary: &Path) -> io::Result<String> {
-    let output = Command::new(binary).arg("--version").output()?;
-    let version = std::str::from_utf8(&output.stdout)
+    let output = crate::probe::output(binary, "--version")?;
+    let version = std::str::from_utf8(&output)
         .map_err(|_| io::ErrorKind::InvalidData)?
         .trim_end_matches('\n');
-    if !output.status.success()
-        || version.is_empty()
-        || version.len() > 1024
-        || version.chars().any(char::is_control)
-    {
+    if version.is_empty() || version.len() > 1024 || version.chars().any(char::is_control) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(version.into())
