@@ -969,7 +969,7 @@ impl<T> IoMessage<T> for io::Result<T> {
     }
 }
 
-fn check_interrupted() -> Step<()> {
+pub(crate) fn check_interrupted() -> Step<()> {
     if crate::signal::interrupted() {
         return Err("The apply worker exited unexpectedly".into());
     }

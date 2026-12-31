@@ -244,6 +244,9 @@ impl Transfer {
         use std::io::Write;
         use std::process::Stdio;
         let attempt = |proxy: Option<&str>| -> io::Result<Option<i32>> {
+            if crate::signal::interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             remove(path)?;
             let mut child = Command::new("curl")
                 .args([
@@ -278,8 +281,22 @@ impl Transfer {
                 )
             });
             drop(input);
-            let status = child.wait()?;
-            write?;
+            if let Err(error) = write {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(error);
+            }
+            let status = loop {
+                if crate::signal::interrupted() {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
             Ok(status.code())
         };
         let proxy = match self.source.as_str() {

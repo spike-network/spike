@@ -6,7 +6,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::configuration::{IoMessage, Session};
+use crate::configuration::{IoMessage, Session, check_interrupted};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Reply, ResultState, env_path, epoch};
 use crate::private_file::{directory, sibling_write};
@@ -219,6 +219,7 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
     directory(&dir).message(ERROR)?;
     let mut failed = false;
     for product in [Product::Core, Product::Luci] {
+        check_interrupted()?;
         let channel = product.channel();
         if channel == "manual" {
             continue;
@@ -232,6 +233,7 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
             entry.failed = true;
             failed = true;
         }
+        check_interrupted()?;
         sibling_write(
             &product.cache(session.paths()),
             &serde_json::to_vec(&entry)
@@ -240,6 +242,7 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
         )
         .message(ERROR)?;
     }
+    check_interrupted()?;
     if failed {
         return Err(ERROR.into());
     }

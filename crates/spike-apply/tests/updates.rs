@@ -190,6 +190,27 @@ fn independent_discovery_uses_applied_proxy_then_direct_and_never_network_on_sta
 }
 
 #[test]
+fn interrupted_check_keeps_the_cache_and_stops_before_direct_retry_or_next_product() {
+    let f = updates_fixture();
+    let first = submit(&f, "check-updates", None);
+    assert_eq!(f.terminal(&first)["result"], "succeeded");
+    let before = bytes(&f, "core-updates.json");
+    f.script(
+        "curl",
+        r#"
+        cat >/dev/null
+        echo called >> "$MOCK_ROOT/interrupted"
+        kill -TERM "$PPID"
+        exit 7
+    "#,
+    );
+    let op = submit(&f, "check-updates", None);
+    assert_eq!(f.terminal(&op)["result"], "failed");
+    assert_eq!(bytes(&f, "core-updates.json"), before);
+    assert_eq!(bytes(&f, "interrupted"), b"called\n");
+}
+
+#[test]
 fn no_direct_retry_for_certificate_errors_or_explicit_proxy() {
     for (source, error) in [("auto", "60"), ("spike", "7")] {
         let f = updates_fixture();
