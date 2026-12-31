@@ -26,3 +26,11 @@ spike-apply update-status
 查询两个仓库的 GitHub Releases，跳过草稿、标记冲突、缺少清单或目标资产的条目。单仓库查询上限为 10 页，每页 50 条、4 MiB。达到上限且仍无法确认末页时报告失败。下载时重新取指定标签的元数据，只接受所属仓库的 GitHub 资产 API 地址和匹配的清单、目标、文件名及 SHA-256。信任边界是发布仓库及 HTTPS，校验和不提供独立的发布者签名。
 
 `core_download_source` 对两者生效。默认 `auto` 从运行中服务的已应用配置读取 Mixed 端口和认证，优先经回环代理请求，无法使用代理或传输中断时尝试一次直连。证书、HTTP 拒绝、元数据解析和完整性校验失败不会触发直连重试。显式 `direct`、`spike`、`ghfast` 保留各自的直连、仅代理、公共镜像行为。镜像只加速归档，禁止与 GitHub 令牌共用。
+
+## LuCI 界面更新
+
+已有完整的 OpenWrt 软件包安装后，运行 `spike-apply submit luci-prepare 0.1.0`。只读取 `spike-network/luci-app-spike` 发布清单的 `luci-all` 归档。预检限制解压大小和文件数量，只接受指定的前端资源、菜单、ACL、rpcd 模块、翻译、版本文件和 ucitrack 注册。检查版本、JSON、ucode 编译以及目标路径。拒绝链接、重复路径和其他系统文件。
+
+操作成功后可运行 `spike-apply submit luci-install prepared:0.1.0`。安装再次校验，先在 `/etc/spike/control/luci/recovery` 持久化原文件，再逐文件替换。清理 LuCI 缓存后重启 rpcd 并检查 `luci.spike` 响应，成功后保留一份回滚副本。rpcd 重启期间管理页面可能需要刷新或重新登录，代理服务保持运行。
+
+失败时自动恢复。如果更新中断或恢复未完成，运行 `/usr/libexec/spike-apply submit luci-rollback` 可优先恢复未完成事务。没有未完成事务时此命令恢复上一个界面版本。此路径不变更包管理器数据库、服务脚本或协调器，依赖变更仍需更新系统包。

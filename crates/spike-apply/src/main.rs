@@ -23,6 +23,9 @@ mod journal;
 #[path = "runtime/lease.rs"]
 mod lease;
 #[cfg(unix)]
+#[path = "publish/luci.rs"]
+mod luci;
+#[cfg(unix)]
 #[path = "runtime/operation.rs"]
 mod operation;
 #[cfg(unix)]

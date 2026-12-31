@@ -35,6 +35,7 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     let journals = [&paths.state, &legacy].into_iter().flat_map(|state| {
         [
             "core/recovery",
+            "luci/recovery",
             "configuration-recovery",
             "profile-recovery",
         ]
