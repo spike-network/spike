@@ -47,6 +47,7 @@ pub(crate) fn profile_outcome(dir: &Path, record: &Record) -> Option<Record> {
     let allowed = matches!(
         outcome.action.as_str(),
         "profile-write"
+            | "profile-create"
             | "profile-delete"
             | "profile-recover"
             | "subscription"
@@ -80,7 +81,13 @@ fn active_commit(paths: &Paths, record: &Record) -> Option<Record> {
     if !subscription
         && !matches!(
             action,
-            "apply" | "start" | "stop" | "reload" | "uci-apply" | "profile-write"
+            "apply"
+                | "start"
+                | "stop"
+                | "reload"
+                | "uci-apply"
+                | "profile-write"
+                | "profile-create"
         )
     {
         return None;

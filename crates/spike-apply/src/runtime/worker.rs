@@ -257,7 +257,7 @@ fn run_action(
     match action {
         "subscription" | "subscription-rollback" => crate::subscription::run(session, argument),
         "uci-apply" => session.uci_apply(),
-        "profile-write" | "profile-delete" => {
+        "profile-write" | "profile-create" | "profile-delete" => {
             crate::profile::mutate(session, argument, action == "profile-delete")
         }
         _ if crate::journal::is_configuration(action) => session.apply(action, None),
@@ -387,7 +387,7 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
                 return Err("invalid subscription section");
             }
         }
-        "profile-write" | "profile-delete" => {
+        "profile-write" | "profile-create" | "profile-delete" => {
             if argument.is_empty()
                 || argument.starts_with('.')
                 || argument.contains("..")

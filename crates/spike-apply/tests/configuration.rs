@@ -473,6 +473,32 @@ fn startup_readiness_rejects_stale_gateway_and_process_evidence() {
 }
 
 #[test]
+fn profile_create_rejects_a_target_created_while_input_is_pending() {
+    let fixture = transaction_fixture();
+    let target = fixture.path("etc/profiles/mock.conf");
+    for exists in [false, true] {
+        let id = submit(&fixture, "profile-create", Some("mock.conf"));
+        fixture.wait(&id, |state| state["phase"] == "awaiting_input");
+        if exists {
+            fs::write(&target, "# mock-other\n").unwrap();
+        }
+        let dir = fixture.path(&format!("operations/{id}"));
+        fs::write(dir.join("input.conf"), "# mock-new\n").unwrap();
+        fs::write(dir.join("input.ready"), "").unwrap();
+        let status = fixture.terminal(&id);
+        if exists {
+            assert_eq!(status["result"], "failed", "{status}");
+            assert_eq!(fs::read(&target).unwrap(), b"# mock-other\n");
+        } else {
+            assert_eq!(status["result"], "succeeded", "{status}");
+            assert_eq!(fs::read(&target).unwrap(), b"# mock-new\n");
+        }
+        assert!(!fixture.path("state/profile-recovery").exists());
+        assert!(!fixture.path("init.log").exists());
+    }
+}
+
+#[test]
 fn profile_write_and_delete_leave_the_active_profile_untouched() {
     let fixture = transaction_fixture();
     let id = submit(&fixture, "profile-write", Some("mock.conf"));

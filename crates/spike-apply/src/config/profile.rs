@@ -45,11 +45,30 @@ pub(crate) fn mutate(session: &mut Session<'_>, name: &str, deleting: bool) -> R
     let journal = session
         .prepare_profile(name, active)
         .message("Preparing Profile recovery failed")?;
+    let creating = session.action() == "profile-create";
+    if creating && journal.had {
+        journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")?;
+        return Err("The Profile already exists".into());
+    }
     journal
         .mark("mutation-intent", &journal.owner)
         .message("Recording Profile mutation intent failed")?;
     let result = if deleting {
         crate::private_file::unlink(&journal.target)
+    } else if creating {
+        // Never undo a failed no-clobber install by unlinking another writer's file.
+        if let Err(error) =
+            crate::private_file::create_new(&journal.target, payload.as_slice(), 0o640)
+        {
+            journal::clear(&journal.dir).message("Cleaning up Profile recovery failed")?;
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                "The Profile already exists"
+            } else {
+                "The Profile file could not be created"
+            }
+            .into());
+        }
+        std::fs::File::open(session.paths().etc.join("profiles")).and_then(|dir| dir.sync_all())
     } else {
         crate::private_file::durable_write(&journal.target, &payload, 0o640)
     };
@@ -100,7 +119,7 @@ pub(crate) fn recover(session: &mut Session<'_>) -> Result<(), String> {
     let commit = proof::committed_snapshot(session.paths(), &journal.owner).filter(|record| {
         matches!(
             record.action.as_str(),
-            "profile-write" | "subscription" | "subscription-rollback"
+            "profile-write" | "profile-create" | "subscription" | "subscription-rollback"
         )
     });
     let subscription = commit

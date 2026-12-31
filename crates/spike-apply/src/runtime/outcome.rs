@@ -33,6 +33,7 @@ pub(crate) fn persist(
         || !matches!(
             record.action.as_str(),
             "profile-write"
+                | "profile-create"
                 | "profile-delete"
                 | "profile-recover"
                 | "subscription"
