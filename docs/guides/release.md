@@ -7,7 +7,7 @@ Spike 的二进制发布面向 Linux。GitHub Actions 为每个版本构建两�
 - `SHA256SUMS`
 - `RELEASE-MANIFEST.json`
 
-每个压缩包包含 `spike` 引擎和 OpenWrt 使用的独立协调器 `spike-apply`。Core 更新只替换引擎，协调器由 OpenWrt 软件包单独管理。
+每个压缩包包含 `spike` 引擎和 OpenWrt 使用的独立协调器 `spike-apply`。安装支持[在线更新](openwrt-updates.md)的 OpenWrt 软件包后，两者可以分别预检、安装和回退。更新 Core 只替换引擎。
 
 ## 发布通道
 

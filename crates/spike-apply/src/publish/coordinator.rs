@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::configuration::{IoMessage, Session, check_interrupted};
 use crate::digest::sha256;
 use crate::lease::{read_line, read_regular};
-use crate::operation::{Paths, Record, Reply, ResultState};
+use crate::operation::{Paths, Record, Reply, ResultState, valid_id};
 use crate::private_file::{directory, durable_copy, staged_copy};
 use crate::updates::{Product, luci_root};
 use crate::{activation, journal, release};
@@ -22,6 +22,7 @@ const UNAVAILABLE: &str = "Coordinator rollback is unavailable";
 const INSTALLED: &str = "Coordinator installed successfully";
 const ROLLED_BACK: &str = "Coordinator rolled back successfully";
 const PROTOCOL: u32 = 1;
+const STAGE: &str = ".spike-apply-stage-";
 
 pub(crate) fn info() -> Reply {
     Reply::new(
@@ -102,12 +103,18 @@ pub(crate) fn rollback_available(paths: &Paths) -> bool {
 }
 
 pub(crate) fn outcome(paths: &Paths, record: &Record) -> Option<Record> {
+    if !matches!(record.action.as_str(), "apply-install" | "apply-rollback") {
+        return None;
+    }
+    receipt(&slot(paths, &digest(&active()).ok()?), record)
+}
+
+fn receipt(dir: &Path, record: &Record) -> Option<Record> {
     let message = match record.action.as_str() {
         "apply-install" => INSTALLED,
         "apply-rollback" => ROLLED_BACK,
         _ => return None,
     };
-    let dir = slot(paths, &digest(&active()).ok()?);
     if read_line(&dir.join("operation-id")).ok()? != record.operation_id
         || read_line(&dir.join("action")).ok()? != record.action
     {
@@ -120,8 +127,68 @@ pub(crate) fn outcome(paths: &Paths, record: &Record) -> Option<Record> {
     Some(settled)
 }
 
-fn save_previous(session: &Session<'_>, current: &str, next: &str) -> io::Result<()> {
+// Both activation paths hold the lifecycle lease. No other writer can still
+// be using a staged executable or publishing the previous owner's receipt.
+fn clean_staging(parent: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(STAGE.as_bytes())
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn preserve_outcome(paths: &Paths, current: &str) -> io::Result<()> {
+    let dir = slot(paths, current);
+    if !journal::exists(&dir)? {
+        return Ok(());
+    }
+    let id = read_line(&dir.join("operation-id"))?;
+    if !valid_id(&id) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let state = paths.operations().join(&id).join("state.json");
+    // Operation history is volatile and may already be pruned or rebooted.
+    if journal::exists(&state)? {
+        let record = Record::read(&state, &id)?;
+        if record.result == ResultState::Running
+            && let Some(settled) = receipt(&dir, &record)
+        {
+            settled.write(&state)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn activate_package(paths: &Paths, destination: &Path, source: File) -> io::Result<()> {
+    let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if destination == active() {
+        clean_staging(parent)?;
+        if journal::exists(destination)? {
+            preserve_outcome(paths, &digest(destination)?)?;
+        }
+    }
+    staged_copy(parent, source, 0o755, STAGE)?.persist(destination)?;
+    File::open(parent)?.sync_all()
+}
+
+fn save_previous(
+    session: &Session<'_>,
+    parent: &Path,
+    current: &str,
+    next: &str,
+) -> io::Result<()> {
     let paths = session.paths();
+    // A previous switch may have lost its directory sync. Until this fence
+    // succeeds either name could survive reboot, so both slots must survive.
+    File::open(parent)?.sync_all()?;
+    preserve_outcome(paths, current)?;
     let root = paths.state.join("apply");
     directory(&root)?;
     File::open(&paths.state)?.sync_all()?;
@@ -157,6 +224,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     if activation::recovery_pending(paths).message(PREFLIGHT)? {
         return Err("Coordinator recovery is required".into());
     }
+    clean_staging(parent).message(PREFLIGHT)?;
     let current = digest(&program).message(PREFLIGHT)?;
     probe(&program, None).message(PREFLIGHT)?;
     let rollback = action == "apply-rollback";
@@ -185,9 +253,14 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
 
     // Execute the exact copy to be renamed on the destination filesystem.
     // Close the writable descriptor before exec (ETXTBSY on Linux).
-    let staged = staged_copy(parent, read_regular(&payload).message(PREFLIGHT)?, 0o755)
-        .message(PREFLIGHT)?
-        .into_temp_path();
+    let staged = staged_copy(
+        parent,
+        read_regular(&payload).message(PREFLIGHT)?,
+        0o755,
+        STAGE,
+    )
+    .message(PREFLIGHT)?
+    .into_temp_path();
     let next = digest(&staged).message(PREFLIGHT)?;
     if next != digest(&payload).message(PREFLIGHT)? {
         return Err(PREFLIGHT.into());
@@ -195,7 +268,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     probe(&staged, version).message(PREFLIGHT)?;
     session.progress("installing_coordinator", "Installing the coordinator")?;
     if next != current {
-        save_previous(session, &current, &next).message(FAILED)?;
+        save_previous(session, parent, &current, &next).message(FAILED)?;
         check_interrupted()?;
         if digest(&program).message(FAILED)? != current {
             return Err(FAILED.into());

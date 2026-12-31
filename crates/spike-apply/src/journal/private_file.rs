@@ -49,7 +49,7 @@ pub(crate) fn durable_write(path: &Path, data: &[u8], mode: u32) -> io::Result<(
 
 pub(crate) fn durable_copy(path: &Path, source: impl io::Read, mode: u32) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    staged_copy(parent, source, mode)?.persist(path)?;
+    staged_copy(parent, source, mode, ".tmp")?.persist(path)?;
     File::open(parent)?.sync_all()
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn durable_copy(path: &Path, source: impl io::Read, mode: u32) -> io:
 /// means it must leave the destination alone.
 pub(crate) fn create_new(path: &Path, source: impl io::Read, mode: u32) -> io::Result<()> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    staged_copy(parent, source, mode)?.persist_noclobber(path)?;
+    staged_copy(parent, source, mode, ".tmp")?.persist_noclobber(path)?;
     Ok(())
 }
 
@@ -65,8 +65,11 @@ pub(crate) fn staged_copy(
     parent: &Path,
     mut source: impl io::Read,
     mode: u32,
+    prefix: &str,
 ) -> io::Result<tempfile::NamedTempFile> {
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(parent)?;
     io::copy(&mut source, &mut temporary)?;
     temporary
         .as_file()

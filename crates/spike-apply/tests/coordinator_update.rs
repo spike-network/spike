@@ -105,6 +105,17 @@ fn prepare(f: &Fixture) {
     f.script("curl", "touch \"$MOCK_ROOT/retried\"; exit 1");
 }
 
+fn lose_terminal_write(f: &Fixture, id: &str) {
+    let path = f.path(&format!("operations/{id}/state.json"));
+    let interrupted = state_with(
+        &path,
+        json!({"result":"running", "phase":"installing_coordinator"}),
+    );
+    fs::write(&path, interrupted.to_string()).unwrap();
+    assert_eq!(f.reply(&["status", id], 0)["result"], "succeeded");
+    assert_eq!(fs::read_to_string(path).unwrap(), interrupted.to_string());
+}
+
 #[test]
 fn launcher_switches_without_touching_other_components_and_can_reverse_it() {
     let f = fixture("");
@@ -130,26 +141,65 @@ fn launcher_switches_without_touching_other_components_and_can_reverse_it() {
     let view = f.reply(&["update-status"], 0);
     assert_eq!(view["apply"]["rollback_available"], true);
     assert_eq!(view["apply"]["prepared"], "");
-    // Reconstruct an interrupted terminal write from the durable receipt.
-    let mut interrupted = state;
-    interrupted["result"] = json!("running");
-    interrupted["phase"] = json!("installing_coordinator");
-    fs::write(
-        f.path(&format!("operations/{id}/state.json")),
-        interrupted.to_string(),
-    )
-    .unwrap();
-    assert_eq!(f.reply(&["status", id], 0)["result"], "succeeded");
+    lose_terminal_write(&f, id);
     let back = launch(&f, &["submit", "apply-rollback"]);
     let state = f.terminal(back["operation_id"].as_str().unwrap());
     assert_eq!(state["result"], "succeeded", "{state}");
     assert_eq!(bytes(&f, ACTIVE), old);
+    assert_eq!(f.reply(&["status", id], 0)["result"], "succeeded");
     assert_eq!(bytes(&f, "bin/mock-binary"), b"mock-engine");
     assert_eq!(
         bytes(&f, "luci-root/usr/libexec/spike-apply.pkg"),
         b"mock-package"
     );
     assert!(!f.path("init.log").exists() && !f.path("retried").exists());
+}
+
+#[test]
+fn package_activation_preserves_the_previous_online_install_outcome() {
+    let f = fixture("");
+    let packaged = bytes(&f, ACTIVE);
+    prepare(&f);
+    let id = submit(&f, "apply-install", Some("prepared:9.8.7"));
+    assert_eq!(f.terminal(&id)["result"], "succeeded");
+    assert_ne!(bytes(&f, ACTIVE), packaged);
+    lose_terminal_write(&f, &id);
+
+    let target = f.path(ACTIVE);
+    let activated = f.reply(&["activate-coordinator", target.to_str().unwrap()], 0);
+    assert_eq!(activated["ok"], true);
+    assert_eq!(bytes(&f, ACTIVE), packaged);
+    let status = f.reply(&["status", &id], 0);
+    assert_eq!(status["phase"], "committed");
+    assert_eq!(status["result"], "succeeded");
+    assert!(
+        f.reply(&["history"], 0)["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&status)
+    );
+}
+
+#[test]
+fn coordinator_reclaims_only_its_abandoned_regular_sibling_files() {
+    let f = fixture("");
+    let dir = f.path("luci-root/usr/libexec");
+    let stale = dir.join(".spike-apply-stage-mock-crash");
+    let unrelated = dir.join(".tmp-mock-other");
+    let link = dir.join(".spike-apply-stage-mock-link");
+    let nested = dir.join(".spike-apply-stage-mock-directory");
+    fs::write(&stale, b"mock-coordinator").unwrap();
+    fs::write(&unrelated, b"mock-neighbor").unwrap();
+    symlink(&unrelated, &link).unwrap();
+    fs::create_dir(&nested).unwrap();
+    let child = nested.join(".spike-apply-stage-mock-nested");
+    fs::write(&child, b"mock-nested").unwrap();
+
+    prepare(&f);
+    assert!(!stale.exists());
+    assert_eq!(fs::read_link(link).unwrap(), unrelated);
+    assert_eq!(fs::read(unrelated).unwrap(), b"mock-neighbor");
+    assert_eq!(fs::read(child).unwrap(), b"mock-nested");
 }
 
 #[test]

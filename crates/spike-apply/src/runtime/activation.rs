@@ -70,7 +70,7 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     let Ok(imported) = import_rollback(paths, &legacy, &pending) else {
         return Reply::error(1, "the legacy Core rollback slot could not be migrated");
     };
-    if replace_self(destination).is_err() {
+    if replace_self(paths, destination).is_err() {
         return Reply::error(1, "coordinator activation failed");
     }
     // An old coordinator still needs its slot until the new image is durable.
@@ -143,12 +143,12 @@ fn import_rollback(paths: &Paths, legacy: &Path, pending: &Path) -> io::Result<O
     Ok(Some(source))
 }
 
-fn replace_self(destination: &Path) -> io::Result<()> {
+fn replace_self(paths: &Paths, destination: &Path) -> io::Result<()> {
     match fs::symlink_metadata(destination) {
         Ok(metadata) if !metadata.is_file() => return Err(io::ErrorKind::InvalidData.into()),
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     let executable = std::env::current_exe()?;
-    crate::private_file::durable_copy(destination, read_regular(&executable)?, 0o755)
+    crate::coordinator::activate_package(paths, destination, read_regular(&executable)?)
 }
