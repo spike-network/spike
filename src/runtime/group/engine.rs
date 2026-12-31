@@ -1536,18 +1536,20 @@ impl PolicyEngine {
         chain: Vec<String>,
         dial_context: DialContext,
     ) -> Result<AnyStream> {
+        let probe_resolver = dial_context.probe_resolver.clone();
+        // Each scope keeps a second copy of the future it is given, so nesting
+        // them around the transport itself would multiply its size.
+        let transport = Box::pin(self.dial_leaf_transport(
+            policy,
+            leaf,
+            target_host,
+            target_port,
+            chain,
+            dial_context,
+        ));
         crate::runtime::dns::DnsResolver::scope_proxy_resolver(
-            dial_context.probe_resolver.clone(),
-            self.metrics
-                .outbound_traffic_context()
-                .scope(self.dial_leaf_transport(
-                    policy,
-                    leaf,
-                    target_host,
-                    target_port,
-                    chain,
-                    dial_context,
-                )),
+            probe_resolver,
+            self.metrics.outbound_traffic_context().scope(transport),
         )
         .await
     }

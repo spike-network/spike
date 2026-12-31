@@ -13,6 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Size of the future a call returns, without making the call.
+pub(crate) fn future_size<F: Future>(_: impl FnOnce() -> F) -> usize {
+    size_of::<F>()
+}
+
+/// Stands in for an argument of a call that is only measured.
+pub(crate) fn unused<T>() -> T {
+    unreachable!("measured calls never run")
+}
+
 pub(crate) struct TestSnapshotHarness {
     pub(crate) root: PathBuf,
     pub(crate) stores: RuntimeStores,

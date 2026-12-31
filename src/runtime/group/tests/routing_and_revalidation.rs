@@ -1584,3 +1584,21 @@ fn nonpersistent_load_balance_samples_uniformly_from_candidates() {
         );
     }
 }
+
+#[test]
+fn leaf_dial_scopes_do_not_multiply_the_transport_future() {
+    use crate::runtime::test_harness::{future_size, unused};
+
+    let size = future_size(|| {
+        PolicyEngine::dial_leaf_impl(
+            unused(),
+            unused(),
+            unused(),
+            unused(),
+            unused(),
+            unused(),
+            unused(),
+        )
+    });
+    assert!(size < 4096, "leaf dial future takes {size} bytes");
+}

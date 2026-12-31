@@ -242,6 +242,26 @@ cargo bench --locked --features bench-internals --bench connection_contention
 cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
 ```
 
+## 每条连接的任务大小
+
+`async fn` 会给传入的 future 参数和正在等待的 future 各留一份空间，所以每多一层接收 future 的包装函数，状态机就
+大一倍。叶子策略拨号的状态机为 24 KB，外面套着流量归属和代理 DNS 两层作用域。改动前，每次拨号因此先申请一块
+105 KB 的内存，作用域内部再申请两块 26 KB。改动后先把拨号装箱，再交给两层作用域，每次只申请一块 24 KB。拨号
+顺序、超时和取消行为不变。
+
+本地对比使用 12 线程 x86_64 Linux 和 release profile 的 musl 静态二进制，负载程序、代理和源站都在同一台机器的
+回环地址上，4 个并发。改动前后交替各运行两轮，下表取中位数。小请求走 HTTP 代理，每条客户端连接发 200 个请求，
+每个响应 4 KB：
+
+| 指标 | 改动前 | 改动后 |
+|---|---:|---:|
+| 新建 SOCKS5 连接 | 4731/s | 5762/s |
+| 每条新连接的 CPU | 727 µs | 671 µs |
+| 小请求 | 4400/s | 5400/s |
+| 每个小请求的 CPU | 406 µs | 330 µs |
+
+musl 分配器只有一把全局锁，申请这种大小的内存也更慢，其他平台的提速没有测量。
+
 ## Linux 原始 TCP splice
 
 Linux 的 `relay` 在两端均为内核 TCP socket 且只剩已知身份包装层时，以每方向一条非阻塞
