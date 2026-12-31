@@ -7,6 +7,7 @@ use cap_std::fs::{Dir, OpenOptionsExt as _};
 use serde::{Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -116,7 +117,7 @@ mod windows_storage {
     };
 
     pub(super) struct PrivateDirectory {
-        pub(super) path: PathBuf,
+        path: PathBuf,
         handle: File,
     }
 
@@ -136,6 +137,18 @@ mod windows_storage {
                 path: parent.to_path_buf(),
                 handle,
             })
+        }
+
+        pub(super) fn create_temporary(&self) -> Result<(PathBuf, File)> {
+            let path = self
+                .path
+                .join(format!(".checkpoint-{:032x}.tmp", rand::random::<u128>()));
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|_| anyhow!("Checkpoint cannot be created"))?;
+            Ok((path, file))
         }
 
         /// Path operations stay inside the verified directory only while its
@@ -179,14 +192,7 @@ pub(super) fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
         "Checkpoint exceeds the size limit"
     );
     ensure!(path.file_name().is_some(), "Checkpoint name is missing");
-    let temporary = directory
-        .path
-        .join(format!(".checkpoint-{:032x}.tmp", rand::random::<u128>()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|_| anyhow!("Checkpoint cannot be created"))?;
+    let (temporary, mut file) = directory.create_temporary()?;
     let result = (|| {
         #[cfg(test)]
         checkpoint_write_boundary(path, "partial", &mut file, &bytes);
