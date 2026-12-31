@@ -1,207 +1,135 @@
 # Spike
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](README.md) · [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/spike-network/spike/actions/workflows/ci.yml/badge.svg)](https://github.com/spike-network/spike/actions/workflows/ci.yml)
 [![Interoperability](https://github.com/spike-network/spike/actions/workflows/interop.yml/badge.svg)](https://github.com/spike-network/spike/actions/workflows/interop.yml)
 [![Release](https://github.com/spike-network/spike/actions/workflows/release.yml/badge.svg)](https://github.com/spike-network/spike/actions/workflows/release.yml)
 
-Spike 是 Linux 优先的无头 Surge Profile 运行时。它把已有 Profile 转换为适用于服务器、容器、CI 和网关的代理引擎，并把 CLI 与 Control API 作为一等操作界面。
+Spike 能在没有桌面环境的 Linux 服务器上运行 Surge 配置。你可以为单个应用提供 HTTP 和 SOCKS5 代理，也可以通过 TUN 或 TPROXY 接管网关流量。用命令行或控制 API 就能检查配置、查明请求命中了哪条规则，还能在保留现有连接的情况下重载规则。
 
-> **状态：Beta 预发布。** `0.1.0-beta.3` 是当前公开资格验证版本。Linux 数据面和文档声明的出站协议已经具备广泛的自动化与互操作证据，但生产部署仍应以兼容报告和成熟度矩阵为最终事实来源。
+Spike 也能导入 [Clash 和 mihomo 的 YAML 配置](docs/reference/surge-compatibility.md#yaml-配置clash--mihomo-格式)，并对转换时跳过的设置或语义变化给出警告。
 
-## 为什么使用 Spike
+**目前处于 Beta 阶段。** 部署前请核对[哪些设置会生效](docs/reference/surge-compatibility.md)，以及[哪些协议做过互操作测试](docs/reference/protocol-maturity.md)。
 
-- 复用 Surge Profile，不引入第二套策略配置格式。
-- 以非特权服务运行 HTTP、SOCKS5 或 mixed 显式代理。
-- 在显式启用后通过双栈 TUN 或 TPROXY 接管 Linux 流量。
-- 通过稳定 JSON、Unix socket 或认证 TCP Control API、结构化日志、readiness、指标和事务 reload 运维。
-- Profile 能力仅部分生效、只解析、不支持、不安全或需要重启时明确报告，而不是静默忽略。
+## 试一条路由规则
 
-Spike 的目标不是复刻桌面应用。托盘、菜单栏、移动客户端、系统代理管理器和跨平台 GUI 不属于产品范围。
+[安装 Spike](#安装-spike) 后，在一个空目录里打开终端。这个示例只用两条规则，不需要上游代理账号或 root 权限。
 
-## 能力范围
+```sh
+cat > ./demo.conf <<'EOF'
+[Rule]
+DOMAIN,blocked.example.test,REJECT
+FINAL,DIRECT
+EOF
 
-| 领域 | 当前范围 |
-|------|----------|
-| Profile | 解析、校验、本地/远程 include、Module、规则集、provider、effective config 和兼容报告 |
-| 路由 | 有序规则、DNS 感知匹配、策略组、自动探测、手工 override、嵌套 underlying policy 和路由解释 |
-| 入站 | HTTP、SOCKS5、mixed、MTProto、DNS hijack、Linux TUN、Linux TPROXY、gateway forwarding 和 TCP 端口转发 |
-| 出站 | DIRECT/REJECT，以及成熟度矩阵中列出的代理、隧道、加密 DNS 和 userspace network 协议 |
-| 运维 | status、readiness、reload preview、连接、group、policy、DNS、provider、日志、指标、吞吐测试和内嵌 dashboard |
-| 部署 | Linux x86_64/aarch64 静态发布包、hardened systemd 资源和非 root 容器镜像 |
-
-详细能力以 [Profile 兼容性](docs/reference/surge-compatibility.md) 和[协议成熟度](docs/reference/protocol-maturity.md)为准。语法能够解析不代表运行时已经生效。
-
-## 快速开始
-
-构建需要 Rust 1.100.1 和 Node.js 26。内嵌 dashboard 由 `build.rs` 编译。
-
-```bash
-cargo build --locked --release
-
-# 校验语法，并报告 Profile 中每项能力的实际运行效果。
-target/release/spike check \
-  -f testdata/fixtures/synthetic/run-mvp.conf \
-  --compat
-
-# 在前台启动 mixed 显式代理。
-target/release/spike run \
-  -f testdata/fixtures/synthetic/run-mvp.conf \
-  --mixed-port 6152
-
-curl --proxy http://127.0.0.1:6152 https://example.com/
+spike check -f ./demo.conf
+spike run -f ./demo.conf --listen 127.0.0.1 --mixed-port 6152 \
+  --api-socket "$PWD/demo.sock" --no-profile-watch
 ```
 
-完整 CLI 以 `spike help` 和 `spike <command> --help` 为准。README 只保留安装、安全边界和主要运维路径，不再复制完整命令手册。
+检查通过时会输出 `./demo.conf: OK (0 warning(s))`。让 Spike 在前台运行。HTTP 和 SOCKS5 客户端都可以使用 `127.0.0.1:6152`，只有配置了这个代理的应用才会把流量发给 Spike。
 
-## 安装
+在**同一目录**打开第二个终端，查询引擎会如何处理下面两个目标。这两条命令都不会连接目标服务器。
 
-### GitHub Release
+```sh
+spike rule match blocked.example.test 443 --socket "$PWD/demo.sock"
+spike rule match other.example.test 443 --socket "$PWD/demo.sock"
+```
 
-规范 tag 会发布 `x86_64-unknown-linux-musl` 和 `aarch64-unknown-linux-musl` 静态包。从 [GitHub Releases](https://github.com/spike-network/spike/releases) 下载对应架构和发布元数据，核对 SHA-256，并在部署自动化中固定明确版本。
+第一条命令的输出会列出命中的规则，以及它在配置文件中的行号。
 
-发布包内容、校验方式和维护者流程见 [Linux 发布物](docs/guides/release.md)。
+```text
+rule: DOMAIN#0 (blocked.example.test) -> REJECT
+rule-source: ./demo.conf:2
+chain: REJECT
+action: reject
+```
 
-### 从源码构建
+第二个目标命中 `FINAL,DIRECT`，输出 `action: direct`。在第一个终端按 **Ctrl+C** 即可停止 Spike，也可以保持运行，继续[试用热重载](#查看状态与热重载)。
 
-```bash
+## 安装 Spike
+
+**Linux 预编译包。** 从[同一个 GitHub 发布版本](https://github.com/spike-network/spike/releases)下载适合 x86_64 或 aarch64 的压缩包和 `SHA256SUMS`。先[校验压缩包](docs/guides/release.md#下载与验证)，解压后把 `spike` 放进 `PATH` 包含的目录。随包提供的 `spike-apply` 用于 OpenWrt 软件包集成。
+
+**从源码构建。** 仓库指定 Rust 1.100.1，构建内置 Web 面板还需要 Node.js 26 和 npm。以下命令适用于 Linux，假设 `~/.local/bin` 已在 `PATH` 中。
+
+```sh
 git clone https://github.com/spike-network/spike.git
 cd spike
-cargo build --locked --release
-target/release/spike --version
+cargo build --locked --release -p spike-app
+install -Dm755 target/release/spike "$HOME/.local/bin/spike"
+spike --version
 ```
 
-源码构建同样需要 Node.js 26，因为 web dashboard 会嵌入最终二进制。JavaScript 脚本和 jq body rewrite
-默认启用；两者均不使用的受限部署可通过 `cargo build --locked --release --no-default-features`
-排除 QuickJS、jaq 及其传递依赖。此类构建遇到 `[Script]` 或 jq body rewrite 配置时会明确拒绝启动。
+如果不需要 JavaScript 脚本引擎和 jq，可在构建命令末尾加上 `--no-default-features`。这样构建的 Spike 仍包含 Web 面板，但会拒绝加载依赖 `[Script]` 或 jq 正文重写的配置。
 
-`spike-app` package 负责 CLI、`crates/spike-app/build.rs` 和内嵌 UI 资源；`spike-core` 与
-`spike-profile` 是可独立构建的 library，不需要 Node/npm（`cargo build -p spike-core --lib`、
-`cargo test -p spike-profile`）。library caller 如果启用 dashboard，应通过
-`run_with_dashboard_assets` 提供静态资源；`run` 继续作为不嵌入应用资源时的兼容 wrapper。
+## 检查自己的配置
 
-`spike-control-types` 提供版本化的 Control API 数据合同，`spike-control-client` 提供
-不依赖 core 或 profile 解析器的同步 HTTP/Unix socket 客户端，可通过
-`cargo test -p spike-control-types -p spike-control-client` 独立测试。
-原有 `spike_core::runtime` 客户端和 DTO 导出保持兼容，因此 core 暂时仍依赖 client。
-旧 status 保留运行时 `GatewayPlan`；独立客户端返回 JSON 字段相同、但没有运行时
-编译方法的 `ControlGatewayPlan`。
+将 `./profile.conf` 换成你的配置文件路径。整份 YAML 配置可以用 `spike check -f ./config.yaml` 检查，警告会标出原文件的行号。Spike 不支持将分区编辑结果写回 YAML。
 
-`spike-transport` 承载共享 stream/datagram I/O、物理 socket 设置、TLS 和 TCP 重传采样，
-可通过 `cargo test -p spike-transport` 独立测试，不需要 Node/npm 或 core 的协议依赖。
-DNS 解析、路由、Smart 反馈和 Quinn 专用适配器继续留在 core，原有 core transport 路径
-保留兼容导出。`test-support` feature 只由 core 的开发依赖启用，普通应用构建不启用。
+| 任务 | 命令 |
+| --- | --- |
+| 逐项查看哪些设置生效、部分生效、仅能解析或不支持 | `spike check -f ./profile.conf --compat` |
+| 在 CI 中拦截仅能解析或不支持的设置，对部分生效的设置发出警告 | `spike check -f ./profile.conf --compat-strict --compat-partial warn` |
+| 查看脱敏后的实际配置 | `spike effective -f ./profile.conf` |
+| 检查主机权限、端口和 DNS | `spike doctor -f ./profile.conf` |
 
-## 部署
+即使 `check` 通过，也可能有些设置只被解析、没有实际生效。接入流量前可以用 `--compat` 找出这些设置。
 
-| 模式 | 推荐场景 | 指南 |
-|------|----------|------|
-| systemd | Linux 主机上的长期显式代理 | [systemd 部署](docs/guides/systemd.md) |
-| 容器 | 只读、非 root 显式代理或隔离的 capture namespace | [容器部署](docs/guides/container.md) |
-| Linux TUN/TPROXY | 具备显式资源所有权和回滚边界的主机或网关流量接管 | [Linux capture](docs/guides/linux-capture.md) |
-| Codex 辅助部署 | preflight、发布物校验、远程原子升级、readiness 和回滚 | [`spike-deploy` skill](.agents/skills/spike-deploy/SKILL.md) |
+`run` 的设置优先级从高到低依次为命令行参数、`SPIKE_*` 环境变量、配置文件、内置默认值。Spike 保留 `#!REQUIREMENT` 和 `//!REQUIREMENT`，但不会判断条件是否成立。Linux 会跳过带有 `#!MACOS-ONLY`、`#!IOS-ONLY` 或 `#!TVOS-ONLY` 的行。
 
-优先从显式代理模式开始。TUN auto-route 和 managed TPROXY 会修改内核网络状态，必须显式启用。Spike 不修改宿主 forwarding sysctl，并且只回滚当前实例拥有的资源。
+## 查看状态与热重载
 
-macOS 嵌入式 host 通过 `spike_runtime_attach_packet_tunnel` 挂载已连接的 Raw IP fd。旧的 `--packet-tunnel-socket` CLI 参数和非空 `packet_tunnel_socket` 嵌入式配置在校验阶段拒绝；独立 CLI 不负责激活 Network Extension。
+示例用 `--no-profile-watch` 关闭了文件变更自动重载，方便你先预览再应用。把 `./demo.conf` 里的 `blocked.example.test` 改成 `other.example.test`，然后在第二个终端运行以下命令。
 
-## 运行前校验 Profile
-
-```bash
-# 拒绝只解析和不支持能力，同时报告部分生效项。
-spike check -f profile.conf \
-  --compat-strict \
-  --compat-partial warn
-
-# 打印脱敏后的最终配置和运行目录。
-spike effective -f profile.conf
-
-# 检查 listener、权限、DNS、证书和 Linux capture 前置条件。
-spike doctor -f profile.conf
-spike doctor -f profile.conf --gateway --json
-
-# 不修改宿主，只预览规范化 capture plan。
-spike capture-plan -f profile.conf --json
-spike tproxy-plan -f profile.conf --json
+```sh
+spike status --socket "$PWD/demo.sock"
+spike reload --preview --socket "$PWD/demo.sock"
 ```
 
-`#!REQUIREMENT` 和 `//!REQUIREMENT` 目前只保留、不求值，不要依赖它们隔离在 Linux 上不安全的条目。`#!MACOS-ONLY`、`#!IOS-ONLY` 和 `#!TVOS-ONLY` 按当前平台求值：Linux 和 Windows 跳过这三种标记的行，macOS 只保留 `#!MACOS-ONLY`。
+预览中应当显示 `classification: hot_apply` 和 `restart_required: none`。现在应用变更，再查一次第一个目标。
 
-## 运行与运维
-
-启动非特权显式代理和本地 Control API：
-
-```bash
-spike run \
-  -f profile.conf \
-  --mixed-port 6152 \
-  --api-socket \
-  --log-format json
-
-spike status --socket --json
-spike group list --socket
-spike connection watch --socket --json
-spike dns query example.com --socket --json
-spike reload --preview --socket --json
-spike reload --socket
+```sh
+spike reload --socket "$PWD/demo.sock"
+spike rule match blocked.example.test 443 --socket "$PWD/demo.sock"
 ```
 
-启动参数优先级为：
+这次应当看到 `action: direct`。新连接使用新规则，已有连接默认保留原来的路径。如果新配置校验失败，Spike 会继续使用原配置。
 
-```text
-显式 CLI > SPIKE_* 环境变量 > Profile > 内建默认值
+## 控制 API 与 Web 面板
+
+示例通过权限为 `0600` 的 Unix 套接字控制 Spike。要试用 Web 面板，先按 **Ctrl+C** 停止 Spike，把下面这段加到 `./demo.conf`，再执行一次前面的 `spike run` 命令。在本机浏览器中打开 `http://127.0.0.1:16170/`。
+
+```ini
+[General]
+http-api = 127.0.0.1:16170
+http-api-web-dashboard = true
 ```
 
-环境变量只影响 `run`，不会静默改变 `check`、`effective`、`doctor` 等离线命令。
+面板会实时显示连接。如果配置里有策略组或外部资源，还可以切换策略、单独刷新某一项资源。
 
-默认 Unix socket 仅供本机访问，mode 为 `0600`。未认证 TCP Control API 只能绑定 loopback；非 loopback 或 wildcard 必须配置认证。公开数据 listener 同样必须使用共享代理认证或显式 LAN restriction。
+此示例没有设置密码，本机其他进程也能通过该 TCP 端口控制引擎。仅在可信主机上使用。远程访问必须配置认证，建议同时使用 TLS。未设置密码时，浏览器只能发起同源请求。
 
-原生 API 版本协商见 [Control API](docs/reference/control-api.md)。
+`spike api-info` 显示**本地二进制文件**支持的功能。查询**正在运行的实例**时，用 `GET /spike/api` 查看 API 版本和功能，`GET /spike/ready` 检查就绪状态，`GET /spike/metrics` 获取 Prometheus 指标。认证、版本协商和连接时间线见[控制 API 参考](https://github.com/spike-network/spike/blob/main/docs/reference/control-api.md)。
 
-## 数据路径
+## 部署到 Linux
 
-```text
-Profile -> parse/include/module -> validate/compat -> RuntimeSnapshot
-        -> inbound/capture -> DNS + ordered Router -> Policy Group
-        -> underlying chain -> outbound TCP/PolicyDatagram -> relay/statistics
+| 场景 | 指南 |
+| --- | --- |
+| 使用独立的系统账号运行代理服务 | [systemd](docs/guides/systemd.md) |
+| 在容器里只读挂载配置文件 | [容器部署](docs/guides/container.md) |
+| 通过 TUN 或 TPROXY 接管本机或网关流量 | [Linux 流量接管](docs/guides/linux-capture.md) |
+| 用 Codex 核验升级包并准备回滚方案 | [部署技能](https://github.com/spike-network/spike/blob/main/.agents/skills/spike-deploy/SKILL.md) |
 
-Control API -> 同一 snapshot 和 runtime state
-Reload      -> 构建并验证候选 snapshot -> 原子切换或保留旧状态
-```
+建议先只监听回环地址。对外开放代理端口时，必须配置代理认证或明确限制为仅允许局域网访问。TUN 自动路由和托管的 TPROXY 会改动路由或防火墙规则，可以先用 `spike capture-plan -f ./profile.conf --json` 或 `spike tproxy-plan -f ./profile.conf --json` 预览。Linux 网关的 IP 转发需由管理员开启。
 
-策略变更默认只影响新连接。已建立连接保持原有 chain，除非显式控制操作要求重新测试活跃路由。
+## 延伸阅读
 
-## 安全模型
+- [文档索引](docs/README.md) · [产品范围](https://github.com/spike-network/spike/blob/main/docs/reference/feature-scope.md) · [更新日志](https://github.com/spike-network/spike/blob/main/CHANGELOG.md)
+- [规则匹配](https://github.com/spike-network/spike/blob/main/docs/reference/routing.md) · [DNS](https://github.com/spike-network/spike/blob/main/docs/reference/dns.md) · [Smart 策略选择](https://github.com/spike-network/spike/blob/main/docs/reference/smart-selection.md)
+- [贡献指南](https://github.com/spike-network/spike/blob/main/CONTRIBUTING.md)介绍各个 crate 的职责、API 数据结构和测试方法。
 
-- TLS 证书校验默认开启。
-- 远程资源受 SSRF、redirect、timeout 和大小限制保护；除规则列表和 policy-path 列表外，公网地址要求 HTTPS。
-- effective config、API 和正常日志会脱敏凭据、私钥、认证 header 与远程 URL 敏感部分。
-- Reload 在切换前完整构造候选 snapshot；候选失败时旧 snapshot 继续服务。
-- TUN route、nftables、socket、临时文件和子进程尽可能按 owner 事务管理和清理。
-- 未知 policy、非法 chain、认证失败或不支持的 UDP 组合不会通过 `DIRECT` fallback 隐藏错误。
+## 许可证
 
-暴露 listener 或启用特权 capture 前，应阅读[产品范围](docs/reference/feature-scope.md)、[systemd hardening](docs/guides/systemd.md)和 [Linux capture 所有权](docs/guides/linux-capture.md)。
-
-## 文档
-
-| 主题 | 文档 |
-|------|------|
-| 文档索引 | [docs/README.md](docs/README.md) |
-| 产品范围与非目标 | [docs/reference/feature-scope.md](docs/reference/feature-scope.md) |
-| Profile 行为与限制 | [docs/reference/surge-compatibility.md](docs/reference/surge-compatibility.md) |
-| 协议支持与证据 | [docs/reference/protocol-maturity.md](docs/reference/protocol-maturity.md) |
-
-## 开发
-
-```bash
-cargo fmt --all -- --check
-cargo check --workspace --all-targets --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --workspace --profile ci --all-features
-cargo test --workspace --doc --all-features
-```
-
-未安装 `cargo-nextest` 时使用 `cargo test --workspace --all-targets --all-features`。普通测试不访问公网，也不依赖真实代理凭据。reference interop、Linux 特权 capture 和 soak 测试按文档显式运行。
-
-普通 CI 与互操作 workflow 按当前项目策略保持手工触发。规范 `v*` tag 仍会自动进入 release validation。
+MIT。
