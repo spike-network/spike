@@ -108,6 +108,11 @@ mod flow_tests;
 mod fragment;
 #[cfg_attr(not(test), allow(dead_code))]
 mod icmp;
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+mod icmp_binding_tests;
 #[cfg(windows)]
 mod icmp_windows;
 mod stack;
