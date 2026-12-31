@@ -31,29 +31,29 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
         Err(_) => return Reply::error(1, "coordinator activation could not acquire the lease"),
     };
     let legacy = paths.state_root.join("control");
-    for state in [&paths.state, &legacy] {
-        for name in [
+    // One release persisted only Core state alongside the profiles.
+    let journals = [&paths.state, &legacy].into_iter().flat_map(|state| {
+        [
             "core/recovery",
             "configuration-recovery",
             "profile-recovery",
-        ] {
-            match crate::journal::exists(&state.join(name)) {
-                Ok(false) => {}
-                Ok(true) => {
-                    return Reply::new(
-                        4,
-                        json!({
-                            "ok":false,"recovery_required":true,
-                            "error":"finish Spike recovery before activating a new coordinator",
-                        }),
-                    );
-                }
-                Err(_) => {
-                    return Reply::error(
-                        1,
-                        "coordinator activation could not inspect recovery state",
-                    );
-                }
+        ]
+        .map(|name| state.join(name))
+    });
+    for path in journals.chain([paths.etc.join("core/recovery")]) {
+        match exists(&path) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Reply::new(
+                    4,
+                    json!({
+                        "ok":false,"recovery_required":true,
+                        "error":"finish Spike recovery before activating a new coordinator",
+                    }),
+                );
+            }
+            Err(_) => {
+                return Reply::error(1, "coordinator activation could not inspect recovery state");
             }
         }
     }
@@ -75,6 +75,20 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     Reply::new(0, json!({"ok":true}))
 }
 
+fn legacy_slot(root: &Path) -> io::Result<Option<PathBuf>> {
+    let core = root.join("core");
+    for dir in [root, core.as_path()] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    let source = core.join("spike.rollback");
+    Ok(exists(&source)?.then_some(source))
+}
+
 fn import_rollback(paths: &Paths, legacy: &Path, pending: &Path) -> io::Result<Option<PathBuf>> {
     let target = crate::core_journal::slot_path(paths);
     // A retry may replace our own interrupted copy, never an independently
@@ -91,17 +105,16 @@ fn import_rollback(paths: &Paths, legacy: &Path, pending: &Path) -> io::Result<O
     } else {
         None
     };
-    let core = legacy.join("core");
-    for dir in [legacy, core.as_path()] {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        }
-    }
-    let source = core.join("spike.rollback");
-    if source == target || !exists(&source)? {
+    // The persistent layout succeeded the volatile one. Leave any older
+    // duplicate untouched rather than importing it over a newer slot.
+    let source = match legacy_slot(&paths.etc)? {
+        Some(source) => source,
+        None => match legacy_slot(legacy)? {
+            Some(source) => source,
+            None => return Ok(None),
+        },
+    };
+    if source == target {
         return Ok(None);
     }
     let mut binary = read_regular(&source)?;

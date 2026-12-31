@@ -69,6 +69,32 @@ fn failed_activation_retains_the_live_slot_and_retries_only_its_own_import() {
 }
 
 #[test]
+fn activation_prefers_the_persistent_core_slot_over_an_older_volatile_copy() {
+    let fixture = Fixture::new();
+    let destination = fixture.path("spike-apply");
+    let args = ["activate-coordinator", destination.to_str().unwrap()];
+    let persistent = fixture.path("etc/core/spike.rollback");
+    let volatile = fixture.path("state-root/control/core/spike.rollback");
+    let target = fixture.path("state/core/spike.rollback");
+    for path in [&persistent, &volatile] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&persistent, "mock-persistent").unwrap();
+    fs::write(&volatile, "mock-older").unwrap();
+    let recovery = fixture.path("etc/core/recovery");
+    std::os::unix::fs::symlink("mock-missing", &recovery).unwrap();
+    assert_eq!(fixture.reply(&args, 4)["recovery_required"], true);
+    assert!(recovery.is_symlink());
+    assert!(persistent.is_file());
+    assert!(!target.exists());
+    fs::remove_file(recovery).unwrap();
+    assert_eq!(fixture.reply(&args, 0)["ok"], true);
+    assert_eq!(fs::read(target).unwrap(), b"mock-persistent");
+    assert!(!persistent.exists());
+    assert_eq!(fs::read(volatile).unwrap(), b"mock-older");
+}
+
+#[test]
 fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
     use std::io::Read;
 
@@ -90,6 +116,9 @@ fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
         "state/configuration-recovery",
         "state/profile-recovery",
         "state-root/control/core/recovery",
+        "state-root/control/configuration-recovery",
+        "state-root/control/profile-recovery",
+        "etc/core/recovery",
     ] {
         let journal = fixture.path(recovery);
         fs::create_dir_all(&journal).unwrap();
