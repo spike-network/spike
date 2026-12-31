@@ -17,6 +17,7 @@ use crate::system::value;
 pub(crate) enum Product {
     Core,
     Luci,
+    Apply,
 }
 
 impl Product {
@@ -24,26 +25,27 @@ impl Product {
         match self {
             Self::Core => "core",
             Self::Luci => "luci",
+            Self::Apply => "apply",
         }
     }
 
     pub(crate) fn repo(self) -> &'static str {
         match self {
-            Self::Core => "spike-network/spike",
+            Self::Core | Self::Apply => "spike-network/spike",
             Self::Luci => "spike-network/luci-app-spike",
         }
     }
 
     pub(crate) fn target(self) -> Option<&'static str> {
         match self {
-            Self::Core => release::target(),
+            Self::Core | Self::Apply => release::target(),
             Self::Luci => Some("luci-all"),
         }
     }
 
     pub(crate) fn package(self, version: &str, target: &str) -> String {
         match self {
-            Self::Core => format!("spike-v{version}-{target}"),
+            Self::Core | Self::Apply => format!("spike-v{version}-{target}"),
             Self::Luci => format!("luci-app-spike-v{version}-all"),
         }
     }
@@ -60,6 +62,7 @@ impl Product {
         let invalid = match self {
             Self::Core => "invalid Core version",
             Self::Luci => "invalid LuCI version",
+            Self::Apply => "invalid coordinator version",
         };
         if version.len() > 96 {
             return Err(invalid);
@@ -69,6 +72,7 @@ impl Product {
             "stable" if !parsed.pre.is_empty() || !parsed.build.is_empty() => Err(match self {
                 Self::Core => "stable channel requires a stable Core version",
                 Self::Luci => "stable channel requires a stable LuCI version",
+                Self::Apply => "stable channel requires a stable coordinator version",
             }),
             "beta" if !parsed.build.is_empty() => {
                 Err("beta channel does not accept build metadata")
@@ -83,6 +87,7 @@ impl Product {
             _ => Err(match self {
                 Self::Core => "invalid Core release channel",
                 Self::Luci => "invalid LuCI release channel",
+                Self::Apply => "invalid coordinator release channel",
             }),
         }
     }
@@ -101,6 +106,7 @@ impl Product {
                         .map(|p| p.0.to_owned())
                 }),
             Self::Luci => read_line(&luci_root().join("usr/share/spike/luci-version")).ok(),
+            Self::Apply => Some(crate::VERSION.to_owned()),
         }
         .filter(|v| v.len() <= 96 && Version::parse(v).is_ok())
         .unwrap_or_default()
@@ -125,6 +131,7 @@ impl Product {
             "rollback_available": match self {
                 Self::Core => read_regular(&crate::core_journal::slot_path(paths)).is_ok(),
                 Self::Luci => paths.state.join("luci/rollback").is_dir(),
+                Self::Apply => crate::coordinator::rollback_available(paths),
             }
         })
     }
@@ -208,7 +215,8 @@ struct Check {
 pub(crate) fn status(paths: &Paths) -> Reply {
     Reply::new(
         0,
-        json!({"ok":true, "core":Product::Core.view(paths), "luci":Product::Luci.view(paths)}),
+        json!({"ok":true, "core":Product::Core.view(paths), "luci":Product::Luci.view(paths),
+            "apply":Product::Apply.view(paths)}),
     )
 }
 
@@ -218,29 +226,48 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
     let dir = session.work_path("core");
     directory(&dir).message(ERROR)?;
     let mut failed = false;
-    for product in [Product::Core, Product::Luci] {
+    // Both native programs ship in one archive. Scan the repository only once,
+    // even when their selected channels differ.
+    for products in [&[Product::Core, Product::Apply][..], &[Product::Luci][..]] {
         check_interrupted()?;
-        let channel = product.channel();
-        if channel == "manual" {
+        let mut checks: Vec<_> = products
+            .iter()
+            .copied()
+            .map(|product| {
+                (
+                    product,
+                    Check {
+                        channel: product.channel(),
+                        checked_at: epoch(),
+                        ..Check::default()
+                    },
+                )
+            })
+            .filter(|(_, check)| check.channel != "manual")
+            .collect();
+        if checks.is_empty() {
             continue;
         }
-        let mut entry = Check {
-            channel,
-            checked_at: epoch(),
-            ..Check::default()
-        };
-        if discover(session, product, &mut entry).is_err() {
-            entry.failed = true;
-            failed = true;
+        let unavailable = discover(session, &mut checks).is_err();
+        for (product, mut entry) in checks {
+            check_interrupted()?;
+            if unavailable || !matches!(entry.channel.as_str(), "stable" | "beta" | "dev") {
+                entry = Check {
+                    channel: entry.channel,
+                    checked_at: entry.checked_at,
+                    failed: true,
+                    ..Check::default()
+                };
+                failed = true;
+            }
+            sibling_write(
+                &product.cache(session.paths()),
+                &serde_json::to_vec(&entry)
+                    .map_err(io::Error::from)
+                    .message(ERROR)?,
+            )
+            .message(ERROR)?;
         }
-        check_interrupted()?;
-        sibling_write(
-            &product.cache(session.paths()),
-            &serde_json::to_vec(&entry)
-                .map_err(io::Error::from)
-                .message(ERROR)?,
-        )
-        .message(ERROR)?;
     }
     check_interrupted()?;
     if failed {
@@ -250,15 +277,12 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
     Ok(())
 }
 
-fn discover(session: &Session<'_>, product: Product, result: &mut Check) -> io::Result<()> {
+fn discover(session: &Session<'_>, checks: &mut [(Product, Check)]) -> io::Result<()> {
+    let product = checks[0].0;
     let target = product.target().ok_or(io::ErrorKind::Unsupported)?;
     let dir = session.work_path("core");
     let transfer = Transfer::new()?;
     let listing = dir.join("releases.json");
-    let mut best: Option<Metadata> = None;
-    if !matches!(result.channel.as_str(), "stable" | "beta" | "dev") {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
     // A bounded scan must not report a partial catalogue as authoritative.
     for page in 1..=10 {
         let url = format!(
@@ -280,34 +304,36 @@ fn discover(session: &Session<'_>, product: Product, result: &mut Check) -> io::
             let Some(version) = entry.tag_name.strip_prefix('v') else {
                 continue;
             };
-            let Ok(parsed) = product.allowed(&result.channel, version) else {
-                continue;
-            };
-            if entry.draft
-                || entry.prerelease != Some(!parsed.pre.is_empty())
-                || !entry.installable(product, &product.package(version, target))
-                || !newer(&parsed, best.as_ref().map_or("", |b| &b.tag_name[1..]))
-            {
+            if entry.draft || !entry.installable(product, &product.package(version, target)) {
                 continue;
             }
-            best = Some(entry);
-        }
-        if last {
-            if let Some(release) = best {
-                result.latest = release.tag_name[1..].into();
-                result.published_at = release
+            for (kind, result) in checks.iter_mut() {
+                let Ok(parsed) = kind.allowed(&result.channel, version) else {
+                    continue;
+                };
+                if entry.prerelease != Some(!parsed.pre.is_empty())
+                    || !newer(&parsed, &result.latest)
+                {
+                    continue;
+                }
+                result.latest = version.into();
+                result.published_at = entry
                     .published_at
+                    .as_deref()
                     .unwrap_or_default()
                     .chars()
                     .take(32)
                     .collect();
-                result.notes = release
+                result.notes = entry
                     .body
+                    .as_deref()
                     .unwrap_or_default()
                     .chars()
                     .take(1024)
                     .collect();
             }
+        }
+        if last {
             return Ok(());
         }
     }

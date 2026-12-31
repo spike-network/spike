@@ -54,6 +54,7 @@ fn updates_fixture() -> Fixture {
         r#"
         case "$3" in
             spike.main.luci_release_channel) echo dev ;;
+            spike.main.apply_release_channel) echo beta ;;
             spike.main.core_download_source) cat "$MOCK_ROOT/source" ;;
             spike.main.core_github_token) echo mock_secret ;;
             spike.main.mixed_port) echo 4567 ;;
@@ -166,11 +167,13 @@ fn independent_discovery_uses_applied_proxy_then_direct_and_never_network_on_sta
     let state = f.terminal(&op);
     assert_eq!(state["result"], "succeeded", "{state}");
     let data = f.reply(&["update-status"], 0);
-    for key in ["core", "luci"] {
+    for key in ["core", "luci", "apply"] {
         assert_eq!(data[key]["available"], true, "{data}");
         assert_eq!(data[key]["notes"], "mock-notes");
     }
     assert_eq!(data["core"]["latest"], "0.2.0");
+    assert_eq!(data["apply"]["latest"], "0.3.0-beta.1");
+    assert_eq!(data["apply"]["channel"], "beta");
     assert_eq!(data["luci"]["latest"], "0.1.0-20261231195930-00000000");
     assert_eq!(bytes(&f, "log"), b"proxy\ndirect\nproxy\ndirect\n");
     assert!(!data.to_string().contains("mock_secret"));
@@ -181,6 +184,7 @@ fn independent_discovery_uses_applied_proxy_then_direct_and_never_network_on_sta
     assert_eq!(f.terminal(&op)["result"], "failed");
     let data = f.reply(&["update-status"], 0);
     assert_eq!(data["core"]["failed"], true);
+    assert_eq!(data["apply"]["failed"], true);
     assert_eq!(data["core"]["latest"], "");
     assert_eq!(data["luci"]["available"], true);
     assert_eq!(

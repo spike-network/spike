@@ -8,9 +8,9 @@ spike-apply status
 spike-apply update-status
 ```
 
-`update-status` 只读本机，分别返回 `core` 和 `luci`。每项包含通道、已安装和最新版本、是否有更新、最近检查时间（Unix 秒）、发布时间、纯文本发布说明（最多 1024 字符）、检查是否失败及回滚状态。两者独立查询，单边失败保留另一方的结果。检查缓存仅在本次开机有效，换通道会隐藏旧结果。
+`update-status` 只读本机，分别返回 `core`、`luci` 和 `apply`。每项包含通道、已安装和最新版本、是否有更新、最近检查时间（Unix 秒）、发布时间、纯文本发布说明（最多 1024 字符）、检查是否失败及回滚状态。Core 和协调器共享一次发布列表查询，分别按所选渠道判断可用更新。单仓库失败保留另一仓库的结果。检查缓存仅在本次开机有效，换通道会隐藏旧结果。
 
-在 UCI 的 `spike.main` 分别设置 `core_release_channel` 和 `luci_release_channel`。支持以下选项。
+在 UCI 的 `spike.main` 分别设置 `core_release_channel`、`luci_release_channel` 和 `apply_release_channel`。支持以下选项。
 
 - `stable` 为默认值，只接受正式版。
 - `beta` 接受正式版与预发布版，排除开发构建和带构建元数据的版本。按语义版本比较，如 beta.10 晚于 beta.9。
@@ -25,7 +25,19 @@ spike-apply update-status
 
 查询两个仓库的 GitHub Releases，跳过草稿、标记冲突、缺少清单或目标资产的条目。单仓库查询上限为 10 页，每页 50 条、4 MiB。达到上限且仍无法确认末页时报告失败。下载时重新取指定标签的元数据，只接受所属仓库的 GitHub 资产 API 地址和匹配的清单、目标、文件名及 SHA-256。信任边界是发布仓库及 HTTPS，校验和不提供独立的发布者签名。
 
-`core_download_source` 对两者生效。默认 `auto` 优先使用运行中服务的 Mixed 代理。每次请求都核对引擎可执行文件、启动代次、监听地址及套接字归属，仅向对应回环地址提供代理认证。通配监听使用同地址族的回环地址。仅监听 LAN、归属无法确认或传输中断时尝试一次直连。证书、HTTP 拒绝、元数据解析和完整性校验失败不会触发直连重试。显式 `direct`、`spike`、`ghfast` 保留各自的直连、仅代理、公共镜像行为。镜像只加速归档，禁止与 GitHub 令牌共用。
+`core_download_source` 对三者生效。默认 `auto` 优先使用运行中服务的 Mixed 代理。每次请求都核对引擎可执行文件、启动代次、监听地址及套接字归属，仅向对应回环地址提供代理认证。通配监听使用同地址族的回环地址。仅监听 LAN、归属无法确认或传输中断时尝试一次直连。证书、HTTP 拒绝、元数据解析和完整性校验失败不会触发直连重试。显式 `direct`、`spike`、`ghfast` 保留各自的直连、仅代理、公共镜像行为。镜像只加速归档，禁止与 GitHub 令牌共用。
+
+## spike-apply 协调器更新
+
+旧设备需先安装一次带此功能的 OpenWrt `spike` 包和对应 LuCI。通过 `/usr/libexec/spike-apply coordinator-info` 可查协调器版本、目标架构和协议版本。以下命令按需单独执行，安装前先等待预检成功。
+
+```sh
+/usr/libexec/spike-apply submit apply-prepare 0.1.0
+/usr/libexec/spike-apply submit apply-install prepared:0.1.0
+/usr/libexec/spike-apply submit apply-rollback
+```
+
+预检只提取同架构 Core 归档中的 `spike-apply`，核对实际版本、协调器协议 v1、架构和只读更新接口。更早的发布缺少这些接口时拒绝激活。确认安装无需再下载。存在待恢复的事务时先恢复。安装在生命周期锁内完成，先验证与目标同目录的副本，再持久化原文件，最后原子替换 `/usr/libexec/spike-apply.active`。回滚副本按替换后的文件摘要保存在 `/etc/spike/control/apply/` 中，切换前后各自对应一份备份，成功后清理上一份。当前工作进程继续执行到操作结束。Core、LuCI、启动入口和包管理器记录保持不变。涉及启动脚本或系统依赖的变更仍需升级系统包。
 
 ## LuCI 界面更新
 

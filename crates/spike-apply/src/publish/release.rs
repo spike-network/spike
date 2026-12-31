@@ -105,6 +105,7 @@ pub(crate) fn verified_archive(
     let error = match product {
         Product::Core => "Core download or release verification failed",
         Product::Luci => "LuCI download or release verification failed",
+        Product::Apply => "Coordinator download or release verification failed",
     };
     product.validate(version)?;
     let target = product.target().ok_or(error)?;
@@ -172,6 +173,10 @@ pub(crate) fn verified_archive(
         Product::Luci => {
             session.progress("downloading_luci", "Downloading the LuCI release archive")?
         }
+        Product::Apply => session.progress(
+            "downloading_coordinator",
+            "Downloading the coordinator archive",
+        )?,
     }
     let archive = dir.join(&filename);
     transfer
@@ -179,7 +184,7 @@ pub(crate) fn verified_archive(
             session,
             &url,
             &archive,
-            if product == Product::Core {
+            if product != Product::Luci {
                 MAX_ARCHIVE
             } else {
                 8 << 20
@@ -194,6 +199,10 @@ pub(crate) fn verified_archive(
             "Verifying checksum, archive and executable version",
         )?,
         Product::Luci => session.progress("validating_luci", "Validating the LuCI update")?,
+        Product::Apply => session.progress(
+            "validating_coordinator",
+            "Validating the coordinator update",
+        )?,
     }
     if sha256(read_regular(&archive).message(error)?).message(error)? != expected {
         return Err(error.into());
@@ -411,7 +420,7 @@ fn development_archives_must_match_the_tag_revision() {
     assert!(!valid(&manifest));
 }
 
-fn extract(archive: &Path, wanted: &str, destination: &Path) -> io::Result<()> {
+pub(crate) fn extract(archive: &Path, wanted: &str, destination: &Path) -> io::Result<()> {
     let mut unpack =
         tar::Archive::new(GzDecoder::new(read_regular(archive)?).take(MAX_UNPACKED + 1));
     let mut found = false;

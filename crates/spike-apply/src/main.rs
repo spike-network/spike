@@ -8,6 +8,9 @@ mod check_root;
 #[path = "config/configuration.rs"]
 mod configuration;
 #[cfg(unix)]
+#[path = "publish/coordinator.rs"]
+mod coordinator;
+#[cfg(unix)]
 #[path = "journal/core_journal.rs"]
 mod core_journal;
 #[cfg(unix)]
@@ -89,6 +92,7 @@ fn main() -> std::process::ExitCode {
             println!("spike-apply {VERSION} ({})", env!("SPIKE_APPLY_REVISION"));
             return std::process::ExitCode::SUCCESS;
         }
+        Some("coordinator-info") => coordinator::info(),
         Some("update-status") => updates::status(&paths),
         Some("activate-coordinator") => {
             let destination = args.next().unwrap_or_default();

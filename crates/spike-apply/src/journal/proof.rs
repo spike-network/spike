@@ -39,7 +39,9 @@ pub(crate) fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Re
         result.subscription_result = Some("replayed".into());
         return Some(result);
     }
-    crate::luci::outcome(paths, record).or_else(|| core_outcome(paths, record))
+    crate::luci::outcome(paths, record)
+        .or_else(|| crate::coordinator::outcome(paths, record))
+        .or_else(|| core_outcome(paths, record))
 }
 
 pub(crate) fn profile_outcome(dir: &Path, record: &Record) -> Option<Record> {

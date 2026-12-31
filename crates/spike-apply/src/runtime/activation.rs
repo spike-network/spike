@@ -9,6 +9,24 @@ use crate::journal::exists;
 use crate::lease::{Lease, read_line, read_regular};
 use crate::operation::{Paths, Reply, epoch};
 
+// Both package activation and online replacement call this under the same lease.
+pub(crate) fn recovery_pending(paths: &Paths) -> io::Result<bool> {
+    let legacy = paths.state_root.join("control");
+    for state in [&paths.state, &legacy] {
+        for name in [
+            "core/recovery",
+            "luci/recovery",
+            "configuration-recovery",
+            "profile-recovery",
+        ] {
+            if exists(&state.join(name))? {
+                return Ok(true);
+            }
+        }
+    }
+    exists(&paths.etc.join("core/recovery"))
+}
+
 pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     if !destination.is_absolute() || destination.file_name().is_none() {
         return Reply::error(2, "invalid coordinator destination");
@@ -31,31 +49,19 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
         Err(_) => return Reply::error(1, "coordinator activation could not acquire the lease"),
     };
     let legacy = paths.state_root.join("control");
-    // One release persisted only Core state alongside the profiles.
-    let journals = [&paths.state, &legacy].into_iter().flat_map(|state| {
-        [
-            "core/recovery",
-            "luci/recovery",
-            "configuration-recovery",
-            "profile-recovery",
-        ]
-        .map(|name| state.join(name))
-    });
-    for path in journals.chain([paths.etc.join("core/recovery")]) {
-        match exists(&path) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Reply::new(
-                    4,
-                    json!({
-                        "ok":false,"recovery_required":true,
-                        "error":"finish Spike recovery before activating a new coordinator",
-                    }),
-                );
-            }
-            Err(_) => {
-                return Reply::error(1, "coordinator activation could not inspect recovery state");
-            }
+    match recovery_pending(paths) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Reply::new(
+                4,
+                json!({
+                    "ok":false,"recovery_required":true,
+                    "error":"finish Spike recovery before activating a new coordinator",
+                }),
+            );
+        }
+        Err(_) => {
+            return Reply::error(1, "coordinator activation could not inspect recovery state");
         }
     }
     // prepare() already creates control/core. Import the legacy rollback

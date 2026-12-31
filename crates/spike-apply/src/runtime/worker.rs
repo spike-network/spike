@@ -84,8 +84,10 @@ pub(crate) fn submit(paths: &Paths, action: &str, argument: &str) -> Reply {
 }
 
 fn pending_recovery(paths: &Paths, action: &str) -> io::Result<Option<&'static str>> {
-    if matches!(action, "luci-install" | "luci-prepare")
-        && paths.journal_present("luci/recovery")?
+    if matches!(
+        action,
+        "luci-install" | "luci-prepare" | "apply-prepare" | "apply-install" | "apply-rollback"
+    ) && paths.journal_present("luci/recovery")?
     {
         return Ok(Some(
             "LuCI recovery is pending; run spike-apply submit luci-rollback",
@@ -245,6 +247,9 @@ fn run_action(
     if action == "check-updates" {
         return crate::updates::check(session);
     }
+    if matches!(action, "apply-prepare" | "apply-install" | "apply-rollback") {
+        return crate::coordinator::run(session, action, argument);
+    }
     if matches!(action, "luci-prepare" | "luci-install" | "luci-rollback") {
         return crate::luci::run(session, action, argument);
     }
@@ -365,7 +370,13 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
         "apply" | "start" | "stop" | "restart" | "reload" | "uci-apply" | "core-rollback"
         | "capture-recover" | "config-recover" | "profile-recover" => {}
         "check-updates" if argument.is_empty() => {}
-        "luci-rollback" if argument.is_empty() => {}
+        "luci-rollback" | "apply-rollback" if argument.is_empty() => {}
+        "apply-prepare" => crate::updates::Product::Apply.validate(argument)?,
+        "apply-install" => crate::updates::Product::Apply.validate(
+            argument
+                .strip_prefix("prepared:")
+                .ok_or("invalid coordinator version")?,
+        )?,
         "luci-prepare" => crate::updates::Product::Luci.validate(argument)?,
         "luci-install" => crate::updates::Product::Luci.validate(
             argument

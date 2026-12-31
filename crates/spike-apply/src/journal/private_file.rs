@@ -61,7 +61,7 @@ pub(crate) fn create_new(path: &Path, source: impl io::Read, mode: u32) -> io::R
     Ok(())
 }
 
-fn staged_copy(
+pub(crate) fn staged_copy(
     parent: &Path,
     mut source: impl io::Read,
     mode: u32,
