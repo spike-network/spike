@@ -113,7 +113,7 @@ pub fn compatible_prometheus_metrics(
 ) -> String {
     use std::fmt::Write as _;
     let mut output = prometheus_metrics(metrics);
-    let version = prometheus_label(env!("CARGO_PKG_VERSION"));
+    let version = prometheus_label(crate::VERSION);
     let build = prometheus_label(option_env!("SPIKE_CORE_COMMIT").unwrap_or("unknown"));
     let system = platform::details()
         .os_version
@@ -352,7 +352,7 @@ fn prometheus_metrics(metrics: &crate::runtime::ControlMetrics) -> String {
             "# TYPE spike_provider_refresh_consecutive_failures gauge\n",
             "spike_provider_refresh_consecutive_failures {}\n",
         ),
-        env!("CARGO_PKG_VERSION"),
+        crate::VERSION,
         metrics.uptime_seconds,
         metrics.started_at_unix,
         metrics.revision,

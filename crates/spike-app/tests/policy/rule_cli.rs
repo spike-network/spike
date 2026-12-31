@@ -687,7 +687,13 @@ fn geoip_command_uses_the_running_cores_database() {
         .unwrap();
     assert!(version.status.success(), "{}", stderr(&version));
     let version: Value = serde_json::from_slice(&version.stdout).unwrap();
-    assert_eq!(version["core_version"], env!("CARGO_PKG_VERSION"));
+    let expected = option_env!("SPIKE_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert_eq!(version["core_version"], expected);
+    assert_eq!(version["cli_version"], expected);
+    assert_eq!(
+        version["core_commit"].as_str(),
+        option_env!("SPIKE_CORE_COMMIT")
+    );
     assert_eq!(version["controller_api_version"], 1);
     assert_eq!(version["platform_os"], std::env::consts::OS);
 }

@@ -8,9 +8,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing canonical SemVer tag to publish (for example v1.0.0-rc.1)
-        required: true
+        description: Existing tag (vX.Y.Z or vX.Y.Z-beta.N). Leave blank for dev.
+        required: false
         type: string
+      mode:
+        description: Publish an existing tag or generate a development release
+        required: true
+        type: choice
+        default: tag
+        options:
+          - tag
+          - dev
 
 permissions:
   contents: read
@@ -21,21 +29,23 @@ concurrency:
 
 jobs:
   validate:
-    name: Validate release tag
+    name: Resolve release version
     runs-on: [self-hosted, Linux, X64, groot]
     timeout-minutes: 20
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
       commit: ${{ steps.version.outputs.commit }}
+      tag_object: ${{ steps.version.outputs.tag_object }}
       source_date_epoch: ${{ steps.version.outputs.source_date_epoch }}
 
     steps:
-      - name: Check out tagged revision
+      - name: Check out the requested tag or triggering commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Install Rust toolchain
         run: |
@@ -50,34 +60,21 @@ jobs:
         with:
           node-version: 26
 
-      - name: Match tag, Cargo version, and commit
+      - name: Resolve tag, Cargo version, and commit
         id: version
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_MODE: ${{ inputs.mode || 'tag' }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          tag="${RELEASE_TAG}"
-          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "release tag is not canonical SemVer: ${tag}" >&2
-            exit 1
-          fi
-
-          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
-          version="$(jq -er '.packages[] | select(.name == "spike-app") | .version' <<< "${metadata}")"
-          test "${tag}" = "v${version}"
-          commit="$(git rev-parse "refs/tags/${tag}^{commit}")"
-          test "${commit}" = "$(git rev-parse 'HEAD^{commit}')"
-
-          source_date_epoch="$(git show --no-patch --format=%ct "${commit}")"
-          [[ "${source_date_epoch}" =~ ^[0-9]+$ ]]
-          {
-            printf 'tag=%s\n' "${tag}"
-            printf 'version=%s\n' "${version}"
-            printf 'commit=%s\n' "${commit}"
-            printf 'source_date_epoch=%s\n' "${source_date_epoch}"
-          } >> "${GITHUB_OUTPUT}"
+          python3 scripts/test_release_version.py
+          python3 scripts/release_version.py >> "${GITHUB_OUTPUT}"
 
       - name: Run release quality gates
+        env:
+          SPIKE_BUILD_GIT_COMMIT: ${{ steps.version.outputs.commit }}
+          SPIKE_CORE_COMMIT: ${{ steps.version.outputs.commit }}
+          SPIKE_RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -101,13 +98,16 @@ jobs:
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       RELEASE_VERSION: ${{ needs.validate.outputs.version }}
       RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+      SPIKE_BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
+      SPIKE_CORE_COMMIT: ${{ needs.validate.outputs.commit }}
+      SPIKE_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
       SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.source_date_epoch }}
 
     steps:
-      - name: Check out tagged revision
+      - name: Check out validated commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.commit }}
 
       - name: Install musl build prerequisites
         run: |
@@ -163,9 +163,11 @@ jobs:
           fi
           test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
           program_headers="$(readelf --program-headers "${binary}")"
-          ! grep -F 'INTERP' <<< "${program_headers}" > /dev/null
           coordinator_headers="$(readelf --program-headers "${coordinator}")"
-          ! grep -F 'INTERP' <<< "${coordinator_headers}" > /dev/null
+          if [[ "${program_headers}" == *INTERP* || "${coordinator_headers}" == *INTERP* ]]; then
+            echo "expected static musl binaries" >&2
+            exit 1
+          fi
           file "${binary}" "${coordinator}"
 
       - name: Build deterministic release archive
@@ -232,6 +234,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
           SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.source_date_epoch }}
         run: |
@@ -254,6 +257,7 @@ jobs:
             jq -n \
               --arg tag "${RELEASE_TAG}" \
               --arg version "${RELEASE_VERSION}" \
+              --arg channel "${RELEASE_CHANNEL}" \
               --arg commit "${RELEASE_COMMIT}" \
               --arg source_date_epoch "${SOURCE_DATE_EPOCH}" \
               --arg x86_file "${archives[0]}" \
@@ -264,6 +268,7 @@ jobs:
                 schema_version: 1,
                 tag: $tag,
                 version: $version,
+                channel: $channel,
                 commit: $commit,
                 source_date_epoch: ($source_date_epoch | tonumber),
                 artifacts: [
@@ -296,8 +301,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.validate.outputs.channel }}
+          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
+          TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
         run: |
           tag="${RELEASE_TAG}"
           if gh release view "${tag}" > /dev/null 2>&1; then
@@ -305,16 +314,20 @@ jobs:
             exit 1
           fi
 
-          cleanup_release() {
-            gh release delete "${tag}" --yes > /dev/null 2>&1 || true
+          if [[ "${RELEASE_CHANNEL}" == dev ]]; then
+            # Create only. An existing tag, even one for the same SHA, must not move.
+            gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="${RELEASE_COMMIT}" > /dev/null
+          fi
+          verify_ref() {
+            test "$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '.object.sha')" = "${TAG_OBJECT}"
           }
-          trap cleanup_release ERR
-          trap 'cleanup_release; exit 130' INT
-          trap 'cleanup_release; exit 143' TERM
+          verify_ref
 
           flags=(--verify-tag --draft --generate-notes --title "Spike ${tag}")
-          if [[ "${RELEASE_VERSION}" == *-* ]]; then
-            flags+=(--prerelease)
+          publish_flags=(--draft=false)
+          if [[ "${RELEASE_CHANNEL}" != stable ]]; then
+            flags+=(--prerelease --latest=false)
+            publish_flags+=(--prerelease --latest=false)
           fi
           assets=(
             "dist/spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
@@ -323,12 +336,22 @@ jobs:
             "dist/RELEASE-MANIFEST.json"
           )
 
-          gh release create "${tag}" "${flags[@]}" "${assets[@]}"
-          gh release edit "${tag}" --draft=false
+          gh release create "${tag}" "${flags[@]}"
+          cleanup_release() {
+            if [[ "$(gh release view "${tag}" --json isDraft --jq '.isDraft')" == true ]]; then
+              gh release delete "${tag}" --yes > /dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup_release ERR
+          trap 'cleanup_release; exit 130' INT
+          trap 'cleanup_release; exit 143' TERM
+          gh release upload "${tag}" "${assets[@]}"
+          verify_ref
+          gh release edit "${tag}" "${publish_flags[@]}"
           trap - ERR INT TERM
 
           {
             printf 'Published release %s with:\n\n' "${tag}"
             cat dist/SHA256SUMS
-            printf '\nManifest: `RELEASE-MANIFEST.json`\n'
+            printf '\nManifest: RELEASE-MANIFEST.json\n'
           } >> "${GITHUB_STEP_SUMMARY}"

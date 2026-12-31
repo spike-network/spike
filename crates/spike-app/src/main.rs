@@ -20,8 +20,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 mod control_commands;
@@ -68,15 +68,18 @@ fn raw_requested(local_json: bool) -> bool {
     local_json || RAW_OUTPUT.load(Ordering::Relaxed)
 }
 
+static CLI_VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} ({})",
+        spike_core::VERSION,
+        env!("SPIKE_BUILD_GIT_REVISION")
+    )
+});
+
 #[derive(Parser, Debug)]
 #[command(
     name = "spike",
-    version = concat!(
-        env!("CARGO_PKG_VERSION"),
-        " (",
-        env!("SPIKE_BUILD_GIT_REVISION"),
-        ")"
-    ),
+    version = CLI_VERSION.as_str(),
     about = "Spike proxy runtime and control CLI"
 )]
 struct Cli {

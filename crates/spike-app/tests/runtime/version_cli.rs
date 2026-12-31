@@ -11,9 +11,10 @@ fn version_reports_package_and_git_revision() {
     assert!(output.status.success());
 
     let revision = env!("SPIKE_BUILD_GIT_REVISION");
+    let version = option_env!("SPIKE_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     assert_eq!(
         String::from_utf8(output.stdout).expect("version output is UTF-8"),
-        format!("spike {} ({revision})\n", env!("CARGO_PKG_VERSION"))
+        format!("spike {version} ({revision})\n")
     );
 
     let commit = revision.strip_suffix("-dirty").unwrap_or(revision);

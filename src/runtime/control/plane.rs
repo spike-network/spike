@@ -455,7 +455,7 @@ impl ControlPlane {
             profile: snap.profile_path.display().to_string(),
             loaded_at_unix: snap.loaded_at_unix,
             uptime_seconds: Some(self.started_at.elapsed().as_secs()),
-            core_version: Some(env!("CARGO_PKG_VERSION").into()),
+            core_version: Some(crate::VERSION.into()),
             core_commit: option_env!("SPIKE_CORE_COMMIT").map(str::to_owned),
             app_version: option_env!("SPIKE_MAC_VERSION").map(str::to_owned),
             platform_os: Some(std::env::consts::OS.into()),

@@ -1046,11 +1046,11 @@ fn inject_globals(ctx: &Ctx<'_>, script: &ScriptDefinition, input: &ScriptInput)
     let session = format!("{:08x}", rand::random::<u32>());
     let environment = serde_json::json!({
         "system": std::env::consts::OS,
-        "surge-build": env!("CARGO_PKG_VERSION"),
-        "surge-version": env!("CARGO_PKG_VERSION"),
+        "surge-build": crate::VERSION,
+        "surge-version": crate::VERSION,
         "language": std::env::var("LANG").unwrap_or_else(|_| "C".into()),
         "device-model": std::env::consts::ARCH,
-        "spike-version": env!("CARGO_PKG_VERSION"),
+        "spike-version": crate::VERSION,
     });
     let network = network_object();
     let script_info = serde_json::json!({

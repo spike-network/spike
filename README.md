@@ -66,6 +66,10 @@ the same [GitHub release](https://github.com/spike-network/spike/releases).
 Put the extracted `spike` binary on your `PATH`. The companion `spike-apply`
 is for OpenWrt package integration.
 
+Stable builds use `vX.Y.Z`. GitHub marks beta builds (`vX.Y.Z-beta.N`) and
+timestamped development builds as prereleases. Run `spike --version` to
+compare the installed [release version and commit](docs/guides/release.md#发布通道).
+
 **From source.** The repository pins Rust 1.100.1. Install Node.js 26 and npm
 to build the bundled web dashboard. On Linux, with `~/.local/bin` on your
 `PATH`, run the following commands.

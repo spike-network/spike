@@ -1,6 +1,7 @@
 //! Static contracts for the tag-driven and manually retriggered Linux release workflow.
 
 const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
+const RESOLVER: &str = include_str!("../../scripts/release_version.py");
 const PACKAGER: &str = include_str!("../../scripts/package-release.sh");
 const ENSURE_RUSTUP: &str = include_str!("../../scripts/ci-ensure-rustup.sh");
 
@@ -48,12 +49,30 @@ fn ensure_rustup_bootstraps_missing_toolchains_for_self_hosted_runners() {
 
 #[test]
 fn manual_release_reuses_the_existing_tag_validation() {
-    assert!(WORKFLOW.contains("RELEASE_TAG: ${{ inputs.tag || github.ref_name }}"));
-    assert!(WORKFLOW.contains("ref: ${{ inputs.tag || github.ref }}"));
-    assert!(WORKFLOW.contains("commit=\"$(git rev-parse \"refs/tags/${tag}^{commit}\")\""));
-    assert!(WORKFLOW.contains("test \"${commit}\" = \"$(git rev-parse 'HEAD^{commit}')\""));
-    assert!(WORKFLOW.contains("test \"${tag}\" = \"v${version}\""));
+    assert!(WORKFLOW.contains("github.event_name == 'push' && github.ref_name || inputs.tag"));
+    assert!(WORKFLOW.contains("format('refs/tags/{0}', inputs.tag) || github.sha"));
+    assert!(WORKFLOW.contains("python3 scripts/release_version.py >> \"${GITHUB_OUTPUT}\""));
+    assert!(RESOLVER.contains(r#"ref = f"refs/tags/{tag}""#));
+    assert!(RESOLVER.contains(r#"ref + "^{commit}") != commit"#));
+    assert!(RESOLVER.contains("if version != package:"));
     assert!(WORKFLOW.contains("gh release view \"${tag}\""));
+}
+
+#[test]
+fn dev_pins_both_architectures_and_creates_its_tag_only_at_publish_time() {
+    assert!(WORKFLOW.contains("python3 scripts/test_release_version.py"));
+    assert!(WORKFLOW.contains("ref: ${{ needs.validate.outputs.commit }}"));
+    assert!(WORKFLOW.contains("SPIKE_BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}"));
+    assert!(WORKFLOW.contains("SPIKE_CORE_COMMIT: ${{ needs.validate.outputs.commit }}"));
+    assert!(WORKFLOW.contains("SPIKE_RELEASE_VERSION: ${{ needs.validate.outputs.version }}"));
+    let publish = WORKFLOW.split_once("  publish:\n").unwrap().1;
+    assert!(publish.contains("GH_REPO: ${{ github.repository }}"));
+    assert!(publish.contains("RELEASE_VERSION: ${{ needs.validate.outputs.version }}"));
+    assert!(publish.contains("channel: $channel"));
+    assert!(publish.contains("if [[ \"${RELEASE_CHANNEL}\" == dev ]]; then"));
+    assert!(publish.contains(r#"-f ref="refs/tags/${tag}" -f sha="${RELEASE_COMMIT}""#));
+    assert!(publish.contains("if [[ \"${RELEASE_CHANNEL}\" != stable ]]; then"));
+    assert!(publish.contains("publish_flags+=(--prerelease --latest=false)"));
 }
 
 #[test]
@@ -91,9 +110,17 @@ fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     assert!(WORKFLOW.contains("RELEASE-MANIFEST.json"));
     assert!(WORKFLOW.contains("schema_version: 1"));
     assert!(WORKFLOW.contains("and all(.artifacts[]; (.sha256 | test"));
-    assert!(WORKFLOW.contains("gh release create \"${tag}\" \"${flags[@]}\" \"${assets[@]}\""));
+    assert!(WORKFLOW.contains("gh release create \"${tag}\" \"${flags[@]}\""));
     assert!(WORKFLOW.contains("--verify-tag --draft --generate-notes"));
-    assert!(WORKFLOW.contains("gh release edit \"${tag}\" --draft=false"));
+    let upload = WORKFLOW
+        .find("gh release upload \"${tag}\" \"${assets[@]}\"")
+        .unwrap();
+    let publish = WORKFLOW
+        .find("gh release edit \"${tag}\" \"${publish_flags[@]}\"")
+        .unwrap();
+    assert!(upload < publish);
+    assert!(WORKFLOW[upload..publish].contains("verify_ref"));
+    assert!(WORKFLOW.contains("publish_flags=(--draft=false)"));
     assert!(WORKFLOW.contains("gh release delete \"${tag}\" --yes"));
     assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
 }

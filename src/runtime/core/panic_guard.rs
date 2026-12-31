@@ -192,7 +192,7 @@ fn record(info: &PanicHookInfo<'_>) {
         .unwrap_or_else(|| "non-string panic payload".to_owned());
     let mut report = PanicReport {
         schema_version: CRASH_REPORT_SCHEMA_VERSION,
-        core_version: env!("CARGO_PKG_VERSION").to_owned(),
+        core_version: crate::VERSION.to_owned(),
         occurred_at_unix_ms: unix_ms(),
         process_id: std::process::id(),
         thread: thread.name().unwrap_or("<unnamed>").to_owned(),

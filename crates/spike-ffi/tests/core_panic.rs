@@ -108,7 +108,7 @@ fn assert_report(root: &Path, message: &str) -> PathBuf {
     assert_eq!(mode_bits(&path), 0o600);
     assert_eq!(mode_bits(&directory), 0o700);
     assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["core_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["core_version"], spike_core::VERSION);
     assert!(
         report["message"].as_str().unwrap().contains(message),
         "{report}"

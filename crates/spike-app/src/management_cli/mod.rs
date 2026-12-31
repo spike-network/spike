@@ -1616,7 +1616,7 @@ pub(super) fn run_version(query: QueryArgs, runtime_dir: &Path) -> Result<ExitCo
             "app_version": status.app_version,
             "core_version": status.core_version,
             "core_commit": status.core_commit,
-            "cli_version": env!("CARGO_PKG_VERSION"),
+            "cli_version": spike_core::VERSION,
             "cli_commit": env!("SPIKE_BUILD_GIT_REVISION"),
             "controller_api_version": api.api_version,
             "minimum_controller_api_version": api.minimum_supported_api_version,
