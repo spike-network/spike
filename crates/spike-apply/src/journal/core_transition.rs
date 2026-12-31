@@ -34,7 +34,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         rollback_candidate(session)?
     } else if let Some(version) = argument.strip_prefix("prepared:") {
         let candidate = Product::Core.verified(paths, version)?;
-        let actual = release::binary_version(&candidate)
+        let actual = release::checked_version(&candidate, "spike", version)
             .message("The prepared update is missing or invalid")?;
         (candidate, actual)
     } else {

@@ -156,6 +156,24 @@ fn preparation_is_non_disruptive_and_install_does_not_redownload() {
 }
 
 #[test]
+fn install_rechecks_the_binary_when_only_the_receipt_version_changed() {
+    let f = transaction_fixture();
+    write_legacy_engine(&f);
+    make_core_release(&f, true);
+    let old = bytes(&f, "bin/mock-binary");
+    let op = f.terminal(&submit(&f, "core-prepare", Some("9.8.7")));
+    assert_eq!(op["phase"], "prepared");
+    let receipt = f.path("core-prepared/verified.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    data["version"] = json!("9.8.8");
+    fs::write(receipt, data.to_string()).unwrap();
+    let state = f.terminal(&submit(&f, "core-install", Some("prepared:9.8.8")));
+    assert_eq!(state["result"], "failed", "{state}");
+    assert_eq!(bytes(&f, "bin/mock-binary"), old);
+    assert!(!f.path("state/core/recovery").exists());
+}
+
+#[test]
 fn install_rejects_a_modified_prepared_binary_before_executing_it() {
     let fixture = transaction_fixture();
     write_legacy_engine(&fixture);

@@ -78,15 +78,23 @@ fn download_inner(session: &mut Session<'_>, version: &str) -> Result<(PathBuf, 
     let (package, archive) = verified_archive(session, Product::Core, version)?;
     let candidate = session.work_path("core/spike");
     extract(&archive, &format!("{package}/spike"), &candidate).message(ERROR)?;
-    let actual = binary_version(&candidate).message(ERROR)?;
-    if !actual.starts_with(&format!("spike {version} ("))
-        || crate::updates::dev_revision(version)
-            .is_some_and(|sha| actual != format!("spike {version} ({sha})"))
-    {
-        return Err(ERROR.into());
-    }
+    let actual = checked_version(&candidate, "spike", version).message(ERROR)?;
     remove(&archive).message(ERROR)?;
     Ok((candidate, actual))
+}
+
+pub(crate) fn checked_version(path: &Path, program: &str, version: &str) -> io::Result<String> {
+    let actual = binary_version(path)?;
+    let prefix = format!("{program} {version} (");
+    let revision = actual
+        .strip_prefix(&prefix)
+        .and_then(|v| v.strip_suffix(')'));
+    if revision.is_none_or(str::is_empty)
+        || crate::updates::dev_revision(version).is_some_and(|sha| revision != Some(sha))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(actual)
 }
 
 pub(crate) fn verified_archive(
