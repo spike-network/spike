@@ -32,7 +32,12 @@ coordinator_path="$(dirname "${binary_path}")/spike-apply"
 [[ -f "${coordinator_path}" && ! -L "${coordinator_path}" && -x "${coordinator_path}" ]] ||
   fail "spike-apply must be an executable regular file next to spike"
 [[ "${target}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid target: ${target}"
-[[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || fail "invalid version: ${version}"
+# Keep these SemVer rules aligned with scripts/release_version.py.
+number='(0|[1-9][0-9]*)'
+prerelease="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+build='[0-9A-Za-z-]+'
+semver="^${number}\.${number}\.${number}(-${prerelease}(\.${prerelease})*)?(\+${build}(\.${build})*)?$"
+[[ "${version}" =~ ${semver} ]] || fail "invalid version: ${version}"
 [[ "${tag}" == "v${version}" ]] || fail "tag ${tag} does not match version ${version}"
 [[ "${commit}" =~ ^[0-9a-fA-F]{40}$ ]] || fail "commit must be a 40-character hexadecimal Git object id"
 

@@ -76,6 +76,7 @@ jobs:
       - name: Verify deterministic release packaging
         shell: bash
         run: |
+          python3 scripts/test_release_version.py
           cargo build --locked --package spike-app --package spike-apply --release
           release_root="${RUNNER_TEMP:?}/spike-release-contract"
           first="${release_root}/first"
@@ -98,6 +99,7 @@ jobs:
           cmp "${first}/${archive}" "${second}/${archive}"
           tar --extract --gzip --file "${first}/${archive}" --directory "${extracted}"
           test "$("${extracted}/spike-v${version}-${target}/spike" --version)" = "spike ${version} (${commit:0:8})"
+          test "$("${extracted}/spike-v${version}-${target}/spike-apply" --version)" = "spike-apply ${version} (${commit:0:8})"
           SPIKE_RUN="${release_root}/empty-apply" "${extracted}/spike-v${version}-${target}/spike-apply" status \
             | jq -e '.ok and .phase == "idle" and .result == "idle"' > /dev/null
           grep -Fx "commit=${commit}" "${extracted}/spike-v${version}-${target}/VERSION"

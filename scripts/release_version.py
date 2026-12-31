@@ -8,26 +8,32 @@ import subprocess
 
 
 BUILD_TIMEZONE = dt.timezone(dt.timedelta(hours=8))
+NUMBER = r"(?:0|[1-9][0-9]*)"
+# Only numeric prerelease identifiers forbid leading zeros. A hyphen is data.
+PRERELEASE = rf"(?:{NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+SEMVER = re.compile(
+    rf"(?P<base>{NUMBER}\.{NUMBER}\.{NUMBER})"
+    rf"(?:-{PRERELEASE}(?:\.{PRERELEASE})*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 
 def resolve(package, commit, mode, tag, now):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("expected a full Git commit")
-    base = re.split(r"[-+]", package, maxsplit=1)[0]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", base):
+    parsed = SEMVER.fullmatch(package)
+    if not parsed:
         raise ValueError("invalid Cargo version")
+    base = parsed["base"]
     if mode == "dev":
         if tag:
             raise ValueError("dev builds generate their own tag")
         stamp = now.astimezone(BUILD_TIMEZONE).strftime("%Y%m%d%H%M%S")
         return f"{base}-{stamp}-{commit[:8]}", "dev"
-    if mode != "tag" or not re.fullmatch(
-        r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?"
-        r"(?:\+[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?", tag
-    ):
+    if mode != "tag" or not tag.startswith("v") or not SEMVER.fullmatch(tag[1:]):
         raise ValueError("expected an existing canonical SemVer tag")
     version = tag[1:]
-    beta = re.fullmatch(re.escape(base) + r"-beta\.(0|[1-9][0-9]*)", version)
+    beta = re.fullmatch(re.escape(base) + rf"-beta\.{NUMBER}", version)
     if beta and package in (version, base):
         return version, "beta"
     if version != package:

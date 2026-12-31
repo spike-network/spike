@@ -61,7 +61,7 @@ impl Product {
             Self::Core => "invalid Core version",
             Self::Luci => "invalid LuCI version",
         };
-        if version.len() > 96 || !release::valid_version(version) {
+        if version.len() > 96 {
             return Err(invalid);
         }
         let parsed = Version::parse(version).map_err(|_| invalid)?;
@@ -102,7 +102,7 @@ impl Product {
                 }),
             Self::Luci => read_line(&luci_root().join("usr/share/spike/luci-version")).ok(),
         }
-        .filter(|v| v.len() <= 96 && release::valid_version(v))
+        .filter(|v| v.len() <= 96 && Version::parse(v).is_ok())
         .unwrap_or_default()
     }
 
@@ -320,6 +320,9 @@ mod tests {
     #[test]
     fn channel_filters_and_version_order() {
         let product = Product::Core;
+        assert!(product.allowed("beta", "0.1.0-alpha--1").is_ok());
+        assert!(product.allowed("manual", "0.1.0+build--3").is_ok());
+        assert!(product.allowed("manual", "0.1.0-alpha..1").is_err());
         let dev = "0.1.0-20261231195930-3dc506c7";
         assert!(product.allowed("dev", dev).is_ok());
         for invalid in [

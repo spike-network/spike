@@ -143,7 +143,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: cargo install --locked cargo-zigbuild --version 0.23.0
 
-      - name: Build and verify static binary
+      - name: Build and verify static binaries
         shell: bash
         run: |
           if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
@@ -157,11 +157,14 @@ jobs:
           if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
             aarch64-linux-gnu-strip "${binary}" "${coordinator}"
             actual_version="$(qemu-aarch64 "${binary}" --version)"
+            coordinator_version="$(qemu-aarch64 "${coordinator}" --version)"
           else
             strip "${binary}" "${coordinator}"
             actual_version="$("${binary}" --version)"
+            coordinator_version="$("${coordinator}" --version)"
           fi
           test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
+          test "${coordinator_version}" = "spike-apply ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
           program_headers="$(readelf --program-headers "${binary}")"
           coordinator_headers="$(readelf --program-headers "${coordinator}")"
           if [[ "${program_headers}" == *INTERP* || "${coordinator_headers}" == *INTERP* ]]; then
@@ -315,11 +318,20 @@ jobs:
           fi
 
           if [[ "${RELEASE_CHANNEL}" == dev ]]; then
-            # Create only. An existing tag, even one for the same SHA, must not move.
-            gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="${RELEASE_COMMIT}" > /dev/null
+            # A previous publish attempt may have created this lightweight tag.
+            # Never update it. Only the exact ref and commit may be reused.
+            test "${TAG_OBJECT}" = "${RELEASE_COMMIT}"
+            if ! gh api "repos/${GH_REPO}/git/refs" -f ref="refs/tags/${tag}" -f sha="${RELEASE_COMMIT}" > /dev/null; then
+              echo "Creation failed, checking for a matching dev tag: ${tag}" >&2
+            fi
           fi
           verify_ref() {
-            test "$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '.object.sha')" = "${TAG_OBJECT}"
+            local ref
+            ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${tag}" --jq '[.ref, .object.sha] | join(" ")')"
+            if [[ "${ref}" != "refs/tags/${tag} ${TAG_OBJECT}" ]]; then
+              echo "Unexpected tag or object for ${tag}: ${ref}" >&2
+              return 1
+            fi
           }
           verify_ref
 
@@ -336,19 +348,22 @@ jobs:
             "dist/RELEASE-MANIFEST.json"
           )
 
-          gh release create "${tag}" "${flags[@]}"
           cleanup_release() {
-            if [[ "$(gh release view "${tag}" --json isDraft --jq '.isDraft')" == true ]]; then
-              gh release delete "${tag}" --yes > /dev/null 2>&1 || true
+            local draft
+            if draft="$(gh release view "${tag}" --json isDraft --jq '.isDraft')" && [[ "${draft}" == true ]]; then
+              gh release delete "${tag}" --yes > /dev/null || echo "Could not remove draft ${tag}" >&2
             fi
           }
-          trap cleanup_release ERR
-          trap 'cleanup_release; exit 130' INT
-          trap 'cleanup_release; exit 143' TERM
+
+          # Arm cleanup only for a draft we created. EXIT also catches failures inside verify_ref.
+          gh release create "${tag}" "${flags[@]}"
+          trap cleanup_release EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           gh release upload "${tag}" "${assets[@]}"
           verify_ref
           gh release edit "${tag}" "${publish_flags[@]}"
-          trap - ERR INT TERM
+          trap - EXIT INT TERM
 
           {
             printf 'Published release %s with:\n\n' "${tag}"

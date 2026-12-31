@@ -75,10 +75,20 @@ mod updates;
 mod worker;
 
 #[cfg(unix)]
+const VERSION: &str = match option_env!("SPIKE_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let paths = operation::Paths::from_env();
     let reply = match args.next().as_deref() {
+        Some("--version" | "-V") => {
+            println!("spike-apply {VERSION} ({})", env!("SPIKE_APPLY_REVISION"));
+            return std::process::ExitCode::SUCCESS;
+        }
         Some("update-status") => updates::status(&paths),
         Some("activate-coordinator") => {
             let destination = args.next().unwrap_or_default();

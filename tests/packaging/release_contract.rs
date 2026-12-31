@@ -1,6 +1,7 @@
 //! Static contracts for the tag-driven and manually retriggered Linux release workflow.
 
 const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
+const CI: &str = include_str!("../../.github/workflows/ci.yml");
 const RESOLVER: &str = include_str!("../../scripts/release_version.py");
 const PACKAGER: &str = include_str!("../../scripts/package-release.sh");
 const ENSURE_RUSTUP: &str = include_str!("../../scripts/ci-ensure-rustup.sh");
@@ -24,7 +25,16 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
         "cargo zigbuild --locked --package spike-app --package spike-apply --release --target"
     ));
     assert!(WORKFLOW.contains("actual_version=\"$(qemu-aarch64 \"${binary}\" --version)\""));
+    assert!(
+        WORKFLOW.contains(r#"coordinator_version="$(qemu-aarch64 "${coordinator}" --version)""#)
+    );
+    assert!(WORKFLOW.contains(r#"coordinator_version="$("${coordinator}" --version)""#));
     assert!(WORKFLOW.contains("test \"${actual_version}\" = \"spike ${RELEASE_VERSION}"));
+    assert!(WORKFLOW.contains(
+        r#"test "${coordinator_version}" = "spike-apply ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})""#
+    ));
+    assert!(WORKFLOW.contains("for required in spike spike-apply "));
+    assert!(CI.contains(r#"/spike-apply" --version)" = "spike-apply ${version} (${commit:0:8})""#));
     assert!(WORKFLOW.contains("readelf --program-headers"));
     assert!(WORKFLOW.contains("coordinator_headers"));
 }
@@ -71,6 +81,8 @@ fn dev_pins_both_architectures_and_creates_its_tag_only_at_publish_time() {
     assert!(publish.contains("channel: $channel"));
     assert!(publish.contains("if [[ \"${RELEASE_CHANNEL}\" == dev ]]; then"));
     assert!(publish.contains(r#"-f ref="refs/tags/${tag}" -f sha="${RELEASE_COMMIT}""#));
+    assert!(publish.contains(r#"test "${TAG_OBJECT}" = "${RELEASE_COMMIT}""#));
+    assert!(publish.contains(r#""${ref}" != "refs/tags/${tag} ${TAG_OBJECT}""#));
     assert!(publish.contains("if [[ \"${RELEASE_CHANNEL}\" != stable ]]; then"));
     assert!(publish.contains("publish_flags+=(--prerelease --latest=false)"));
 }
@@ -110,7 +122,10 @@ fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     assert!(WORKFLOW.contains("RELEASE-MANIFEST.json"));
     assert!(WORKFLOW.contains("schema_version: 1"));
     assert!(WORKFLOW.contains("and all(.artifacts[]; (.sha256 | test"));
-    assert!(WORKFLOW.contains("gh release create \"${tag}\" \"${flags[@]}\""));
+    let create = WORKFLOW
+        .find("gh release create \"${tag}\" \"${flags[@]}\"")
+        .unwrap();
+    let cleanup = WORKFLOW.find("trap cleanup_release EXIT").unwrap();
     assert!(WORKFLOW.contains("--verify-tag --draft --generate-notes"));
     let upload = WORKFLOW
         .find("gh release upload \"${tag}\" \"${assets[@]}\"")
@@ -118,8 +133,10 @@ fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     let publish = WORKFLOW
         .find("gh release edit \"${tag}\" \"${publish_flags[@]}\"")
         .unwrap();
-    assert!(upload < publish);
+    assert!(create < cleanup && cleanup < upload && upload < publish);
     assert!(WORKFLOW[upload..publish].contains("verify_ref"));
+    assert!(WORKFLOW[publish..].contains("trap - EXIT INT TERM"));
+    assert!(WORKFLOW.contains(r#""${draft}" == true"#));
     assert!(WORKFLOW.contains("publish_flags=(--draft=false)"));
     assert!(WORKFLOW.contains("gh release delete \"${tag}\" --yes"));
     assert_eq!(WORKFLOW.matches("contents: write").count(), 1);

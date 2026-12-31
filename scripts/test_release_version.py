@@ -25,11 +25,23 @@ class ReleaseVersionTests(unittest.TestCase):
             ("0.1.0-beta.2", "0.1.0-beta.2", "beta"),
             ("0.1.0-rc.1", "0.1.0-rc.1", "prerelease"),
             ("0.1.0+build-3", "0.1.0+build-3", "stable"),
+            ("0.1.0-rc--a.01b", "0.1.0-rc--a.01b", "prerelease"),
+            ("0.1.0+build--3.001", "0.1.0+build--3.001", "stable"),
+            ("0.1.0--+--", "0.1.0--+--", "prerelease"),
         ]:
             self.assertEqual(
                 resolve(package, self.commit, "tag", f"v{version}", self.now),
                 (version, channel),
             )
+
+    def test_invalid_identifiers_are_rejected_even_on_an_exact_match(self):
+        for version in [
+            "00.1.0", "0.01.0", "0.1.00", "0.1.0-", "0.1.0+",
+            "0.1.0-rc.01", "0.1.0-rc..1", "0.1.0-rc.", "0.1.0-.rc",
+            "0.1.0+build..1", "0.1.0+.build", "0.1.0+build_", "0.1.0+build.",
+        ]:
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                resolve(version, self.commit, "tag", f"v{version}", self.now)
 
     def test_cannot_override_the_version_or_supply_a_dev_tag(self):
         for mode, tag in [
