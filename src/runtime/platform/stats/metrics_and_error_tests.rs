@@ -390,7 +390,8 @@ async fn lifecycle_events_publish_connection_metadata() {
 
     let mut published = Vec::new();
     while let Ok(event) = receiver.try_recv() {
-        published.push((event.kind.clone(), event.data.clone()));
+        let event = event.control().into_owned();
+        published.push((event.kind, event.data));
     }
     assert_eq!(published.len(), 5, "{published:?}");
     assert_eq!(
@@ -425,7 +426,14 @@ async fn lifecycle_events_publish_connection_metadata() {
             ),
         ]
     );
-    assert_eq!(published[4].0, "connection.finished");
+    let finished = log.snapshot().await.2.remove(0);
+    assert_eq!(
+        published[4],
+        (
+            "connection.finished".to_owned(),
+            serde_json::to_value(finished).unwrap()
+        )
+    );
 }
 
 #[tokio::test]

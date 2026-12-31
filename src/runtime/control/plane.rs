@@ -891,7 +891,7 @@ impl ControlPlane {
 
     pub fn subscribe_events(
         &self,
-    ) -> tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>> {
+    ) -> tokio::sync::broadcast::Receiver<Arc<crate::runtime::RuntimeEvent>> {
         self.events.subscribe()
     }
 

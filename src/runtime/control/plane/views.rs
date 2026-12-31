@@ -583,7 +583,7 @@ impl ControlPlane {
         namespace: Option<&str>,
         kind: Option<&str>,
     ) -> (
-        tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
+        tokio::sync::broadcast::Receiver<Arc<crate::runtime::RuntimeEvent>>,
         u64,
         bool,
         crate::runtime::ControlEvents,

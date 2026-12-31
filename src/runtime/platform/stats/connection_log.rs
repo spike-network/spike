@@ -747,7 +747,7 @@ impl ConnectionLog {
             self.runtime_metrics
                 .record_finished_connection(record.as_ref());
             if let Some(events) = &self.events {
-                events.publish("connection.finished", record.as_ref());
+                events.publish_connection("connection.finished", record);
             }
         }
     }

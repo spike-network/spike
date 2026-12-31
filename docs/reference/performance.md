@@ -242,6 +242,24 @@ cargo bench --locked --features bench-internals --bench connection_contention
 cargo bench --locked --features bench-internals --bench hotpath -- '^connection_log_(lifecycle|recorded)/'
 ```
 
+最后一步处理 `connection.finished`。它的载荷是整条连接记录，改动前每条连接结束时都转成 JSON，但大多数事件直到
+被淘汰也没人读。改动后事件只引用连接表里那份不可变的记录，快照、SSE 或 FFI 读取时才生成 JSON。快照在释放日志锁
+之后生成载荷，不会挡住发布者。事件字段、取值和 JSON 输出不变。
+
+测量方法见下一节，改动前后交替各运行三轮，取中位数，期间没有事件订阅者。“改动前”已包含下一节的两步：
+
+| 指标 | 改动前 | 改动后 |
+|---|---:|---:|
+| 新建 SOCKS5 连接 | 6583/s | 8973/s |
+| 新建 HTTP CONNECT 连接 | 4827/s | 6958/s |
+| 小请求 | 5400/s | 6600/s |
+| 每条新 SOCKS5 连接的 CPU | 584 µs | 500 µs |
+| 新建连接测试的内存峰值 | 39 MB | 31 MB |
+| 2,000 条 SOCKS5 连接关闭后的驻留内存 | 57 MB | 37 MB |
+| 2,000 条 HTTP CONNECT 连接关闭后的驻留内存 | 60 MB | 39 MB |
+
+有订阅者时，每个订阅者读取这条事件都要生成一次 JSON，这部分 CPU 从连接结束时移到读取时，不会省掉。
+
 ## 每条连接的任务大小
 
 `async fn` 会给传入的 future 参数和正在等待的 future 各留一份空间，所以每多一层接收 future 的包装函数，状态机就

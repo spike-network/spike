@@ -1,12 +1,13 @@
 //! Bounded runtime event journal and tracing capture for the control API.
 
 use crate::runtime::{
-    CONTROL_EVENT_SCHEMA_VERSION, CONTROL_LOG_SCHEMA_VERSION, ControlEvent, ControlEventAction,
-    ControlEvents, ControlLogEntry, ControlLogs,
+    CONTROL_EVENT_SCHEMA_VERSION, CONTROL_LOG_SCHEMA_VERSION, ControlConnection, ControlEvent,
+    ControlEventAction, ControlEvents, ControlLogEntry, ControlLogs,
 };
 use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
@@ -30,13 +31,43 @@ pub(crate) struct EventFilter<'a> {
     pub exclude_logs: bool,
 }
 
+/// A journal entry. A finished connection keeps its shared record, whose JSON
+/// is built only for readers, because most entries are evicted unread.
+#[derive(Debug)]
+pub struct RuntimeEvent {
+    /// `data` stays null while `connection` holds the payload.
+    event: ControlEvent,
+    connection: Option<Arc<ControlConnection>>,
+}
+
+impl RuntimeEvent {
+    pub fn sequence(&self) -> u64 {
+        self.event.sequence
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.event.kind
+    }
+
+    /// The event as the control API reports it.
+    pub fn control(&self) -> Cow<'_, ControlEvent> {
+        match &self.connection {
+            None => Cow::Borrowed(&self.event),
+            Some(connection) => Cow::Owned(ControlEvent {
+                data: event_data(connection.as_ref()),
+                ..self.event.clone()
+            }),
+        }
+    }
+}
+
 /// Published events are immutable: the journal, broadcast subscribers, and the
 /// publisher share one allocation instead of each holding a deep copy.
 #[derive(Debug)]
 struct EventState {
     sequence: u64,
-    recent_events: VecDeque<Arc<ControlEvent>>,
-    recent_logs: VecDeque<Arc<ControlEvent>>,
+    recent_events: VecDeque<Arc<RuntimeEvent>>,
+    recent_logs: VecDeque<Arc<RuntimeEvent>>,
     evicted_events_through: u64,
     evicted_logs_through: u64,
 }
@@ -45,7 +76,7 @@ struct EventState {
 pub struct RuntimeEventLog {
     namespace: String,
     state: Mutex<EventState>,
-    sender: broadcast::Sender<Arc<ControlEvent>>,
+    sender: broadcast::Sender<Arc<RuntimeEvent>>,
     max_recent: usize,
 }
 
@@ -67,7 +98,7 @@ impl RuntimeEventLog {
         })
     }
 
-    pub(crate) fn publish<T>(&self, kind: impl Into<String>, data: T) -> Arc<ControlEvent>
+    pub(crate) fn publish<T>(&self, kind: impl Into<String>, data: T) -> Arc<RuntimeEvent>
     where
         T: Serialize,
     {
@@ -76,8 +107,25 @@ impl RuntimeEventLog {
 
     /// Publishes a payload already built by [`event_data`], so callers can
     /// serialize borrowed fields before moving them elsewhere.
-    pub(crate) fn publish_value(&self, kind: impl Into<String>, data: Value) -> Arc<ControlEvent> {
-        let kind = kind.into();
+    pub(crate) fn publish_value(&self, kind: impl Into<String>, data: Value) -> Arc<RuntimeEvent> {
+        self.publish_event(kind.into(), data, None)
+    }
+
+    /// Publishes a connection record without serializing it.
+    pub(crate) fn publish_connection(
+        &self,
+        kind: impl Into<String>,
+        connection: Arc<ControlConnection>,
+    ) -> Arc<RuntimeEvent> {
+        self.publish_event(kind.into(), Value::Null, Some(connection))
+    }
+
+    fn publish_event(
+        &self,
+        kind: String,
+        data: Value,
+        connection: Option<Arc<ControlConnection>>,
+    ) -> Arc<RuntimeEvent> {
         let metadata = classify_event(&kind, &data);
         let mut event = ControlEvent {
             event_namespace: self.namespace.clone(),
@@ -97,19 +145,19 @@ impl RuntimeEventLog {
         state.sequence = state.sequence.saturating_add(1);
         event.sequence = state.sequence;
         event.occurred_at_unix_ms = unix_time_ms();
-        let event = Arc::new(event);
-        if event.kind == "log" {
+        let event = Arc::new(RuntimeEvent { event, connection });
+        if event.kind() == "log" {
             state.recent_logs.push_back(Arc::clone(&event));
             while state.recent_logs.len() > self.max_recent {
                 if let Some(evicted) = state.recent_logs.pop_front() {
-                    state.evicted_logs_through = evicted.sequence;
+                    state.evicted_logs_through = evicted.sequence();
                 }
             }
         } else {
             state.recent_events.push_back(Arc::clone(&event));
             while state.recent_events.len() > self.max_recent {
                 if let Some(evicted) = state.recent_events.pop_front() {
-                    state.evicted_events_through = evicted.sequence;
+                    state.evicted_events_through = evicted.sequence();
                 }
             }
         }
@@ -160,9 +208,11 @@ impl RuntimeEventLog {
             .iter()
             .rev()
             .filter(|event| {
-                (event.kind == "script.logbook" || (!logbook_only && event.kind == "script.log"))
+                (event.kind() == "script.logbook"
+                    || (!logbook_only && event.kind() == "script.log"))
                     && script.is_none_or(|name| {
                         event
+                            .event
                             .data
                             .get("script")
                             .and_then(Value::as_str)
@@ -170,7 +220,7 @@ impl RuntimeEventLog {
                     })
             })
             .take(limit.clamp(1, 1_000))
-            .map(|event| ControlEvent::clone(event))
+            .map(|event| event.control().into_owned())
             .collect::<Vec<_>>();
         events.reverse();
         ControlEvents {
@@ -181,7 +231,7 @@ impl RuntimeEventLog {
             oldest_sequence: state
                 .recent_events
                 .front()
-                .map_or(state.sequence, |event| event.sequence),
+                .map_or(state.sequence, |event| event.sequence()),
             next_sequence: state.sequence,
             truncated: false,
             events,
@@ -235,10 +285,10 @@ impl RuntimeEventLog {
             && category.is_none_or(|category| category != "log");
         let oldest_sequence = [
             include_events
-                .then(|| state.recent_events.front().map(|event| event.sequence))
+                .then(|| state.recent_events.front().map(|event| event.sequence()))
                 .flatten(),
             include_logs
-                .then(|| state.recent_logs.front().map(|event| event.sequence))
+                .then(|| state.recent_logs.front().map(|event| event.sequence()))
                 .flatten(),
         ]
         .into_iter()
@@ -251,32 +301,24 @@ impl RuntimeEventLog {
         let event_start = if include_events {
             state
                 .recent_events
-                .partition_point(|event| event.sequence <= after)
+                .partition_point(|event| event.sequence() <= after)
         } else {
             state.recent_events.len()
         };
         let log_start = if include_logs {
             state
                 .recent_logs
-                .partition_point(|event| event.sequence <= after)
+                .partition_point(|event| event.sequence() <= after)
         } else {
             state.recent_logs.len()
         };
-        let matches = |event: &&ControlEvent| {
-            kind.is_none_or(|kind| event.kind == kind)
-                && category.is_none_or(|category| event.category == category)
-                && severity.is_none_or(|severity| event.severity == severity)
+        let matches = |event: &&Arc<RuntimeEvent>| {
+            kind.is_none_or(|kind| event.kind() == kind)
+                && category.is_none_or(|category| event.event.category == category)
+                && severity.is_none_or(|severity| event.event.severity == severity)
         };
-        let events = state
-            .recent_events
-            .range(event_start..)
-            .map(Arc::as_ref)
-            .filter(matches);
-        let logs = state
-            .recent_logs
-            .range(log_start..)
-            .map(Arc::as_ref)
-            .filter(matches);
+        let events = state.recent_events.range(event_start..).filter(matches);
+        let logs = state.recent_logs.range(log_start..).filter(matches);
         // Initial reads select the latest page backwards; cursor reads select
         // the first page forwards. Neither path sorts or allocates all matches.
         let (mut events, has_more) = if after == 0 {
@@ -287,20 +329,26 @@ impl RuntimeEventLog {
         if after == 0 {
             events.reverse();
         }
+        let sequence = state.sequence;
+        drop(state);
         let next_sequence = if after > 0 && has_more {
-            events.last().map_or(after, |event| event.sequence)
+            events.last().map_or(after, |event| event.sequence())
         } else {
-            state.sequence
+            sequence
         };
         ControlEvents {
             event_namespace: self.namespace.clone(),
             schema_version: CONTROL_EVENT_SCHEMA_VERSION,
             ok: true,
-            sequence: state.sequence,
+            sequence,
             oldest_sequence,
             next_sequence,
             truncated,
-            events,
+            // Building the payloads must not hold up publishers.
+            events: events
+                .iter()
+                .map(|event| event.control().into_owned())
+                .collect(),
         }
     }
 
@@ -321,10 +369,10 @@ impl RuntimeEventLog {
             && category.is_none_or(|category| category != "log");
         let oldest_sequence = [
             include_events
-                .then(|| state.recent_events.front().map(|event| event.sequence))
+                .then(|| state.recent_events.front().map(|event| event.sequence()))
                 .flatten(),
             include_logs
-                .then(|| state.recent_logs.front().map(|event| event.sequence))
+                .then(|| state.recent_logs.front().map(|event| event.sequence()))
                 .flatten(),
         ]
         .into_iter()
@@ -340,13 +388,13 @@ impl RuntimeEventLog {
             .filter(|_| include_events)
             .chain(state.recent_logs.iter().filter(|_| include_logs))
             .filter(|event| {
-                event.sequence > after
-                    && kind.is_none_or(|kind| event.kind == kind)
-                    && category.is_none_or(|category| event.category == category)
-                    && severity.is_none_or(|severity| event.severity == severity)
+                event.sequence() > after
+                    && kind.is_none_or(|kind| event.kind() == kind)
+                    && category.is_none_or(|category| event.event.category == category)
+                    && severity.is_none_or(|severity| event.event.severity == severity)
             })
             .collect::<Vec<_>>();
-        matching.sort_unstable_by_key(|event| event.sequence);
+        matching.sort_unstable_by_key(|event| event.sequence());
         let start = if after == 0 {
             matching.len().saturating_sub(limit)
         } else {
@@ -357,7 +405,7 @@ impl RuntimeEventLog {
             .into_iter()
             .skip(start)
             .take(limit)
-            .map(|event| ControlEvent::clone(event))
+            .map(|event| event.control().into_owned())
             .collect::<Vec<_>>();
         let next_sequence = if has_more {
             events.last().map_or(after, |event| event.sequence)
@@ -395,20 +443,20 @@ impl RuntimeEventLog {
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<ControlEvent>> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<RuntimeEvent>> {
         self.sender.subscribe()
     }
 
     /// The next event about task `id` whose kind is one of `kinds`.
     #[cfg(test)]
     pub(crate) async fn next_task_event(
-        events: &mut broadcast::Receiver<Arc<ControlEvent>>,
+        events: &mut broadcast::Receiver<Arc<RuntimeEvent>>,
         id: u64,
         kinds: &[&str],
-    ) -> Arc<ControlEvent> {
+    ) -> Arc<RuntimeEvent> {
         loop {
             let event = events.recv().await.expect("task events were lost");
-            if kinds.contains(&event.kind.as_str()) && event.data["id"] == id {
+            if kinds.contains(&event.kind()) && event.control().data["id"] == id {
                 return event;
             }
         }
@@ -424,24 +472,24 @@ impl RuntimeEventLog {
 }
 
 fn merge_event_page<'a>(
-    left: impl Iterator<Item = &'a ControlEvent>,
-    right: impl Iterator<Item = &'a ControlEvent>,
+    left: impl Iterator<Item = &'a Arc<RuntimeEvent>>,
+    right: impl Iterator<Item = &'a Arc<RuntimeEvent>>,
     limit: usize,
     descending: bool,
-) -> (Vec<ControlEvent>, bool) {
+) -> (Vec<Arc<RuntimeEvent>>, bool) {
     let mut left = left.peekable();
     let mut right = right.peekable();
     let mut page = Vec::new();
     while page.len() < limit {
         let take_left = match (left.peek(), right.peek()) {
-            (Some(left), Some(right)) if descending => left.sequence > right.sequence,
-            (Some(left), Some(right)) => left.sequence <= right.sequence,
+            (Some(left), Some(right)) if descending => left.sequence() > right.sequence(),
+            (Some(left), Some(right)) => left.sequence() <= right.sequence(),
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => break,
         };
         if let Some(event) = if take_left { left.next() } else { right.next() } {
-            page.push(event.clone());
+            page.push(Arc::clone(event));
         }
     }
     let has_more = !descending && (left.peek().is_some() || right.peek().is_some());
@@ -867,7 +915,7 @@ mod tests {
             );
         }
         assert_eq!(journal.snapshot(0, 1, None).events[0].kind, "log");
-        for cursor in [0, first.sequence] {
+        for cursor in [0, first.sequence()] {
             let page = journal.snapshot_filtered(
                 cursor,
                 1,
@@ -877,9 +925,9 @@ mod tests {
                 },
             );
             assert!(!page.truncated);
-            assert_eq!(page.oldest_sequence, first.sequence);
+            assert_eq!(page.oldest_sequence, first.sequence());
             assert_eq!(page.events.len(), 1);
-            assert_eq!(page.events[0].sequence, second.sequence);
+            assert_eq!(page.events[0].sequence, second.sequence());
             assert_eq!(page.next_sequence, page.sequence);
         }
     }
@@ -890,7 +938,7 @@ mod tests {
         let new = super::RuntimeEventLog::new(64);
         assert_ne!(old.namespace(), new.namespace());
         let event = new.publish("fixture", serde_json::json!({}));
-        assert_eq!(event.event_namespace, new.namespace());
+        assert_eq!(event.control().event_namespace, new.namespace());
         assert_eq!(new.snapshot(0, 1, None).event_namespace, new.namespace());
         assert_eq!(new.logs(0, 1).event_namespace, new.namespace());
         assert_eq!(new.resolve_cursor(100000, None), (0, true));
@@ -913,7 +961,7 @@ mod tests {
             }
         });
         for sequence in 1..=2000 {
-            assert_eq!(receiver.try_recv().unwrap().sequence, sequence);
+            assert_eq!(receiver.try_recv().unwrap().sequence(), sequence);
         }
     }
 
@@ -937,6 +985,40 @@ mod tests {
 
     use super::*;
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn connection_records_are_shared_until_a_reader_needs_their_json() {
+        let journal = RuntimeEventLog::new(64);
+        let mut receiver = journal.subscribe();
+        let expected = serde_json::json!({
+            "id": 7,
+            "peer": "127.0.0.1:10000",
+            "host": "example.test",
+            "port": 443,
+            "policy": "DIRECT",
+            "kind": "connect",
+            "ok": true,
+            "started_unix_ms": 1,
+            "duration_ms": 2,
+            "upload_bytes": 3,
+            "download_bytes": 4,
+        });
+        let record: Arc<ControlConnection> =
+            Arc::new(serde_json::from_value(expected.clone()).unwrap());
+        let event = journal.publish_connection("connection.finished", Arc::clone(&record));
+        assert!(event.event.data.is_null());
+        assert!(Arc::ptr_eq(event.connection.as_ref().unwrap(), &record));
+
+        let received = receiver.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&event, &received));
+        assert_eq!(received.control().data, expected);
+        for page in [
+            journal.snapshot(0, 1, None),
+            journal.snapshot(0, 1, Some("connection.finished")),
+        ] {
+            assert_eq!(page.events, [received.control().into_owned()]);
+        }
+    }
 
     #[test]
     fn snapshots_are_bounded_ordered_and_filterable() {
@@ -1067,7 +1149,7 @@ mod tests {
         let retained_operation = log.snapshot(0, 10, Some("runtime.reloaded"));
         assert_eq!(
             retained_operation.events,
-            vec![ControlEvent::clone(&operation)]
+            vec![operation.control().into_owned()]
         );
         assert!(!retained_operation.truncated);
 

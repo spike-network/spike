@@ -402,8 +402,8 @@ async fn independent_refresh_joins_manual_all_and_scheduler_and_coalesces_after_
     .await;
     let mut successes = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if event.kind == "provider.refresh-succeeded" {
-            successes.push(event);
+        if event.kind() == "provider.refresh-succeeded" {
+            successes.push(event.control().into_owned());
         }
     }
     assert_eq!(

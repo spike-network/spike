@@ -66,7 +66,7 @@ pub(super) enum ControlStreamMode {
 }
 
 pub(super) struct ControlStreamState {
-    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
+    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::RuntimeEvent>>,
     floor: u64,
     kind: Option<String>,
     mode: ControlStreamMode,
@@ -115,7 +115,7 @@ pub(super) fn control_plane_stream(
 }
 
 pub(super) fn control_stream_response(
-    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>,
+    receiver: tokio::sync::broadcast::Receiver<Arc<crate::runtime::RuntimeEvent>>,
     after: u64,
     reset: bool,
     snapshot: crate::runtime::ControlEvents,
@@ -164,14 +164,18 @@ pub(super) fn control_stream_response(
             loop {
                 match state.receiver.recv().await {
                     Ok(event) => {
-                        if event.sequence <= state.floor {
+                        if event.sequence() <= state.floor {
                             continue;
                         }
-                        state.floor = event.sequence;
-                        if state.kind.as_deref().is_some_and(|kind| event.kind != kind) {
+                        state.floor = event.sequence();
+                        if state
+                            .kind
+                            .as_deref()
+                            .is_some_and(|kind| event.kind() != kind)
+                        {
                             continue;
                         }
-                        if let Some(event) = sse_event(&event, state.mode) {
+                        if let Some(event) = sse_event(&event.control(), state.mode) {
                             return Some((Ok::<_, Infallible>(event), state));
                         }
                     }

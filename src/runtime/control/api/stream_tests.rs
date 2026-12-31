@@ -90,7 +90,7 @@ async fn replay_case(count: u64, capacity: usize, filter: Option<&str>, logs: bo
     // Final marker is published after HTTP headers guarantee stream creation.
     let marker = journal.publish(if logs { "log" } else { "selected" },
         serde_json::json!({ "level": "info", "target": "fixture", "message": "marker", "fields": {} }));
-    let frames = read_through(&mut response, marker.sequence).await;
+    let frames = read_through(&mut response, marker.sequence()).await;
     let ids: Vec<u64> = frames
         .iter()
         .flat_map(|frame| frame.lines())
@@ -101,10 +101,10 @@ async fn replay_case(count: u64, capacity: usize, filter: Option<&str>, logs: bo
         "duplicate or out-of-order events"
     );
     if capacity >= count as usize + 20 {
-        let expected: Vec<_> = (2..=marker.sequence)
+        let expected: Vec<_> = (2..=marker.sequence())
             .filter(|id| {
                 filter.is_none_or(|kind| kind == "log" || id.is_multiple_of(2))
-                    || *id == marker.sequence
+                    || *id == marker.sequence()
             })
             .collect();
         assert_eq!(ids, expected, "retained backlog must be complete");
@@ -112,7 +112,7 @@ async fn replay_case(count: u64, capacity: usize, filter: Option<&str>, logs: bo
     } else {
         assert!(frames[1].contains("event: gap"));
         assert!(frames[1].contains("history_evicted"));
-        assert_eq!(*ids.last().unwrap(), marker.sequence);
+        assert_eq!(*ids.last().unwrap(), marker.sequence());
         assert!(ids.windows(2).all(|pair| pair[0] + 1 == pair[1]));
     }
 }

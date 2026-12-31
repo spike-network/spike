@@ -211,7 +211,7 @@ impl<T> Response<T> {
 }
 
 struct RuntimeState {
-    event_receiver: Option<broadcast::Receiver<Arc<spike_core::runtime::ControlEvent>>>,
+    event_receiver: Option<broadcast::Receiver<Arc<spike_core::runtime::RuntimeEvent>>>,
     refresh_receiver: Option<watch::Receiver<spike_core::runtime::RefreshRevisions>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -441,7 +441,7 @@ impl SpikeRuntime {
         let result = self.executor.block_on(async {
             match tokio::time::timeout(timeout, receiver.recv()).await {
                 Ok(Ok(event)) => {
-                    serde_json::to_value(event.as_ref()).context("serialize runtime event")
+                    serde_json::to_value(event.control()).context("serialize runtime event")
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                     Err(anyhow!("runtime event reader lagged by {skipped} events"))

@@ -1325,7 +1325,7 @@ pub mod bench {
         runtime: tokio::runtime::Runtime,
         log: Arc<ConnectionLog>,
         recorded: bool,
-        _subscriber: Option<tokio::sync::broadcast::Receiver<Arc<crate::runtime::ControlEvent>>>,
+        _subscriber: Option<tokio::sync::broadcast::Receiver<Arc<crate::runtime::RuntimeEvent>>>,
     }
 
     impl ConnectionLifecycleFixture {

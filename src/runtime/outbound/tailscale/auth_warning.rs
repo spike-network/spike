@@ -219,6 +219,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
+                .control()
+                .into_owned()
         };
         let event = next().await;
         assert_eq!(event.kind, "tailscale.auth-warning");

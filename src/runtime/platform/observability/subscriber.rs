@@ -179,7 +179,7 @@ mod tests {
 
         assert!(slot.load_full().is_none());
         assert!(weak.upgrade().is_none());
-        assert_eq!(receiver.try_recv().unwrap().kind, "log");
+        assert_eq!(receiver.try_recv().unwrap().kind(), "log");
         assert!(matches!(
             receiver.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Closed)
@@ -284,7 +284,7 @@ mod tests {
             Err(tokio::sync::broadcast::error::TryRecvError::Closed)
         ));
         second.publish("mock-ready", serde_json::Value::Null);
-        assert_eq!(new_receiver.try_recv().unwrap().kind, "mock-ready");
+        assert_eq!(new_receiver.try_recv().unwrap().kind(), "mock-ready");
         drop(second);
         drop(new_binding);
         assert!(matches!(

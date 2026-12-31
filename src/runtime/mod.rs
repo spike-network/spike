@@ -287,6 +287,7 @@ pub use limits::{
     MAX_CONFIGURED_TIMEOUT, RuntimeLimits,
 };
 pub use listen::{ListenPlan, UnsafeListenerConfiguration};
+pub use observability::events::RuntimeEvent;
 pub use observability::refresh::RefreshRevisions;
 pub use observability::subscriber::LogFormat;
 pub use outbound::wireguard::editor::{
