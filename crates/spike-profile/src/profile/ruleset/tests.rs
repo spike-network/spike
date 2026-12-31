@@ -1774,3 +1774,20 @@ fn geosite_url_can_name_a_local_database() {
     assert_eq!(report.rules.len(), 4);
     assert!(collect_remote_rulesets(&profile, Duration::from_secs(300)).is_empty());
 }
+
+#[test]
+fn set_members_take_the_policy_unless_they_are_final_rules() {
+    for (body, expected) in [
+        ("DOMAIN,mock.example.test", "DOMAIN,mock.example.test,Proxy"),
+        (
+            "IP-CIDR,192.0.2.0/24,no-resolve",
+            "IP-CIDR,192.0.2.0/24,Proxy,no-resolve",
+        ),
+        ("FINAL,DIRECT", "FINAL,DIRECT"),
+        (" final", "final"),
+        ("FINA", "FINA,Proxy"),
+        ("ééé", "ééé,Proxy"),
+    ] {
+        assert_eq!(format_set_body_line(body, "Proxy"), expected);
+    }
+}

@@ -280,11 +280,11 @@ pub fn parse_rule_line(raw: &str) -> Result<ParsedRule, String> {
     let mut core: Vec<&str> = Vec::new();
 
     for part in parts.iter().skip(1) {
-        let port_comparison =
-            matches!(
+        let port_comparison = matches!(part.trim().as_bytes(), [b'>', b'=', ..] | [b'<', b'=', ..])
+            && matches!(
                 rtype.to_ascii_uppercase().as_str(),
                 "SRC-PORT" | "IN-PORT" | "DEST-PORT"
-            ) && matches!(part.trim().as_bytes(), [b'>', b'=', ..] | [b'<', b'=', ..]);
+            );
         if port_comparison {
             core.push(part);
         } else if let Some((k, v)) = part.split_once('=')
@@ -1021,12 +1021,12 @@ fn collect_invalid_patterns(
     let Some(value) = value else {
         return;
     };
-    let rule_type = rule_type.to_ascii_uppercase();
-    if rule_type == "DOMAIN-REGEX" {
+    let is_type = |name: &str| rule_type.eq_ignore_ascii_case(name);
+    if is_type("DOMAIN-REGEX") {
         messages.extend(domain_regex_error(value));
         return;
     }
-    if rule_type == "GEOSITE" {
+    if is_type("GEOSITE") {
         if depth > 0 {
             messages.push("GEOSITE cannot be used inside AND, OR or NOT".into());
         } else if let Err(message) = geosite_category(value) {
@@ -1034,7 +1034,7 @@ fn collect_invalid_patterns(
         }
         return;
     }
-    if depth >= 16 || !matches!(rule_type.as_str(), "AND" | "OR" | "NOT") {
+    if depth >= 16 || !["AND", "OR", "NOT"].into_iter().any(is_type) {
         return;
     }
     for child in split_logical_children(value) {

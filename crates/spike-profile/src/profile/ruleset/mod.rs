@@ -949,12 +949,12 @@ fn record_source_reference(
 
 fn propagate_set_extended_matching(rules: &mut [ExpandedRule]) {
     let any_child_enables_it = rules.iter().any(|expanded| {
-        supports_extended_matching(&expanded.rule)
-            && expanded
-                .rule
-                .flags
-                .iter()
-                .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+        expanded
+            .rule
+            .flags
+            .iter()
+            .any(|flag| flag.eq_ignore_ascii_case("extended-matching"))
+            && supports_extended_matching(&expanded.rule)
     });
     if !any_child_enables_it {
         return;
@@ -1653,7 +1653,11 @@ fn expand_payload(
 /// POLICY position, so every later field of the member stays a parameter.
 fn format_set_body_line(body: &str, policy: &str) -> String {
     let body = body.trim();
-    if body.to_ascii_uppercase().starts_with("FINAL") {
+    if body
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"FINAL"))
+    {
         return body.to_string();
     }
     match split_rule_csv(body) {
