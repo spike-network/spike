@@ -11,6 +11,21 @@ use serde_json::{Value, json};
 use common::*;
 
 #[test]
+fn disabled_subscription_has_a_distinct_result_without_a_service_transition() {
+    let fixture = transaction_fixture();
+    stage_subscription_download(&fixture);
+    fs::write(fixture.path("etc/scripts/update-subscription.sh"),
+        "#!/bin/sh\nmkdir \"$SPIKE_SUBSCRIPTION_STAGE/state\"\necho disabled > \"$SPIKE_SUBSCRIPTION_STAGE/state/last_result\"\n").unwrap();
+    let id = submit(&fixture, "subscription", Some("mock_subscription"));
+    let status = fixture.terminal(&id);
+    assert_eq!(status["result"], "succeeded");
+    assert_eq!(status["subscription_result"], "disabled");
+    assert_eq!(status["action_taken"], "none");
+    assert!(!fixture.path("init.log").exists());
+    assert_eq!(fixture.reply(&["history"], 0)["operations"][0], status);
+}
+
+#[test]
 fn subscription_worker_stays_finishing_until_the_cache_commit_is_durable() {
     let fixture = transaction_fixture();
     stage_subscription_download(&fixture);
@@ -30,12 +45,14 @@ fn subscription_worker_stays_finishing_until_the_cache_commit_is_durable() {
     let id = submit(&fixture, "subscription", Some("mock_subscription"));
     let status = fixture.wait(&id, |_| fixture.path("cache-commit-entered").exists());
     assert_eq!(status["phase"], "finishing");
+    assert!(status.get("subscription_result").is_none());
     assert_eq!(status["result"], "running");
     let state = fixture.path("state-root/subscriptions/mock_subscription");
     assert!(!state.join("update_operation_id").exists());
     fs::write(fixture.path("release-cache-commit"), "").unwrap();
     let status = fixture.terminal(&id);
     assert_eq!(status["result"], "succeeded");
+    assert_eq!(status["subscription_result"], "updated");
     assert_eq!(
         fs::read_to_string(state.join("update_operation_id"))
             .unwrap()
@@ -131,6 +148,7 @@ fn subscription_retry_finishes_a_legacy_snapshot_without_running_a_transition() 
         let recovered = fixture.terminal(&run());
         assert_eq!(recovered["result"], "succeeded");
         assert_eq!(recovered["action_taken"], "none");
+        assert_eq!(recovered["subscription_result"], "replayed");
         for (key, value) in [
             ("rollback_operation_id", "100-1\n"),
             ("previous.conf", "mock-before-rollback"),
@@ -230,6 +248,7 @@ fn subscription_retry_can_project_success_after_terminal_write_failure() {
     let result = fixture.terminal(&id);
     assert_eq!(result["result"], "succeeded");
     assert_eq!(result["action_taken"], "none");
+    assert_eq!(result["subscription_result"], "replayed");
     let record = fixture.path(&format!("operations/{id}/state.json"));
     let original = fs::read_to_string(&record).unwrap();
     assert_eq!(

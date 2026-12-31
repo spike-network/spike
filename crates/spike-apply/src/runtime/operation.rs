@@ -115,6 +115,8 @@ pub(crate) struct Record {
     pub(crate) result: ResultState,
     pub(crate) message: String,
     pub(crate) action_taken: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subscription_result: Option<String>,
     pub(crate) started_at: u64,
     pub(crate) updated_at: u64,
 }

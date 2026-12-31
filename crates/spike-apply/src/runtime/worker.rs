@@ -59,6 +59,7 @@ pub(crate) fn submit(paths: &Paths, action: &str, argument: &str) -> Reply {
         result: ResultState::Running,
         message: "Operation queued".into(),
         action_taken: "none".into(),
+        subscription_result: None,
         started_at,
         updated_at: started_at,
     };

@@ -160,6 +160,10 @@ impl<'a> Session<'a> {
         self.host.core_wait_ready()
     }
 
+    pub(crate) fn set_subscription_result(&mut self, result: &str) {
+        self.record.subscription_result = Some(result.into());
+    }
+
     pub(crate) fn apply_with_subscription_commit(
         &mut self,
         commit_dir: PathBuf,
@@ -897,6 +901,7 @@ impl<'a> Session<'a> {
                     result: ResultState::Failed,
                     message: String::new(),
                     action_taken: "recover".into(),
+                    subscription_result: None,
                     started_at: journal.started,
                     updated_at: epoch(),
                 };
@@ -1027,6 +1032,7 @@ mod tests {
             result: ResultState::Running,
             message: "mock-queued".into(),
             action_taken: "none".into(),
+            subscription_result: None,
             started_at: 1,
             updated_at: 1,
         };
@@ -1085,6 +1091,7 @@ mod tests {
             result: ResultState::Running,
             message: "mock-queued".into(),
             action_taken: "none".into(),
+            subscription_result: None,
             started_at: 1,
             updated_at: 1,
         };

@@ -58,7 +58,11 @@ fn project_history(paths: &Paths, limit: usize) -> io::Result<Vec<Record>> {
 }
 
 pub(crate) fn project(paths: &Paths, id: &str) -> io::Result<Record> {
-    project_with_lease(paths, id, || lease::owns_live_lease(&paths.run, id))
+    let mut record = project_with_lease(paths, id, || lease::owns_live_lease(&paths.run, id))?;
+    if record.result != ResultState::Succeeded {
+        record.subscription_result = None;
+    }
+    Ok(record)
 }
 
 fn project_with_lease(
@@ -139,6 +143,7 @@ mod tests {
             result: ResultState::Running,
             message: "mock-waiting".into(),
             action_taken: "start".into(),
+            subscription_result: None,
             started_at: 100,
             updated_at: 100,
         };

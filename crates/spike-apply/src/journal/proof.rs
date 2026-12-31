@@ -36,6 +36,7 @@ pub(crate) fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Re
             "The previous subscription state was finalized; the runtime was not applied again",
         );
         result.action_taken = "none".into();
+        result.subscription_result = Some("replayed".into());
         return Some(result);
     }
     core_outcome(paths, record)

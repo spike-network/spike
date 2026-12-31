@@ -106,6 +106,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
             .message("Reading the staged subscription result failed")?
     };
     if result == "disabled" && !rollback {
+        session.set_subscription_result("disabled");
         session.terminal(
             "committed",
             ResultState::Succeeded,
@@ -119,6 +120,7 @@ pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String
         "unchanged" if !rollback => None,
         _ => return Err("Invalid staged subscription result".into()),
     };
+    session.set_subscription_result(&result);
     let target = root.join(&name);
     let selected = replacement.as_deref().unwrap_or(&target);
     let mut content = read_regular(selected).message("Reading subscription content failed")?;
@@ -258,6 +260,10 @@ fn replay_from(session: &mut Session<'_>, argument: &str, baseline: &Path) -> Re
         read_line(&state.join(marker)).is_ok_and(|value| value == intent.operation_id);
     let retry =
         !already_finalized && session.action() == record.action && argument == intent.section;
+    if retry {
+        session.set_subscription_result("replayed");
+        session.progress("finishing", "Finalizing the previous subscription state")?;
+    }
     let finalized = (|| -> io::Result<()> {
         if retry {
             let receipt = json!({
