@@ -40,6 +40,22 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
 }
 
 #[test]
+fn every_target_ships_with_the_default_allocator_and_with_mimalloc() {
+    assert!(WORKFLOW.contains(r#"for suffix in "" -mimalloc; do"#));
+    assert!(WORKFLOW.contains("features=(--features spike-app/mimalloc)"));
+    assert!(WORKFLOW.contains(r#""\"allocator\": \"${allocator}\"" <<< "${api_info}""#));
+    let publish = WORKFLOW.split_once("  publish:\n").unwrap().1;
+    for target in ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] {
+        for target in [target.to_owned(), format!("{target}-mimalloc")] {
+            let archive = format!("spike-v${{RELEASE_VERSION}}-{target}.tar.gz\"\n");
+            assert!(publish.contains(&format!(" \"{archive}")), "{target}");
+            assert!(publish.contains(&format!(" \"dist/{archive}")), "{target}");
+            assert!(publish.contains(&format!(" \"{target}\"")), "{target}");
+        }
+    }
+}
+
+#[test]
 fn ensure_rustup_bootstraps_missing_toolchains_for_self_hosted_runners() {
     for required in [
         "CARGO_HOME",

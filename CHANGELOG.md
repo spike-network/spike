@@ -7,6 +7,13 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Added
 
+- Linux releases offer a second archive for each architecture, with a target
+  ending in `-mimalloc`. It replaces the musl allocator with mimalloc, which
+  makes new connections cheaper and keeps more memory after a burst. The
+  default archives keep their names and allocator. `spike api-info` reports
+  `allocator`, and `spike-apply` updates an engine to the same variant. Source
+  builds select it with the `mimalloc` feature of `spike-app`.
+
 - WireGuard and Tailscale sections accept `peer-passthrough-ports`, a
   comma-separated list of ports and ranges (for example `22, 8000-8003`). With
   WireGuard peer access on macOS, peer connections to these ports reach the

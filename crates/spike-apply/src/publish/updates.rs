@@ -36,10 +36,15 @@ impl Product {
         }
     }
 
-    pub(crate) fn target(self) -> Option<&'static str> {
+    /// Core updates keep the allocator of the installed engine.
+    pub(crate) fn target(self, paths: &Paths) -> Option<String> {
+        let native = release::target();
         match self {
-            Self::Core | Self::Apply => release::target(),
-            Self::Luci => Some("luci-all"),
+            Self::Core if release::uses_mimalloc(&paths.binary) => {
+                native.map(|target| format!("{target}-mimalloc"))
+            }
+            Self::Core | Self::Apply => native.map(Into::into),
+            Self::Luci => Some("luci-all".into()),
         }
     }
 
@@ -279,7 +284,11 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
 
 fn discover(session: &Session<'_>, checks: &mut [(Product, Check)]) -> io::Result<()> {
     let product = checks[0].0;
-    let target = product.target().ok_or(io::ErrorKind::Unsupported)?;
+    let targets = checks
+        .iter()
+        .map(|(kind, _)| kind.target(session.paths()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(io::ErrorKind::Unsupported)?;
     let dir = session.work_path("core");
     let transfer = Transfer::new()?;
     let listing = dir.join("releases.json");
@@ -304,15 +313,16 @@ fn discover(session: &Session<'_>, checks: &mut [(Product, Check)]) -> io::Resul
             let Some(version) = entry.tag_name.strip_prefix('v') else {
                 continue;
             };
-            if entry.draft || !entry.installable(product, &product.package(version, target)) {
+            if entry.draft {
                 continue;
             }
-            for (kind, result) in checks.iter_mut() {
+            for ((kind, result), target) in checks.iter_mut().zip(&targets) {
                 let Ok(parsed) = kind.allowed(&result.channel, version) else {
                     continue;
                 };
                 if entry.prerelease != Some(!parsed.pre.is_empty())
                     || !newer(&parsed, &result.latest)
+                    || !entry.installable(*kind, &kind.package(version, target))
                 {
                     continue;
                 }

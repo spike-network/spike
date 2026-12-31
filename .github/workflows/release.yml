@@ -84,7 +84,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: validate
     runs-on: [self-hosted, Linux, X64, "${{ matrix.runner }}"]
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -143,62 +143,82 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl'
         run: cargo install --locked cargo-zigbuild --version 0.23.0
 
+      # Two variants per target. The -mimalloc one only replaces the allocator.
       - name: Build and verify static binaries
         shell: bash
         run: |
-          if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
-            cargo zigbuild --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}"
-          else
-            cargo build --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}"
-          fi
+          for suffix in "" -mimalloc; do
+            features=()
+            allocator=system
+            if [[ -n "${suffix}" ]]; then
+              features=(--features spike-app/mimalloc)
+              allocator=mimalloc
+            fi
+            if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
+              cargo zigbuild --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}" "${features[@]}"
+            else
+              cargo build --locked --package spike-app --package spike-apply --release --target "${RUST_TARGET}" "${features[@]}"
+            fi
 
-          binary="target/${RUST_TARGET}/release/spike"
-          coordinator="target/${RUST_TARGET}/release/spike-apply"
-          if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
-            aarch64-linux-gnu-strip "${binary}" "${coordinator}"
-            actual_version="$(qemu-aarch64 "${binary}" --version)"
-            coordinator_version="$(qemu-aarch64 "${coordinator}" --version)"
-          else
-            strip "${binary}" "${coordinator}"
-            actual_version="$("${binary}" --version)"
-            coordinator_version="$("${coordinator}" --version)"
-          fi
-          test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
-          test "${coordinator_version}" = "spike-apply ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
-          program_headers="$(readelf --program-headers "${binary}")"
-          coordinator_headers="$(readelf --program-headers "${coordinator}")"
-          if [[ "${program_headers}" == *INTERP* || "${coordinator_headers}" == *INTERP* ]]; then
-            echo "expected static musl binaries" >&2
-            exit 1
-          fi
-          file "${binary}" "${coordinator}"
+            # The next variant builds to the same path.
+            staged="target/release-set/${RUST_TARGET}${suffix}"
+            mkdir -p "${staged}"
+            cp "target/${RUST_TARGET}/release/spike" "target/${RUST_TARGET}/release/spike-apply" "${staged}/"
+            binary="${staged}/spike"
+            coordinator="${staged}/spike-apply"
+            if [[ "${RUST_TARGET}" == "aarch64-unknown-linux-musl" ]]; then
+              aarch64-linux-gnu-strip "${binary}" "${coordinator}"
+              actual_version="$(qemu-aarch64 "${binary}" --version)"
+              api_info="$(qemu-aarch64 "${binary}" api-info)"
+              coordinator_version="$(qemu-aarch64 "${coordinator}" --version)"
+            else
+              strip "${binary}" "${coordinator}"
+              actual_version="$("${binary}" --version)"
+              api_info="$("${binary}" api-info)"
+              coordinator_version="$("${coordinator}" --version)"
+            fi
+            test "${actual_version}" = "spike ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
+            test "${coordinator_version}" = "spike-apply ${RELEASE_VERSION} (${RELEASE_COMMIT:0:8})"
+            grep -F "\"allocator\": \"${allocator}\"" <<< "${api_info}" > /dev/null
+            program_headers="$(readelf --program-headers "${binary}")"
+            coordinator_headers="$(readelf --program-headers "${coordinator}")"
+            if [[ "${program_headers}" == *INTERP* || "${coordinator_headers}" == *INTERP* ]]; then
+              echo "expected static musl binaries" >&2
+              exit 1
+            fi
+            file "${binary}" "${coordinator}"
+          done
 
-      - name: Build deterministic release archive
+      - name: Build deterministic release archives
         shell: bash
         run: |
           mkdir -p dist
-          scripts/package-release.sh \
-            "target/${RUST_TARGET}/release/spike" \
-            "${RUST_TARGET}" \
-            "${RELEASE_VERSION}" \
-            "${RELEASE_TAG}" \
-            "${RELEASE_COMMIT}" \
-            dist
+          for target in "${RUST_TARGET}" "${RUST_TARGET}-mimalloc"; do
+            scripts/package-release.sh \
+              "target/release-set/${target}/spike" \
+              "${target}" \
+              "${RELEASE_VERSION}" \
+              "${RELEASE_TAG}" \
+              "${RELEASE_COMMIT}" \
+              dist
 
-          archive="dist/spike-v${RELEASE_VERSION}-${RUST_TARGET}.tar.gz"
-          package="spike-v${RELEASE_VERSION}-${RUST_TARGET}"
-          test -s "${archive}"
-          archive_entries="$(tar --list --gzip --file "${archive}")"
-          for required in spike spike-apply README.md README.zh-CN.md VERSION docs/guides/release.md; do
-            grep -Fx "${package}/${required}" <<< "${archive_entries}" > /dev/null
+            package="spike-v${RELEASE_VERSION}-${target}"
+            archive="dist/${package}.tar.gz"
+            test -s "${archive}"
+            archive_entries="$(tar --list --gzip --file "${archive}")"
+            for required in spike spike-apply README.md README.zh-CN.md VERSION docs/guides/release.md; do
+              grep -Fx "${package}/${required}" <<< "${archive_entries}" > /dev/null
+            done
+            tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${target}" > /dev/null
           done
-          tar --extract --gzip --to-stdout --file "${archive}" "${package}/VERSION" | grep -Fx "target=${RUST_TARGET}" > /dev/null
 
       - name: Upload immutable build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-${{ matrix.target }}
-          path: dist/spike-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.tar.gz
+          path: |
+            dist/spike-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.tar.gz
+            dist/spike-v${{ needs.validate.outputs.version }}-${{ matrix.target }}-mimalloc.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -243,7 +263,9 @@ jobs:
         run: |
           archives=(
             "spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl-mimalloc.tar.gz"
             "spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl-mimalloc.tar.gz"
           )
           test "$(find dist -maxdepth 1 -type f -name '*.tar.gz' | wc -l)" -eq "${#archives[@]}"
           for archive in "${archives[@]}"; do
@@ -255,18 +277,14 @@ jobs:
             sha256sum "${archives[@]}" > SHA256SUMS
             sha256sum --check SHA256SUMS
 
-            x86_sha="$(sha256sum "${archives[0]}" | cut -d ' ' -f1)"
-            arm_sha="$(sha256sum "${archives[1]}" | cut -d ' ' -f1)"
+            # Updaters need exactly one artifact for each target.
             jq -n \
+              --rawfile sums SHA256SUMS \
               --arg tag "${RELEASE_TAG}" \
               --arg version "${RELEASE_VERSION}" \
               --arg channel "${RELEASE_CHANNEL}" \
               --arg commit "${RELEASE_COMMIT}" \
               --arg source_date_epoch "${SOURCE_DATE_EPOCH}" \
-              --arg x86_file "${archives[0]}" \
-              --arg x86_sha "${x86_sha}" \
-              --arg arm_file "${archives[1]}" \
-              --arg arm_sha "${arm_sha}" \
               '{
                 schema_version: 1,
                 tag: $tag,
@@ -275,15 +293,10 @@ jobs:
                 commit: $commit,
                 source_date_epoch: ($source_date_epoch | tonumber),
                 artifacts: [
-                  {
-                    target: "x86_64-unknown-linux-musl",
-                    filename: $x86_file,
-                    sha256: $x86_sha
-                  },
-                  {
-                    target: "aarch64-unknown-linux-musl",
-                    filename: $arm_file,
-                    sha256: $arm_sha
+                  $sums | rtrimstr("\n") | split("\n")[] | split("  ") | {
+                    target: (.[1] | ltrimstr("spike-v" + $version + "-") | rtrimstr(".tar.gz")),
+                    filename: .[1],
+                    sha256: .[0]
                   }
                 ]
               }' > RELEASE-MANIFEST.json
@@ -295,7 +308,12 @@ jobs:
                 and .tag == $tag
                 and .version == $version
                 and .commit == $commit
-                and (.artifacts | length == 2)
+                and ([.artifacts[].target] == [
+                  "x86_64-unknown-linux-musl",
+                  "x86_64-unknown-linux-musl-mimalloc",
+                  "aarch64-unknown-linux-musl",
+                  "aarch64-unknown-linux-musl-mimalloc"
+                ])
                 and all(.artifacts[]; (.sha256 | test("^[0-9a-f]{64}$")))' \
               RELEASE-MANIFEST.json > /dev/null
           )
@@ -345,7 +363,9 @@ jobs:
           fi
           assets=(
             "dist/spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "dist/spike-v${RELEASE_VERSION}-x86_64-unknown-linux-musl-mimalloc.tar.gz"
             "dist/spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "dist/spike-v${RELEASE_VERSION}-aarch64-unknown-linux-musl-mimalloc.tar.gz"
             "dist/SHA256SUMS"
             "dist/RELEASE-MANIFEST.json"
           )

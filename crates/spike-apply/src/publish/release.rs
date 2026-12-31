@@ -108,12 +108,12 @@ pub(crate) fn verified_archive(
         Product::Apply => "Coordinator download or release verification failed",
     };
     product.validate(version)?;
-    let target = product.target().ok_or(error)?;
+    let target = product.target(session.paths()).ok_or(error)?;
     let repo = product.repo();
     let dir = session.work_path("core");
     directory(&dir).message(error)?;
     let transfer = Transfer::new().message(error)?;
-    let package = product.package(version, target);
+    let package = product.package(version, &target);
     let filename = format!("{package}.tar.gz");
     let tag = format!("v{version}");
     session.progress(
@@ -158,7 +158,7 @@ pub(crate) fn verified_archive(
         )
         .message(error)?;
     let release_manifest: Manifest = decode(&manifest).message(error)?;
-    let expected = artifact(&release_manifest, &tag, version, target, &filename).ok_or(error)?;
+    let expected = artifact(&release_manifest, &tag, version, &target, &filename).ok_or(error)?;
     let url = if transfer.mirror {
         let browser = archive_asset.browser_download_url.as_deref().ok_or(error)?;
         if browser != format!("https://github.com/{repo}/releases/download/{tag}/{filename}") {
@@ -458,6 +458,14 @@ pub(crate) fn binary_version(binary: &Path) -> io::Result<String> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(version.into())
+}
+
+/// Engines released before the choice existed do not name their allocator.
+pub(crate) fn uses_mimalloc(binary: &Path) -> bool {
+    crate::probe::output(binary, "api-info")
+        .ok()
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output).ok())
+        .is_some_and(|info| info["allocator"] == "mimalloc")
 }
 
 pub(crate) fn target() -> Option<&'static str> {

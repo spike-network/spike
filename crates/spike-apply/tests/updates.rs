@@ -194,6 +194,46 @@ fn independent_discovery_uses_applied_proxy_then_direct_and_never_network_on_sta
 }
 
 #[test]
+fn a_mimalloc_engine_is_only_offered_mimalloc_builds() {
+    let f = updates_fixture();
+    f.script(
+        "mock-binary",
+        r#"
+        case "$1" in
+            --version) echo 'spike 0.1.0 (mock-old)' ;;
+            api-info) echo '{"allocator":"mimalloc"}' ;;
+            *) exit 2 ;;
+        esac
+    "#,
+    );
+    let mut both = release("spike", "0.1.5");
+    let mut asset = both["assets"][1].clone();
+    asset["name"] = json!(
+        asset["name"]
+            .as_str()
+            .unwrap()
+            .replace("-musl", "-musl-mimalloc")
+    );
+    asset["url"] = json!(asset["url"].as_str().unwrap().replace("/2", "/3"));
+    both["assets"].as_array_mut().unwrap().push(asset);
+    fs::write(
+        f.path("spike"),
+        json!([
+            release("spike", "0.2.0"),
+            both,
+            release("spike", "0.3.0-beta.1")
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let op = submit(&f, "check-updates", None);
+    assert_eq!(f.terminal(&op)["result"], "succeeded");
+    let data = f.reply(&["update-status"], 0);
+    assert_eq!(data["core"]["latest"], "0.1.5");
+    assert_eq!(data["apply"]["latest"], "0.3.0-beta.1");
+}
+
+#[test]
 fn interrupted_check_keeps_the_cache_and_stops_before_direct_retry_or_next_product() {
     let f = updates_fixture();
     let first = submit(&f, "check-updates", None);

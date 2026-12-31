@@ -50,7 +50,7 @@ action: reject
 
 ## 安装 Spike
 
-**Linux 预编译包。** 从[同一个 GitHub 发布版本](https://github.com/spike-network/spike/releases)下载适合 x86_64 或 aarch64 的压缩包和 `SHA256SUMS`。先[校验压缩包](docs/guides/release.md#下载与验证)，解压后把 `spike` 放进 `PATH` 包含的目录。随包提供的 `spike-apply` 用于 OpenWrt 软件包集成。
+**Linux 预编译包。** 从[同一个 GitHub 发布版本](https://github.com/spike-network/spike/releases)下载适合 x86_64 或 aarch64 的压缩包和 `SHA256SUMS`。先[校验压缩包](docs/guides/release.md#下载与验证)，解压后把 `spike` 放进 `PATH` 包含的目录。随包提供的 `spike-apply` 用于 OpenWrt 软件包集成。文件名带 `-mimalloc` 的压缩包新建连接更快，流量高峰过后占用的内存更多，可先看[两者的对比](docs/guides/release.md#选择内存分配器)再选。
 
 稳定版使用 `vX.Y.Z`。GitHub 会将测试版（`vX.Y.Z-beta.N`）和带时间戳的开发版标为预发布。运行 `spike --version` 可核对[版本号和提交](docs/guides/release.md#发布通道)。
 

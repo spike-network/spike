@@ -22,7 +22,9 @@ minimum payload contract for optional capabilities and let thin clients fail
 visibly instead of guessing support from missing fields.
 
 `spike api-info` prints the same discovery schema for the local binary, without
-loading a Profile, creating runtime directories or contacting a daemon. It does
+loading a Profile, creating runtime directories or contacting a daemon. It adds
+`allocator`, which is `mimalloc` for the Linux build of that name and `system`
+otherwise; `GET /spike/api` has no such field. The command does
 not describe an already-running process: query that process's `GET /spike/api`
 separately, particularly while replacing its executable during an upgrade.
 

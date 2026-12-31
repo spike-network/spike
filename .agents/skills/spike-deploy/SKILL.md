@@ -41,7 +41,7 @@ Do not treat macOS TUN, desktop system proxy integration, Kubernetes manifests, 
 
 Resolve each requested component to an exact version before installing. Use `v` on GitHub tags and omit it in coordinator arguments. Stable selects final releases. Beta also includes non-development prereleases. Dev uses `X.Y.Z-YYYYMMDDhhmmss-<sha8>` in UTC+8 and accepts older minute stamps. Compare base versions first, then timestamps. Equal timestamps have no hash-based ordering. Manual requires an exact version and skips discovery.
 
-The Linux archive for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` contains both `spike` and `spike-apply`. A Linux service upgrade normally needs only `spike`. The OpenWrt coordinator has its own installed version. LuCI has a separate repository, version and `luci-all` archive. Never infer that all three should move together.
+The Linux archive for `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` contains both `spike` and `spike-apply`. The same targets with a `-mimalloc` suffix differ only in the allocator. Keep the installed variant, which `spike api-info` reports as `allocator`, unless the user asks to switch. A Linux service upgrade normally needs only `spike`. The OpenWrt coordinator has its own installed version. LuCI has a separate repository, version and `luci-all` archive. Never infer that all three should move together.
 
 ## OpenWrt online updates
 

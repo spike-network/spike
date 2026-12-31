@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+mod allocator;
 mod control_commands;
 mod diagnostics_cli;
 mod embedded;
@@ -1261,6 +1262,7 @@ enum FlushCmd {
 }
 
 fn main() -> ExitCode {
+    allocator::configure();
     match run() {
         Ok(code) => code,
         Err(err) => {
@@ -1312,10 +1314,10 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
     };
     match command {
         Commands::ApiInfo => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&spike_control_types::ControlApiInfo::current())?
-            );
+            let mut info = serde_json::to_value(spike_control_types::ControlApiInfo::current())?;
+            // Not part of the control API. Updates read it to keep the installed allocator.
+            info["allocator"] = allocator::NAME.into();
+            println!("{}", serde_json::to_string_pretty(&info)?);
             Ok(ExitCode::SUCCESS)
         }
         Commands::Parse {

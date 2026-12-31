@@ -65,9 +65,13 @@ fn make_core_release(fixture: &Fixture, trusted: bool) {
 }
 
 fn make_core_release_with_control(fixture: &Fixture, trusted: bool, features: &str) {
+    make_core_release_for("", fixture, trusted, features);
+}
+
+fn make_core_release_for(variant: &str, fixture: &Fixture, trusted: bool, features: &str) {
     use sha2::{Digest, Sha256};
 
-    let target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+    let target = format!("{}-unknown-linux-musl{variant}", std::env::consts::ARCH);
     let package = format!("spike-v9.8.7-{target}");
     let filename = format!("{package}.tar.gz");
     let release = fixture.path("mock-release");
@@ -153,6 +157,35 @@ fn preparation_is_non_disruptive_and_install_does_not_redownload() {
     assert_ne!(bytes(&fixture, "bin/mock-binary"), old);
     assert_eq!(bytes(&fixture, "state/core/spike.rollback"), old);
     assert_eq!(fixture.reply(&["update-status"], 0)["core"]["prepared"], "");
+}
+
+#[test]
+fn core_updates_keep_the_installed_allocator() {
+    for (installed, variant, result) in [
+        ("mimalloc", "-mimalloc", "succeeded"),
+        ("mimalloc", "", "failed"),
+        ("system", "-mimalloc", "failed"),
+    ] {
+        let info = format!(
+            r#"{{"ok":true,"minimum_supported_api_version":1,"api_version":1,"allocator":"{installed}","features":{{"local_client_config":1,"runtime_precondition":1}}}}"#
+        );
+        let f = transaction_fixture();
+        f.script(
+            "mock-binary",
+            &format!(
+                r#"
+                case "${{1:-}}" in
+                    --version) echo 'spike 9.8.6 (mock-old)' ;;
+                    api-info) echo '{info}' ;;
+                    *) exit 2 ;;
+                esac
+            "#
+            ),
+        );
+        make_core_release_for(variant, &f, true, &info);
+        let state = f.terminal(&submit(&f, "core-prepare", Some("9.8.7")));
+        assert_eq!(state["result"], result, "{installed}{variant}: {state}");
+    }
 }
 
 #[test]

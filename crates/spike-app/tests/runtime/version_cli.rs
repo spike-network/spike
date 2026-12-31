@@ -44,6 +44,12 @@ fn api_info_reports_local_capabilities_without_runtime_side_effects() {
     let info: spike_control_types::ControlApiInfo = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(info, spike_control_types::ControlApiInfo::current());
     assert_eq!(info.features["client_policy_read_lease"], 1);
+    let local: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let replaced = cfg!(all(feature = "mimalloc", target_os = "linux"));
+    assert_eq!(
+        local["allocator"],
+        if replaced { "mimalloc" } else { "system" }
+    );
     assert!(
         !root.exists(),
         "offline discovery must not create runtime files"

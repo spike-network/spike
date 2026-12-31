@@ -64,7 +64,9 @@ in the first terminal to stop Spike, or keep it running to [try a reload](#inspe
 the same [GitHub release](https://github.com/spike-network/spike/releases).
 [Verify the archive](docs/guides/release.md#下载与验证) before extracting it.
 Put the extracted `spike` binary on your `PATH`. The companion `spike-apply`
-is for OpenWrt package integration.
+is for OpenWrt package integration. Archives ending in `-mimalloc` open new
+connections faster and keep more memory after a burst;
+[compare the two](docs/guides/release.md#选择内存分配器) before choosing one.
 
 Stable builds use `vX.Y.Z`. GitHub marks beta builds (`vX.Y.Z-beta.N`) and
 timestamped development builds as prereleases. Run `spike --version` to

@@ -17,6 +17,8 @@ path = "src/main.rs"
 default = ["jq-rewrite", "scripting"]
 bench-internals = ["spike-core/bench-internals"]
 jq-rewrite = ["spike-core/jq-rewrite"]
+# Linux only; other platforms keep their system allocator.
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
 scripting = ["spike-core/scripting"]
 interop-tests = ["spike-core/interop-tests"]
 interop-standard-proxy = ["interop-tests", "spike-core/interop-standard-proxy"]
@@ -64,6 +66,14 @@ tokio = { version = "1", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, optional = true, features = [
+  "no_thp",
+] }
+libmimalloc-sys = { version = "0.1.49", optional = true, features = [
+  "extended",
+] }
 
 [build-dependencies]
 brotli = "9"
