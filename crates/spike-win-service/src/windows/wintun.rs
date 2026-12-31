@@ -120,8 +120,6 @@ pub struct Adapter {
     api: &'static Api,
     handle: AdapterHandle,
     luid: u64,
-    /// Stopped first on drop, so the session ends before the adapter closes.
-    pub(super) bridge: Option<super::bridge::Bridge>,
 }
 
 // SAFETY: the adapter handle is only used under the service's session lock.
@@ -149,12 +147,7 @@ impl Adapter {
         unsafe { (api.GetAdapterLUID)(handle, &mut luid) };
         // SAFETY: the union holds a plain 64-bit value.
         let luid = unsafe { luid.Value };
-        Ok(Self {
-            api,
-            handle,
-            luid,
-            bridge: None,
-        })
+        Ok(Self { api, handle, luid })
     }
 
     pub fn luid(&self) -> u64 {
@@ -180,9 +173,7 @@ impl Adapter {
 
 impl Drop for Adapter {
     fn drop(&mut self) {
-        self.bridge = None;
-        // SAFETY: the bridge and its session are gone; the adapter is closed
-        // once.
+        // SAFETY: the owner has stopped the session and this is the only handle.
         unsafe { (self.api.CloseAdapter)(self.handle) };
     }
 }

@@ -3,8 +3,7 @@
 //! owned by the connection that prepared it, and it is torn down when that
 //! connection closes for any reason.
 
-use super::bridge::Bridge;
-use super::wintun::Adapter;
+use super::bridge::BridgedAdapter;
 use super::{Security, last_error, log, net, owned, registry, wide};
 use crate::plan::{ADAPTER_NAME, TunPlan};
 use crate::protocol::{
@@ -46,28 +45,26 @@ const MAX_CONNECTIONS: usize = 16;
 pub(super) struct WindowsPlatform;
 
 impl Platform for WindowsPlatform {
-    type Adapter = Adapter;
+    type Adapter = BridgedAdapter;
 
     fn physical(&mut self, plan: &TunPlan) -> Result<Physical> {
         net::physical(plan)
     }
-    fn open_adapter(&mut self, plan: &TunPlan) -> Result<Adapter> {
-        let adapter = Adapter::create()?;
+    fn open_adapter(&mut self, plan: &TunPlan) -> Result<Self::Adapter> {
+        let adapter = BridgedAdapter::create()?;
         net::configure_adapter(adapter.luid(), plan)?;
         Ok(adapter)
     }
-    fn adapter_luid(&self, adapter: &Adapter) -> u64 {
+    fn adapter_luid(&self, adapter: &Self::Adapter) -> u64 {
         adapter.luid()
     }
-    fn bridge(&mut self, adapter: &mut Adapter, client: u64) -> Result<u64> {
-        let (bridge, pipe) = Bridge::start(adapter, client as usize as HANDLE)?;
-        adapter.bridge = Some(bridge);
-        Ok(pipe)
+    fn bridge(&mut self, adapter: &mut Self::Adapter, client: u64) -> Result<u64> {
+        adapter.connect(client as usize as HANDLE)
     }
-    fn bridge_alive(&self, adapter: &Adapter) -> bool {
-        adapter.bridge.as_ref().is_some_and(Bridge::alive)
+    fn bridge_alive(&self, adapter: &Self::Adapter) -> bool {
+        adapter.alive()
     }
-    fn adapter_configured(&mut self, adapter: &Adapter, plan: &TunPlan) -> Result<bool> {
+    fn adapter_configured(&mut self, adapter: &Self::Adapter, plan: &TunPlan) -> Result<bool> {
         net::adapter_configured(adapter.luid(), plan)
     }
     fn routes(&mut self) -> Result<Vec<Route>> {
@@ -122,6 +119,12 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn stop_accepting(&self) {
+        self.stopping.store(true, Ordering::Release);
+        // Unblock the pending synchronous accept.
+        let _ = File::options().read(true).write(true).open(PIPE_NAME);
+    }
 }
 
 pub(super) struct Server {
@@ -144,7 +147,7 @@ impl Server {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("control-accept".into())
-                .spawn(move || accept(first, &shared))?
+                .spawn(move || shared.accept(first))?
         };
         Ok(Self {
             shared,
@@ -154,9 +157,7 @@ impl Server {
 
     /// Stops listening and restores the network.
     pub(super) fn shutdown(mut self) -> Result<()> {
-        self.shared.stopping.store(true, Ordering::Release);
-        // Unblocks the pending accept.
-        let _ = File::options().read(true).write(true).open(PIPE_NAME);
+        self.shared.stop_accepting();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -196,78 +197,80 @@ fn instance(first: bool) -> Result<OwnedHandle> {
     )
 }
 
-fn accept(mut listening: OwnedHandle, shared: &Arc<Shared>) {
-    loop {
-        // SAFETY: a synchronous pipe instance; blocks until a client opens it.
-        let connected = unsafe { ConnectNamedPipe(listening.as_raw_handle(), std::ptr::null_mut()) } != 0
-            // SAFETY: read right after the failed call.
-            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-        if shared.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let next = loop {
-            match instance(false) {
-                Ok(next) => break next,
-                Err(error) => {
-                    log::error(format_args!("{error:#}"));
-                    std::thread::sleep(Duration::from_secs(1));
-                    if shared.stopping.load(Ordering::Acquire) {
-                        return;
+impl Shared {
+    fn accept(self: Arc<Self>, mut listening: OwnedHandle) {
+        loop {
+            // SAFETY: a synchronous pipe instance; blocks until a client opens it.
+            let connected = unsafe { ConnectNamedPipe(listening.as_raw_handle(), std::ptr::null_mut()) } != 0
+                // SAFETY: read right after the failed call.
+                || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            if self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let next = loop {
+                match instance(false) {
+                    Ok(next) => break next,
+                    Err(error) => {
+                        log::error(format_args!("{error:#}"));
+                        std::thread::sleep(Duration::from_secs(1));
+                        if self.stopping.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
                 }
+            };
+            let connection = std::mem::replace(&mut listening, next);
+            if !connected || self.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                if connected {
+                    self.connections.fetch_sub(1, Ordering::AcqRel);
+                }
+                continue;
             }
-        };
-        let connection = std::mem::replace(&mut listening, next);
-        if !connected || shared.connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-            if connected {
-                shared.connections.fetch_sub(1, Ordering::AcqRel);
+            let worker = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("control".into())
+                .spawn(move || {
+                    worker.serve(connection);
+                    worker.connections.fetch_sub(1, Ordering::AcqRel);
+                });
+            if spawned.is_err() {
+                self.connections.fetch_sub(1, Ordering::AcqRel);
             }
-            continue;
-        }
-        let worker = shared.clone();
-        let spawned = std::thread::Builder::new()
-            .name("control".into())
-            .spawn(move || {
-                serve(connection, &worker);
-                worker.connections.fetch_sub(1, Ordering::AcqRel);
-            });
-        if spawned.is_err() {
-            shared.connections.fetch_sub(1, Ordering::AcqRel);
         }
     }
-}
 
-fn serve(pipe: OwnedHandle, shared: &Shared) {
-    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-    let caller = authorize(&pipe);
-    let mut stream = File::from(pipe);
-    loop {
-        let response = match read_message::<Request>(&mut stream) {
-            Ok(Some(request)) => handle(request, id, &caller, shared),
-            Ok(None) => break,
-            Err(error) => {
-                let response = Response::from(ServiceError::new(
-                    ErrorKind::InvalidRequest,
-                    format!("{error:#}"),
-                ));
-                let _ = write_message(&mut stream, &response);
+    fn serve(&self, pipe: OwnedHandle) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let caller = authorize(&pipe);
+        let mut stream = File::from(pipe);
+        loop {
+            let response = match read_message::<Request>(&mut stream) {
+                Ok(Some(request)) => handle(request, id, &caller, self),
+                Ok(None) => break,
+                Err(error) => {
+                    let response = Response::from(ServiceError::new(
+                        ErrorKind::InvalidRequest,
+                        format!("{error:#}"),
+                    ));
+                    let _ = write_message(&mut stream, &response);
+                    break;
+                }
+            };
+            if write_message(&mut stream, &response).is_err() {
                 break;
             }
-        };
-        if write_message(&mut stream, &response).is_err() {
-            break;
         }
-    }
-    let mut state = shared.lock();
-    if state.owner.as_ref().is_some_and(|(owner, _)| *owner == id) {
-        // The adapter closes with the session even when restore fails; the
-        // journal stays and the next Prepare, Stop or service start retries.
-        let (_, mut session) = state.owner.take().expect("owned session");
-        match session.stop(&mut WindowsPlatform) {
-            Ok(()) => log::info("TUN session ended because the application disconnected"),
-            Err(error) => log::error(format_args!(
-                "TUN restore after disconnect failed: {error:#}"
-            )),
+        let mut state = self.lock();
+        if state.owner.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            // The adapter closes with the session even when restore fails; the
+            // journal stays and the next Prepare, Stop or service start retries.
+            let (_, mut session) = state.owner.take().expect("owned session");
+            match session.stop(&mut WindowsPlatform) {
+                Ok(()) => log::info("TUN session ended because the application disconnected"),
+                Err(error) => log::error(format_args!(
+                    "TUN restore after disconnect failed: {error:#}"
+                )),
+            }
         }
     }
 }

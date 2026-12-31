@@ -38,7 +38,37 @@ const READ_CHUNK: usize = 64 * 1024;
 
 type Direction = fn(&Session, &OwnedHandle, &OwnedHandle) -> Result<()>;
 
-pub(super) struct Bridge {
+pub(super) struct BridgedAdapter {
+    // Fields drop in declaration order. Join the packet threads and end their
+    // Wintun session before the adapter handle closes.
+    bridge: Option<Bridge>,
+    adapter: Adapter,
+}
+
+impl BridgedAdapter {
+    pub(super) fn create() -> Result<Self> {
+        Ok(Self {
+            bridge: None,
+            adapter: Adapter::create()?,
+        })
+    }
+
+    pub(super) fn luid(&self) -> u64 {
+        self.adapter.luid()
+    }
+
+    pub(super) fn connect(&mut self, process: HANDLE) -> Result<u64> {
+        let (bridge, pipe) = Bridge::start(&self.adapter, process)?;
+        self.bridge = Some(bridge);
+        Ok(pipe)
+    }
+
+    pub(super) fn alive(&self) -> bool {
+        self.bridge.as_ref().is_some_and(Bridge::alive)
+    }
+}
+
+struct Bridge {
     quit: Arc<OwnedHandle>,
     alive: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -47,7 +77,7 @@ pub(super) struct Bridge {
 impl Bridge {
     /// Starts the bridge and returns the application's pipe end, already a
     /// handle in `process`.
-    pub(super) fn start(adapter: &Adapter, process: HANDLE) -> Result<(Self, u64)> {
+    fn start(adapter: &Adapter, process: HANDLE) -> Result<(Self, u64)> {
         let name = format!(
             r"\\.\pipe\spike-tun-packets-{}-{:016x}",
             std::process::id(),
@@ -137,7 +167,7 @@ impl Bridge {
         Ok((bridge, target as usize as u64))
     }
 
-    pub(super) fn alive(&self) -> bool {
+    fn alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
 }
