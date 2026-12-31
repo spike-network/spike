@@ -1587,7 +1587,11 @@ fn apply_tracks_ruleset_siblings_root_fallback_and_external_dependencies() {
         "[Rule]\n#!include parts/mock.conf\n",
     )
     .unwrap();
-    fs::write(parts.join("mock.conf"), "RULE-SET,rules.list,DIRECT\n").unwrap();
+    fs::write(
+        parts.join("mock.conf"),
+        "[Rule]\nRULE-SET,rules.list,DIRECT\n",
+    )
+    .unwrap();
     let fallback = profiles.join("rules.list");
     let sibling = parts.join("rules.list");
     fs::write(&fallback, "DOMAIN,example.test\n").unwrap();
@@ -1612,7 +1616,7 @@ fn apply_tracks_ruleset_siblings_root_fallback_and_external_dependencies() {
     fs::write(&external, "DOMAIN,example.test\n").unwrap();
     fs::write(
         parts.join("mock.conf"),
-        format!("RULE-SET,{},DIRECT\n", external.display()),
+        format!("[Rule]\nRULE-SET,{},DIRECT\n", external.display()),
     )
     .unwrap();
     apply("apply", "reload");
