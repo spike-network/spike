@@ -50,6 +50,10 @@ spike doctor -f /config/profile.conf --gateway --json
 读取原因。关闭时 interfaces/client_cidrs 为空、client_restriction=disabled；未挂载且尚无失败
 时 gateway 仍可为 null。事件为 `gateway.changed` 和 `gateway.change-failed`。
 
+桌面端运行中挂载 TUN 后，`gateway.capture_ipv6_enabled` 反映已挂载设备是否捕获 IPv6。
+仅修改 Profile 而尚未重新挂载时，仍报告原设备的能力。卸载成功后不再报告该设备的捕获能力。
+此字段独立于网关的 IPv4 客户端准入。
+
 MAC 仅查询网关物理接口上的现有同二层 IPv4 邻居：macOS 读取 sysctl ARP 表，过滤接口、
 到期/拒绝标志和不完整地址；Windows 读取 `GetIpNetTable2`，接受 Probe/Delay/Stale/Reachable/Permanent 且
 非 IsUnreachable 的记录。未知、歧义、失效条目保持未知，不主动 ARP 或发网络请求。

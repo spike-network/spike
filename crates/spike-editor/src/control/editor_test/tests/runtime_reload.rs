@@ -19,6 +19,7 @@ async fn managed_gateway_errors_remain_observable_and_disable_does_not_read_dirt
     assert!(status.last_error.unwrap().contains("attached managed TUN"));
     assert_eq!(plane.status().revision, revision);
     let snapshot = plane.current();
+    let original = std::fs::read(&fixture.active).unwrap();
     let config =
         crate::runtime::capture::gateway::GatewayRuntimeConfig::new(Default::default(), [])
             .with_helper_tun_plan(Some(crate::runtime::EmbeddedTunPlan {
@@ -33,6 +34,15 @@ async fn managed_gateway_errors_remain_observable_and_disable_does_not_read_dirt
                 )
                 .unwrap(),
             }));
+    // A plan without its pre-capture DNS snapshot cannot be published.
+    assert!(
+        plane
+            .set_embedded_tun_gateway(Some(config.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(plane.status().revision, revision);
+    assert_eq!(plane.status().gateway.unwrap().capture_ipv6_enabled, None);
     config.enable_managed_gateway();
     plane
         .transparent
@@ -51,6 +61,10 @@ async fn managed_gateway_errors_remain_observable_and_disable_does_not_read_dirt
     config.enable_managed_gateway();
     assert!(plane.set_embedded_tun_gateway(None).await.is_err());
     assert!(!config.managed_gateway_enabled());
+    assert_eq!(plane.status().gateway.unwrap().capture_ipv6_enabled, None);
+    std::fs::write(&fixture.active, original).unwrap();
+    plane.set_embedded_tun_gateway(None).await.unwrap();
+    assert!(plane.status().gateway.is_none());
 }
 
 #[tokio::test]

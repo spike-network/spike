@@ -16,11 +16,7 @@ impl ControlPlane {
         if plan.is_none() && (error.is_some() || self.transparent.gateway_config().is_some()) {
             plan = GatewayPlan::compile(&snapshot.profile, &GatewayConfig::default()).ok();
         }
-        if let Some(plan) = &mut plan {
-            plan.capture_ipv6_enabled = self.transparent.capture_ipv6_enabled;
-            plan.last_error = error;
-        }
-        plan
+        plan.map(|plan| plan.with_runtime_status(self.transparent.capture_ipv6_enabled, error))
     }
 
     /// Change admission on an already attached host-owned TUN, without restarting Core.

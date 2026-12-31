@@ -468,6 +468,17 @@ impl GatewayPlan {
         })
     }
 
+    pub(crate) fn with_runtime_status(
+        mut self,
+        startup_capture_ipv6: Option<bool>,
+        last_error: Option<String>,
+    ) -> Self {
+        // A hot attachment has no startup device. Keep the active snapshot's family.
+        self.capture_ipv6_enabled = startup_capture_ipv6.or(self.capture_ipv6_enabled);
+        self.last_error = last_error;
+        self
+    }
+
     pub fn summary_lines(&self) -> Vec<String> {
         vec![
             format!("gateway.forwarding={}", self.forwarding_enabled),
@@ -538,11 +549,14 @@ pub(crate) struct GatewayRuntimePolicy {
 
 impl GatewayRuntimePolicy {
     pub(crate) fn activate(profile: &Profile, config: &GatewayRuntimeConfig) -> Result<Self> {
-        let capture_restart_required = match config.helper_tun_plan() {
+        let attached = config.helper_tun_plan();
+        let capture_restart_required = match attached {
             Some(plan) => plan.capture_changed(profile)?,
             None => false,
         };
-        let plan = GatewayPlan::compile(profile, &config.policy)?;
+        let mut plan = GatewayPlan::compile(profile, &config.policy)?;
+        // Reloading the Profile does not reconfigure the host's attached device.
+        plan.capture_ipv6_enabled = attached.map(|tun| tun.ipv6_address.is_some());
         let addresses = if_addrs::get_if_addrs().context("enumerate local gateway interfaces")?;
         let available = addresses
             .iter()
@@ -1355,6 +1369,32 @@ mod tests {
                 .unwrap()
                 .capture_restart_required()
         );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn managed_capture_ipv6_tracks_the_attached_plan_until_replaced() {
+        let plain = GatewayRuntimeConfig::new(GatewayConfig::default(), []);
+        let v4 = profile("ipv6-vif=off");
+        let v6 = profile("ipv6-vif=always");
+        for (active, edited, enabled) in [(&v4, &v6, false), (&v6, &v4, true)] {
+            let tun = EmbeddedTunPlan::compile(active, "mock-lan".into()).unwrap();
+            let config = plain.clone().with_helper_tun_plan(Some(tun));
+            let policy = GatewayRuntimePolicy::activate(active, &config).unwrap();
+            let plan = policy.effective_plan().with_runtime_status(None, None);
+            assert_eq!(plan.capture_ipv6_enabled, Some(enabled));
+            assert!(!plan.ipv6_forwarding_enabled);
+
+            let reloaded = GatewayRuntimePolicy::activate(edited, &config).unwrap();
+            assert!(reloaded.capture_restart_required());
+            let status = reloaded.effective_plan().with_runtime_status(None, None);
+            assert_eq!(status.capture_ipv6_enabled, Some(enabled));
+        }
+        let plain = GatewayRuntimePolicy::activate(&v6, &plain).unwrap();
+        for startup in [None, Some(false), Some(true)] {
+            let status = plain.effective_plan().with_runtime_status(startup, None);
+            assert_eq!(status.capture_ipv6_enabled, startup);
+        }
     }
 
     #[test]
