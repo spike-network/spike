@@ -322,9 +322,9 @@ strip = true
 opt-level = "s"
 panic = "abort"
 
-# The TUN TCP path and data-plane protocol/crypto/decompression hot paths are
-# optimised for speed (enabling loop vectorisation and unrolling); everything
-# else stays size-optimised.
+# The TUN TCP path, data-plane protocol/crypto/decompression hot paths and
+# rule set loading (spike-profile) are optimised for speed (enabling loop
+# vectorisation and unrolling); everything else stays size-optimised.
 [profile.release.package.spike-core]
 opt-level = 3
 
@@ -344,6 +344,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.spike-snell]
+opt-level = 3
+
+[profile.release.package.spike-profile]
 opt-level = 3
 
 [profile.release.package.blake2]
