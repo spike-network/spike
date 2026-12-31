@@ -212,52 +212,29 @@ impl<'a> Session<'a> {
 
     pub(crate) fn capture_recover(&mut self) -> Step<()> {
         let effective = self.host.paths.etc.join(crate::check_root::EFFECTIVE);
-        let failure = if !self
+        if !self
             .host
             .pids()
             .message("Reading Spike process state failed")?
             .is_empty()
         {
-            "Spike must be stopped before capture recovery"
-        } else if read_regular(&effective).is_err() {
-            "No effective Profile is available for capture recovery"
-        } else {
-            self.record.action_taken = "recover".into();
-            self.progress(
-                "recovering_capture",
-                "Recovering owner-scoped capture resources",
-            )?;
-            if self.host.capture_recover(&effective).is_ok() {
-                self.terminal(
-                    "committed",
-                    ResultState::Succeeded,
-                    "Capture recovery completed",
-                );
-                return Ok(());
-            }
-            "Capture recovery failed"
-        };
-        // Capture recovery never prepares a candidate. Its legacy failure
-        // path restores the applied files and schedules without restarting.
-        let uci = self.baseline.join("active.uci");
-        let restored = self
-            .progress(
-                "rolling_back",
-                "Restoring the last known good configuration",
-            )
-            .is_ok()
-            && read_regular(&uci).is_ok()
-            && self.restore_files(&self.baseline, true).is_ok()
-            && self.host.sync_subscriptions(&uci).is_ok();
-        let (phase, detail) = if restored {
-            (
-                "rolled_back",
-                "the previous runtime configuration was restored",
-            )
-        } else {
-            ("rollback_failed", "automatic rollback failed")
-        };
-        self.terminal(phase, ResultState::Failed, &format!("{failure}; {detail}"));
+            return Err("Spike must be stopped before capture recovery".into());
+        }
+        read_regular(&effective)
+            .message("No effective Profile is available for capture recovery")?;
+        self.record.action_taken = "recover".into();
+        self.progress(
+            "recovering_capture",
+            "Recovering owner-scoped capture resources",
+        )?;
+        self.host
+            .capture_recover(&effective)
+            .message("Capture recovery failed")?;
+        self.terminal(
+            "committed",
+            ResultState::Succeeded,
+            "Capture recovery completed",
+        );
         Ok(())
     }
 

@@ -237,6 +237,10 @@ fn run_action(
     if matches!(action, "core-install" | "core-rollback") {
         return crate::core_transition::run(session, action, argument);
     }
+    if action == "capture-recover" {
+        // Resource cleanup has no candidate, configuration rollback or cache replay.
+        return session.capture_recover();
+    }
     if action == "config-recover" {
         return session.recover();
     }
@@ -250,7 +254,6 @@ fn run_action(
         return Ok(());
     }
     match action {
-        "capture-recover" => session.capture_recover(),
         "subscription" | "subscription-rollback" => crate::subscription::run(session, argument),
         "uci-apply" => session.uci_apply(),
         "profile-write" | "profile-delete" => {

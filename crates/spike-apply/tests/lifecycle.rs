@@ -57,6 +57,48 @@ fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
 }
 
 #[test]
+fn failed_capture_cleanup_never_restores_files_or_reschedules_subscriptions() {
+    let fixture = transaction_fixture();
+    assert_eq!(
+        fixture.terminal(&submit(&fixture, "apply", None))["result"],
+        "succeeded"
+    );
+    let snapshot = bytes(&fixture, "state/active.snapshot");
+    let init = bytes(&fixture, "init.log");
+    let saved = b"0\n# newer saved settings\n";
+    let effective = fixture.path("etc/profiles/.spike-effective");
+    fs::write(fixture.path("spike.uci"), saved).unwrap();
+    fixture.script("mock-binary", "touch \"$MOCK_ROOT/cleanup\"\nexit 1\n");
+    for reason in ["missing", "running", "command"] {
+        if reason == "running" {
+            fs::write(&effective, b"mock-effective").unwrap();
+            fs::write(fixture.path("running"), "").unwrap();
+        } else if reason == "command" {
+            fs::remove_file(fixture.path("running")).unwrap();
+        }
+        let state = fixture.terminal(&submit(&fixture, "capture-recover", None));
+        assert_eq!(state["phase"], "failed", "{state}");
+        assert_eq!(
+            state["action_taken"],
+            if reason == "command" {
+                "recover"
+            } else {
+                "none"
+            }
+        );
+        assert_eq!(fixture.path("cleanup").is_file(), reason == "command");
+        assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
+        assert_eq!(bytes(&fixture, "init.log"), init);
+        assert_eq!(bytes(&fixture, "spike.uci"), saved);
+        if reason == "missing" {
+            assert!(!effective.exists());
+        } else {
+            assert_eq!(fs::read(&effective).unwrap(), b"mock-effective");
+        }
+    }
+}
+
+#[test]
 fn capture_recovery_keeps_the_stopped_runtime_guard_and_persistent_cache_path() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.path("etc/profiles")).unwrap();
@@ -77,7 +119,7 @@ printf '{"ok":true}\n'
     };
     fixture.script("pidof", "echo 101\n");
     let rejected = fixture.terminal(&submit());
-    assert_eq!(rejected["phase"], "rollback_failed");
+    assert_eq!(rejected["phase"], "failed");
     assert_eq!(rejected["action_taken"], "none");
     assert!(
         rejected["message"]
