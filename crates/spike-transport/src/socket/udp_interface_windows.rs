@@ -405,10 +405,10 @@ mod tests {
         2
     }
 
-    #[test]
-    fn recv_function_cache_reuses_pointer_expires_and_updates_reused_handles() {
+    #[tokio::test(start_paused = true)]
+    async fn recv_function_cache_reuses_pointer_expires_and_updates_reused_handles() {
         let cache = RwLock::new(RecvFunctionCache::new(Duration::from_secs(60), 2));
-        let start = Instant::now();
+        let start = tokio::time::Instant::now().into_std();
         let resolves = AtomicUsize::new(0);
         let first = cached_recv_function_with(&cache, 10, start, || {
             resolves.fetch_add(1, Ordering::Relaxed);
