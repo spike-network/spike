@@ -121,14 +121,15 @@ mod tests {
             "exec 1>&-; exec sleep 30",
             "sleep 30 & exit 0",
         ] {
-            let start = Instant::now();
-            assert_eq!(
-                probe(script, Duration::from_millis(150))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::TimedOut
-            );
-            assert!(start.elapsed() < Duration::from_secs(5));
+            // Bound the wait even if a regression leaves the probe blocked on stdout.
+            let (done, result) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(probe(script, Duration::from_millis(150)));
+            });
+            let reply = result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|err| panic!("probe did not finish for {script}: {err}"));
+            assert_eq!(reply.unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
     }
 }
