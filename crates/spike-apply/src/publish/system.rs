@@ -29,6 +29,11 @@ pub(crate) struct Identity {
     gateway: bool,
 }
 
+enum Diagnosis {
+    Startup,
+    Current { gateway: bool },
+}
+
 impl Host<'_> {
     fn mutator(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         if let Some(lease) = self.lease {
@@ -166,7 +171,7 @@ impl Host<'_> {
         frozen: Option<&Path>,
         binary: Option<&Path>,
     ) -> io::Result<()> {
-        self.diagnose(candidate, frozen, binary, false)
+        self.diagnose(candidate, frozen, binary, Diagnosis::Startup)
     }
 
     fn diagnose(
@@ -174,7 +179,7 @@ impl Host<'_> {
         profile: &Path,
         frozen: Option<&Path>,
         binary: Option<&Path>,
-        gateway: bool,
+        diagnosis: Diagnosis,
     ) -> io::Result<()> {
         let mut command = self.ctl(binary);
         let staged = crate::check_root::Input::new(self.paths, profile)?;
@@ -213,10 +218,16 @@ impl Host<'_> {
                 command.args(["--wifi-http-port", &port]);
             }
         }
+        let capture = value("capture", frozen, "none");
+        let gateway = flag(&value("gateway_enabled", frozen, "0")) && capture != "none";
         if gateway
-            || flag(&value("gateway_enabled", frozen, "0"))
-                && value("capture", frozen, "none") != "none"
+            && matches!(diagnosis, Diagnosis::Startup)
+            && matches!(capture.as_str(), "tun" | "tproxy")
+            && flag(&value("ensure_forwarding", frozen, "1"))
         {
+            command.arg("--startup-ensure-forwarding");
+        }
+        if gateway || matches!(diagnosis, Diagnosis::Current { gateway: true }) {
             command.arg("--gateway");
         }
         let owner = if binary.is_none() {
@@ -631,7 +642,7 @@ impl Host<'_> {
             }
             ("applied", input, effective)
         };
-        let status = self.diagnose(&profile, Some(&input), None, gateway);
+        let status = self.diagnose(&profile, Some(&input), None, Diagnosis::Current { gateway });
         let mut report = read_json(&self.dir.join("doctor.json"))?;
         if self.pids()? != pids || !report["ok"].is_boolean() || report["ok"] != status.is_ok() {
             return Err(io::ErrorKind::InvalidData.into());

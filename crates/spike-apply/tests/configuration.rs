@@ -292,11 +292,8 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
                 "--port 7432 --mode managed --dns-redirect-port 5353 --gateway-interface mock-lan --gateway-client-cidr 192.0.2.0/24",
             )
     }));
-    assert!(
-        trace
-            .lines()
-            .any(|line| line.starts_with("doctor ") && line.ends_with("--gateway"))
-    );
+    assert!(trace.lines().any(|line| line.starts_with("doctor ")
+        && line.ends_with("--startup-ensure-forwarding --gateway")));
     let readback = fixture.path("snapshot-readback");
     fs::create_dir(&readback).unwrap();
     assert!(
@@ -312,6 +309,61 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
             .trim(),
         ""
     );
+}
+
+#[test]
+fn only_gateway_startup_checks_can_plan_automatic_forwarding() {
+    for (capture, gateway, automatic, planned) in [
+        ("tun", "1", "1", true),
+        ("tproxy", "1", "1", true),
+        ("tun", "1", "0", false),
+        ("tproxy", "0", "1", false),
+        ("none", "1", "1", false),
+    ] {
+        let fixture = transaction_fixture();
+        fixture.script(
+            "uci",
+            &format!(
+                r#"
+            [ "$2" = get ]
+            case "$3" in
+                *.main.enabled) echo 1 ;;
+                *.main.capture) echo {capture} ;;
+                *.main.gateway_enabled) echo {gateway} ;;
+                *.main.ensure_forwarding) echo {automatic} ;;
+                *) exit 1 ;;
+            esac
+        "#
+            ),
+        );
+        fixture.script(
+            "mock-ctl",
+            r#"
+            if [ "$1" = doctor ]; then
+                printf '%s\n' "$*" > "$MOCK_ROOT/doctor-args"
+            fi
+            echo '{"ok":true}'
+        "#,
+        );
+        let arguments = || fs::read_to_string(fixture.path("doctor-args")).unwrap();
+        let result = fixture.terminal(&submit(&fixture, "apply", None));
+        assert_eq!(result["result"], "succeeded", "{result}");
+        let args = arguments();
+        assert_eq!(
+            args.contains("--startup-ensure-forwarding"),
+            planned,
+            "{args}"
+        );
+        assert_eq!(
+            args.contains("--gateway"),
+            gateway == "1" && capture != "none"
+        );
+        assert_eq!(
+            fixture.reply(&["doctor"], 0)["configuration_source"],
+            "applied"
+        );
+        assert!(!arguments().contains("--startup-ensure-forwarding"));
+    }
 }
 
 #[test]

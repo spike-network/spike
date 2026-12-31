@@ -38,6 +38,8 @@ pub struct DoctorOptions {
     pub proxy_auth: Option<ProxyAuth>,
     /// Treat Linux gateway prerequisites as required instead of advisory.
     pub gateway: bool,
+    /// The supervisor will attempt to enable forwarding during gateway startup.
+    pub startup_ensure_forwarding: bool,
     /// Permit exact listener addresses already held by this Linux process.
     pub allow_listener_owner_pid: Option<u32>,
 }
@@ -191,12 +193,7 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
             .as_ref()
             .and_then(|report| report.plan.as_ref())
             .is_some_and(|plan| plan.ipv6.mode != CaptureIpv6Mode::Off);
-    check_linux(
-        &privileged_ports,
-        options.gateway,
-        ipv6_gateway,
-        &mut checks,
-    );
+    check_linux(&privileged_ports, &options, ipv6_gateway, &mut checks);
 
     debug_assert!(checks.iter().all(DoctorCheck::has_required_remediation));
     let summary = summarize(&checks);

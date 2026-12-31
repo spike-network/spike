@@ -295,6 +295,9 @@ enum Commands {
         /// Require TUN, forwarding, capability, ip, and nft gateway prerequisites
         #[arg(long)]
         gateway: bool,
+        /// The supervisor plans to enable IP forwarding before starting the gateway
+        #[arg(long, hide = true, requires = "gateway")]
+        startup_ensure_forwarding: bool,
         /// Allow exact listeners already held by this Linux process
         #[arg(long, value_name = "PID", hide = true)]
         allow_listener_owner_pid: Option<u32>,
@@ -1582,6 +1585,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             wifi_http_port,
             startup_auth_env,
             gateway,
+            startup_ensure_forwarding,
             allow_listener_owner_pid,
             json,
         } => {
@@ -1614,6 +1618,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 wifi_access,
                 wifi_http_port,
                 gateway,
+                startup_ensure_forwarding,
                 allow_listener_owner_pid,
             }));
             if raw_requested(json) {
@@ -1957,5 +1962,28 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
         Commands::Security { command } => {
             management_cli::run_security(command, &directories.runtime_dir)
         }
+    }
+}
+
+#[test]
+fn planned_forwarding_is_an_explicit_gateway_preflight_option() {
+    let flag = "--startup-ensure-forwarding";
+    assert!(Cli::try_parse_from(["spike", "doctor", flag]).is_err());
+    for planned in [false, true] {
+        let mut args = vec![
+            "spike",
+            "doctor",
+            "--startup-auth-env",
+            "--gateway",
+            "--json",
+        ];
+        if planned {
+            args.push(flag);
+        }
+        let command = Cli::try_parse_from(args).unwrap().command;
+        assert!(matches!(
+            command,
+            Some(Commands::Doctor { startup_ensure_forwarding, .. }) if startup_ensure_forwarding == planned
+        ));
     }
 }

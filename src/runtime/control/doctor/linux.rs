@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn check_linux(
     privileged_ports: &[u16],
-    gateway: bool,
+    options: &DoctorOptions,
     ipv6_gateway: bool,
     checks: &mut Vec<DoctorCheck>,
 ) {
@@ -52,6 +52,7 @@ pub(super) fn check_linux(
         return;
     }
 
+    let gateway = options.gateway;
     check_tun(gateway, checks);
     check_capabilities(privileged_ports, gateway, checks);
     check_route_table(gateway, checks);
@@ -75,8 +76,8 @@ pub(super) fn check_linux(
         ],
         checks,
     );
-    check_ip_forward(gateway, checks);
-    check_ipv6_forward(ipv6_gateway, checks);
+    check_ip_forward(gateway, options.startup_ensure_forwarding, checks);
+    check_ipv6_forward(ipv6_gateway, options.startup_ensure_forwarding, checks);
     check_reverse_path_filter(gateway, checks);
 }
 
@@ -238,42 +239,18 @@ fn check_command<const N: usize>(
     }
 }
 
-pub(super) fn check_ip_forward(gateway: bool, checks: &mut Vec<DoctorCheck>) {
-    match std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward") {
-        Ok(value) if value.trim() == "1" => checks.push(DoctorCheck::new(
-            "linux.ip-forward",
-            "linux",
-            DoctorStatus::Pass,
-            "IPv4 forwarding is enabled",
-        )),
-        Ok(_) => checks.push(
-            DoctorCheck::new(
-                "linux.ip-forward",
-                "linux",
-                gateway_status(gateway),
-                "IPv4 forwarding is disabled",
-            )
-            .remediation([
-                "sudo sysctl -w net.ipv4.ip_forward=1".into(),
-                "persist net.ipv4.ip_forward=1 in /etc/sysctl.d/90-spike.conf for gateway deployments".into(),
-            ]),
-        ),
-        Err(error) => checks.push(
-            DoctorCheck::new(
-                "linux.ip-forward",
-                "linux",
-                gateway_status(gateway),
-                "IPv4 forwarding state could not be read",
-            )
-            .details([error.to_string()])
-            .remediation([
-                "mount procfs at /proc and run sysctl net.ipv4.ip_forward".into(),
-            ]),
-        ),
-    }
+pub(super) fn check_ip_forward(gateway: bool, planned: bool, checks: &mut Vec<DoctorCheck>) {
+    checks.push(forwarding_check(
+        "linux.ip-forward",
+        "IPv4",
+        "net.ipv4.ip_forward",
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward"),
+        gateway,
+        planned,
+    ));
 }
 
-pub(super) fn check_ipv6_forward(required: bool, checks: &mut Vec<DoctorCheck>) {
+pub(super) fn check_ipv6_forward(required: bool, planned: bool, checks: &mut Vec<DoctorCheck>) {
     if !required {
         checks.push(DoctorCheck::new(
             "linux.ipv6-forward",
@@ -284,37 +261,58 @@ pub(super) fn check_ipv6_forward(required: bool, checks: &mut Vec<DoctorCheck>) 
         return;
     }
 
-    match std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding") {
-        Ok(value) if value.trim() == "1" => checks.push(DoctorCheck::new(
-            "linux.ipv6-forward",
+    checks.push(forwarding_check(
+        "linux.ipv6-forward",
+        "IPv6",
+        "net.ipv6.conf.all.forwarding",
+        std::fs::read_to_string("/proc/sys/net/ipv6/conf/all/forwarding"),
+        required,
+        planned,
+    ));
+}
+
+pub(super) fn forwarding_check(
+    id: &str,
+    family: &str,
+    setting: &str,
+    current: std::io::Result<String>,
+    required: bool,
+    planned: bool,
+) -> DoctorCheck {
+    match current {
+        Ok(value) if value.trim() == "1" => DoctorCheck::new(
+            id,
             "linux",
             DoctorStatus::Pass,
-            "IPv6 forwarding is enabled",
-        )),
-        Ok(_) => checks.push(
-            DoctorCheck::new(
-                "linux.ipv6-forward",
-                "linux",
-                DoctorStatus::Fail,
-                "IPv6 forwarding is disabled",
-            )
-            .remediation([
-                "sudo sysctl -w net.ipv6.conf.all.forwarding=1".into(),
-                "persist net.ipv6.conf.all.forwarding=1 in /etc/sysctl.d/90-spike.conf for IPv6 gateway deployments".into(),
-            ]),
+            format!("{family} forwarding is enabled"),
         ),
-        Err(error) => checks.push(
-            DoctorCheck::new(
-                "linux.ipv6-forward",
-                "linux",
-                DoctorStatus::Fail,
-                "IPv6 forwarding state could not be read",
-            )
-            .details([error.to_string()])
-            .remediation([
-                "mount procfs at /proc and run sysctl net.ipv6.conf.all.forwarding".into(),
-            ]),
-        ),
+        Ok(value) if required && planned && value.trim() == "0" => DoctorCheck::new(
+            id,
+            "linux",
+            DoctorStatus::Warning,
+            format!(
+                "{family} forwarding is disabled. The service will try to enable it at startup."
+            ),
+        )
+        .remediation([format!("verify {setting}=1 after the gateway starts")]),
+        Ok(_) => DoctorCheck::new(
+            id,
+            "linux",
+            gateway_status(required),
+            format!("{family} forwarding is disabled"),
+        )
+        .remediation([
+            format!("sudo sysctl -w {setting}=1"),
+            format!("persist {setting}=1 in /etc/sysctl.d/90-spike.conf for gateway deployments"),
+        ]),
+        Err(error) => DoctorCheck::new(
+            id,
+            "linux",
+            gateway_status(required),
+            format!("{family} forwarding state could not be read"),
+        )
+        .details([error.to_string()])
+        .remediation([format!("mount procfs at /proc and run sysctl {setting}")]),
     }
 }
 

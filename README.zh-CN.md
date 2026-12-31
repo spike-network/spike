@@ -128,6 +128,8 @@ http-api-web-dashboard = true
 
 建议先只监听回环地址。对外开放代理端口时，必须配置代理认证或明确限制为仅允许局域网访问。TUN 自动路由和托管的 TPROXY 会改动路由或防火墙规则，可以先用 `spike capture-plan -f ./profile.conf --json` 或 `spike tproxy-plan -f ./profile.conf --json` 预览。预览时请传入与启动相同的网关接口和客户端网段。TUN 可指定设备名、MTU 和 `--tun-auto-route`，TPROXY 可指定 `--mode` 与 `--dns-redirect-port`。Linux 网关的 IP 转发需由管理员开启。
 
+在 OpenWrt 上，如果已配置启动服务时自动开启 IP 转发，网关预检发现所需的转发项当前关闭时会发出警告。无法读取转发项时，预检仍会失败。启动后，`spike doctor --gateway` 会检查转发是否已实际开启。重定向 IPv6 DNS 前，请确认 `/spike/status` 中的 `gateway.ipv6_forwarding_enabled`（客户端准入）和 `gateway.capture_ipv6_enabled`（实际捕获）均已开启。
+
 ## 延伸阅读
 
 - [文档索引](docs/README.md) · [产品范围](https://github.com/spike-network/spike/blob/main/docs/reference/feature-scope.md) · [更新日志](https://github.com/spike-network/spike/blob/main/CHANGELOG.md)

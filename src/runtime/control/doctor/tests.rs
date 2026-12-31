@@ -149,9 +149,38 @@ fn gateway_mode_promotes_linux_prerequisites_to_failures() {
 }
 
 #[test]
+fn forwarding_preflight_only_defers_a_known_disabled_setting() {
+    for (id, family, setting) in [
+        ("linux.ip-forward", "IPv4", "net.ipv4.ip_forward"),
+        ("linux.ipv6-forward", "IPv6", "net.ipv6.conf.all.forwarding"),
+    ] {
+        let check =
+            |state, planned| linux::forwarding_check(id, family, setting, state, true, planned);
+        let disabled = check(Ok("0\n".into()), true);
+        assert_eq!(disabled.status, DoctorStatus::Warning);
+        assert!(disabled.summary.contains("startup"));
+        assert!(disabled.remediation[0].contains(setting));
+        assert_eq!(check(Ok("0\n".into()), false).status, DoctorStatus::Fail);
+        for planned in [true, false] {
+            assert_eq!(check(Ok("1\n".into()), planned).status, DoctorStatus::Pass);
+            for unknown in ["", "2", "0\n1"] {
+                assert_eq!(
+                    check(Ok(unknown.into()), planned).status,
+                    DoctorStatus::Fail
+                );
+            }
+            let unreadable = check(Err(ErrorKind::PermissionDenied.into()), planned);
+            assert_eq!(unreadable.status, DoctorStatus::Fail);
+            assert!(!unreadable.details.is_empty());
+            assert_eq!(summarize(&[disabled.clone(), unreadable]).failures, 1);
+        }
+    }
+}
+
+#[test]
 fn ipv6_forwarding_is_skipped_when_the_capture_plan_is_ipv4_only() {
     let mut checks = Vec::new();
-    check_ipv6_forward(false, &mut checks);
+    check_ipv6_forward(false, true, &mut checks);
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].id, "linux.ipv6-forward");
     assert_eq!(checks[0].status, DoctorStatus::Skipped);
@@ -171,8 +200,8 @@ fn gateway_mode_rejects_strict_reverse_path_filtering() {
 #[test]
 fn all_concerns_have_remediation() {
     let mut checks = vec![check_platform(false)];
-    check_ip_forward(false, &mut checks);
-    check_ipv6_forward(false, &mut checks);
+    check_ip_forward(false, false, &mut checks);
+    check_ipv6_forward(false, false, &mut checks);
     check_reverse_path_filter(false, &mut checks);
     for check in checks {
         if matches!(check.status, DoctorStatus::Warning | DoctorStatus::Fail) {
