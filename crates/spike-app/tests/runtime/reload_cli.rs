@@ -3,7 +3,9 @@
 #[path = "../support/runtime.rs"]
 mod runtime;
 
-use runtime::{RunningSpike as SharedRunningSpike, TempRoot, reserve_port, spike_binary, stderr};
+#[cfg(unix)]
+use runtime::spike_binary;
+use runtime::{RunningSpike as SharedRunningSpike, TempRoot, reserve_port, stderr};
 use serde_json::Value;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
@@ -36,7 +38,7 @@ impl RunningSpike {
         let root = TempRoot::new("srl");
         #[cfg(unix)]
         let socket = root.profile_path().with_extension("sock");
-        let mut builder = SharedRunningSpike::builder("srl")
+        let builder = SharedRunningSpike::builder("srl")
             .root(root)
             .profile(format!(
                 "[General]\nloglevel = error\nhttp-api = {CONTROL_PASSWORD}@127.0.0.1:1\n\
@@ -48,9 +50,7 @@ impl RunningSpike {
             .no_profile_watch()
             .bearer(CONTROL_PASSWORD);
         #[cfg(unix)]
-        {
-            builder = builder.api_socket(&socket);
-        }
+        let builder = builder.api_socket(&socket);
         let inner = builder.start();
         let profile = inner.profile_path().to_path_buf();
         let base_url = inner.base_url().to_string();
