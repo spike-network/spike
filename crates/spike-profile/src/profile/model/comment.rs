@@ -9,45 +9,24 @@
 /// Strip an inline comment. Returns `(code, optional_comment_including_delimiter)`.
 pub fn strip_inline_comment(line: &str) -> (&str, Option<&str>) {
     let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        // //
-        // Note: `//!REQUIREMENT ...` is a special end-of-line requirement form
-        // (older Surge clients treat it as a normal // comment). Do NOT strip it
-        // here — `split_requirement` handles it.
-        if bytes[i] == b'/'
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'/'
-            && i > 0
-            && is_ascii_space(bytes[i - 1])
-        {
-            let rest = &line[i..];
-            if rest.len() >= 3
-                && rest.as_bytes()[2] == b'!'
-                && rest.to_ascii_lowercase().starts_with("//!requirement")
-            {
-                i += 1;
-                continue;
-            }
-            let code = line[..i].trim_end();
-            return (code, Some(line[i..].trim()));
+    // Most lines hold no whitespace at all, so look for that first.
+    for space in memchr::memchr2_iter(b' ', b'\t', bytes) {
+        let i = space + 1;
+        let is_comment = match &bytes[i..] {
+            // `//!REQUIREMENT ...` is a special end-of-line requirement form
+            // (older Surge clients treat it as a normal // comment). Do NOT strip it
+            // here — `split_requirement` handles it.
+            [b'/', b'/', rest @ ..] => !rest
+                .get(..12)
+                .is_some_and(|marker| marker.eq_ignore_ascii_case(b"!requirement")),
+            // Do not treat `#!…` directives (REQUIREMENT / platform-only) as comments.
+            [b'#', rest @ ..] => rest.first() != Some(&b'!'),
+            [b';', ..] => true,
+            _ => false,
+        };
+        if is_comment {
+            return (line[..i].trim_end(), Some(line[i..].trim()));
         }
-        // #
-        // Do not treat `#!…` directives (REQUIREMENT / platform-only) as comments.
-        if bytes[i] == b'#' && i > 0 && is_ascii_space(bytes[i - 1]) {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'!' {
-                i += 1;
-                continue;
-            }
-            let code = line[..i].trim_end();
-            return (code, Some(line[i..].trim()));
-        }
-        // ;
-        if bytes[i] == b';' && i > 0 && is_ascii_space(bytes[i - 1]) {
-            let code = line[..i].trim_end();
-            return (code, Some(line[i..].trim()));
-        }
-        i += 1;
     }
     (line, None)
 }
@@ -259,6 +238,7 @@ fn index_config_start(s: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     #[test]
     fn url_not_comment() {
@@ -280,6 +260,54 @@ mod tests {
         let (code, c) = strip_inline_comment("dns-server = 8.8.8.8 // note");
         assert_eq!(code, "dns-server = 8.8.8.8");
         assert_eq!(c, Some("// note"));
+    }
+
+    /// Every byte is checked for a comment marker that follows whitespace.
+    fn strip_inline_comment_bytewise(line: &str) -> (&str, Option<&str>) {
+        let bytes = line.as_bytes();
+        for i in 1..bytes.len() {
+            let rest = &bytes[i..];
+            let is_marker = if rest.starts_with(b"//") {
+                !rest.to_ascii_lowercase().starts_with(b"//!requirement")
+            } else {
+                rest[0] == b';' || rest[0] == b'#' && !rest.starts_with(b"#!")
+            };
+            if is_marker && is_ascii_space(bytes[i - 1]) {
+                return (line[..i].trim_end(), Some(line[i..].trim()));
+            }
+        }
+        (line, None)
+    }
+
+    #[test]
+    fn comment_scan_matches_the_bytewise_check() {
+        const PIECES: [&str; 14] = [
+            " ",
+            " ",
+            "\t",
+            "#",
+            "//",
+            "/",
+            ";",
+            "!",
+            "!requirement",
+            "!REQUIREMENT CORE_VERSION>=22",
+            "a",
+            "é",
+            "\u{3000}",
+            "DOMAIN,mock.example.test",
+        ];
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut comments = 0;
+        for _ in 0..100_000 {
+            let line: String = (0..rng.random_range(0..10))
+                .map(|_| PIECES[rng.random_range(0..PIECES.len())])
+                .collect();
+            let expected = strip_inline_comment_bytewise(&line);
+            comments += usize::from(expected.1.is_some());
+            assert_eq!(strip_inline_comment(&line), expected, "{line:?}");
+        }
+        assert!((1_000..99_000).contains(&comments));
     }
 
     #[test]

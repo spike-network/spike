@@ -4594,6 +4594,7 @@ dependencies = [
  "granit-parser",
  "http",
  "ipnet",
+ "memchr",
  "pretty_assertions",
  "rand",
  "regex",

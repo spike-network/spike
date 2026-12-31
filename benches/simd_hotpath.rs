@@ -3,7 +3,7 @@
 //! Run with: `cargo bench --features bench-internals --bench simd_hotpath`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use spike_core::profile::split_rule_csv;
+use spike_core::profile::{split_rule_csv, strip_inline_comment};
 use spike_core::runtime::bench::{
     http_inspect, mtproto, quic, router, shadow_tls, snell, ss, tun, vmess, ws,
 };
@@ -306,6 +306,9 @@ fn rule_line_hotpaths(c: &mut Criterion) {
         group.throughput(Throughput::Bytes(line.len() as u64));
         group.bench_function(BenchmarkId::new("split_csv", name), |b| {
             b.iter(|| split_rule_csv(black_box(line)));
+        });
+        group.bench_function(BenchmarkId::new("strip_comment", name), |b| {
+            b.iter(|| strip_inline_comment(black_box(line)));
         });
     }
     group.finish();
