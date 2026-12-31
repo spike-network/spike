@@ -151,7 +151,8 @@ pub(super) fn track_connection(
                         local,
                     )
                     .await;
-                if let Err(e) = crate::runtime::inbound::mtproto::handle_connection(
+                // Boxed so that other listeners' tasks do not reserve room for it.
+                if let Err(e) = Box::pin(crate::runtime::inbound::mtproto::handle_connection(
                     socket,
                     peer,
                     mtproto,
@@ -159,7 +160,7 @@ pub(super) fn track_connection(
                     conn_log,
                     tcp_idle_timeout,
                     process,
-                )
+                ))
                 .await
                 {
                     error!(%peer, error = %format_args!("{e:#}"), "MTProto connection error");

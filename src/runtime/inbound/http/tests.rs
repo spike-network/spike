@@ -1278,3 +1278,18 @@ async fn generated_error_response_reports_the_exact_captured_payload() {
     assert!(wire.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
     assert!(wire.ends_with(std::str::from_utf8(&response.body).unwrap()));
 }
+
+#[test]
+fn connection_futures_reserve_no_room_for_large_optional_sessions() {
+    use crate::runtime::test_harness::{future_size, unused};
+    type Client = ActivityStream<spike_transport::MeteredStream<tokio::net::TcpStream>>;
+
+    let handler = future_size(|| {
+        handle_http::<Client>(unused(), unused(), unused(), unused(), unused(), unused())
+    });
+    assert!(handler < 4096, "HTTP handler takes {handler} bytes");
+    let requests = future_size(|| {
+        serve_http_requests::<Client>(unused(), unused(), unused(), unused(), unused(), unused())
+    });
+    assert!(requests < 64 * 1024, "HTTP requests take {requests} bytes");
+}

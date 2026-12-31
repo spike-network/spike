@@ -120,15 +120,7 @@ async fn handle_connection_inner(
         }
         InboundProtocol::Http => {
             debug!(listener = listener_kind, "inbound: HTTP");
-            Box::pin(http::handle_http(
-                client,
-                peer,
-                &first[..n],
-                ctx,
-                engine,
-                conn_log,
-            ))
-            .await
+            http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
         }
     }
 }

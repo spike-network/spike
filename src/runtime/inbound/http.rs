@@ -316,9 +316,10 @@ pub async fn handle_http<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    with_exchange_scope(serve_http_requests(
+    // The scope would otherwise hold this large future twice.
+    with_exchange_scope(Box::pin(serve_http_requests(
         client, peer, first, ctx, engine, conn_log,
-    ))
+    )))
     .await
 }
 
@@ -512,15 +513,16 @@ Content-Length: 0\r\nConnection: close\r\n\r\n",
                 info!(%peer, %host, port, id = cid, "HTTP CONNECT MITM");
                 // Only a TLS client can complete the interception handshake.
                 conn_log.set_protocol(cid, "HTTPS").await;
+                // Boxed so that only intercepted connections pay for it.
                 let result = connection
-                    .run(mitm_connect_session(
+                    .run(Box::pin(mitm_connect_session(
                         &ctx,
                         &engine,
                         &mut client,
                         peer,
                         &host,
                         port,
-                    ))
+                    )))
                     .await;
                 let killed = connection.kill_requested();
                 conn_log
