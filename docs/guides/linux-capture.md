@@ -17,6 +17,8 @@ spike doctor -f /config/profile.conf --gateway --json
 
 命令按正常 Profile 加载路径展开本地和远程 `#!include`，因此同样遵守 XDG cache、HTTPS、SSRF、大小和 stale-cache 边界。`#!REQUIREMENT` 与 `//!REQUIREMENT` 仍只被保留、不求值；platform-only marker 与运行时一致，Linux 上三种标记的行都会被跳过。capture compiler 不引入新的条件执行语义。
 
+在 OpenWrt 上，`spike-apply doctor` 优先使用已应用快照。首次启动尚未生成快照时，协调器会核对启动代次、可执行文件、进程参数和生效配置的 SHA-256 摘要。仅使用该进程的监听参数和启动认证环境变量，诊断报告不包含凭据。任何一项核对失败都会停止诊断，避免使用未生效的 UCI 设置。服务停止时才按已保存的设置生成诊断候选。
+
 ## 开放 gateway client
 
 ### macOS / Windows 托管 TUN（IPv4 P1）

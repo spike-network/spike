@@ -87,6 +87,57 @@ fn api_port_affects_startup_only_for_authenticated_loopback_tcp_control() {
 }
 
 #[test]
+fn first_boot_doctor_replays_only_verified_runtime_inputs() {
+    use sha2::{Digest, Sha256};
+    let fixture = transaction_fixture();
+    fs::write(fixture.path("running"), "").unwrap();
+    fs::remove_file(fixture.path("spike.uci")).unwrap();
+    let profile = fixture.path("etc/profiles/.spike-effective");
+    let text = "[Rule]\nFINAL,DIRECT\n";
+    fs::write(&profile, text).unwrap();
+    let context = fixture.path("runtime/service-context.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&context).unwrap()).unwrap();
+    state["startup_profile_sha256"] = hex::encode(Sha256::digest(text.as_bytes())).into();
+    fs::write(&context, state.to_string()).unwrap();
+    let process = fixture.path("proc/42424");
+    fs::create_dir_all(&process).unwrap();
+    fs::write(fixture.path("bin/mock-binary"), "mock").unwrap();
+    std::os::unix::fs::symlink(fixture.path("bin/mock-binary"), process.join("exe")).unwrap();
+    fs::write(
+        process.join("environ"),
+        b"SPIKE_PROXY_AUTH=mock-user:mock-pass\0SPIKE_API_TOKEN=mock-secret\0MOCK_UNUSED=unused\0",
+    )
+    .unwrap();
+    fixture.script(
+        "mock-ctl",
+        r#"
+        [ "$1" = doctor ]
+        [ "$SPIKE_PROXY_AUTH" = mock-user:mock-pass ]
+        [ "$SPIKE_API_TOKEN" = mock-secret ]
+        [ -z "${MOCK_UNUSED:-}" ]
+        printf '%s\n' "$*" > "$MOCK_ROOT/arguments"
+        echo '{"ok":true}'
+    "#,
+    );
+    for (generation, code) in [("wrong", 1), ("mock-generation", 0)] {
+        fs::write(process.join("cmdline"), format!(
+            "spike\0run\0--file\0{}\0--api-client-generation\0{generation}\0--mixed-port\x007000\0--api-port\x006153\0--wifi-access=true\0--tun\0",
+            profile.display())).unwrap();
+        let result = fixture.reply(&["doctor"], code);
+        assert_eq!(result["ok"], code == 0);
+        assert!(!result.to_string().contains("mock-secret"));
+    }
+    let args = fs::read_to_string(fixture.path("arguments")).unwrap();
+    assert!(args.contains("--allow-listener-owner-pid 42424"));
+    assert!(args.contains("--mixed-port 7000 --api-port 6153 --wifi-access=true"));
+    assert!(
+        !args.contains("--tun") && !args.contains("mock-secret") && !args.contains("mock-pass")
+    );
+    fs::write(&profile, "drift").unwrap();
+    assert_eq!(fixture.reply(&["doctor"], 1)["ok"], false);
+}
+
+#[test]
 fn doctor_uses_applied_arguments_and_only_trusts_the_managed_generation() {
     let fixture = transaction_fixture();
     fixture.script(

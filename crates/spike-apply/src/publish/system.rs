@@ -1,7 +1,9 @@
 //! Router-side effects: the core binary, the init service, UCI and the running process.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -260,15 +262,7 @@ impl Host<'_> {
         if (exe.dev(), exe.ino()) != (binary.dev(), binary.ino()) {
             return None;
         }
-        let mut cmdline = Vec::new();
-        lease::read_regular(&process.join("cmdline"))
-            .ok()?
-            .take(65_537)
-            .read_to_end(&mut cmdline)
-            .ok()?;
-        if cmdline.len() > 65_536 {
-            return None;
-        }
+        let cmdline = process_bytes(&process.join("cmdline")).ok()?;
         let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
         let effective = self.paths.etc.join(crate::check_root::EFFECTIVE);
         if !args.windows(3).any(|a| {
@@ -590,6 +584,17 @@ impl Host<'_> {
     }
 }
 
+fn process_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    lease::read_regular(path)?
+        .take(65_537)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 65_536 || (!bytes.is_empty() && bytes.last() != Some(&0)) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
 pub(crate) fn doctor(paths: &Paths, gateway: bool) -> Reply {
     let failed = || Reply::error(1, "Could not diagnose the managed configuration");
     if paths.prepare().is_err() {
@@ -621,28 +626,123 @@ pub(crate) fn doctor(paths: &Paths, gateway: bool) -> Reply {
 }
 
 impl Host<'_> {
+    // procd can start the first generation before an apply snapshot exists.
+    // Replay only its listener options, never the mutable desired package.
+    fn diagnose_startup(&self, profile: &Path, gateway: bool) -> io::Result<()> {
+        let owner = self.listener_owner().ok_or(io::ErrorKind::NotConnected)?;
+        let (pid, identity) = &owner;
+        let context = read_json(&runtime_dir().join("service-context.json"))?;
+        let expected = &context["startup_profile_sha256"];
+        let digest = || crate::digest::sha256(lease::read_regular(profile)?);
+        if context["generation"] != identity.generation || *expected != digest()? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let process = self.paths.proc.join(pid);
+        let mut command = self.ctl(None);
+        command
+            .arg("doctor")
+            .arg("-f")
+            .arg(profile)
+            .args([
+                "--json",
+                "--startup-auth-env",
+                "--allow-listener-owner-pid",
+                pid,
+            ])
+            .env_remove("SPIKE_PROXY_AUTH")
+            .env_remove("SPIKE_API_TOKEN");
+        if identity.gateway || gateway {
+            command.arg("--gateway");
+        }
+        let cmdline = process_bytes(&process.join("cmdline"))?;
+        let mut args = cmdline.split(|b| *b == 0);
+        let mut control = false;
+        while let Some(arg) = args.next() {
+            match arg {
+                b"--listen" | b"--mixed-port" | b"--http-port" | b"--socks-port"
+                | b"--api-listen" | b"--api-port" | b"--wifi-http-port" => {
+                    let value = args
+                        .next()
+                        .filter(|v| !v.is_empty() && v[0] != b'-')
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    command
+                        .arg(OsStr::from_bytes(arg))
+                        .arg(OsStr::from_bytes(value));
+                    control |= arg == b"--api-port";
+                }
+                b"--wifi-access=true" | b"--no-api-tcp" => {
+                    command.arg(OsStr::from_bytes(arg));
+                    control |= arg == b"--no-api-tcp";
+                }
+                _ => {}
+            }
+        }
+        if !control {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // The init service supplies authentication separately from argv.
+        // Do not log the environment or propagate any other process variables.
+        let environment = process_bytes(&process.join("environ"))?;
+        for entry in environment.split(|b| *b == 0) {
+            for key in ["SPIKE_PROXY_AUTH", "SPIKE_API_TOKEN"] {
+                if let Some(value) = entry
+                    .strip_prefix(key.as_bytes())
+                    .and_then(|v| v.strip_prefix(b"="))
+                {
+                    command.env(key, OsStr::from_bytes(value));
+                }
+            }
+        }
+        if self.listener_owner().as_ref() != Some(&owner) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let result = self.capture(&mut command, "doctor.json");
+        if self.listener_owner().as_ref() != Some(&owner) || *expected != digest()? {
+            let _ = fs::remove_file(self.dir.join("doctor.json"));
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        result
+    }
+
     fn doctor_report(&self, gateway: bool) -> io::Result<Value> {
         let pids = self.pids()?;
-        let (source, input, profile) = if pids.is_empty() {
+        let (source, status) = if pids.is_empty() {
             let input = self.dir.join("spike");
             journal::copy(&self.paths.config, &input, 0o600)?;
             validate_control_api(Some(&input))?;
             self.render(Some(&input))?;
-            ("candidate", input, self.dir.join("candidate.conf"))
+            (
+                "candidate",
+                self.diagnose(
+                    &self.dir.join("candidate.conf"),
+                    Some(&input),
+                    None,
+                    Diagnosis::Current { gateway },
+                ),
+            )
         } else {
             crate::snapshot::load_baseline(self.paths, self.dir)?;
             let input = self.dir.join("active.uci");
-            lease::read_regular(&input)?;
             let effective = self.paths.etc.join(crate::check_root::EFFECTIVE);
             let applied = self.dir.join(crate::snapshot::EFFECTIVE);
-            if crate::digest::sha256(lease::read_regular(&effective)?)?
-                != crate::digest::sha256(lease::read_regular(&applied)?)?
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            ("applied", input, effective)
+            let status = if !journal::exists(&input)? && !journal::exists(&applied)? {
+                self.diagnose_startup(&effective, gateway)
+            } else {
+                lease::read_regular(&input)?;
+                if crate::digest::sha256(lease::read_regular(&effective)?)?
+                    != crate::digest::sha256(lease::read_regular(&applied)?)?
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                self.diagnose(
+                    &effective,
+                    Some(&input),
+                    None,
+                    Diagnosis::Current { gateway },
+                )
+            };
+            ("applied", status)
         };
-        let status = self.diagnose(&profile, Some(&input), None, Diagnosis::Current { gateway });
         let mut report = read_json(&self.dir.join("doctor.json"))?;
         if self.pids()? != pids || !report["ok"].is_boolean() || report["ok"] != status.is_ok() {
             return Err(io::ErrorKind::InvalidData.into());
