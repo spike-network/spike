@@ -634,11 +634,9 @@ impl DriverBatchBuffers {
         }
     }
 
-    /// Returns an empty buffer, reusing a pooled one when available.
+    /// A reused buffer still holds the bytes of its last packet.
     pub(super) fn take_rx_buffer(&mut self) -> Vec<u8> {
-        let mut buffer = self.local_buffers.pop().unwrap_or_default();
-        buffer.clear();
-        buffer
+        self.local_buffers.pop().unwrap_or_default()
     }
 
     /// Like [`recycle_packet_buffer`], keeps the packet's bytes in the buffer.

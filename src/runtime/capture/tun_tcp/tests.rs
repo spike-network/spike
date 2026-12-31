@@ -1496,6 +1496,7 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
     for raw in non_tcp_inputs {
         let mut buf = batch.take_rx_buffer();
         let ptr = buf.as_ptr();
+        buf.clear();
         buf.extend_from_slice(&raw);
         let PacketRoute::Handled(Some(recycled)) =
             route_ingress_packet(&mut dispatch, buf, batch_now)
@@ -1522,6 +1523,7 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
             None,
         );
         let mut buf = batch.take_rx_buffer();
+        buf.clear();
         buf.extend_from_slice(&raw);
         match route_ingress_packet(&mut dispatch, buf, batch_now) {
             PacketRoute::Tcp { parsed, packet } => batch.stage_tcp(parsed, packet),

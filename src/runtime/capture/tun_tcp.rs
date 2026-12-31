@@ -87,6 +87,15 @@ const TUN_READ_BATCH: usize = 32;
     windows
 ))]
 const TUN_WRITE_BATCH: usize = 32;
+/// Shorter frames are copied out of the read buffer, which costs less than
+/// preparing a replacement for it.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
+const MIN_SWAPPED_FRAME_LEN: usize = 512;
 const UDP_PACKET_CHANNEL_SIZE: usize = 256;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
 const UDP_PRIORITY_BURST: usize = 8;
@@ -801,6 +810,33 @@ fn deliver_accepted(
     true
 }
 
+/// Moves the packet of the `read`-byte frame in `read_buffer` into `packet`,
+/// replacing its contents. A long frame without a link header is not copied:
+/// the two buffers trade places, so `packet`'s storage takes the next read.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+))]
+fn take_frame(
+    framing: TunPacketFraming,
+    read_buffer: &mut Vec<u8>,
+    read: usize,
+    packet: &mut Vec<u8>,
+) -> io::Result<()> {
+    let decoded = framing.decode(&read_buffer[..read])?;
+    if decoded.len() == read && read >= MIN_SWAPPED_FRAME_LEN {
+        packet.resize(read_buffer.len(), 0);
+        std::mem::swap(packet, read_buffer);
+        packet.truncate(read);
+    } else {
+        packet.clear();
+        packet.extend_from_slice(decoded);
+    }
+    Ok(())
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -1051,9 +1087,8 @@ async fn run_tun_driver(
                         Ok(Ok(0)) => bail!("{platform} TUN queue returned an empty read"),
                         Ok(Ok(read)) => {
                             let mut buffer = batch.take_rx_buffer();
-                            match framing.decode(&read_buffer[..read]) {
-                                Ok(packet) => {
-                                    buffer.extend_from_slice(packet);
+                            match take_frame(framing, &mut read_buffer, read, &mut buffer) {
+                                Ok(()) => {
                                     match route_ingress_packet(&mut dispatch, buffer, batch_now) {
                                         PacketRoute::RewriteTx(response) => {
                                             batch.stage_rewrite(response);

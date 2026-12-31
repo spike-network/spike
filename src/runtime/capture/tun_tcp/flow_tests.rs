@@ -812,6 +812,48 @@ fn transmitted_packets_never_expose_bytes_left_in_pooled_buffers() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn taking_a_frame_leaves_a_full_size_read_buffer() {
+    use crate::runtime::capture::tun::TunPacketFraming::{RawIp, Utun};
+
+    let ipv4 = |len: usize| {
+        let mut packet = vec![0x11; len];
+        packet[0] = 0x45;
+        packet
+    };
+    for framing in [RawIp, Utun] {
+        for len in [40, MIN_SWAPPED_FRAME_LEN - 1, MIN_SWAPPED_FRAME_LEN, 1500] {
+            let expected = ipv4(len);
+            let (header, header_len) = framing.header(&expected).unwrap();
+            let frame = [&header[..header_len], &expected].concat();
+            let mut read_buffer = vec![0xee; framing.read_buffer_len(1500)];
+            read_buffer[..frame.len()].copy_from_slice(&frame);
+            let storage = read_buffer.as_ptr();
+            let mut packet = vec![0xff; 900];
+
+            take_frame(framing, &mut read_buffer, frame.len(), &mut packet).unwrap();
+
+            assert!(packet == expected, "{framing:?}, {len} bytes");
+            assert_eq!(read_buffer.len(), framing.read_buffer_len(1500));
+            assert_eq!(
+                packet.as_ptr() == storage,
+                framing == RawIp && len >= MIN_SWAPPED_FRAME_LEN,
+                "{framing:?}, {len} bytes"
+            );
+        }
+    }
+
+    // An IPv4 packet behind an IPv6 address family, and a cut-off header.
+    let mut read_buffer = vec![0; Utun.read_buffer_len(1500)];
+    read_buffer[3] = libc::AF_INET6 as u8;
+    read_buffer[4..1504].copy_from_slice(&ipv4(1500));
+    for read in [1504, 3] {
+        assert!(take_frame(Utun, &mut read_buffer, read, &mut Vec::new()).is_err());
+        assert_eq!(read_buffer.len(), Utun.read_buffer_len(1500));
+    }
+}
+
 #[test]
 fn queue_device_applies_a_hard_transmit_bound() {
     let mut device = QueueDevice::new(1500);
