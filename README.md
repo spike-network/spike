@@ -128,6 +128,8 @@ Spike keeps serving the previous configuration.
 
 ## Control API and web dashboard
 
+Use `spike run --api-socket --no-api-tcp` to keep Unix socket access and its authentication while suppressing TCP control listeners set by the profile.
+
 The demo uses a Unix socket with mode `0600`. To try the dashboard, stop
 Spike with **Ctrl+C**, add this section to `./demo.conf`, then repeat the
 `spike run` command. Open `http://127.0.0.1:16170/` on the same machine.

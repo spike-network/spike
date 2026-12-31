@@ -464,6 +464,24 @@ impl Host<'_> {
     }
 }
 
+pub(crate) fn validate_control_api(input: Option<&Path>) -> io::Result<()> {
+    if flag(&value("api_tcp", input, "0")) {
+        let token = value("api_token", input, "");
+        if !matches!(
+            value("api_listen", input, "127.0.0.1").as_str(),
+            "127.0.0.1" | "::1"
+        ) || !value("api_port", input, "6153")
+            .parse::<u16>()
+            .is_ok_and(|p| p != 0)
+            || token.is_empty()
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn preflight(paths: &Paths) -> Reply {
     if paths.prepare().is_err() {
         return Reply::error(1, "preflight directory could not be prepared");
@@ -482,7 +500,7 @@ pub(crate) fn preflight(paths: &Paths) -> Reply {
         dir: dir.path(),
         lease: None,
     };
-    let step = if host.render(None).is_err() {
+    let step = if validate_control_api(None).is_err() || host.render(None).is_err() {
         "render"
     } else if host
         .check(

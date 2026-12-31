@@ -333,6 +333,38 @@ fn wait_for_failure(mut child: Child) -> String {
 }
 
 #[test]
+fn socket_only_control_keeps_authentication_without_binding_the_profile_tcp_port() {
+    let root = TestRoot::new("socket-only");
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let profile = root.profile(Some((occupied.local_addr().unwrap().port(), "mock-secret")));
+    let socket = root.path().join("api.sock");
+    let mut command = root.command();
+    command.args([
+        "run",
+        "--file",
+        profile.to_str().unwrap(),
+        "--mixed-port",
+        &reserve_port().to_string(),
+        "--no-api-tcp",
+        "--api-socket",
+        socket.to_str().unwrap(),
+    ]);
+    let mut runtime = RunningSpike::spawn(&mut command);
+    runtime.wait_for_socket(&socket);
+    let unauthenticated = spike_output(&["status", "--socket", socket.to_str().unwrap(), "--json"]);
+    assert!(!unauthenticated.status.success());
+    assert_status(&[
+        "status",
+        "--socket",
+        socket.to_str().unwrap(),
+        "--bearer",
+        "mock-secret",
+        "--json",
+    ]);
+    runtime.terminate();
+}
+
+#[test]
 fn unix_control_supports_auth_cli_permissions_and_tcp_coexistence() {
     let root = TestRoot::new("control-unix-live");
     let api_port = reserve_port();

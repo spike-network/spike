@@ -529,6 +529,9 @@ struct RunArgs {
     /// Control API port (disabled unless an override or Profile enables it)
     #[arg(long, env = "SPIKE_API_PORT")]
     api_port: Option<u16>,
+    /// Disable TCP control, including a listener supplied by the profile
+    #[arg(long, conflicts_with_all = ["api_port", "api_listen"])]
+    no_api_tcp: bool,
     /// Control API listen address override
     #[arg(long, env = "SPIKE_API_LISTEN")]
     api_listen: Option<String>,
@@ -1573,6 +1576,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     api_listen: None,
                     api_token: None,
                     disable_control_listener: false,
+                    control_socket: false,
                     disable_control_web_dashboard: false,
                     disable_control_tls: false,
                     wifi_access: None,
@@ -1603,6 +1607,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 wifi_socks_port,
                 mtproto_port,
                 api_socket,
+                no_api_tcp,
                 api_socket_mode,
                 api_client_config,
                 api_client_generation,
@@ -1702,7 +1707,7 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                     api_port,
                     api_listen,
                     api_token: api_token.map(SecretString::into_inner),
-                    disable_control_listener: false,
+                    disable_control_listener: no_api_tcp,
                     disable_control_web_dashboard: false,
                     disable_control_tls: false,
                     wifi_access,

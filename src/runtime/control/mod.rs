@@ -837,6 +837,7 @@ impl ReloadRuntimeConfig {
                     api_host: effective.api_listen.clone(),
                     api_token: effective.api_token.clone(),
                     disable_control_listener: effective.disable_control_listener,
+                    control_socket: effective.control_socket,
                     disable_control_web_dashboard: effective.disable_control_web_dashboard,
                     disable_control_tls: effective.disable_control_tls,
                     wifi_access: effective.wifi_access,

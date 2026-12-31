@@ -61,6 +61,7 @@ pub struct ListenerOverrides {
     pub api_host: Option<String>,
     pub api_token: Option<String>,
     pub disable_control_listener: bool,
+    pub control_socket: bool,
     pub disable_control_web_dashboard: bool,
     pub disable_control_tls: bool,
     pub wifi_access: Option<bool>,
@@ -349,7 +350,11 @@ impl ListenPlan {
         // No implicit default port; the controller is enabled only when configured.
         let (profile_api_host, api_port, profile_api_password) =
             if overrides.disable_control_listener {
-                (host.clone(), None, None)
+                (
+                    host.clone(),
+                    None,
+                    general.controller().and_then(|c| c.password.clone()),
+                )
             } else if let Some(port) = overrides.api_port {
                 let ctrl = general.controller();
                 (
@@ -363,7 +368,7 @@ impl ListenPlan {
                 (host.clone(), None, None)
             };
         let api_host = overrides.api_host.clone().unwrap_or(profile_api_host);
-        let api_password = if overrides.disable_control_listener {
+        let api_password = if overrides.disable_control_listener && !overrides.control_socket {
             None
         } else {
             overrides

@@ -434,6 +434,9 @@ impl<'a> Session<'a> {
         let candidate = self.host.dir.join("candidate.conf");
         if requested != "stop" && enabled {
             self.progress("validating", "Validating the candidate configuration")?;
+            system::validate_control_api(Some(&input)).message(
+                "TCP control requires a loopback address, a valid port and a bearer token",
+            )?;
             self.host
                 .render(Some(&input))
                 .and_then(|()| {
@@ -972,8 +975,6 @@ fn startup_fingerprint(input: &Path) -> Step<String> {
         "mixed_port",
         "http_port",
         "socks_port",
-        "api_port",
-        "api_tcp",
         "wifi_access",
         "wifi_http_port",
         "proxy_auth",
@@ -992,6 +993,15 @@ fn startup_fingerprint(input: &Path) -> Step<String> {
         "disable_skip_proxy",
     ] {
         let _ = writeln!(values, "{key}={}", value(key, Some(input), ""));
+    }
+    if flag(&value("api_tcp", Some(input), "0")) {
+        for (key, default) in [
+            ("api_listen", "127.0.0.1"),
+            ("api_port", "6153"),
+            ("api_token", ""),
+        ] {
+            let _ = writeln!(values, "{key}={}", value(key, Some(input), default));
+        }
     }
     crate::digest::sha256(values.as_bytes()).message("Reading the startup identity failed")
 }

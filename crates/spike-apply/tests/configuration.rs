@@ -52,6 +52,41 @@ fn configuration_transitions_publish_verified_snapshots_and_restart_applied_only
 }
 
 #[test]
+fn api_port_affects_startup_only_for_authenticated_loopback_tcp_control() {
+    let fixture = transaction_fixture();
+    fixture.script(
+        "uci",
+        r#"
+        [ "$2" = get ]
+        case "$3" in
+            *.main.enabled) echo 1 ;;
+            *.main.api_*) sed -n "s/^${3##*.}=//p" "${3%.main.*}" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    let run = |settings: &str| {
+        fs::write(fixture.path("spike.uci"), settings).unwrap();
+        fixture.terminal(&submit(&fixture, "apply", None))
+    };
+    assert_eq!(run("api_tcp=0\napi_port=6153\n")["action_taken"], "start");
+    assert_eq!(run("api_tcp=0\napi_port=6353\n")["action_taken"], "none");
+    let settings = "api_tcp=1\napi_port=6353\napi_token=mock-secret\n";
+    for bad in [
+        "api_tcp=1\napi_port=6353\napi_listen=127.0.0.1\n",
+        &format!("{settings}api_listen=0.0.0.0\n"),
+    ] {
+        let state = run(bad);
+        assert_eq!(state["result"], "failed", "{state}");
+        assert_eq!(state["action_taken"], "none");
+        assert!(fixture.path("running").exists());
+    }
+    let state = run(&format!("{settings}api_listen=::1\n"));
+    assert_eq!(state["result"], "succeeded", "{state}");
+    assert_eq!(state["action_taken"], "restart");
+}
+
+#[test]
 fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
     let fixture = transaction_fixture();
     let original = b"mock-enabled=1\nmock-capture=tproxy\n";
