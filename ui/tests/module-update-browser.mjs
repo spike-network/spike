@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { answerConfirmation, until } from "./browser-helpers.mjs";
 
 const html = `<!doctype html><div id="root"></div><script type="module">
 import React from 'react';
@@ -46,13 +47,6 @@ let immediate = false;
 let loseReceipt = false;
 let holdInventory = false;
 let heldInventory;
-const until = async (predicate) => {
-  const deadline = Date.now() + 8000;
-  while (!(await predicate())) {
-    assert.ok(Date.now() < deadline, "expected module state did not converge");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-};
 try {
   await vite.listen();
   browser = await chromium.launch({ headless: true });
@@ -140,12 +134,9 @@ try {
   tasks = [];
   await check.click();
   await page.getByText("Module update result is unconfirmed.", { exact: true }).waitFor();
-  const dismiss = page.getByRole("button", { name: "Stop observing", exact: true });
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await dismiss.click();
+  await answerConfirmation(page, "Stop observing", "Cancel");
   assert.equal(await install.isDisabled(), true);
-  page.once("dialog", (dialog) => dialog.accept());
-  await dismiss.click();
+  await answerConfirmation(page, "Stop observing", "Stop observing");
   await until(async () => !(await install.isDisabled()));
   assert.equal(posts, 3);
 

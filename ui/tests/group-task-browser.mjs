@@ -3,6 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import { execFileSync } from "node:child_process";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 
 const streams = new Set();
 let journal = "journal-1";
@@ -31,7 +32,7 @@ const publish = (kind, data) => {
   const event = {
     event_namespace: journal,
     sequence: ++sequence,
-    occurred_at_unix_ms: Date.now(),
+    occurred_at_unix_ms: 1_700_000_000_000 + sequence,
     kind,
     category: "group-test",
     severity: "info",
@@ -203,13 +204,6 @@ try {
   });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  const until = async (predicate) => {
-    const deadline = Date.now() + 8000;
-    while (!(await predicate())) {
-      assert.ok(Date.now() < deadline, "expected task state did not converge");
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  };
   await page.goto(vite.resolvedUrls.local[0]);
   await page.getByLabel("Control API base URL").fill(address);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
@@ -352,15 +346,15 @@ try {
   for (let index = 0; index < 20; index += 1) {
     for (const stream of streams) stream.write(frame("gap", { event_namespace: journal }));
   }
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(listReads, readsWhileHeld, "event invalidations must share the pending list read");
   tasks[0].status = "completed";
   tasks[0].completed = 3;
   tasks[0].update_sequence = 9;
   publish("group-test.completed", tasks[0]);
   await group.getByRole("progressbar", { name: "Group test completed" }).waitFor();
+  // The terminal event follows all gap frames on the same stream.
+  assert.equal(listReads, readsWhileHeld, "event invalidations must share the pending list read");
   releaseRead();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await until(() => listReads > readsWhileHeld, "invalidations must trigger one follow-up read");
   assert.equal(await group.locator(".group-test-count").textContent(), "3/3");
 
   // Reconnect discovers work completed while no stream was present.
@@ -407,13 +401,13 @@ try {
     update_sequence: 99,
     status: "completed",
   });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(await group.locator(".cancel-probe").count(), 1);
 
   // A slow list request for A must not hold up reconnecting as B or resurrect A.
   holdRead = true;
   for (const stream of streams) stream.write(frame("gap", { event_namespace: journal }));
   await until(() => releaseRead);
+  // The gap read proves the previous namespace's event has been processed.
+  assert.equal(await group.locator(".cancel-probe").count(), 1);
   await page.getByRole("button", { name: "Disconnect", exact: true }).click();
   tasks = [];
   namespace = "tasks-3";
@@ -422,8 +416,14 @@ try {
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page.clock.runFor(1);
   await group.waitFor();
+  const staleReply = page.waitForResponse(
+    async (response) =>
+      response.url().endsWith("/spike/group-tests?limit=100") &&
+      (await response.json()).task_namespace === "tasks-2",
+  );
   releaseRead();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await staleReply;
+  await page.clock.runFor(32);
   assert.equal(await group.locator(".group-test-inline").count(), 0);
   assert.equal(
     await group.getByRole("button", { name: "Test all", exact: true }).isEnabled(),

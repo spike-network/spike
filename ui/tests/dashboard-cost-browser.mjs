@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 
 const baseline = process.env.UI_BASELINE_REF;
 const streams = new Set();
@@ -169,13 +170,6 @@ const vite = await createServer({
 });
 let browser;
 const report = { baseline: baseline ?? "working-tree", sizes: [] };
-const until = async (predicate) => {
-  const deadline = Date.now() + 8000;
-  while (!(await predicate())) {
-    assert(Date.now() < deadline, "fixture state did not converge");
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
-};
 try {
   await new Promise((resolve) => api.listen(0, "127.0.0.1", resolve));
   await vite.listen();
@@ -184,13 +178,17 @@ try {
   page.setDefaultTimeout(8000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.clock.install();
+  const start = 1_700_000_000_000;
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 1000);
   await page.goto(vite.resolvedUrls.local[0]);
   await page.getByLabel("Control API base URL").fill(`http://127.0.0.1:${api.address().port}`);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
-  await page.getByRole("heading", { name: "mock.conf", exact: true }).waitFor();
-  await until(() => streams.size > 0);
-  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+  const heading = page.getByRole("heading", { name: "mock.conf", exact: true });
+  await until(async () => {
+    await page.clock.runFor(16);
+    return streams.size > 0 && (await heading.isVisible());
+  }, "the mock dashboard and event stream must be ready before measuring");
   await page.getByRole("button", { name: /Policy groups$/ }).click();
   const summary = page.locator(".group-summary");
   await summary.waitFor();

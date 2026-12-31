@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 import { fileURLToPath } from "node:url";
 
 const html = `<!doctype html><div id="root"></div><script type="module">
@@ -79,7 +80,7 @@ try {
   hold = true;
   await page.evaluate(() => window.profileHarness.refresh());
   await page.waitForFunction(() => document.querySelector("select")?.disabled);
-  while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
+  await until(() => release, "expected a pending profile list request");
   await page.evaluate(() => window.profileHarness.connect());
   await select.locator("option", { hasText: "mock-b-alternate" }).waitFor({ state: "attached" });
   release();

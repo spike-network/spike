@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 const html = `<!doctype html><div id="root"></div><script type="module">
 import React,{useState} from 'react'; import {createRoot} from 'react-dom/client';
 import {GroupsView} from '/app/dashboard-groups.tsx';
@@ -106,7 +107,7 @@ try {
         };
         tasks.set(body.id, body);
         if (hold) {
-          release = () => hold.resolve();
+          release = hold.resolve;
           await hold.promise;
           hold = null;
         }
@@ -148,15 +149,12 @@ try {
   );
   complete = false;
   await page.evaluate(() => window.batchHarness.reset());
-  let done;
-  hold = { promise: new Promise((resolve) => (done = resolve)), resolve: () => done() };
+  hold = Promise.withResolvers();
   await start().click();
   await page.waitForFunction(
     () => document.querySelector('[aria-label="Cross-group tests"] button')?.disabled,
   );
-  for (let attempt = 0; !release && attempt < 50; attempt++)
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.ok(release);
+  await until(() => release, "expected a pending request");
   await page.getByRole("button", { name: "Cancel batch", exact: true }).click();
   assert.equal(calls.filter((c) => c.method === "DELETE").length, 0);
   release();

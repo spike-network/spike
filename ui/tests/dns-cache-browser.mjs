@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { answerConfirmation } from "./browser-helpers.mjs";
 
 const html = `<!doctype html><div id="root"></div><script type="module">
 import React from 'react';
@@ -30,8 +31,7 @@ const vite = await createServer({
 });
 let browser;
 let flushes = 0,
-  failing = false,
-  accept = false;
+  failing = false;
 const errors = [];
 try {
   await vite.listen();
@@ -39,15 +39,14 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(8000);
   page.on("pageerror", (error) => errors.push(error.message));
-  page.on("dialog", async (dialog) => {
-    if (accept) await dialog.accept();
-    else await dialog.dismiss();
-  });
   await page.route("https://example.test/**", async (route) => {
-    if (new URL(route.request().url()).pathname.endsWith("/dns/cache"))
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/spike/throughput-tests") return route.fulfill({ json: { tasks: [] } });
+    if (pathname === "/spike/dns/cache")
       return route.fulfill({
         json: { dnsCache: [{ domain: "mock.example.test", address: "192.0.2.1" }] },
       });
+    assert.equal(pathname, "/spike/dns/flush");
     flushes++;
     assert.equal(route.request().method(), "POST");
     await route.fulfill({
@@ -67,17 +66,16 @@ try {
   await page.getByRole("button", { name: "Dump cache", exact: true }).click();
   const cached = page.getByText("mock.example.test", { exact: true });
   await cached.waitFor();
-  await page.getByRole("button", { name: "Flush DNS cache", exact: true }).click();
+  await answerConfirmation(page, "Flush DNS cache", "Cancel");
   assert.equal(flushes, 0);
   assert.equal(await cached.count(), 1);
-  accept = true;
   failing = true;
-  await page.getByRole("button", { name: "Flush DNS cache", exact: true }).click();
+  await answerConfirmation(page, "Flush DNS cache", "Flush DNS cache");
   await page.getByText("mock flush failure", { exact: true }).waitFor();
   assert.equal(await cached.count(), 1, "failed flushes retain the successful cache snapshot");
   assert.equal(await page.evaluate(() => window.dnsReconciliations), 0);
   failing = false;
-  await page.getByRole("button", { name: "Flush DNS cache", exact: true }).click();
+  await answerConfirmation(page, "Flush DNS cache", "Flush DNS cache");
   await cached.waitFor({ state: "detached" });
   await page.getByText(/Flushed 1 cached address entries/).waitFor();
   assert.equal(flushes, 2);

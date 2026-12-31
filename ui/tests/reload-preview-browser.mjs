@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 const html = `<!doctype html><div id="root"></div><script type="module">
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {ReloadPreview} from '/app/dashboard-reload-preview.tsx';
@@ -139,8 +140,7 @@ try {
   await page.getByRole("alert").filter({ hasText: "Profile changed" }).waitFor();
   assert.equal(calls.filter((call) => call.method === "POST").length, before);
   contextRevision = 1;
-  let done;
-  hold = { promise: new Promise((resolve) => (done = resolve)), resolve: () => done() };
+  hold = Promise.withResolvers();
   value = {
     ok: true,
     classification: "hot_apply",
@@ -148,8 +148,7 @@ try {
     hot_applied: [{ field: "mock-stale", before: "1", after: "2" }],
   };
   await run().click();
-  for (let i = 0; !release && i < 100; i++) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.ok(release);
+  await until(() => release, "expected a pending request");
   await page.evaluate(() => window.previewHarness.change());
   contextRevision = 2;
   release();
@@ -162,10 +161,9 @@ try {
   await page.getByRole("status").filter({ hasText: "No changes" }).waitFor();
   await page.getByRole("button", { name: "中文", exact: true }).click();
   await page.getByRole("button", { name: "预览重载", exact: true }).waitFor();
-  hold = { promise: new Promise((resolve) => (done = resolve)), resolve: () => done() };
+  hold = Promise.withResolvers();
   await page.getByRole("button", { name: "预览重载", exact: true }).click();
-  for (let i = 0; !release && i < 100; i++) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.ok(release);
+  await until(() => release, "expected a pending request");
   await page.evaluate(() => window.previewHarness.close());
   release();
   hold = null;

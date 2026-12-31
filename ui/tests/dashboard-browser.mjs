@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { until } from "./browser-helpers.mjs";
 
 const server = await createServer({ server: { host: "127.0.0.1", port: 0 } });
 let browser;
@@ -278,13 +279,6 @@ try {
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page.getByRole("heading", { name: "A-original.conf", exact: true }).waitFor();
 
-  const until = async (predicate) => {
-    const deadline = Date.now() + 5000;
-    while (!predicate()) {
-      assert.ok(Date.now() < deadline, "expected request was not received");
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  };
   holdNextGroups = true;
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await until(() => heldGroups);
@@ -670,11 +664,10 @@ try {
   await page.getByRole("button", { name: "Explain route", exact: true }).click();
   await until(() => heldExplain);
   bootNamespace = "boot-e";
-  const remountDeadline = Date.now() + 5000;
-  while ((await host.inputValue()) !== "") {
-    assert.ok(Date.now() < remountDeadline, "a runtime change starts a fresh diagnostics view");
+  await until(async () => {
     await page.clock.runFor(500);
-  }
+    return (await host.inputValue()) === "";
+  }, "a runtime change starts a fresh diagnostics view");
   await heldExplain();
   await page.clock.runFor(200);
   assert.equal(

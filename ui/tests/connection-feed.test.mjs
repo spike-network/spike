@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { scheduler } from "node:timers/promises";
 import { ConnectionFeed, ConnectionMirror, sameRevisions } from "../lib/connection-feed.ts";
 
 const rec = (id, extra = {}) => ({ id, host: `h${id}.example.test`, ...extra });
@@ -119,11 +120,13 @@ test("reads are applied in order", async () => {
   });
   const first = feed.read();
   const second = feed.read();
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  // Drain the promise queue while the first mocked response is still held.
+  await scheduler.yield();
   assert.equal(releases.length, 1, "the second read waits for the first");
   releases[0]();
   await first;
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await scheduler.yield();
+  assert.equal(releases.length, 2);
   releases[1]();
   assert.equal((await second).sequence, 2);
 });
