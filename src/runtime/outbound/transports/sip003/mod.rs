@@ -15,13 +15,9 @@ use anyhow::{Context, Result, bail};
 use spike_transport::{AnyStream, GuardedStream};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-#[cfg(test)]
-use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::Duration;
-#[cfg(test)]
-use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -666,7 +662,6 @@ async fn recv_live_bridged_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
@@ -1475,6 +1470,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn loopback_client_socket_enables_nodelay_and_plugin_stream_forwards_vectored_writes() {
+        use std::io;
+        use std::pin::Pin;
+        use tokio::io::AsyncWrite;
+
         // A real child and loopback socket run here; the held clock keeps the
         // startup deadline from lapsing while they do.
         let _clock = spike_transport::test_clock::hold_paused_clock();
