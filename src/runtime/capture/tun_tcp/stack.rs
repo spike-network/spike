@@ -634,16 +634,19 @@ impl DriverBatchBuffers {
         }
     }
 
+    /// Returns an empty buffer, reusing a pooled one when available.
     pub(super) fn take_rx_buffer(&mut self) -> Vec<u8> {
-        self.local_buffers.pop().unwrap_or_default()
+        let mut buffer = self.local_buffers.pop().unwrap_or_default();
+        buffer.clear();
+        buffer
     }
 
-    pub(super) fn recycle_local(&mut self, mut buffer: Vec<u8>, mtu: usize) {
+    /// Like [`recycle_packet_buffer`], keeps the packet's bytes in the buffer.
+    pub(super) fn recycle_local(&mut self, buffer: Vec<u8>, mtu: usize) {
         if self.local_buffers.len() < MAX_POOLED_PACKET_BUFFERS
             && buffer.capacity() != 0
             && buffer.capacity() <= mtu.saturating_mul(2).max(MIN_POOLED_PACKET_CAPACITY)
         {
-            buffer.clear();
             self.local_buffers.push(buffer);
         }
     }
@@ -963,10 +966,13 @@ impl QueueDevice {
     /// Returns an empty buffer, reusing a pooled one when available.
     #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn take_buffer(&self) -> Vec<u8> {
-        self.try_take_pooled_buffer().unwrap_or_default()
+        let mut buffer = self.try_take_pooled_buffer().unwrap_or_default();
+        buffer.clear();
+        buffer
     }
 
-    /// Pops an already-pooled buffer without allocating a fresh `Vec`.
+    /// Pops an already-pooled buffer without allocating a fresh `Vec`. It still
+    /// holds the bytes of its last packet.
     pub(super) fn try_take_pooled_buffer(&self) -> Option<Vec<u8>> {
         self.pool.borrow_mut().pop()
     }
@@ -1010,14 +1016,15 @@ impl QueueDevice {
     }
 }
 
-pub(super) fn recycle_packet_buffer(pool: &RefCell<Vec<Vec<u8>>>, mut buffer: Vec<u8>, mtu: usize) {
+/// Pools a buffer without clearing it, so that transmitting the next packet
+/// does not have to initialize the same bytes again.
+pub(super) fn recycle_packet_buffer(pool: &RefCell<Vec<Vec<u8>>>, buffer: Vec<u8>, mtu: usize) {
     // Oversized buffers, such as reassembled fragments, are not worth keeping.
     let mut pool = pool.borrow_mut();
     if pool.len() < MAX_POOLED_PACKET_BUFFERS
         && buffer.capacity() != 0
         && buffer.capacity() <= mtu.saturating_mul(2).max(MIN_POOLED_PACKET_CAPACITY)
     {
-        buffer.clear();
         pool.push(buffer);
     }
 }
@@ -1097,6 +1104,8 @@ impl phy::TxToken for QueueTxToken<'_> {
         F: FnOnce(&mut [u8]) -> R,
     {
         let mut packet = self.pool.borrow_mut().pop().unwrap_or_default();
+        // Bytes of an earlier packet may remain: smoltcp sets every byte of the
+        // packets it emits.
         packet.resize(length, 0);
         let result = operation(&mut packet);
         self.queue.push_back(packet);

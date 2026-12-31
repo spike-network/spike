@@ -1053,7 +1053,6 @@ async fn run_tun_driver(
                             let mut buffer = batch.take_rx_buffer();
                             match framing.decode(&read_buffer[..read]) {
                                 Ok(packet) => {
-                                    buffer.clear();
                                     buffer.extend_from_slice(packet);
                                     match route_ingress_packet(&mut dispatch, buffer, batch_now) {
                                         PacketRoute::RewriteTx(response) => {

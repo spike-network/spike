@@ -464,6 +464,17 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
 `upload` 提升约 15%，三轮区间不重叠；UDP 两个方向提升 4%–11%；`download` 和 `echo`
 的差异在 ±1.5% 以内。下载方向每轮协议栈轮询本来就产出多个段，瓶颈不在驱动循环。
 
+### 包缓冲复用
+
+包缓冲写完后回到池里，供下一个包使用。原来回收时清空缓冲，smoltcp 发包前又把整个包填零，
+随后逐字节覆盖。现在回收时保留旧内容，只有新包比旧内容长时才给多出的部分填零。smoltcp 会写满
+它发出的每个包，回归测试用填满 `0xff` 和填零的缓冲各跑一遍相同的 IPv4、IPv6 会话（含丢包后的
+SACK、FIN 和 RST，分别开关校验和卸载），要求发出的包逐字节相同，避免把旧包内容带给别的流。
+
+2026-12-31，Apple M5 Max、aarch64 macOS、Rust 1.100.1，改动前后的 `hotpath` 二进制交替各运行三轮。
+`tun_tcp_transfer/download` 的中位数由 229.1 µs 降到 220.5 µs（−3.8%），三轮区间不重叠；`upload` 的
+区间重叠，不能算作改进。
+
 ### 加宽接收窗口
 
 TUN 栈每条流的接收 buffer 由 16 KiB 改为 256 KiB（合计预算 64 MiB，见 Linux 捕获指南），

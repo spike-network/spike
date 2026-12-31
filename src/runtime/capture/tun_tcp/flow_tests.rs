@@ -713,6 +713,105 @@ fn queue_device_reuses_packet_buffers_up_to_a_bound() {
     assert!(device.take_buffer().is_empty());
 }
 
+/// Every packet two smoltcp peers transmit during one deterministic session: a
+/// transfer that loses a segment, both closes, and a refused connection. All of
+/// them are built in pooled buffers filled with `leftover`.
+fn session_packets(addresses: [IpCidr; 2], checksum_offload: bool, leftover: u8) -> Vec<Vec<u8>> {
+    const MTU: usize = 1500;
+    let payload: Vec<u8> = (0..20_001_u32).map(|index| index as u8).collect();
+    let server = addresses[1].address();
+    let mut peers = addresses.map(|address| {
+        let mut device = QueueDevice::with_checksum_offload(MTU, checksum_offload);
+        let config = InterfaceConfig::new(HardwareAddress::Ip);
+        let mut interface = Interface::new(config, &mut device, SmolInstant::ZERO);
+        interface.update_ip_addrs(|addresses| addresses.push(address).unwrap());
+        let mut sockets = SocketSet::new(Vec::new());
+        let handles = [(); 2].map(|()| {
+            let buffer = || tcp::SocketBuffer::new(vec![0; 64 * 1024]);
+            sockets.add(tcp::Socket::new(buffer(), buffer()))
+        });
+        (device, interface, sockets, handles)
+    });
+    let (_, interface, sockets, handles) = &mut peers[0];
+    for (handle, port) in handles.iter().zip([443, 444]) {
+        let socket = sockets.get_mut::<tcp::Socket>(*handle);
+        socket
+            .connect(interface.context(), (server, port), 40_000 + port)
+            .unwrap();
+    }
+    let (_, _, sockets, handles) = &mut peers[1];
+    let listener = sockets.get_mut::<tcp::Socket>(handles[0]);
+    listener.listen(443).unwrap();
+
+    let mut transmitted = Vec::new();
+    let mut received = Vec::new();
+    let mut sent = false;
+    let mut lost = false;
+    for step in 0..300 {
+        for side in 0..2 {
+            let (device, interface, sockets, handles) = &mut peers[side];
+            let pool = std::iter::repeat_with(|| vec![leftover; MTU]);
+            device.pool.replace(pool.take(64).collect());
+            interface.poll(SmolInstant::from_millis(step * 10), device, sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handles[0]);
+            if side == 1 {
+                while socket.can_recv() {
+                    socket
+                        .recv(|data| (data.len(), received.extend_from_slice(data)))
+                        .unwrap();
+                }
+                if socket.state() == tcp::State::CloseWait {
+                    socket.close();
+                }
+            } else if !sent && socket.may_send() {
+                assert_eq!(socket.send_slice(&payload), Ok(payload.len()));
+                socket.close();
+                sent = true;
+            }
+            let packets: Vec<_> = device.tx.drain(..).collect();
+            for packet in &packets {
+                if !lost && packet.len() > MTU / 2 {
+                    lost = true;
+                    continue;
+                }
+                // Too large to pool, so only `leftover` buffers are reused.
+                let mut delivered = Vec::with_capacity(MIN_POOLED_PACKET_CAPACITY * 2);
+                delivered.extend_from_slice(packet);
+                peers[1 - side].0.push_rx(delivered);
+            }
+            transmitted.extend(packets);
+        }
+    }
+    assert_eq!(received, payload);
+    transmitted
+}
+
+#[test]
+fn transmitted_packets_never_expose_bytes_left_in_pooled_buffers() {
+    let families = [
+        ["192.0.2.1/24", "192.0.2.2/24"],
+        ["2001:db8::1/64", "2001:db8::2/64"],
+    ];
+    for family in families {
+        let addresses = family.map(|address| address.parse::<IpCidr>().unwrap());
+        for checksum_offload in [false, true] {
+            let clean = session_packets(addresses, checksum_offload, 0);
+            let reused = session_packets(addresses, checksum_offload, 0xff);
+
+            assert!(clean == reused, "{family:?}, offload {checksum_offload}");
+            if addresses[0].address().version() == smoltcp::wire::IpVersion::Ipv4 {
+                let has = |matches: fn(&smoltcp::wire::TcpPacket<&[u8]>) -> bool| {
+                    tcp_segments(&clean).any(|(_, tcp)| matches(&tcp))
+                };
+                assert!(has(|tcp| tcp.syn() && tcp.header_len() > 20));
+                assert!(has(|tcp| !tcp.syn() && tcp.header_len() > 20), "SACK");
+                assert!(has(|tcp| tcp.fin()));
+                assert!(has(|tcp| tcp.rst()));
+            }
+        }
+    }
+}
+
 #[test]
 fn queue_device_applies_a_hard_transmit_bound() {
     let mut device = QueueDevice::new(1500);
