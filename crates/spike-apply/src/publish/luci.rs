@@ -10,14 +10,15 @@ use flate2::read::GzDecoder;
 use crate::configuration::{IoMessage, Session};
 use crate::digest::sha256;
 use crate::journal::{self, exists};
-use crate::lease::read_regular;
-use crate::operation::ResultState;
+use crate::lease::{read_line, read_regular};
+use crate::operation::{Paths, Record, ResultState, valid_id};
 use crate::private_file::{directory, durable_write, remove, unlink};
 use crate::updates::{Product, luci_root};
 use crate::{release, signal};
 
 const PREFLIGHT: &str = "LuCI preflight failed";
 const RECOVERY: &str = "LuCI recovery is required";
+const RESTORED: &str = "LuCI installation failed; previous files restored";
 const VERSION: &str = "usr/share/spike/luci-version";
 const RPC: &str = "usr/share/rpcd/ucode/luci.spike";
 const REQUIRED: &[&str] = &[
@@ -174,8 +175,10 @@ fn snapshot(root: &Path, files: &Files) -> io::Result<Files> {
         .collect()
 }
 
-fn backup(dir: &Path, files: &Files) -> io::Result<()> {
+fn backup(session: &Session<'_>, dir: &Path, files: &Files) -> io::Result<()> {
     let stage = journal::staging(dir)?;
+    journal::write(stage.path(), "operation-id", session.operation_id())?;
+    journal::write(stage.path(), "action", session.action())?;
     let mut index = Index::new();
     for (i, (name, data)) in files.iter().enumerate() {
         let hash = if let Some(data) = data {
@@ -230,7 +233,7 @@ fn restore(dir: &Path) -> io::Result<Files> {
         .collect()
 }
 
-fn refresh(root: &Path) -> io::Result<()> {
+fn refresh(session: &Session<'_>, root: &Path) -> io::Result<()> {
     let tmp = root.join("tmp");
     for entry in fs::read_dir(&tmp)? {
         let entry = entry?;
@@ -244,14 +247,11 @@ fn refresh(root: &Path) -> io::Result<()> {
         }
     }
     remove(&tmp.join("luci-modulecache"))?;
-    let restarted = Command::new(root.join("etc/init.d/rpcd"))
-        .arg("restart")
-        .status()?;
-    if !restarted.success()
-        || !Command::new("ubus")
-            .args(["-t", "10", "wait_for", "luci.spike"])
-            .status()?
-            .success()
+    session.restart_rpcd(root)?;
+    if !Command::new("ubus")
+        .args(["-t", "10", "wait_for", "luci.spike"])
+        .status()?
+        .success()
         || !Command::new("ubus")
             .args(["-t", "5", "call", "luci.spike", "version"])
             .stdout(Stdio::null())
@@ -263,7 +263,7 @@ fn refresh(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn publish(root: &Path, files: &Files) -> io::Result<()> {
+fn publish(session: &Session<'_>, root: &Path, files: &Files) -> io::Result<()> {
     for (name, bytes) in files {
         let path = destination(root, name, bytes.is_some())?;
         match bytes {
@@ -271,7 +271,153 @@ fn publish(root: &Path, files: &Files) -> io::Result<()> {
             None => unlink(&path)?,
         }
     }
-    refresh(root)
+    refresh(session, root)
+}
+
+// A recovery journal without a marker still describes an uncommitted mutation.
+// Once settled, only status publication and slot rotation may be retried.
+struct Receipt {
+    owner: Option<(String, String)>,
+    restored: Option<String>,
+}
+
+impl Receipt {
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err(invalid());
+        }
+        let field = |name: &str| read_line(&dir.join(name));
+        let owner = if exists(&dir.join("operation-id"))? || exists(&dir.join("action"))? {
+            let id = field("operation-id")?;
+            let action = field("action")?;
+            if !valid_id(&id) || !matches!(action.as_str(), "luci-install" | "luci-rollback") {
+                return Err(invalid());
+            }
+            Some((id, action))
+        } else {
+            // Older coordinators saved just the files and their checksums.
+            None
+        };
+        let committed = exists(&dir.join("committed"))?;
+        let restored = if exists(&dir.join("restored"))? {
+            let id = field("restored")?;
+            if committed || !valid_id(&id) {
+                return Err(invalid());
+            }
+            Some(id)
+        } else if committed {
+            let (id, _) = owner.as_ref().ok_or_else(invalid)?;
+            if field("committed")? != *id {
+                return Err(invalid());
+            }
+            None
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self { owner, restored }))
+    }
+
+    fn terminal(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Option<(&'static str, ResultState, &'static str)> {
+        if let Some((_, expected)) = self.owner.as_ref().filter(|(owner, _)| owner == id) {
+            if action != expected {
+                return None;
+            }
+            if self.restored.is_some() {
+                return Some(("rolled_back", ResultState::Failed, RESTORED));
+            }
+        } else if self.restored.as_deref() != Some(id) || action != "luci-rollback" {
+            return None;
+        }
+        let message = if action == "luci-rollback" {
+            "LuCI rolled back successfully"
+        } else {
+            "LuCI installed successfully"
+        };
+        Some(("committed", ResultState::Succeeded, message))
+    }
+
+    fn outcome(&self, record: &Record) -> Option<Record> {
+        let (phase, state, message) = self.terminal(&record.operation_id, &record.action)?;
+        let mut result = record.clone();
+        result.phase = phase.into();
+        result.result = state;
+        result.message = message.into();
+        Some(result)
+    }
+
+    fn finish(&self, session: &mut Session<'_>, dir: &Path) -> io::Result<()> {
+        let owner = self.owner.as_ref().map(|(id, _)| id.as_str());
+        let (phase, result, message) = self
+            .terminal(session.operation_id(), session.action())
+            .unwrap_or((
+                "committed",
+                ResultState::Succeeded,
+                "The completed LuCI transition was finalized",
+            ));
+        session.terminal(phase, result, message);
+        // Preserve any interrupted owner's outcome before retiring its proof.
+        // The volatile operation directory may already have gone away on reboot.
+        for id in owner.into_iter().chain(self.restored.as_deref()) {
+            let state = session.paths().operations().join(id).join("state.json");
+            if id != session.operation_id() && exists(&state)? {
+                let previous = Record::read(&state, id)?;
+                if previous.result == ResultState::Running {
+                    self.outcome(&previous).ok_or_else(invalid)?.write(&state)?;
+                }
+            }
+        }
+        session.write_terminal()?;
+        if self.restored.is_some() {
+            journal::clear(&dir.join("recovery"))
+        } else {
+            let _ = Product::Luci.clear(session.paths());
+            rotate(dir)
+        }
+    }
+}
+
+pub(crate) fn outcome(paths: &Paths, record: &Record) -> Option<Record> {
+    if !matches!(record.action.as_str(), "luci-install" | "luci-rollback") {
+        return None;
+    }
+    ["luci/recovery", "luci/rollback"].iter().find_map(|slot| {
+        Receipt::read(&paths.state.join(slot))
+            .ok()??
+            .outcome(record)
+    })
+}
+
+fn rotate(dir: &Path) -> io::Result<()> {
+    let previous = dir.join("previous");
+    let rollback = dir.join("rollback");
+    let parent = File::open(dir)?;
+    if exists(&rollback)? {
+        if exists(&previous)? {
+            return Err(invalid());
+        }
+        fs::rename(&rollback, &previous)?;
+    }
+    // A retry between these renames finds the committed recovery journal
+    // and the previous slot. Keep both until the promotion is durable.
+    parent.sync_all()?;
+    fs::rename(dir.join("recovery"), &rollback)?;
+    parent.sync_all()?;
+    if exists(&previous)? {
+        journal::clear(&previous)?;
+    }
+    Ok(())
+}
+
+fn settle(session: &mut Session<'_>, dir: &Path, marker: &str) -> io::Result<()> {
+    let recovery = dir.join("recovery");
+    journal::write(&recovery, marker, session.operation_id())?;
+    Receipt::read(&recovery)?
+        .ok_or_else(invalid)?
+        .finish(session, dir)
 }
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
@@ -279,6 +425,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     let paths = session.paths();
     let dir = paths.state.join("luci");
     directory(&dir)
+        .and_then(|()| File::open(&paths.state)?.sync_all())
         .and_then(|()| journal::discard_staging(&dir))
         .message(PREFLIGHT)?;
     let recovery = dir.join("recovery");
@@ -287,16 +434,25 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         if action != "luci-rollback" {
             return Err(RECOVERY.into());
         }
+        if let Some(receipt) = Receipt::read(&recovery).message(RECOVERY)? {
+            // Never retire a preserved rollback in favour of damaged files.
+            if receipt.restored.is_none() {
+                restore(&recovery).message(RECOVERY)?;
+            }
+            return receipt.finish(session, &dir).message(RECOVERY);
+        }
         let previous = restore(&recovery).message(RECOVERY)?;
-        publish(&root, &previous)
-            .and_then(|()| journal::clear(&recovery))
+        publish(session, &root, &previous).message(RECOVERY)?;
+        return settle(session, &dir, "restored").message(RECOVERY);
+    }
+    let retired = dir.join("previous");
+    if exists(&retired).message(RECOVERY)? {
+        // A crash after promotion may have left the previous slot behind.
+        restore(&rollback).message(RECOVERY)?;
+        File::open(&dir)
+            .and_then(|parent| parent.sync_all())
             .message(RECOVERY)?;
-        session.terminal(
-            "committed",
-            ResultState::Succeeded,
-            "LuCI rolled back successfully",
-        );
-        return Ok(());
+        journal::clear(&retired).message(RECOVERY)?;
     }
     let (files, previous) = if action == "luci-rollback" {
         let files = restore(&rollback).message("LuCI rollback is unavailable")?;
@@ -319,37 +475,12 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         (files, previous)
     };
     session.progress("installing_luci", "Installing LuCI files")?;
-    backup(&dir, &previous).message(PREFLIGHT)?;
+    backup(session, &dir, &previous).message(PREFLIGHT)?;
     // The recovery name stays authoritative until every asset has landed and
     // the management object answers again. A killed worker can be retried.
-    let install = || -> io::Result<()> {
-        publish(&root, &files)?;
-        if signal::interrupted() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if exists(&rollback)? {
-            journal::clear(&rollback)?
-        }
-        fs::rename(&recovery, &rollback)
-    };
-    if install().is_err() {
-        publish(&root, &previous)
-            .and_then(|()| journal::clear(&recovery))
-            .message(RECOVERY)?;
-        return Err("LuCI installation failed; previous files restored".into());
+    if publish(session, &root, &files).is_err() || signal::interrupted() {
+        publish(session, &root, &previous).message(RECOVERY)?;
+        return settle(session, &dir, "restored").message(RECOVERY);
     }
-    File::open(&dir)
-        .and_then(|f| f.sync_all())
-        .message(RECOVERY)?;
-    let _ = Product::Luci.clear(paths);
-    session.terminal(
-        "committed",
-        ResultState::Succeeded,
-        if action == "luci-rollback" {
-            "LuCI rolled back successfully"
-        } else {
-            "LuCI installed successfully"
-        },
-    );
-    Ok(())
+    settle(session, &dir, "committed").message(RECOVERY)
 }

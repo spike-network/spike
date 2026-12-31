@@ -148,6 +148,10 @@ impl<'a> Session<'a> {
         self.host.core_service(verb)
     }
 
+    pub(crate) fn restart_rpcd(&self, root: &Path) -> io::Result<()> {
+        self.host.restart_rpcd(root)
+    }
+
     pub(crate) fn wait_stopped(&self) -> io::Result<()> {
         self.host.wait_stopped()
     }

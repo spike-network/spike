@@ -51,6 +51,13 @@ impl Host<'_> {
         }
     }
 
+    pub(crate) fn restart_rpcd(&self, root: &Path) -> io::Result<()> {
+        self.mutator(root.join("etc/init.d/rpcd"))
+            .arg("restart")
+            .status()
+            .and_then(success)
+    }
+
     fn init(&self) -> Command {
         let mut command = self.mutator(env_path("SPIKE_INIT", "/etc/init.d/spike"));
         let exe = current_binary();

@@ -37,6 +37,14 @@ fn luci(extra: &str) -> Fixture {
         if [ -e "$MOCK_ROOT/not-ready" ]; then
             rm "$MOCK_ROOT/not-ready"; exit 1
         fi
+        if [ "$3" = call ] && [ -e "$MOCK_ROOT/mock-block-terminal" ]; then
+            rm "$MOCK_ROOT/mock-block-terminal"
+            # Keep each state.json readable, but deny this worker's atomic write.
+            pid=$(cat "$SPIKE_RUN/lock/pid")
+            for marker in "$SPIKE_RUN/lock/operation_id" "$SPIKE_STATE/luci/recovery/operation-id"; do
+                : > "$SPIKE_RUN/operations/$(cat "$marker")/state.json.tmp.$pid"
+            done
+        fi
     "#,
     );
     let rpcd = f.path("luci-root/etc/init.d/rpcd");
@@ -46,6 +54,13 @@ fn luci(extra: &str) -> Fixture {
         set -eu
         [ "$1" = restart ]
         cat "$MOCK_ROOT/luci-root/usr/share/spike/luci-version" >> "$MOCK_ROOT/reloads"
+        if [ -e "$MOCK_ROOT/mock-hold-rpcd" ]; then
+            [ -z "${SPIKE_APPLY_LEASE_FD:-}" ]
+            rm "$MOCK_ROOT/mock-hold-rpcd"
+            kill -KILL "$(cat "$SPIKE_RUN/lock/pid")"
+            : > "$MOCK_ROOT/mock-worker-killed"
+            read -r _ < "$MOCK_ROOT/mock-release-rpcd"
+        fi
         [ ! -e "$MOCK_ROOT/broken" ]
     "#,
     )
@@ -113,6 +128,10 @@ fn prepare(f: &Fixture) {
 
 fn install(f: &Fixture) -> serde_json::Value {
     f.terminal(&submit(f, "luci-install", Some("prepared:0.1.1")))
+}
+
+fn raw_status(f: &Fixture, id: &str) -> serde_json::Value {
+    serde_json::from_slice(&bytes(f, &format!("operations/{id}/state.json"))).unwrap()
 }
 
 #[test]
@@ -203,4 +222,127 @@ fn failed_restore_keeps_a_validated_recovery_slot_across_worker_restarts() {
     );
     assert!(!dir.exists());
     assert_eq!(bytes(&f, RPC), b"mock-old");
+}
+
+#[test]
+fn committed_rollback_survives_missing_terminal_state_and_interrupted_rotation() {
+    let f = luci("");
+    prepare(&f);
+    assert_eq!(install(&f)["result"], "succeeded");
+    let old_index = bytes(&f, "state/luci/rollback/files.json");
+    fs::write(f.path("mock-block-terminal"), "").unwrap();
+    let id = submit(&f, "luci-rollback", None);
+    let result = f.terminal(&id);
+    assert_eq!(result["phase"], "committed", "{result}");
+    assert_eq!(result["result"], "succeeded");
+    assert_eq!(raw_status(&f, &id)["result"], "running");
+    assert_eq!(bytes(&f, RPC), b"mock-old");
+    assert_eq!(bytes(&f, "state/luci/rollback/files.json"), old_index);
+    let marker = f.path("state/luci/recovery/committed");
+    fs::write(&marker, "100-2").unwrap();
+    assert_eq!(f.reply(&["status", &id], 0)["phase"], "interrupted");
+    fs::write(&marker, &id).unwrap();
+    assert!(
+        f.reply(&["history"], 0)["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&result)
+    );
+    assert_eq!(raw_status(&f, &id)["result"], "running");
+
+    // Resume at the boundary between parking the old slot and promoting the new.
+    let rollback = f.path("state/luci/rollback");
+    let previous = f.path("state/luci/previous");
+    fs::rename(&rollback, &previous).unwrap();
+    f.reply(&["submit", "luci-install", "prepared:0.1.1"], 4);
+    let index = f.path("state/luci/recovery/files.json");
+    let saved = fs::read(&index).unwrap();
+    fs::write(&index, "{}").unwrap();
+    assert_eq!(
+        f.terminal(&submit(&f, "luci-rollback", None))["result"],
+        "failed"
+    );
+    assert_eq!(bytes(&f, "state/luci/previous/files.json"), old_index);
+    fs::write(index, saved).unwrap();
+    let retry = f.terminal(&submit(&f, "luci-rollback", None));
+    assert_eq!(retry["result"], "succeeded", "{retry}");
+    assert_eq!(bytes(&f, "reloads"), b"0.1.1\n0.1.0\n");
+    assert_eq!(bytes(&f, RPC), b"mock-old");
+    assert_eq!(raw_status(&f, &id), result);
+    assert!(rollback.is_dir());
+    assert!(!previous.exists());
+    assert!(!f.path("state/luci/recovery").exists());
+    assert_eq!(
+        f.terminal(&submit(&f, "luci-rollback", None))["result"],
+        "succeeded"
+    );
+    assert_eq!(bytes(&f, RPC), b"mock-new");
+}
+
+#[test]
+fn failed_rollback_preserves_the_slot_when_automatic_restore_loses_its_status() {
+    let f = luci("");
+    prepare(&f);
+    assert_eq!(install(&f)["result"], "succeeded");
+    let index = bytes(&f, "state/luci/rollback/files.json");
+    fs::write(f.path("not-ready"), "").unwrap();
+    fs::write(f.path("mock-block-terminal"), "").unwrap();
+    let id = submit(&f, "luci-rollback", None);
+    let result = f.terminal(&id);
+    assert_eq!(result["phase"], "rolled_back", "{result}");
+    assert_eq!(result["result"], "failed");
+    assert_eq!(raw_status(&f, &id)["result"], "running");
+    assert_eq!(bytes(&f, RPC), b"mock-new");
+    let retry = f.terminal(&submit(&f, "luci-rollback", None));
+    assert_eq!(retry["result"], "succeeded", "{retry}");
+    assert_eq!(raw_status(&f, &id), result);
+    assert_eq!(bytes(&f, "state/luci/rollback/files.json"), index);
+    assert_eq!(bytes(&f, "reloads"), b"0.1.1\n0.1.0\n0.1.1\n");
+    assert!(!f.path("state/luci/recovery").exists());
+    assert_eq!(
+        f.terminal(&submit(&f, "luci-rollback", None))["result"],
+        "succeeded"
+    );
+    assert_eq!(bytes(&f, RPC), b"mock-old");
+}
+
+#[test]
+fn supervised_rpcd_holds_the_lease_and_interrupted_recovery_is_not_repeated() {
+    let f = luci("");
+    prepare(&f);
+    let fifo = f.path("mock-release-rpcd");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: this NUL-terminated path belongs to the private test fixture.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fs::write(f.path("mock-hold-rpcd"), "").unwrap();
+    let id = submit(&f, "luci-install", Some("prepared:0.1.1"));
+    settle("mock rpcd restart", || {
+        f.path("mock-worker-killed").is_file().then_some(())
+    });
+    let busy = f.command(&["submit", "luci-rollback"]);
+    fs::write(fifo, "mock-release\n").unwrap();
+    assert_eq!(busy.status.code(), Some(3), "{busy:?}");
+    let response: serde_json::Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert_eq!(response["operation_id"], id);
+    f.wait(&id, |state| state["phase"] == "interrupted");
+
+    fs::write(f.path("mock-block-terminal"), "").unwrap();
+    let recovery = submit(&f, "luci-rollback", None);
+    let restored = f.terminal(&recovery);
+    assert_eq!(restored["result"], "succeeded", "{restored}");
+    let failed = f.reply(&["status", &id], 0);
+    assert_eq!(failed["phase"], "rolled_back");
+    assert_eq!(failed["result"], "failed");
+    assert!(f.path("state/luci/recovery/restored").is_file());
+    for op in [&id, &recovery] {
+        assert_eq!(raw_status(&f, op)["result"], "running");
+    }
+    let retry = f.terminal(&submit(&f, "luci-rollback", None));
+    assert_eq!(retry["result"], "succeeded", "{retry}");
+    assert_eq!(f.reply(&["status", &id], 0), failed);
+    assert_eq!(f.reply(&["status", &recovery], 0), restored);
+    assert_eq!(bytes(&f, RPC), b"mock-old");
+    assert_eq!(bytes(&f, "reloads"), b"0.1.1\n0.1.0\n");
+    assert!(!f.path("state/luci/recovery").exists());
+    assert!(!f.path("state/luci/rollback").exists());
 }

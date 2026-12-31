@@ -296,7 +296,7 @@ fn prune(paths: &Paths, current: &str) {
     {
         protected.insert(settled);
     }
-    for dir in ["profile-recovery", "core/recovery"] {
+    for dir in ["profile-recovery", "core/recovery", "luci/recovery"] {
         let recovery = paths.state.join(dir);
         for marker in ["operation-id", "restored"] {
             if let Ok(id) = lease::read_line(&recovery.join(marker)) {
