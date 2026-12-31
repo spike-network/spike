@@ -777,13 +777,19 @@ fn startup_readiness_rejects_stale_gateway_and_process_evidence() {
 
 #[test]
 fn profile_create_rejects_a_target_created_while_input_is_pending() {
-    let fixture = transaction_fixture();
-    let target = fixture.path("etc/profiles/mock.conf");
     for exists in [false, true] {
+        let fixture = transaction_fixture();
+        let target = fixture.path("etc/profiles/mock.conf");
+        assert!(!target.exists());
         let id = submit(&fixture, "profile-create", Some("mock.conf"));
         fixture.wait(&id, |state| state["phase"] == "awaiting_input");
+        assert!(!target.exists());
         if exists {
-            fs::write(&target, "# mock-other\n").unwrap();
+            use std::io::Write;
+            fs::File::create_new(&target)
+                .unwrap()
+                .write_all(b"# mock-other\n")
+                .unwrap();
         }
         let dir = fixture.path(&format!("operations/{id}"));
         fs::write(dir.join("input.conf"), "# mock-new\n").unwrap();
