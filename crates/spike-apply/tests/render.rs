@@ -45,3 +45,30 @@ fn renders_private_ini_from_yaml_and_preserves_input() {
         }
     }
 }
+
+#[test]
+fn local_render_uses_the_engine_limit_not_the_upload_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("source.conf");
+    let output = root.path().join(".stage");
+    let render = || {
+        Command::new(env!("CARGO_BIN_EXE_spike-apply"))
+            .arg("profile-text")
+            .arg(&input)
+            .arg(&output)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let original = "# mock\n".repeat(320_000);
+    fs::write(&input, &original).unwrap();
+    assert!(render());
+    fs::write(
+        &input,
+        " ".repeat(spike_profile::profile::MAX_PROFILE_DOCUMENT_BYTES + 1),
+    )
+    .unwrap();
+    assert!(!render());
+    assert_eq!(fs::read_to_string(&output).unwrap(), original);
+}

@@ -51,12 +51,13 @@ pub(crate) fn uci(key: &str, frozen: Option<&Path>) -> io::Result<String> {
 /// Convert the input before OpenWrt applies its INI-only listener overrides.
 /// Never send configuration content or parse diagnostics to a terminal.
 pub(crate) fn profile_text(input: &Path, output: &Path) -> io::Result<()> {
+    use spike_profile::profile::MAX_PROFILE_DOCUMENT_BYTES;
     use std::io::Read;
     let mut source = String::new();
     read_regular(input)?
-        .take(2_097_153)
+        .take(MAX_PROFILE_DOCUMENT_BYTES as u64 + 1)
         .read_to_string(&mut source)?;
-    if source.len() > 2_097_152 || input == output {
+    if source.len() > MAX_PROFILE_DOCUMENT_BYTES || input == output {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let text =
