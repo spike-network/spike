@@ -732,3 +732,28 @@ fn confirm_rejects_dead_worker_and_non_running_uci_apply_operations() {
     // SAFETY: release lock before fixture drop.
     assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_UN) }, 0);
 }
+
+#[test]
+fn capture_cleanup_visits_both_layouts_even_if_one_owner_fails() {
+    let fixture = transaction_fixture();
+    let legacy = fixture.path("etc/effective.conf");
+    let current = fixture.path("etc/profiles/.spike-effective");
+    fs::write(&legacy, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fixture.script(
+        "mock-binary",
+        r#"
+        printf '%s\n' "$9" >> "$MOCK_ROOT/owners"
+        [ ! -e "$MOCK_ROOT/fail-legacy" ] || [ "$9" != "$SPIKE_ETC/effective.conf" ]
+    "#,
+    );
+    let cleanup = || fixture.terminal(&submit(&fixture, "capture-recover", None));
+    assert_eq!(cleanup()["result"], "succeeded");
+    fs::write(&current, "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::write(fixture.path("fail-legacy"), "").unwrap();
+    assert_eq!(cleanup()["result"], "failed");
+    let owners = fs::read_to_string(fixture.path("owners")).unwrap();
+    assert_eq!(
+        owners.lines().map(std::path::Path::new).collect::<Vec<_>>(),
+        [&legacy, &legacy, &current]
+    );
+}

@@ -215,7 +215,6 @@ impl<'a> Session<'a> {
     }
 
     pub(crate) fn capture_recover(&mut self) -> Step<()> {
-        let effective = self.host.paths.etc.join(crate::check_root::EFFECTIVE);
         if !self
             .host
             .pids()
@@ -224,16 +223,32 @@ impl<'a> Session<'a> {
         {
             return Err("Spike must be stopped before capture recovery".into());
         }
-        read_regular(&effective)
-            .message("No effective Profile is available for capture recovery")?;
+        // Capture journals use the canonical file path. Both owners can
+        // exist if a machine lost power while switching layouts.
+        let mut owners = Vec::new();
+        for name in ["effective.conf", crate::check_root::EFFECTIVE] {
+            let path = self.host.paths.etc.join(name);
+            match read_regular(&path) {
+                Ok(_) => owners.push(path),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+                Err(_) => return Err("Invalid effective Profile for capture recovery".into()),
+            }
+        }
+        if owners.is_empty() {
+            return Err("No effective Profile is available for capture recovery".into());
+        }
         self.record.action_taken = "recover".into();
         self.progress(
             "recovering_capture",
             "Recovering owner-scoped capture resources",
         )?;
-        self.host
-            .capture_recover(&effective)
-            .message("Capture recovery failed")?;
+        let mut failed = false;
+        for profile in owners {
+            failed |= self.host.capture_recover(&profile).is_err();
+        }
+        if failed {
+            return Err("Capture recovery failed".into());
+        }
         self.terminal(
             "committed",
             ResultState::Succeeded,
