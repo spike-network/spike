@@ -14,6 +14,8 @@ OpenWrt 只在 `profiles/` 下解析草稿、候选、已生效文件和回滚�
 
 release tarball 同时包含 `spike` 与 `spike-apply`。LuCI 保留 rpcd、init、定时任务使用的 `/usr/libexec/spike-apply` 入口，由它 exec 唯一活动协调器 `spike-apply.active`。包安装先保留设备上已有的协调器，激活成功才替换该映像。有在途操作或待恢复日志时，旧映像继续服务以完成恢复。禁止按能力回退到另一套状态机，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
 
+迁移旧回滚槽时，在生命周期锁内先记录 `core/rollback-import.sha256` 并持久化副本。只有新协调器原子替换且父目录同步成功后，才删除旧槽和导入标记。失败重试时先比对标记与目标内容，只有仍属本次迁移的副本才随旧槽更新。独立创建或替换的目标保留原状。
+
 **Core 可独立更新或回滚。** Core install/rollback 只以同目录 rename 替换 `/usr/bin/spike`，协调器仍可处理旧运行时和既有日志。协调器只随包升级：包 payload 先暂存，安装步骤在同一生命周期锁下排除运行中的事务和待恢复日志，再原子切换协调器。测试的 `SPIKE_BINARY` 只覆写引擎路径。worker 从已选定的协调器映像重新 exec，并继承同一个 lease。
 
 旧 shell 的 `acquire_lock` 和 Rust 的 `Lease::acquire` 都对 `/run/spike/apply/lifecycle.lock` 的同一 inode 取排他 flock；`147c04c` 的激活测试验证外部持锁时替换被拒绝。

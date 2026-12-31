@@ -35,6 +35,40 @@ fn activation_migrates_only_a_missing_rollback_slot_after_recovery_admission() {
 }
 
 #[test]
+fn failed_activation_retains_the_live_slot_and_retries_only_its_own_import() {
+    for replaced in [false, true] {
+        let fixture = Fixture::new();
+        let destination = fixture.path("spike-apply");
+        let args = ["activate-coordinator", destination.to_str().unwrap()];
+        let previous = fixture.path("state-root/control/core/spike.rollback");
+        let target = fixture.path("state/core/spike.rollback");
+        let pending = fixture.path("state/core/rollback-import.sha256");
+        fs::create_dir_all(previous.parent().unwrap()).unwrap();
+        fs::write(&previous, "mock-legacy").unwrap();
+        fs::create_dir(&destination).unwrap();
+        assert_eq!(fixture.reply(&args, 1)["ok"], false);
+        assert_eq!(fs::read(&previous).unwrap(), b"mock-legacy");
+        assert_eq!(fs::read(&target).unwrap(), b"mock-legacy");
+        assert!(pending.is_file());
+
+        fs::write(&previous, "mock-rotated").unwrap();
+        if replaced {
+            fs::write(&target, "mock-independent").unwrap();
+        }
+        fs::remove_dir(&destination).unwrap();
+        assert_eq!(fixture.reply(&args, 0)["ok"], true);
+        assert!(!pending.exists());
+        if replaced {
+            assert_eq!(fs::read(&target).unwrap(), b"mock-independent");
+            assert_eq!(fs::read(&previous).unwrap(), b"mock-rotated");
+        } else {
+            assert_eq!(fs::read(&target).unwrap(), b"mock-rotated");
+            assert!(!previous.exists());
+        }
+    }
+}
+
+#[test]
 fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
     use std::io::Read;
 

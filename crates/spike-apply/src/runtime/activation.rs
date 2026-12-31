@@ -1,10 +1,12 @@
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::lease::{Lease, read_regular};
+use crate::digest::sha256;
+use crate::journal::exists;
+use crate::lease::{Lease, read_line, read_regular};
 use crate::operation::{Paths, Reply, epoch};
 
 pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
@@ -57,40 +59,68 @@ pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     }
     // prepare() already creates control/core. Import the legacy rollback
     // file individually, after recovery admission and under this same lease.
-    if migrate_rollback(paths, &legacy).is_err() {
+    let pending = paths.state.join("core/rollback-import.sha256");
+    let Ok(imported) = import_rollback(paths, &legacy, &pending) else {
         return Reply::error(1, "the legacy Core rollback slot could not be migrated");
+    };
+    if replace_self(destination).is_err() {
+        return Reply::error(1, "coordinator activation failed");
     }
-    match replace_self(destination) {
-        Ok(()) => Reply::new(0, json!({"ok":true})),
-        Err(_) => Reply::error(1, "coordinator activation failed"),
+    // An old coordinator still needs its slot until the new image is durable.
+    if imported.is_some_and(|source| crate::private_file::unlink(&source).is_err())
+        || crate::private_file::unlink(&pending).is_err()
+    {
+        return Reply::error(1, "coordinator activated but rollback cleanup failed");
     }
+    Reply::new(0, json!({"ok":true}))
 }
 
-fn migrate_rollback(paths: &Paths, legacy: &Path) -> io::Result<()> {
+fn import_rollback(paths: &Paths, legacy: &Path, pending: &Path) -> io::Result<Option<PathBuf>> {
     let target = crate::core_journal::slot_path(paths);
-    if crate::journal::exists(&target)? {
-        return Ok(());
-    }
+    // A retry may replace our own interrupted copy, never an independently
+    // installed slot. The old coordinator may have rotated its slot meanwhile.
+    let staged = if exists(&target)? {
+        if !exists(pending)? {
+            return Ok(None);
+        }
+        let digest = read_line(pending)?;
+        if digest != sha256(read_regular(&target)?)? {
+            return Ok(None);
+        }
+        Some(digest)
+    } else {
+        None
+    };
     let core = legacy.join("core");
     for dir in [legacy, core.as_path()] {
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
     }
     let source = core.join("spike.rollback");
-    if !crate::journal::exists(&source)? {
-        return Ok(());
+    if source == target || !exists(&source)? {
+        return Ok(None);
     }
-    let binary = read_regular(&source)?;
+    let mut binary = read_regular(&source)?;
     if binary.metadata()?.len() == 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let digest = sha256(&mut binary)?;
+    if let Some(previous) = staged {
+        if previous == digest {
+            fs::File::open(paths.state.join("core"))?.sync_all()?;
+            return Ok(Some(source));
+        }
+        crate::private_file::unlink(&target)?;
+    }
+    std::io::Seek::rewind(&mut binary)?;
+    crate::private_file::durable_write(pending, digest.as_bytes(), 0o600)?;
     crate::private_file::create_new(&target, binary, 0o755)?;
     fs::File::open(paths.state.join("core"))?.sync_all()?;
-    crate::private_file::unlink(&source)
+    Ok(Some(source))
 }
 
 fn replace_self(destination: &Path) -> io::Result<()> {
