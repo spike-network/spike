@@ -2,6 +2,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -96,7 +97,13 @@ pub(crate) fn profile_text(input: &Path, output: &Path) -> io::Result<()> {
     crate::private_file::sibling_write(output, text.as_bytes())
 }
 
-pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<String> {
+#[derive(PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    pub(crate) digest: String,
+    pub(crate) has_external_sources: bool,
+}
+
+pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<Fingerprint> {
     let profile = uci("spike.main.profile", frozen).unwrap_or_else(|_| "example.conf".into());
     let profile = Path::new(&profile)
         .file_name()
@@ -106,6 +113,7 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
     let mut queue = VecDeque::from([paths.etc.join("profiles").join(profile)]);
     let mut seen = HashSet::new();
     let mut manifest = Vec::new();
+    let mut has_external_sources = false;
     while let Some(logical) = queue.pop_front() {
         let Ok(path) = canonical(&logical) else {
             manifest.push(format!("missing\t{}\n", logical.display()));
@@ -116,6 +124,22 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
                 .as_ref()
                 .is_some_and(|root| path.starts_with(root))
         {
+            // Never open a file outside the managed trees. Stat detects common
+            // changes during validation but cannot cover nested dependencies.
+            has_external_sources = true;
+            if let Ok(meta) = fs::metadata(&path) {
+                manifest.push(format!(
+                    "external\t{}\t{}:{}:{}:{}:{}:{}:{}\n",
+                    path.display(),
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
+                ));
+            }
             continue;
         }
         if !seen.insert(path.clone()) {
@@ -173,13 +197,20 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
                     }
                 }
             }
-            if (lower.starts_with("rule-set,") || lower.starts_with("domain-set,"))
+            if lower
+                .split_once(',')
+                .is_some_and(|(kind, _)| matches!(kind.trim_end(), "rule-set" | "domain-set"))
                 && let Ok(rule) = spike_profile::profile::parse_rule_line(line)
                 && let Some(reference) = rule.value
                 && !is_remote(&reference)
                 && !reference.eq_ignore_ascii_case("SYSTEM")
             {
-                queue.push_back(profile_root.join(reference));
+                let resolved = spike_profile::profile::resolve_ruleset_local_path(
+                    &profile_root,
+                    Some(&logical),
+                    &reference,
+                );
+                queue.push_back(resolved);
             }
             if section == "module"
                 && let Some((name, value)) = line.split_once('=')
@@ -221,7 +252,10 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
         }
     }
     manifest.sort_unstable();
-    sha256(manifest.into_iter().collect::<String>().as_bytes())
+    Ok(Fingerprint {
+        digest: sha256(manifest.into_iter().collect::<String>().as_bytes())?,
+        has_external_sources,
+    })
 }
 
 fn canonical(path: &Path) -> io::Result<PathBuf> {

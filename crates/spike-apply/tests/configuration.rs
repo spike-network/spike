@@ -1571,6 +1571,57 @@ fn fresh_router_profile_write_rolls_back_without_prior_snapshot_baseline() {
 }
 
 #[test]
+fn apply_tracks_ruleset_siblings_root_fallback_and_external_dependencies() {
+    let fixture = transaction_fixture();
+    let profiles = fixture.path("etc/profiles");
+    let parts = profiles.join("parts");
+    fs::create_dir(&parts).unwrap();
+    fs::write(
+        profiles.join("example.conf"),
+        "[Rule]\n#!include parts/mock.conf\n",
+    )
+    .unwrap();
+    fs::write(parts.join("mock.conf"), "RULE-SET,rules.list,DIRECT\n").unwrap();
+    let fallback = profiles.join("rules.list");
+    let sibling = parts.join("rules.list");
+    fs::write(&fallback, "DOMAIN,example.test\n").unwrap();
+    let apply = |action, expected| {
+        let result = fixture.terminal(&submit(&fixture, action, None));
+        assert_eq!(result["result"], "succeeded", "{result}");
+        assert_eq!(result["action_taken"], expected, "{result}");
+    };
+    apply("start", "start");
+    apply("apply", "none");
+    fs::write(&sibling, "DOMAIN-SET,domains.list\n").unwrap();
+    fs::write(parts.join("domains.list"), "example.test\n").unwrap();
+    apply("apply", "reload");
+    fs::write(&fallback, "DOMAIN,root.example.test\n").unwrap();
+    apply("apply", "none");
+    fs::write(parts.join("domains.list"), "mock.example.test\n").unwrap();
+    apply("apply", "reload");
+    fs::remove_file(&sibling).unwrap();
+    apply("apply", "reload");
+
+    let external = fixture.path("mock-external.list");
+    fs::write(&external, "DOMAIN,example.test\n").unwrap();
+    fs::write(
+        parts.join("mock.conf"),
+        format!("RULE-SET,{},DIRECT\n", external.display()),
+    )
+    .unwrap();
+    apply("apply", "reload");
+    let before = fixture.command(&["source-fingerprint"]);
+    assert!(before.status.success());
+    fs::write(&external, "DOMAIN,mock.example.test\n").unwrap();
+    let after = fixture.command(&["source-fingerprint"]);
+    assert!(after.status.success());
+    assert_ne!(before.stdout, after.stdout);
+    apply("apply", "reload");
+    // Even an identical stat cannot prove that all external children are unchanged.
+    apply("apply", "reload");
+}
+
+#[test]
 fn preflight_and_activation_resolve_the_same_nested_dependencies() {
     let fixture = transaction_fixture();
     let profiles = fixture.path("etc/profiles");

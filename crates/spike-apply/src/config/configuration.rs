@@ -487,7 +487,8 @@ impl<'a> Session<'a> {
             "start"
         } else if active != startup || !effective.is_file() {
             "restart"
-        } else if sources != active_sources
+        } else if sources.has_external_sources
+            || sources.digest != active_sources
             || !same_file(&candidate, &effective)?
             || requested == "reload"
         {
@@ -509,7 +510,7 @@ impl<'a> Session<'a> {
             self.host.paths,
             &input,
             &startup,
-            &sources,
+            &sources.digest,
             &commit,
             self.subscription_commit.as_deref(),
         )

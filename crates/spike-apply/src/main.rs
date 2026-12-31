@@ -150,10 +150,10 @@ fn main() -> std::process::ExitCode {
             .into();
         }
         Some("source-fingerprint") => {
-            let Ok(digest) = source::fingerprint(&paths, None) else {
+            let Ok(sources) = source::fingerprint(&paths, None) else {
                 return 1.into();
             };
-            println!("{digest}");
+            println!("{}", sources.digest);
             return 0.into();
         }
         Some("doctor") => system::doctor(&paths, args.next().as_deref() == Some("--gateway")),
