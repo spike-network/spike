@@ -1,6 +1,10 @@
 import datetime as dt
 import io
 import os
+from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -55,6 +59,43 @@ class ReleaseVersionTests(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 resolve("0.1.0", self.commit, mode, tag, self.now)
+
+    def test_cleanup_owns_the_draft_even_when_create_loses_its_response(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
+        script = textwrap.dedent(workflow.read_text().rsplit("        run: |\n", 1)[1])
+        stub = r'''
+set -eu
+gh() {
+    case "$1 $2" in
+        "api "*) echo "refs/tags/$RELEASE_TAG $TAG_OBJECT" ;;
+        "release view") test -f draft && cat draft ;;
+        "release create")
+            if [[ $MODE == conflict ]]; then echo mock-other > draft; return 1; fi
+            echo "${!#}" > draft
+            [[ $MODE != lost ]] ;;
+        "release delete") mv draft deleted ;;
+        "release upload") [[ $MODE != upload ]] ;;
+        "release edit")
+            [[ "$*" == *"--title Spike $RELEASE_TAG" ]]
+            mv draft published ;;
+        *) exit 99 ;;
+    esac
+}
+'''
+        for mode in ("lost", "upload", "conflict", "success"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                env = dict(PATH=os.environ["PATH"], MODE=mode, GH_REPO="mock-repo",
+                           RELEASE_TAG="v0.1.0", RELEASE_VERSION="0.1.0", RELEASE_CHANNEL="stable",
+                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", GITHUB_JOB="publish",
+                           GITHUB_STEP_SUMMARY="summary", TAG_OBJECT=self.commit)
+                Path(root, "dist").mkdir()
+                Path(root, "dist/SHA256SUMS").touch()
+                result = subprocess.run(["bash", "-c", stub + script], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode == 0, mode == "success", result.stderr)
+                self.assertEqual(Path(root, "deleted").exists(), mode in ("lost", "upload"))
+                self.assertEqual(Path(root, "draft").exists(), mode == "conflict")
+                self.assertEqual(Path(root, "published").exists(), mode == "success")
 
     def test_annotated_tag_keeps_both_object_and_commit_and_rejects_retargeting(self):
         tag_object = "f" * 40

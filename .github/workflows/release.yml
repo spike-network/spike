@@ -335,8 +335,10 @@ jobs:
           }
           verify_ref
 
-          flags=(--verify-tag --draft --generate-notes --title "Spike ${tag}")
-          publish_flags=(--draft=false)
+          title="Spike ${tag}"
+          draft_title="${title} [draft ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}]"
+          flags=(--verify-tag --draft --generate-notes --title "${draft_title}")
+          publish_flags=(--draft=false --title "${title}")
           if [[ "${RELEASE_CHANNEL}" != stable ]]; then
             flags+=(--prerelease --latest=false)
             publish_flags+=(--prerelease --latest=false)
@@ -350,16 +352,16 @@ jobs:
 
           cleanup_release() {
             local draft
-            if draft="$(gh release view "${tag}" --json isDraft --jq '.isDraft')" && [[ "${draft}" == true ]]; then
+            if draft="$(gh release view "${tag}" --json isDraft,name --jq 'select(.isDraft) | .name')" && [[ "${draft}" == "${draft_title}" ]]; then
               gh release delete "${tag}" --yes > /dev/null || echo "Could not remove draft ${tag}" >&2
             fi
           }
 
-          # Arm cleanup only for a draft we created. EXIT also catches failures inside verify_ref.
-          gh release create "${tag}" "${flags[@]}"
+          # Creation can succeed remotely and lose its reply. Only remove our own draft.
           trap cleanup_release EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
+          gh release create "${tag}" "${flags[@]}"
           gh release upload "${tag}" "${assets[@]}"
           verify_ref
           gh release edit "${tag}" "${publish_flags[@]}"

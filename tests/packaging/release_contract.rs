@@ -133,11 +133,12 @@ fn publish_is_gated_on_all_builds_and_never_exposes_a_partial_release() {
     let publish = WORKFLOW
         .find("gh release edit \"${tag}\" \"${publish_flags[@]}\"")
         .unwrap();
-    assert!(create < cleanup && cleanup < upload && upload < publish);
+    assert!(cleanup < create && create < upload && upload < publish);
     assert!(WORKFLOW[upload..publish].contains("verify_ref"));
     assert!(WORKFLOW[publish..].contains("trap - EXIT INT TERM"));
-    assert!(WORKFLOW.contains(r#""${draft}" == true"#));
-    assert!(WORKFLOW.contains("publish_flags=(--draft=false)"));
+    assert!(WORKFLOW.contains("select(.isDraft) | .name"));
+    assert!(WORKFLOW.contains(r#""${draft}" == "${draft_title}""#));
+    assert!(WORKFLOW.contains(r#"publish_flags=(--draft=false --title "${title}")"#));
     assert!(WORKFLOW.contains("gh release delete \"${tag}\" --yes"));
     assert_eq!(WORKFLOW.matches("contents: write").count(), 1);
 }
