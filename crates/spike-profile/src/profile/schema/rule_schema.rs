@@ -152,54 +152,80 @@ pub fn supports_pre_matching(rule_type: &str) -> bool {
         .any(|supported| supported.eq_ignore_ascii_case(rule_type))
 }
 
+/// Position of the first byte in `"`..=`,`, the range holding every byte that
+/// `split_rule_csv` acts on outside quotes. Rule lines are mostly names and
+/// addresses without such bytes, so eight are tested at a time.
+fn find_rule_delimiter(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGH_BITS: u64 = ONES << 7;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        // With the high bits cleared the sums cannot carry into the next byte.
+        let low_bits = word & !HIGH_BITS;
+        let from_first = low_bits + ONES * (0x80 - b'"' as u64);
+        let past_last = low_bits + ONES * (0x7f - b',' as u64);
+        let found = from_first & !past_last & !word & HIGH_BITS;
+        if found != 0 {
+            return Some(index * 8 + found.trailing_zeros() as usize / 8);
+        }
+    }
+    tail.iter()
+        .position(|byte| (b'"'..=b',').contains(byte))
+        .map(|index| words.len() * 8 + index)
+}
+
+/// Position just past the quote closing a field whose content starts at `from`.
+fn quoted_field_end(bytes: &[u8], from: usize, delimiter: u8) -> Option<usize> {
+    let mut at = from;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        if byte == delimiter {
+            return Some(at);
+        }
+        if byte == b'\\' && delimiter == b'"' {
+            at += 1;
+        }
+    }
+    None
+}
+
 /// Split on commas outside parentheses and quoted fields.
 pub fn split_rule_csv(value: &str) -> Result<Vec<&str>, String> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut depth = 0i32;
-    let mut quote = None;
-    let mut escaped = false;
     let bytes = value.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if b == b'\\' && delimiter == b'"' {
-                escaped = true;
-            } else if b == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'"' | b'\''
+    let mut next = 0;
+    while let Some(offset) = find_rule_delimiter(&bytes[next..]) {
+        let i = next + offset;
+        next = i + 1;
+        match bytes[i] {
+            delimiter @ (b'"' | b'\'')
                 if {
                     let prefix = value[start..i].trim();
                     prefix.is_empty() || prefix.ends_with('=')
                 } =>
             {
-                quote = Some(b);
+                next = quoted_field_end(bytes, next, delimiter).ok_or_else(|| {
+                    format!(
+                        "unterminated {}-quoted rule value",
+                        if delimiter == b'"' {
+                            "double"
+                        } else {
+                            "single"
+                        }
+                    )
+                })?;
             }
             b'(' => depth += 1,
             b')' => depth -= 1,
             b',' if depth == 0 => {
                 out.push(value[start..i].trim());
-                start = i + 1;
+                start = next;
             }
             _ => {}
         }
-    }
-    if let Some(delimiter) = quote {
-        return Err(format!(
-            "unterminated {}-quoted rule value",
-            if delimiter == b'"' {
-                "double"
-            } else {
-                "single"
-            }
-        ));
     }
     out.push(value[start..].trim());
     Ok(out)
@@ -1158,6 +1184,89 @@ pub fn collect_rules(profile: &Profile) -> Vec<(ParsedRule, usize, Option<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn delimiter_scan_finds_every_byte_in_range_at_every_offset() {
+        for byte in 0..=u8::MAX {
+            for offset in 0..20 {
+                for tail in 0..10 {
+                    let mut bytes = vec![b'a'; offset];
+                    bytes.push(byte);
+                    bytes.resize(offset + 1 + tail, 0xff);
+                    let expected = (b'"'..=b',').contains(&byte).then_some(offset);
+                    assert_eq!(find_rule_delimiter(&bytes), expected, "{bytes:?}");
+                }
+            }
+        }
+    }
+
+    /// The split as one state machine over single bytes.
+    fn split_rule_csv_bytewise(value: &str) -> Option<Vec<&str>> {
+        let mut out = Vec::new();
+        let (mut start, mut depth, mut quote, mut escaped) = (0, 0, None, false);
+        for (i, byte) in value.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if let Some(delimiter) = quote {
+                escaped = byte == b'\\' && delimiter == b'"';
+                if byte == delimiter {
+                    quote = None;
+                }
+            } else {
+                match byte {
+                    b'"' | b'\'' => {
+                        let prefix = value[start..i].trim();
+                        if prefix.is_empty() || prefix.ends_with('=') {
+                            quote = Some(byte);
+                        }
+                    }
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b',' if depth == 0 => {
+                        out.push(value[start..i].trim());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(value[start..].trim());
+        quote.is_none().then_some(out)
+    }
+
+    #[test]
+    fn csv_split_matches_the_bytewise_state_machine() {
+        const PIECES: [&str; 16] = [
+            ",",
+            ",",
+            "(",
+            ")",
+            "\"",
+            "\"",
+            "'",
+            "\\",
+            "=",
+            " ",
+            "#",
+            "*",
+            "a",
+            "é",
+            "example",
+            "192.0.2.0/24",
+        ];
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut unterminated = 0;
+        for _ in 0..100_000 {
+            let value: String = (0..rng.random_range(0..16))
+                .map(|_| PIECES[rng.random_range(0..PIECES.len())])
+                .collect();
+            let expected = split_rule_csv_bytewise(&value);
+            unterminated += usize::from(expected.is_none());
+            assert_eq!(split_rule_csv(&value).ok(), expected, "{value:?}");
+        }
+        assert!((1_000..99_000).contains(&unterminated));
+    }
 
     #[test]
     fn validates_rule_notification_parameters() {

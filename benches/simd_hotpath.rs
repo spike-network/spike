@@ -3,6 +3,7 @@
 //! Run with: `cargo bench --features bench-internals --bench simd_hotpath`
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use spike_core::profile::split_rule_csv;
 use spike_core::runtime::bench::{
     http_inspect, mtproto, quic, router, shadow_tls, snell, ss, tun, vmess, ws,
 };
@@ -293,6 +294,23 @@ fn http_header_scan_hotpaths(c: &mut Criterion) {
     group.finish();
 }
 
+fn rule_line_hotpaths(c: &mut Criterion) {
+    let mut group = c.benchmark_group("rule_line");
+    for (name, line) in [
+        ("domain", "DOMAIN-SUFFIX,assets.example.test,Proxy"),
+        (
+            "url_regex",
+            r"URL-REGEX,^https?://([a-z0-9-]+\.)?example\.test/(ads|track)/.*$,REJECT",
+        ),
+    ] {
+        group.throughput(Throughput::Bytes(line.len() as u64));
+        group.bench_function(BenchmarkId::new("split_csv", name), |b| {
+            b.iter(|| split_rule_csv(black_box(line)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     checksum_hotpaths,
@@ -302,6 +320,7 @@ criterion_group!(
     content_coding_hotpaths,
     router_keywords_hotpaths,
     snell_mix_hotpaths,
-    http_header_scan_hotpaths
+    http_header_scan_hotpaths,
+    rule_line_hotpaths
 );
 criterion_main!(benches);
