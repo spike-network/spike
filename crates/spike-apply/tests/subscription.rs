@@ -11,6 +11,37 @@ use serde_json::{Value, json};
 use common::*;
 
 #[test]
+fn subscription_and_rollback_reject_colliding_frozen_names_before_mutation() {
+    let fixture = transaction_fixture();
+    fixture.script(
+        "uci",
+        r#"
+        case "$2:$3" in
+            -X:show)
+                cmp "$4" "$SPIKE_CONFIG"
+                printf '%s\n' 'spike.mock_a=subscription' 'spike.mock_b=subscription' ;;
+            get:*.mock_a.name) echo "mock A" ;;
+            get:*.mock_b.name) echo "mock_A" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    let target = fixture.path("etc/profiles/mock_A.conf");
+    fs::write(&target, "mock-saved").unwrap();
+    for action in ["subscription", "subscription-rollback"] {
+        let status = fixture.terminal(&submit(&fixture, action, Some("mock_a")));
+        assert_eq!(status["result"], "failed");
+        assert_eq!(
+            status["message"],
+            "Multiple subscriptions use the same Profile file"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"mock-saved");
+        assert!(!fixture.path("state-root/subscriptions").exists());
+        assert!(!fixture.path("state/profile-recovery").exists());
+    }
+}
+
+#[test]
 fn disabled_subscription_has_a_distinct_result_without_a_service_transition() {
     let fixture = transaction_fixture();
     stage_subscription_download(&fixture);

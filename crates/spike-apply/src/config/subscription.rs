@@ -36,30 +36,42 @@ struct Intent {
     rotate_previous: Option<u8>,
 }
 
+fn profile_name(section: &str, input: &Path) -> String {
+    let name =
+        crate::source::uci(&format!("spike.{section}.name"), Some(input)).unwrap_or_default();
+    let name = if name.is_empty() { section } else { &name };
+    let mut target: String = name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
+                char::from(byte)
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    target.push_str(".conf");
+    target
+}
+
 pub(crate) fn run(session: &mut Session<'_>, section: &str) -> Result<(), String> {
     if !proof::valid_section(section) {
         return Err("Invalid subscription section".into());
     }
     let paths = session.paths();
     let input = session.freeze(&[])?;
-    let name =
-        crate::source::uci(&format!("spike.{section}.name"), Some(&input)).unwrap_or_default();
-    let name = if name.is_empty() { section } else { &name };
-    let name = format!(
-        "{}.conf",
-        String::from_utf8_lossy(
-            &name
-                .bytes()
-                .map(|byte| {
-                    if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
-                        byte
-                    } else {
-                        b'_'
-                    }
-                })
-                .collect::<Vec<_>>()
-        )
-    );
+    let sections = crate::source::subscription_sections(&input)
+        .message("Reading subscription sections failed")?;
+    if !sections.iter().any(|id| id == section) {
+        return Err("Subscription section was not found".into());
+    }
+    let name = profile_name(section, &input);
+    if sections
+        .iter()
+        .any(|id| id != section && profile_name(id, &input) == name)
+    {
+        return Err("Multiple subscriptions use the same Profile file".into());
+    }
     if !journal::valid_profile_name(&name) {
         return Err("Invalid subscription Profile name".into());
     }

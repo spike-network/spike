@@ -11,22 +11,53 @@ use crate::lease::read_regular;
 use crate::operation::Paths;
 
 pub(crate) fn uci(key: &str, frozen: Option<&Path>) -> io::Result<String> {
+    uci_output(Some(key), frozen)
+}
+
+pub(crate) fn subscription_sections(frozen: &Path) -> io::Result<Vec<String>> {
+    // -X prints stable IDs even for anonymous sections. Ignore option lines
+    // and never include the output (which can contain secrets) in errors.
+    let listing = uci_output(None, Some(frozen))?;
+    let mut result = Vec::new();
+    for line in listing.lines() {
+        if let Some(section) = line
+            .strip_suffix("=subscription")
+            .and_then(|line| line.split_once('.').map(|(_, key)| key))
+            && crate::proof::valid_section(section)
+        {
+            result.push(section.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn uci_output(key: Option<&str>, frozen: Option<&Path>) -> io::Result<String> {
     let mut command = Command::new("uci");
-    command.args(["-q", "get"]);
+    command.arg("-q");
+    if key.is_some() {
+        command.arg("get");
+    } else {
+        command.args(["-X", "show"]);
+    }
     let file;
     if let Some(frozen) = frozen {
         file = read_regular(frozen)?;
         let fd = file.as_raw_fd();
-        let key = key
-            .strip_prefix("spike.")
-            .ok_or(io::ErrorKind::InvalidInput)?;
         let dir = if Path::new("/proc/self/fd").is_dir() {
             "/proc/self/fd"
         } else {
             "/dev/fd"
         };
         // This absolute-file UCI lookup excludes package overrides and deltas.
-        command.arg(format!("{dir}/{fd}.{key}"));
+        let mut path = format!("{dir}/{fd}");
+        if let Some(key) = key {
+            path.push_str(
+                key.strip_prefix("spike")
+                    .filter(|v| v.starts_with('.'))
+                    .ok_or(io::ErrorKind::InvalidInput)?,
+            );
+        }
+        command.arg(path);
         // SAFETY: file owns fd across spawn; fcntl is async signal safe.
         unsafe {
             command.pre_exec(move || {
@@ -37,7 +68,7 @@ pub(crate) fn uci(key: &str, frozen: Option<&Path>) -> io::Result<String> {
             });
         }
     } else {
-        command.arg(key);
+        command.arg(key.ok_or(io::ErrorKind::InvalidInput)?);
     }
     let output = command.output()?;
     if !output.status.success() {
