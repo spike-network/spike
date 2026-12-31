@@ -203,7 +203,6 @@ pub(crate) fn status(paths: &Paths) -> Reply {
 pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
     const ERROR: &str = "Update check failed";
     session.progress("checking_updates", "Checking for updates")?;
-    session.load().message(ERROR)?;
     let dir = session.work_path("core");
     directory(&dir).message(ERROR)?;
     let mut failed = false;
@@ -239,7 +238,7 @@ pub(crate) fn check(session: &mut Session<'_>) -> Result<(), String> {
 fn discover(session: &Session<'_>, product: Product, result: &mut Check) -> io::Result<()> {
     let target = product.target().ok_or(io::ErrorKind::Unsupported)?;
     let dir = session.work_path("core");
-    let transfer = Transfer::new(session)?;
+    let transfer = Transfer::new()?;
     let listing = dir.join("releases.json");
     let mut best: Option<Metadata> = None;
     if !matches!(result.channel.as_str(), "stable" | "beta" | "dev") {
@@ -252,7 +251,14 @@ fn discover(session: &Session<'_>, product: Product, result: &mut Check) -> io::
             release::API,
             product.repo()
         );
-        transfer.fetch(&url, &listing, 4 << 20, 30, "application/vnd.github+json")?;
+        transfer.fetch(
+            session,
+            &url,
+            &listing,
+            4 << 20,
+            30,
+            "application/vnd.github+json",
+        )?;
         let entries: Vec<Metadata> = release::decode(&listing)?;
         let last = entries.len() < 50;
         for entry in entries {

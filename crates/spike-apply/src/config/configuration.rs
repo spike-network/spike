@@ -105,6 +105,10 @@ impl<'a> Session<'a> {
         Ok(!self.host.pids()?.is_empty())
     }
 
+    pub(crate) fn update_proxy(&self) -> io::Result<(std::net::SocketAddr, String)> {
+        self.host.update_proxy()
+    }
+
     pub(crate) fn check_profile(&self, path: &Path, strict: bool) -> io::Result<()> {
         self.host.check(path, strict)
     }

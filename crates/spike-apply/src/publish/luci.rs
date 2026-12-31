@@ -306,7 +306,6 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
         let (version, archive) = if let Some(version) = argument.strip_prefix("prepared:") {
             (version, Product::Luci.verified(paths, version)?)
         } else {
-            session.load().message(PREFLIGHT)?;
             Product::Luci.clear(paths).message(PREFLIGHT)?;
             let (_, path) = release::verified_archive(session, Product::Luci, argument)?;
             (argument, path)

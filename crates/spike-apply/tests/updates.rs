@@ -29,8 +29,25 @@ fn updates_fixture() -> Fixture {
         "0.1.0-20261231080000-ffffffff\n",
     )
     .unwrap();
-    fs::create_dir_all(f.path("state")).unwrap();
-    fs::write(f.path("state/active.uci"), "mock-active").unwrap();
+    // On first boot only the managed process knows the applied listener.
+    let process = f.path("proc/42424");
+    fs::create_dir_all(process.join("net")).unwrap();
+    fs::create_dir_all(process.join("fd")).unwrap();
+    std::os::unix::fs::symlink(f.path("bin/mock-binary"), process.join("exe")).unwrap();
+    std::os::unix::fs::symlink("socket:[49]", process.join("fd/5")).unwrap();
+    fs::write(process.join("cmdline"), format!(
+        "spike\0run\0--file\0{}\0--api-client-generation\0mock-generation\0--listen\x000.0.0.0\0--mixed-port\x006152\0",
+        f.path("etc/profiles/.spike-effective").display())).unwrap();
+    fs::write(
+        process.join("environ"),
+        b"SPIKE_PROXY_AUTH=mock-user:mock-pass\0",
+    )
+    .unwrap();
+    fs::write(
+        process.join("net/tcp"),
+        "mock-header\n 0: 00000000:1808 00000000:0000 0A 0 0 0 0 0 49\n",
+    )
+    .unwrap();
     fs::write(f.path("running"), "").unwrap();
     f.script(
         "uci",
@@ -40,8 +57,6 @@ fn updates_fixture() -> Fixture {
             spike.main.core_download_source) cat "$MOCK_ROOT/source" ;;
             spike.main.core_github_token) echo mock_secret ;;
             spike.main.mixed_port) echo 4567 ;;
-            *.main.mixed_port) echo 6152 ;;
-            *.main.proxy_auth) echo mock-user:mock-pass ;;
             *) exit 1 ;;
         esac
     "#,
@@ -89,6 +104,8 @@ fn updates_fixture() -> Fixture {
                 if [ -f "$MOCK_ROOT/transport-error" ]; then
                     echo partial > "$2"; exit "$(cat "$MOCK_ROOT/transport-error")"
                 fi ;;
+            *'proxy = "http://[::1]:6152"'*'proxy-user = "mock-user:mock-pass"'*) echo ipv6 >> "$MOCK_ROOT/log" ;;
+            *'proxy-user'*) exit 1 ;;
             *'proxy = ""'*'noproxy = "*"'*) echo direct >> "$MOCK_ROOT/log" ;;
             *) exit 1 ;;
         esac
@@ -96,6 +113,49 @@ fn updates_fixture() -> Fixture {
     "#,
     );
     f
+}
+
+#[test]
+fn update_proxy_must_match_the_managed_generation_listener_and_socket() {
+    for case in ["wrong-owner", "generation", "lan-only", "ipv6"] {
+        let f = updates_fixture();
+        let proc = f.path("proc/42424");
+        let args = fs::read_to_string(proc.join("cmdline")).unwrap();
+        match case {
+            "wrong-owner" => fs::remove_file(proc.join("fd/5")).unwrap(),
+            "generation" => fs::write(
+                proc.join("cmdline"),
+                args.replace("mock-generation", "mock-other"),
+            )
+            .unwrap(),
+            "lan-only" => {
+                fs::write(proc.join("cmdline"), args.replace("0.0.0.0", "192.0.2.1")).unwrap()
+            }
+            _ => {
+                fs::write(proc.join("cmdline"), args.replace("0.0.0.0", "::")).unwrap();
+                fs::write(
+                    proc.join("net/tcp6"),
+                    "mock-header\n 0: 00000000000000000000000000000000:1808 0 0A 0 0 0 0 0 49\n",
+                )
+                .unwrap();
+            }
+        }
+        let op = submit(&f, "check-updates", None);
+        let state = f.terminal(&op);
+        assert_eq!(state["result"], "succeeded", "{state}");
+        let expected = if case == "ipv6" {
+            "ipv6\nipv6\n"
+        } else {
+            "direct\ndirect\n"
+        };
+        assert_eq!(bytes(&f, "log"), expected.as_bytes(), "{case}");
+        if case != "ipv6" {
+            fs::write(f.path("source"), "spike").unwrap();
+            let op = submit(&f, "check-updates", None);
+            assert_eq!(f.terminal(&op)["result"], "failed");
+            assert_eq!(bytes(&f, "log"), expected.as_bytes());
+        }
+    }
 }
 
 #[test]

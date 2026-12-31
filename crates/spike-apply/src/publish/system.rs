@@ -18,6 +18,9 @@ use crate::operation::{Paths, Reply, env_path};
 use crate::publication;
 use crate::source::uci;
 
+#[path = "update_proxy.rs"]
+mod update_proxy;
+
 pub(crate) struct Host<'a> {
     pub(crate) paths: &'a Paths,
     pub(crate) dir: &'a Path,

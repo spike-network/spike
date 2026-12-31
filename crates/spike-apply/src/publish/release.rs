@@ -98,7 +98,7 @@ pub(crate) fn verified_archive(
     let repo = product.repo();
     let dir = session.work_path("core");
     directory(&dir).message(error)?;
-    let transfer = Transfer::new(session).message(error)?;
+    let transfer = Transfer::new().message(error)?;
     let package = product.package(version, target);
     let filename = format!("{package}.tar.gz");
     let tag = format!("v{version}");
@@ -109,6 +109,7 @@ pub(crate) fn verified_archive(
     let metadata = dir.join("release.json");
     transfer
         .fetch(
+            session,
             &format!("{API}/repos/{repo}/releases/tags/{tag}"),
             &metadata,
             2 << 20,
@@ -134,6 +135,7 @@ pub(crate) fn verified_archive(
     let manifest = dir.join(MANIFEST);
     transfer
         .fetch(
+            session,
             &manifest_asset.url,
             &manifest,
             1 << 20,
@@ -161,6 +163,7 @@ pub(crate) fn verified_archive(
     let archive = dir.join(&filename);
     transfer
         .fetch(
+            session,
             &url,
             &archive,
             if product == Product::Core {
@@ -187,13 +190,12 @@ pub(crate) fn verified_archive(
 
 pub(crate) struct Transfer {
     config: String,
-    proxy: Option<String>,
-    fallback: bool,
+    source: String,
     mirror: bool,
 }
 
 impl Transfer {
-    pub(crate) fn new(session: &Session<'_>) -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         let source = value("core_download_source", None, "auto");
         let token = value("core_github_token", None, "");
         if !matches!(source.as_str(), "auto" | "direct" | "spike" | "ghfast")
@@ -210,21 +212,16 @@ impl Transfer {
         if !token.is_empty() {
             config.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
         }
-        let proxy = match source.as_str() {
-            "spike" => Some(active_proxy(session)?),
-            "auto" => active_proxy(session).ok(),
-            _ => None,
-        };
         Ok(Self {
             config,
-            proxy,
-            fallback: source == "auto",
             mirror: source == "ghfast",
+            source,
         })
     }
 
     pub(crate) fn fetch(
         &self,
+        session: &Session<'_>,
         url: &str,
         path: &Path,
         limit: u64,
@@ -272,9 +269,14 @@ impl Transfer {
             write?;
             Ok(status.code())
         };
-        let mut code = attempt(self.proxy.as_deref())?;
-        if self.fallback
-            && self.proxy.is_some()
+        let proxy = match self.source.as_str() {
+            "spike" => Some(active_proxy(session)?),
+            "auto" => active_proxy(session).ok(),
+            _ => None,
+        };
+        let mut code = attempt(proxy.as_deref())?;
+        if self.source == "auto"
+            && proxy.is_some()
             && matches!(
                 code,
                 Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97)
@@ -290,20 +292,8 @@ impl Transfer {
 }
 
 fn active_proxy(session: &Session<'_>) -> io::Result<String> {
-    let active = session.baseline_path("active.uci");
-    if !session.has_running_pids()? || !active.is_file() {
-        return Err(io::ErrorKind::NotConnected.into());
-    }
-    let port = value("mixed_port", Some(&active), "")
-        .parse::<u16>()
-        .ok()
-        .filter(|p| *p != 0)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let mut config = format!("noproxy = \"\"\nproxy = \"http://127.0.0.1:{port}\"\n");
-    let auth = value("proxy_auth", Some(&active), "");
-    if auth.chars().any(char::is_control) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
+    let (address, auth) = session.update_proxy()?;
+    let mut config = format!("noproxy = \"\"\nproxy = \"http://{address}\"\n");
     if !auth.is_empty() {
         let escaped = auth.replace('\\', "\\\\").replace('"', "\\\"");
         config.push_str(&format!("proxy-user = \"{escaped}\"\n"));
