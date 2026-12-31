@@ -148,6 +148,10 @@ that TCP port. Use it only on a trusted machine. Remote access requires
 authentication and should use TLS. Passwordless browser requests must come
 from the same origin.
 
+For deployment checks, pass the same `--listen`, port, `--api-listen`,
+`--no-api-tcp` and Wi-Fi listener options to `spike doctor` that apply to
+the running service. Use either `--api-listen` or `--no-api-tcp`.
+
 Use `spike api-info` to inspect the **local binary**. Query `GET /spike/api`
 for the **running instance**, `GET /spike/ready` for readiness, and
 `GET /spike/metrics` for Prometheus. The [Control API reference](https://github.com/spike-network/spike/blob/main/docs/reference/control-api.md)

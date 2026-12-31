@@ -119,7 +119,7 @@ fn exposed_unauthenticated_api_fails_even_when_tls_was_requested() {
     .unwrap();
     let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", Some(0), None, None, None);
     let mut checks = Vec::new();
-    check_api(&profile, &plan, &mut checks);
+    check_api(&profile, &plan, &DoctorOptions::default(), &mut checks);
     assert_eq!(checks[0].status, DoctorStatus::Fail);
     assert!(checks[0].summary.contains("without authentication"));
     assert!(!checks[0].remediation.is_empty());
@@ -137,7 +137,7 @@ fn malformed_configured_api_is_not_treated_as_disabled() {
     .unwrap();
     let plan = ListenPlan::from_profile_and_cli(&profile, "127.0.0.1", Some(0), None, None, None);
     let mut checks = Vec::new();
-    check_api(&profile, &plan, &mut checks);
+    check_api(&profile, &plan, &DoctorOptions::default(), &mut checks);
     assert_eq!(checks[0].status, DoctorStatus::Fail);
     assert!(checks[0].summary.contains("did not produce"));
 }

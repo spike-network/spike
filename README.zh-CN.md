@@ -99,6 +99,8 @@ spike rule match blocked.example.test 443 --socket "$PWD/demo.sock"
 
 ## 控制 API 与 Web 面板
 
+运行 `spike doctor` 时，传入与服务启动时相同的地址、端口及 Wi-Fi 监听选项。根据 TCP 控制是否开启，选择 `--api-listen` 或 `--no-api-tcp`。
+
 使用 `spike run --api-socket --no-api-tcp` 可保留 Unix 套接字及其认证，并关闭 Profile 指定的 TCP 控制监听。
 
 示例通过权限为 `0600` 的 Unix 套接字控制 Spike。要试用 Web 面板，先按 **Ctrl+C** 停止 Spike，把下面这段加到 `./demo.conf`，再执行一次前面的 `spike run` 命令。在本机浏览器中打开 `http://127.0.0.1:16170/`。

@@ -431,3 +431,50 @@ fn doctor_json_reports_a_missing_profile_without_aborting_the_report() {
     );
     assert!(report["checks"].as_array().unwrap().len() > 10);
 }
+
+#[test]
+fn doctor_uses_managed_socket_and_lan_listener_overrides_without_exposing_auth() {
+    let root = TempRoot::new("managed-overrides");
+    let occupied = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let profile = root.profile();
+    fs::write(
+        &profile,
+        format!("[General]\nhttp-api = 127.0.0.1:{port}\n[Rule]\nFINAL,DIRECT\n"),
+    )
+    .unwrap();
+    for lan in [false, true] {
+        let mut command = doctor_command(&root);
+        command
+            .args([
+                "--json",
+                "--listen",
+                "0.0.0.0",
+                "--mixed-port",
+                "0",
+                "--no-api-tcp",
+                "--startup-auth-env",
+            ])
+            .env("SPIKE_PROXY_AUTH", "mock-user:mock-pass")
+            .arg("-f")
+            .arg(&profile);
+        if lan {
+            command.args(["--wifi-access=true", "--wifi-http-port", &port]);
+        }
+        let output = command.output().unwrap();
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("mock-pass"));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = |id: &str| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == id)
+                .unwrap()
+        };
+        assert_eq!(check("port.api")["status"], "skipped");
+        assert_eq!(check("api.security")["status"], "skipped");
+        assert_ne!(check("data.security")["status"], "fail");
+        assert_eq!(check("port.data")["status"] == "fail", lan, "{report}");
+    }
+}

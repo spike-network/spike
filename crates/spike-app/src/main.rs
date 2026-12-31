@@ -277,6 +277,21 @@ enum Commands {
         /// Shared HTTP Basic / SOCKS5 credentials (`USERNAME:PASSWORD`)
         #[arg(long, value_name = "USERNAME:PASSWORD")]
         proxy_auth: Option<ProxyAuth>,
+        /// Control API bind address override
+        #[arg(long)]
+        api_listen: Option<String>,
+        /// Disable profile TCP control for a socket-only deployment
+        #[arg(long, conflicts_with_all = ["api_port", "api_listen"])]
+        no_api_tcp: bool,
+        /// Include extra LAN listeners
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+        wifi_access: Option<bool>,
+        /// LAN HTTP listener port
+        #[arg(long)]
+        wifi_http_port: Option<u16>,
+        /// Read credentials supplied by the service supervisor
+        #[arg(long, hide = true, conflicts_with = "proxy_auth")]
+        startup_auth_env: bool,
         /// Require TUN, forwarding, capability, ip, and nft gateway prerequisites
         #[arg(long)]
         gateway: bool,
@@ -1561,11 +1576,28 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
             socks_port,
             api_port,
             proxy_auth,
+            api_listen,
+            no_api_tcp,
+            wifi_access,
+            wifi_http_port,
+            startup_auth_env,
             gateway,
             allow_listener_owner_pid,
             json,
         } => {
             let runtime = serving_runtime()?;
+            let proxy_auth = if startup_auth_env {
+                std::env::var("SPIKE_PROXY_AUTH")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        s.parse::<ProxyAuth>()
+                            .map_err(|_| anyhow::anyhow!("invalid proxy credentials"))
+                    })
+                    .transpose()?
+            } else {
+                proxy_auth
+            };
             let report = runtime.block_on(doctor(DoctorOptions {
                 profile: file,
                 directories,
@@ -1575,6 +1607,12 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 socks_port,
                 api_port,
                 proxy_auth,
+                api_listen,
+                disable_control_listener: no_api_tcp,
+                api_token_configured: startup_auth_env
+                    && std::env::var_os("SPIKE_API_TOKEN").is_some_and(|v| !v.is_empty()),
+                wifi_access,
+                wifi_http_port,
                 gateway,
                 allow_listener_owner_pid,
             }));

@@ -87,6 +87,87 @@ fn api_port_affects_startup_only_for_authenticated_loopback_tcp_control() {
 }
 
 #[test]
+fn doctor_uses_applied_arguments_and_only_trusts_the_managed_generation() {
+    let fixture = transaction_fixture();
+    fixture.script(
+        "uci",
+        r#"
+        [ "$2" = get ]
+        case "$3" in
+            *.main.enabled) echo 1 ;;
+            *.main.listen) echo 127.0.0.1 ;;
+            *.main.mixed_port) cat "${3%.main.*}" ;;
+            *.main.http_port) echo 6155 ;;
+            *.main.socks_port) echo 6156 ;;
+            *.main.wifi_access|*.main.api_tcp) echo 1 ;;
+            *.main.wifi_http_port) echo 6157 ;;
+            *.main.api_token) echo mock-secret ;;
+            *.main.proxy_auth) echo mock-user:mock-pass ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    fixture.script(
+        "mock-ctl",
+        r#"
+        if [ "$1" = doctor ]; then
+            printf '%s\n' "$*" > "$MOCK_ROOT/arguments"
+            [ "$SPIKE_PROXY_AUTH" = mock-user:mock-pass ]
+            [ "$SPIKE_API_TOKEN" = mock-secret ]
+        fi
+        echo '{"ok":true}'
+    "#,
+    );
+    fs::write(fixture.path("spike.uci"), "6152\n").unwrap();
+    assert_eq!(
+        fixture.reply(&["doctor"], 0)["configuration_source"],
+        "candidate"
+    );
+    let state = fixture.terminal(&submit(&fixture, "apply", None));
+    assert_eq!(state["result"], "succeeded", "{state}");
+    fs::write(fixture.path("spike.uci"), "6789\n").unwrap();
+    let proc = fixture.path("proc/42424");
+    fs::create_dir_all(&proc).unwrap();
+    fs::write(fixture.path("bin/mock-binary"), "mock").unwrap();
+    std::os::unix::fs::symlink(fixture.path("bin/mock-binary"), proc.join("exe")).unwrap();
+    for (generation, trusted) in [("mock-generation", true), ("other", false)] {
+        fs::write(
+            proc.join("cmdline"),
+            format!(
+                "spike\0run\0--file\0{}\0--api-client-generation\0{generation}\0",
+                fixture.path("etc/profiles/.spike-effective").display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.reply(&["doctor", "--gateway"], 0)["configuration_source"],
+            "applied"
+        );
+        let args = fs::read_to_string(fixture.path("arguments")).unwrap();
+        for arg in [
+            "profiles/.spike-effective",
+            "--listen 127.0.0.1",
+            "--mixed-port 6152",
+            "--http-port 6155",
+            "--socks-port 6156",
+            "--api-port 6153",
+            "--api-listen 127.0.0.1",
+            "--wifi-access=true",
+            "--wifi-http-port 6157",
+            "--gateway",
+        ] {
+            assert!(args.contains(arg), "{arg} missing from {args}");
+        }
+        assert_eq!(args.contains("--allow-listener-owner-pid 42424"), trusted);
+        assert!(
+            !args.contains("6789") && !args.contains("mock-secret") && !args.contains("mock-pass")
+        );
+    }
+    fs::write(fixture.path("etc/profiles/.spike-effective"), "drift").unwrap();
+    assert_eq!(fixture.reply(&["doctor"], 1)["ok"], false);
+}
+
+#[test]
 fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
     let fixture = transaction_fixture();
     let original = b"mock-enabled=1\nmock-capture=tproxy\n";

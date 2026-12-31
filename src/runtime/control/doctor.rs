@@ -8,7 +8,7 @@ use crate::runtime::compat::compat_report;
 use crate::runtime::directories::{RuntimeDirectories, probe_writable_directory};
 use crate::runtime::dns::{DnsConfig, EncryptedUpstream};
 use crate::runtime::general::GeneralSettings;
-use crate::runtime::listen::ListenPlan;
+use crate::runtime::listen::{ListenPlan, ListenerOverrides};
 
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -30,6 +30,11 @@ pub struct DoctorOptions {
     pub http_port: Option<u16>,
     pub socks_port: Option<u16>,
     pub api_port: Option<u16>,
+    pub api_listen: Option<String>,
+    pub disable_control_listener: bool,
+    pub api_token_configured: bool,
+    pub wifi_access: Option<bool>,
+    pub wifi_http_port: Option<u16>,
     pub proxy_auth: Option<ProxyAuth>,
     /// Treat Linux gateway prerequisites as required instead of advisory.
     pub gateway: bool,
@@ -153,13 +158,20 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
     let profile = loaded_profile.as_ref().unwrap_or(&fallback);
     let general = GeneralSettings::from_profile(profile);
     let dns = DnsConfig::from_general(profile, &general);
-    let plan = ListenPlan::from_profile_and_overrides(
+    let plan = ListenPlan::from_profile_and_startup(
         profile,
-        options.listen.as_deref(),
-        options.mixed_port,
-        options.http_port,
-        options.socks_port,
-        options.api_port,
+        &ListenerOverrides {
+            host: options.listen.clone(),
+            mixed_port: options.mixed_port,
+            http_port: options.http_port,
+            socks_port: options.socks_port,
+            api_port: options.api_port,
+            api_host: options.api_listen.clone(),
+            disable_control_listener: options.disable_control_listener,
+            wifi_access: options.wifi_access,
+            wifi_http_port: options.wifi_http_port,
+            ..Default::default()
+        },
     );
     let capture_plan = check_capture_plan(profile, profile_available, &options, &mut checks);
     let listener_owner = options.allow_listener_owner_pid.map(ListenerOwner::load);
@@ -173,7 +185,7 @@ pub async fn doctor(options: DoctorOptions) -> DoctorReport {
     );
     check_dns(&general, &dns, &options, &mut checks);
     check_certificates(profile, &general, &mut checks);
-    check_api(profile, &plan, &mut checks);
+    check_api(profile, &plan, &options, &mut checks);
     let ipv6_gateway = options.gateway
         && capture_plan
             .as_ref()
@@ -847,10 +859,16 @@ fn count_skipped_certificate_checks(profile: &Profile) -> usize {
         .count()
 }
 
-fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>) {
+fn check_api(
+    profile: &Profile,
+    plan: &ListenPlan,
+    options: &DoctorOptions,
+    checks: &mut Vec<DoctorCheck>,
+) {
     let Some(port) = plan.api_port else {
-        if profile_has_general_key(profile, "http-api")
-            || profile_has_general_key(profile, "external-controller-access")
+        if !options.disable_control_listener
+            && (profile_has_general_key(profile, "http-api")
+                || profile_has_general_key(profile, "external-controller-access"))
         {
             checks.push(
                 DoctorCheck::new(
@@ -887,7 +905,7 @@ fn check_api(profile: &Profile, plan: &ListenPlan, checks: &mut Vec<DoctorCheck>
         );
         return;
     };
-    let authenticated = plan.api_authenticated();
+    let authenticated = options.api_token_configured || plan.api_authenticated();
     if !address.ip().is_loopback() && !authenticated {
         checks.push(
             DoctorCheck::new(

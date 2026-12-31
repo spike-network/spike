@@ -156,6 +156,7 @@ fn main() -> std::process::ExitCode {
             println!("{digest}");
             return 0.into();
         }
+        Some("doctor") => system::doctor(&paths, args.next().as_deref() == Some("--gateway")),
         Some("preflight") => system::preflight(&paths),
         Some("status") => query::status(&paths, args.next().as_deref()),
         Some("history") => query::history(&paths, args.next().as_deref()),
