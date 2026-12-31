@@ -13,13 +13,14 @@ try {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   let authorized = false;
+  const member = "mock-long-member-name-for-narrow-layouts.example.test";
   const responses = {
     status: {
       revision: 5,
       profile: "mock.conf",
       loaded_at_unix: 1,
-      groups: 0,
-      leaves: 0,
+      groups: 1,
+      leaves: 1,
       rules: 0,
       dns_servers: [],
       provider_refresh: {
@@ -40,7 +41,10 @@ try {
     "profiles/current": {
       profile: "#!MANAGED-CONFIG https://example.test/mock.conf interval=3600 strict=true",
     },
-    groups: { revision: 5, groups: [] },
+    groups: {
+      revision: 5,
+      groups: [{ name: "mock-group", kind: "select", members: [member], selected: member }],
+    },
     connections: { sequence: 1, live: [], recent: [] },
     providers: {
       providers: [
@@ -100,6 +104,26 @@ try {
     await names.nth(2).waitFor();
     await page.getByText(locale === "中文" ? "已安装" : "installed", { exact: true }).waitFor();
     assert.deepEqual(await names.allInnerTexts(), ["Refresh", "Direct", "constructor"]);
+  }
+  await page.setViewportSize({ width: 320, height: 844 });
+  for (const locale of ["EN", "中文"]) {
+    await language(locale);
+    for (const [tab, target] of [
+      [0, ".readiness-panel table"],
+      [1, ".member-name strong"],
+      [2, ".connection-filters input"],
+    ]) {
+      await page.locator(".nav-item").nth(tab).click();
+      await page.locator(target).first().waitFor();
+      assert.ok(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        `${locale} ${target} must keep wide content inside its own scroll area`,
+      );
+    }
+    await page.locator(".nav-item").nth(1).click();
+    const card = page.locator(".group-card");
+    assert.equal(await card.locator(".member-name strong").getAttribute("title"), member);
+    assert.ok(await card.evaluate((node) => node.scrollWidth <= node.clientWidth));
   }
   assert.deepEqual(errors, []);
   console.log(

@@ -4,6 +4,7 @@ import { chromium } from "playwright";
 import { createServer } from "vite";
 
 const html = `<!doctype html><div id="root"></div><script type="module">
+import '/app/globals.css';
 import React from 'react';import {createRoot} from 'react-dom/client';
 import {DiagnosticsView} from '/app/dashboard-diagnostics.tsx';
 import {I18nProvider,LanguageSwitcher} from '/app/i18n.tsx';
@@ -205,11 +206,15 @@ try {
   assert.equal(await view.getByRole("group", { name: "Throughput progress" }).count(), 0);
   await view.getByRole("button", { name: "Observe throughput task 1", exact: true }).click();
   await view.getByRole("group", { name: "Throughput progress" }).waitFor();
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await view.getByRole("button", { name: "Stop observing", exact: true }).click();
+  const stop = view.getByRole("button", { name: "Stop observing", exact: true });
+  const prompt = page.getByRole("alertdialog", { name: "Stop observing" });
+  await stop.click();
+  await prompt.getByRole("button", { name: "Cancel" }).click();
+  await prompt.waitFor({ state: "detached" });
   assert.equal(await view.getByRole("group", { name: "Throughput progress" }).count(), 1);
-  page.once("dialog", (dialog) => dialog.accept());
-  await view.getByRole("button", { name: "Stop observing", exact: true }).click();
+  await stop.click();
+  await prompt.getByRole("button", { name: "Stop observing" }).click();
+  await view.getByRole("group", { name: "Throughput progress" }).waitFor({ state: "detached" });
   assert.equal(await view.getByRole("group", { name: "Throughput progress" }).count(), 0);
   assert.equal(effects.filter((effect) => effect === "cancel").length, cancellations);
   lost = false;

@@ -422,7 +422,7 @@ export function ReadinessPanel({
   const statusLabel = (status: string) =>
     status === "ready" ? "Ready" : status === "degraded" ? "Degraded" : "Not ready";
   return (
-    <section className="panel" aria-label="Runtime readiness">
+    <section className="panel readiness-panel" aria-label="Runtime readiness">
       <div className="panel-head">
         <h3>Runtime readiness</h3>
         <button
@@ -466,7 +466,7 @@ export function ReadinessPanel({
               </>
             )}
           </p>
-          <div className="table-wrap">
+          <div className="table-scroll">
             <table>
               <thead>
                 <tr>

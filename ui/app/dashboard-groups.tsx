@@ -560,7 +560,9 @@ function GroupGrid({
                 <span className="group-chevron" aria-hidden="true" />
                 <div className="group-heading">
                   <div className="group-title-line">
-                    <h2 data-i18n-ignore>{group.name}</h2>
+                    <h2 title={group.name} data-i18n-ignore>
+                      {group.name}
+                    </h2>
                     <div className="group-badges">
                       <span className="kind-badge">{formatMemberType(group.kind)}</span>
                       {group.override_member && (

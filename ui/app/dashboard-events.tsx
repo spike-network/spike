@@ -52,7 +52,7 @@ export function EventsView({
       <section className="panel event-center">
         <div className="panel-head">
           <div>
-            <span>OPERATIONS</span>
+            <p className="eyebrow">OPERATIONS</p>
             <h3>Bounded event timeline</h3>
           </div>
           <strong>

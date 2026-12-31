@@ -77,7 +77,7 @@ export function ThroughputView({
     <section className="panel view-stack" aria-label="Policy throughput test">
       <div className="panel-head">
         <div>
-          <span>TRANSFER</span>
+          <p className="eyebrow">TRANSFER</p>
           <h3>Policy throughput test</h3>
         </div>
       </div>
