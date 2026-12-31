@@ -234,7 +234,7 @@ impl<'a> Session<'a> {
         // Capture journals use the canonical file path. Both owners can
         // exist if a machine lost power while switching layouts.
         let mut owners = Vec::new();
-        for name in ["effective.conf", crate::check_root::EFFECTIVE] {
+        for name in ["effective.conf", crate::snapshot::CURRENT_EFFECTIVE] {
             let path = self.host.paths.etc.join(name);
             match read_regular(&path) {
                 Ok(_) => owners.push(path),
@@ -488,7 +488,7 @@ impl<'a> Session<'a> {
         let active = read_line(&self.baseline.join("active.fingerprint")).unwrap_or_default();
         let active_sources =
             read_line(&self.baseline.join("active.source.fingerprint")).unwrap_or_default();
-        let effective = self.host.paths.etc.join(crate::check_root::EFFECTIVE);
+        let effective = self.host.paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
         let action = if requested == "stop" || !enabled {
             if running { "stop" } else { "none" }
         } else if !running {
@@ -993,7 +993,7 @@ fn same_file(left: &Path, right: &Path) -> Step<bool> {
 
 fn startup_fingerprint(input: &Path) -> Step<String> {
     use std::fmt::Write;
-    let mut values = format!("profile={}\n", crate::check_root::EFFECTIVE);
+    let mut values = format!("profile={}\n", crate::snapshot::CURRENT_EFFECTIVE);
     for key in [
         "listen",
         "mixed_port",
@@ -1057,7 +1057,7 @@ mod tests {
         let applied_uci = baseline.join("active.uci");
         fs::create_dir(&applied_uci).unwrap();
         fs::write(&paths.config, "mock-saved").unwrap();
-        let effective = paths.etc.join(crate::check_root::EFFECTIVE);
+        let effective = paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
         fs::write(&effective, "mock-effective").unwrap();
         let mut record = Record {
             operation_id: "100-1".into(),

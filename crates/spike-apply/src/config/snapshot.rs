@@ -15,6 +15,7 @@ pub(crate) const REQUIRED: [&str; 3] = [
 ];
 pub(crate) const MODULE: &str = "active.client-policy.sgmodule";
 pub(crate) const EFFECTIVE: &str = "active.effective.conf";
+pub(crate) const CURRENT_EFFECTIVE: &str = "profiles/.spike-effective";
 /// Module the client policy publisher keeps current beside the snapshot.
 pub(crate) const CURRENT_MODULE: &str = ".client-policy.current.sgmodule";
 
@@ -208,10 +209,7 @@ pub(crate) fn publish(
         let bytes = format!("{value}\n");
         append_bytes(&mut writer, name, bytes.as_bytes())?;
     }
-    for (name, source) in [
-        (EFFECTIVE, crate::check_root::EFFECTIVE),
-        (MODULE, CURRENT_MODULE),
-    ] {
+    for (name, source) in [(EFFECTIVE, CURRENT_EFFECTIVE), (MODULE, CURRENT_MODULE)] {
         match read_regular(&paths.etc.join(source)) {
             Ok(file) => append(&mut writer, name, file)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

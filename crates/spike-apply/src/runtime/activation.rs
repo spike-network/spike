@@ -5,27 +5,9 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use crate::digest::sha256;
-use crate::journal::exists;
+use crate::journal::{exists, recovery_pending};
 use crate::lease::{Lease, read_line, read_regular};
 use crate::operation::{Paths, Reply, epoch};
-
-// Both package activation and online replacement call this under the same lease.
-pub(crate) fn recovery_pending(paths: &Paths) -> io::Result<bool> {
-    let legacy = paths.state_root.join("control");
-    for state in [&paths.state, &legacy] {
-        for name in [
-            "core/recovery",
-            "luci/recovery",
-            "configuration-recovery",
-            "profile-recovery",
-        ] {
-            if exists(&state.join(name))? {
-                return Ok(true);
-            }
-        }
-    }
-    exists(&paths.etc.join("core/recovery"))
-}
 
 pub(crate) fn activate(paths: &Paths, destination: &Path) -> Reply {
     if !destination.is_absolute() || destination.file_name().is_none() {

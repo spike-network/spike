@@ -371,20 +371,20 @@ fn validate_action(action: &str, argument: &str) -> Result<(), &'static str> {
         | "capture-recover" | "config-recover" | "profile-recover" => {}
         "check-updates" if argument.is_empty() => {}
         "luci-rollback" | "apply-rollback" if argument.is_empty() => {}
-        "apply-prepare" => crate::updates::Product::Apply.validate(argument)?,
-        "apply-install" => crate::updates::Product::Apply.validate(
+        "apply-prepare" => crate::product::Product::Apply.validate(argument)?,
+        "apply-install" => crate::product::Product::Apply.validate(
             argument
                 .strip_prefix("prepared:")
                 .ok_or("invalid coordinator version")?,
         )?,
-        "luci-prepare" => crate::updates::Product::Luci.validate(argument)?,
-        "luci-install" => crate::updates::Product::Luci.validate(
+        "luci-prepare" => crate::product::Product::Luci.validate(argument)?,
+        "luci-install" => crate::product::Product::Luci.validate(
             argument
                 .strip_prefix("prepared:")
                 .ok_or("invalid LuCI version")?,
         )?,
-        "core-prepare" => crate::updates::Product::Core.validate(argument)?,
-        "core-install" => crate::updates::Product::Core
+        "core-prepare" => crate::product::Product::Core.validate(argument)?,
+        "core-install" => crate::product::Product::Core
             .validate(argument.strip_prefix("prepared:").unwrap_or(argument))?,
         "subscription" | "subscription-rollback" => {
             if argument.is_empty()

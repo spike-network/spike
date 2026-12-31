@@ -13,7 +13,7 @@ use crate::journal::{self, exists};
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, ResultState, valid_id};
 use crate::private_file::{directory, durable_write, remove, unlink};
-use crate::updates::{Product, luci_root};
+use crate::product::{Product, luci_root};
 use crate::{release, signal};
 
 const PREFLIGHT: &str = "LuCI preflight failed";

@@ -44,6 +44,9 @@ mod private_file;
 #[path = "publish/probe.rs"]
 mod probe;
 #[cfg(unix)]
+#[path = "publish/product.rs"]
+mod product;
+#[cfg(unix)]
 #[path = "config/profile.rs"]
 mod profile;
 #[cfg(unix)]

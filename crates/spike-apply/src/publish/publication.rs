@@ -80,7 +80,7 @@ pub(crate) fn activate(paths: &Paths, profile: Option<&Path>, module: &Path) -> 
         .transpose()?
         .unwrap_or((0, None));
     let profiles = crate::check_root::profiles(paths)?;
-    let effective = paths.etc.join(crate::check_root::EFFECTIVE);
+    let effective = paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
     let current_module = paths.etc.join(CURRENT_MODULE);
     if let Some(bytes) = optional_module(module)? {
         let store = profiles.join(store_name(version));

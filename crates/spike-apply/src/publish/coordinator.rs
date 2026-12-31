@@ -12,8 +12,8 @@ use crate::digest::sha256;
 use crate::lease::{read_line, read_regular};
 use crate::operation::{Paths, Record, Reply, ResultState, valid_id};
 use crate::private_file::{directory, durable_copy, staged_copy};
-use crate::updates::{Product, luci_root};
-use crate::{activation, journal, release};
+use crate::product::{Product, luci_root, native_target};
+use crate::{journal, release};
 
 const PREFLIGHT: &str = "Coordinator preflight failed";
 const FAILED: &str = "Coordinator activation failed";
@@ -27,7 +27,7 @@ pub(crate) fn info() -> Reply {
     Reply::new(
         0,
         json!({"ok":true, "coordinator_api":PROTOCOL, "version":crate::VERSION,
-        "target": release::target()}),
+        "target": native_target()}),
     )
 }
 
@@ -48,8 +48,8 @@ fn probe(path: &Path, expected: Option<&str>) -> io::Result<()> {
         .ok_or(io::ErrorKind::InvalidData)?;
     if report["ok"] != true
         || report["coordinator_api"] != PROTOCOL
-        || report["target"].as_str() != release::target()
-        || release::target().is_none()
+        || report["target"].as_str() != native_target()
+        || native_target().is_none()
         || version.len() > 96
         || semver::Version::parse(version).is_err()
         || expected.is_some_and(|v| v != version)
@@ -208,7 +208,7 @@ pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Re
     let paths = session.paths();
     let program = active();
     let parent = program.parent().ok_or(PREFLIGHT)?;
-    if activation::recovery_pending(paths).message(PREFLIGHT)? {
+    if journal::recovery_pending(paths).message(PREFLIGHT)? {
         return Err("Coordinator recovery is required".into());
     }
     clean_staging(parent).message(PREFLIGHT)?;

@@ -14,7 +14,7 @@ use crate::private_file::{directory, remove};
 use crate::snapshot::valid_digest;
 use crate::system::value;
 
-use crate::updates::Product;
+use crate::product::Product;
 
 pub(crate) const API: &str = "https://api.github.com";
 const MANIFEST: &str = "RELEASE-MANIFEST.json";
@@ -90,7 +90,7 @@ pub(crate) fn checked_version(path: &Path, program: &str, version: &str) -> io::
         .strip_prefix(&prefix)
         .and_then(|v| v.strip_suffix(')'));
     if revision.is_none_or(str::is_empty)
-        || crate::updates::dev_revision(version).is_some_and(|sha| revision != Some(sha))
+        || crate::product::dev_revision(version).is_some_and(|sha| revision != Some(sha))
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -376,7 +376,7 @@ fn artifact<'a>(
     {
         return None;
     }
-    if let Some(short) = crate::updates::dev_revision(version) {
+    if let Some(short) = crate::product::dev_revision(version) {
         let commit = manifest.commit.as_deref()?;
         if !commit.starts_with(short)
             || commit.len() != 40
@@ -458,20 +458,4 @@ pub(crate) fn binary_version(binary: &Path) -> io::Result<String> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(version.into())
-}
-
-/// Engines released before the choice existed do not name their allocator.
-pub(crate) fn uses_mimalloc(binary: &Path) -> bool {
-    crate::probe::output(binary, "api-info")
-        .ok()
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output).ok())
-        .is_some_and(|info| info["allocator"] == "mimalloc")
-}
-
-pub(crate) fn target() -> Option<&'static str> {
-    match std::env::consts::ARCH {
-        "x86_64" => Some("x86_64-unknown-linux-musl"),
-        "aarch64" => Some("aarch64-unknown-linux-musl"),
-        _ => None,
-    }
 }

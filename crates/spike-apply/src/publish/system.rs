@@ -274,7 +274,7 @@ impl Host<'_> {
         }
         let cmdline = process_bytes(&process.join("cmdline")).ok()?;
         let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-        let effective = self.paths.etc.join(crate::check_root::EFFECTIVE);
+        let effective = self.paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
         if !args.windows(3).any(|a| {
             a == [
                 b"run".as_slice(),
@@ -733,7 +733,7 @@ impl Host<'_> {
         } else {
             crate::snapshot::load_baseline(self.paths, self.dir)?;
             let input = self.dir.join("active.uci");
-            let effective = self.paths.etc.join(crate::check_root::EFFECTIVE);
+            let effective = self.paths.etc.join(crate::snapshot::CURRENT_EFFECTIVE);
             let applied = self.dir.join(crate::snapshot::EFFECTIVE);
             let status = if !journal::exists(&input)? && !journal::exists(&applied)? {
                 self.diagnose_startup(&effective, gateway)

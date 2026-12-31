@@ -210,6 +210,24 @@ pub(crate) fn bool_field(dir: &Path, field: &str) -> io::Result<bool> {
     }
 }
 
+// Both package activation and online replacement call this under the same lease.
+pub(crate) fn recovery_pending(paths: &Paths) -> io::Result<bool> {
+    let legacy = paths.state_root.join("control");
+    for state in [&paths.state, &legacy] {
+        for name in [
+            "core/recovery",
+            "luci/recovery",
+            "configuration-recovery",
+            "profile-recovery",
+        ] {
+            if exists(&state.join(name))? {
+                return Ok(true);
+            }
+        }
+    }
+    exists(&paths.etc.join("core/recovery"))
+}
+
 pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),

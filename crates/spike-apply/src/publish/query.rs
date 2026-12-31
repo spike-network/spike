@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io;
+use std::path::Path;
 
 use serde_json::json;
 
@@ -94,7 +95,7 @@ fn project_with_lease(
         return Ok(proven);
     }
     if record.result == ResultState::Running && !live {
-        if let Some(proven) = proof::completed(paths, &dir, &record) {
+        if let Some(proven) = completed(paths, &dir, &record) {
             return Ok(proven);
         }
         if !record.valid_action_taken()
@@ -113,6 +114,22 @@ fn project_with_lease(
                 .into();
     }
     Ok(record)
+}
+
+fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Record> {
+    if let Some(active) = proof::active_commit(paths, record) {
+        return Some(active);
+    }
+    if let Some(profile) = proof::profile_outcome(dir, record) {
+        return Some(profile);
+    }
+    if !record.valid_action_taken() {
+        return None;
+    }
+    proof::subscription_outcome(paths, dir, record)
+        .or_else(|| crate::luci::outcome(paths, record))
+        .or_else(|| crate::coordinator::outcome(paths, record))
+        .or_else(|| proof::core_outcome(paths, record))
 }
 
 #[cfg(test)]

@@ -17,31 +17,20 @@ pub(crate) fn configuration_settled(paths: &Paths, id: &str) -> Option<Record> {
         .filter(|record| record.operation_id == id)
 }
 
-pub(crate) fn completed(paths: &Paths, dir: &Path, record: &Record) -> Option<Record> {
-    if let Some(active) = active_commit(paths, record) {
-        return Some(active);
-    }
-    if let Some(profile) = profile_outcome(dir, record) {
-        return Some(profile);
-    }
-    if !record.valid_action_taken() {
+pub(crate) fn subscription_outcome(paths: &Paths, dir: &Path, record: &Record) -> Option<Record> {
+    if !finalized_subscription(paths, dir, record) {
         return None;
     }
-    if finalized_subscription(paths, dir, record) {
-        let mut result = record.clone();
-        set_result(
-            &mut result,
-            "committed",
-            ResultState::Succeeded,
-            "The previous subscription state was finalized; the runtime was not applied again",
-        );
-        result.action_taken = "none".into();
-        result.subscription_result = Some("replayed".into());
-        return Some(result);
-    }
-    crate::luci::outcome(paths, record)
-        .or_else(|| crate::coordinator::outcome(paths, record))
-        .or_else(|| core_outcome(paths, record))
+    let mut result = record.clone();
+    set_result(
+        &mut result,
+        "committed",
+        ResultState::Succeeded,
+        "The previous subscription state was finalized; the runtime was not applied again",
+    );
+    result.action_taken = "none".into();
+    result.subscription_result = Some("replayed".into());
+    Some(result)
 }
 
 pub(crate) fn profile_outcome(dir: &Path, record: &Record) -> Option<Record> {
@@ -77,7 +66,7 @@ struct Finalized {
     source_action: Option<String>,
 }
 
-fn active_commit(paths: &Paths, record: &Record) -> Option<Record> {
+pub(crate) fn active_commit(paths: &Paths, record: &Record) -> Option<Record> {
     let action = record.action.as_str();
     let subscription = matches!(action, "subscription" | "subscription-rollback");
     if !subscription

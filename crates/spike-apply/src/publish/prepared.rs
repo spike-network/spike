@@ -9,7 +9,7 @@ use crate::digest::sha256;
 use crate::lease::read_regular;
 use crate::operation::{Paths, ResultState};
 use crate::private_file::{directory, remove, sibling_write};
-use crate::updates::Product;
+use crate::product::Product;
 
 const INVALID: &str = "The prepared update is missing or invalid";
 

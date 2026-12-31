@@ -11,8 +11,8 @@ use crate::core_journal::{self, CoreJournal, assert_distinct_binary, slot_path};
 use crate::journal::{self, exists};
 use crate::lease::read_regular;
 use crate::operation::{Record, ResultState};
+use crate::product::Product;
 use crate::system::{flag, value};
-use crate::updates::Product;
 use crate::{proof, release, snapshot};
 
 pub(crate) fn run(session: &mut Session<'_>, action: &str, argument: &str) -> Result<(), String> {
@@ -114,7 +114,7 @@ fn profile(session: &mut Session<'_>, running: bool) -> Result<(PathBuf, PathBuf
     let uci = session.baseline_path("active.uci");
     let effective = session.baseline_path(snapshot::EFFECTIVE);
     if uci.is_file() && effective.is_file() {
-        let live = session.paths().etc.join(crate::check_root::EFFECTIVE);
+        let live = session.paths().etc.join(crate::snapshot::CURRENT_EFFECTIVE);
         let open_digest = |path: &Path| read_regular(path).and_then(crate::digest::sha256);
         let matches = open_digest(&effective)
             .and_then(|applied| open_digest(&live).map(|actual| actual == applied));

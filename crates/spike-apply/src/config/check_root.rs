@@ -11,8 +11,6 @@ use crate::lease::read_regular;
 use crate::operation::Paths;
 use crate::snapshot::{CURRENT_MODULE, store_name, validate_pair};
 
-pub(crate) const EFFECTIVE: &str = "profiles/.spike-effective";
-
 pub(crate) fn profiles(paths: &Paths) -> io::Result<PathBuf> {
     let root = paths.etc.join("profiles");
     match fs::DirBuilder::new().mode(0o750).create(&root) {
