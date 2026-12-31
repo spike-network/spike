@@ -43,6 +43,8 @@ spike check -f profile.conf --compat
 
 当前 `--compat` 报告会对 Profile 实际使用的 directive、section、`[General]` key、rule 与 modifier、group 与参数、proxy type 与参数输出 `active`、`partial`、`parse-only` 或 `unsupported`，并附来源与原因。本文提供完整能力基线，机器报告只列当前 Profile 实际使用项。
 
+`check --compat` 的 JSON 也包含校验警告总数 `validation_warning_count` 和前 64 项 `validation_warnings`。每项只有行号 `line`（没有行号时为 null）和分类 `code`（`yaml_conversion` 或 `profile_warning`）。警告不改变退出码。调用方应分别检查校验警告和能力摘要。
+
 CI 可让非运行能力直接导致检查失败，并单独决定如何处理部分支持项：
 
 ```bash

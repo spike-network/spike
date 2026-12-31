@@ -1363,8 +1363,28 @@ fn run_cli(cli: Cli, allow_interactive: bool) -> Result<ExitCode> {
                 .map(|report| emit_compat_diagnostics(report, compat_strict, compat_partial))
                 .unwrap_or_default();
 
-            if compat && let Some(report) = &compat_report {
-                println!("{}", serde_json::to_string_pretty(report)?);
+            if compat && let Some(compatibility) = &compat_report {
+                // validate() starts with the conversion notes. Do not include
+                // diagnostic text, which may quote sensitive profile values.
+                let warnings = report
+                    .diagnostics
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.severity == Severity::Warning)
+                    .take(64)
+                    .map(|(index, d)| {
+                        let code = if index < profile.conversion_notes.len() {
+                            "yaml_conversion"
+                        } else {
+                            "profile_warning"
+                        };
+                        serde_json::json!({ "line": d.line, "code": code })
+                    })
+                    .collect();
+                let mut output = serde_json::to_value(compatibility)?;
+                output["validation_warning_count"] = report.warning_count.into();
+                output["validation_warnings"] = serde_json::Value::Array(warnings);
+                println!("{}", serde_json::to_string_pretty(&output)?);
             }
 
             let error_count = report.error_count + compat_counts.error_count();

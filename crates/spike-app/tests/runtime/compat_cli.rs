@@ -31,6 +31,36 @@ fn default_check_still_allows_unsupported_capabilities() {
 }
 
 #[test]
+fn compat_exposes_bounded_warning_locations_without_profile_values() {
+    let root = runtime::TempRoot::new("mock-compat");
+    let file = root.join("mock.conf");
+    let check = |source: &str| {
+        std::fs::write(&file, source).unwrap();
+        let output = runtime::spike_command_in(&root)
+            .args(["check", "--compat", "-f"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let yaml = check("rules:\n  - MATCH,mock-missing\n");
+    assert_eq!(yaml["validation_warning_count"], 1);
+    assert_eq!(
+        yaml["validation_warnings"],
+        serde_json::json!([{"code":"yaml_conversion","line":2}])
+    );
+    let empty = check("");
+    assert_eq!(empty["validation_warnings"][0]["code"], "profile_warning");
+    let many = check(&format!(
+        "rules:\n{}  - MATCH,DIRECT\n",
+        "  - DOMAIN,example.test,mock-missing\n".repeat(70)
+    ));
+    assert_eq!(many["validation_warning_count"], 70);
+    assert_eq!(many["validation_warnings"].as_array().unwrap().len(), 64);
+}
+
+#[test]
 fn strict_compat_fails_on_unsupported_capabilities() {
     let output = check("unknown-general-key.conf", &["--compat-strict"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
