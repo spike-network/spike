@@ -74,9 +74,9 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
     let mut queue = VecDeque::from([paths.etc.join("profiles").join(profile)]);
     let mut seen = HashSet::new();
     let mut manifest = Vec::new();
-    while let Some(path) = queue.pop_front() {
-        let Ok(path) = canonical(&path) else {
-            manifest.push(format!("missing\t{}\n", path.display()));
+    while let Some(logical) = queue.pop_front() {
+        let Ok(path) = canonical(&logical) else {
+            manifest.push(format!("missing\t{}\n", logical.display()));
             continue;
         };
         if !path.starts_with(&profile_root)
@@ -101,8 +101,17 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
         ));
         let mut section = String::new();
         let content = String::from_utf8_lossy(&bytes);
-        for line in content.split_terminator('\n') {
-            let line = line.trim_start_matches([' ', '\t']);
+        // Keep invalid drafts fingerprintable for stop/recovery. Validation
+        // rejects a conversion failure before any new profile is activated.
+        let content = spike_profile::profile::profile_text(&content).unwrap_or((&*content).into());
+        for line in content.trim_start_matches('\u{feff}').lines() {
+            let raw = line.trim();
+            if raw.is_empty() || spike_profile::profile::is_full_line_comment(raw) {
+                continue;
+            }
+            let code = spike_profile::profile::strip_inline_comment(raw).0;
+            let (text, _) = spike_profile::profile::split_requirement(code);
+            let line = text.trim();
             let lower = line.to_ascii_lowercase();
             if let Some((name, _)) = lower
                 .strip_prefix('[')
@@ -111,35 +120,70 @@ pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<St
             {
                 section = name.trim_matches([' ', '\t']).into();
             }
-            if let Some(at) = lower.find("#!include") {
-                for value in line[at + "#!include".len()..].split(',').map(trim_space) {
+            if lower.starts_with("#!include") {
+                for value in line["#!include".len()..].split(',').map(trim_space) {
                     if !value.is_empty() && !is_remote(value) {
-                        let root = path.parent().ok_or(io::ErrorKind::InvalidData)?;
+                        let root = logical.parent().ok_or(io::ErrorKind::InvalidData)?;
                         queue.push_back(local_path(value, &profile_root, root));
                     }
                 }
             }
+            if line.starts_with(['#', ';']) {
+                continue;
+            }
+            if section == "proxy group"
+                && let Some((_, body)) = line.split_once('=')
+                && let Ok(group) = spike_profile::profile::parse_group_body(body)
+            {
+                for (key, value) in group.ordered_params {
+                    if key.eq_ignore_ascii_case("policy-path") && !is_remote(&value) {
+                        queue.push_back(profile_root.join(value));
+                    }
+                }
+            }
+            if (lower.starts_with("rule-set,") || lower.starts_with("domain-set,"))
+                && let Ok(rule) = spike_profile::profile::parse_rule_line(line)
+                && let Some(reference) = rule.value
+                && !is_remote(&reference)
+                && !reference.eq_ignore_ascii_case("SYSTEM")
+            {
+                queue.push_back(profile_root.join(reference));
+            }
             if section == "module"
-                && !line.starts_with(['#', ';'])
                 && let Some((name, value)) = line.split_once('=')
             {
                 let name = trim_space(name);
-                let value = trim_space(value.split(',').next().unwrap_or_default());
+                let Some(value) = spike_profile::profile::split_rule_csv(value)
+                    .ok()
+                    .and_then(|fields| {
+                        fields
+                            .first()
+                            .map(|v| spike_profile::profile::unquote_token(v))
+                    })
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                if !is_remote(&value) {
+                    let local = local_path(&value, &profile_root, &profile_root);
+                    let found = local.is_file()
+                        && canonical(&local).is_ok_and(|path| path.starts_with(&profile_root));
+                    queue.push_back(local);
+                    if found {
+                        continue;
+                    }
+                }
                 if !name.is_empty()
-                    && !value.is_empty()
                     && name
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
                 {
-                    if is_remote(value) {
-                        let module = paths
+                    queue.push_back(
+                        paths
                             .state_root
                             .join("modules")
-                            .join(format!("{name}.sgmodule"));
-                        queue.push_back(module);
-                    } else {
-                        queue.push_back(local_path(value, &profile_root, &profile_root));
-                    }
+                            .join(format!("{name}.sgmodule")),
+                    );
                 }
             }
         }

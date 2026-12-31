@@ -224,7 +224,7 @@ fn core_upgrade_preflights_the_applied_profile_without_consuming_saved_changes()
     fs::write(fixture.path("spike.uci"), "1\n# mock-strict\n").unwrap();
     let start = submit(&fixture, "apply", None);
     assert_eq!(fixture.terminal(&start)["result"], "succeeded");
-    let applied = bytes(&fixture, "etc/effective.conf");
+    let applied = bytes(&fixture, "etc/profiles/.spike-effective");
     fs::write(fixture.path("expected-profile"), &applied).unwrap();
     let saved = b"0\n# mock-unapplied\n";
     fs::write(fixture.path("spike.uci"), saved).unwrap();
@@ -248,7 +248,7 @@ fn core_upgrade_preflights_the_applied_profile_without_consuming_saved_changes()
     fixture.script(
         "mock-ctl",
         r#"
-        [ "$2" = -f ] && [ "$3" = "$SPIKE_ETC/effective.conf" ]
+        [ "$2" = -f ] && [ "$3" = "$SPIKE_ETC/profiles/.spike-effective" ]
         cmp "$3" "$MOCK_ROOT/expected-profile"
         if [ "$1" = check ]; then
             [ "$4 $5 $6" = '--compat-strict --compat-partial warn' ]
@@ -262,7 +262,7 @@ fn core_upgrade_preflights_the_applied_profile_without_consuming_saved_changes()
     assert_eq!(result["result"], "succeeded", "{result}");
     assert_eq!(bytes(&fixture, "core-preflight"), b"check\ndoctor\n");
     assert_eq!(bytes(&fixture, "spike.uci"), saved);
-    assert_eq!(bytes(&fixture, "etc/effective.conf"), applied);
+    assert_eq!(bytes(&fixture, "etc/profiles/.spike-effective"), applied);
     assert!(fixture.path("running").is_file());
 }
 
@@ -276,7 +276,7 @@ fn core_upgrade_rejects_applied_profile_drift_before_preflight() {
         assert_eq!(fixture.terminal(&start)["result"], "succeeded");
         let initial_actions = bytes(&fixture, "init.log");
         let previous_engine = bytes(&fixture, "bin/mock-binary");
-        let effective = fixture.path("etc/effective.conf");
+        let effective = fixture.path("etc/profiles/.spike-effective");
         match mutation {
             "different" => fs::write(&effective, "mock-drift").unwrap(),
             "missing" => fs::remove_file(&effective).unwrap(),

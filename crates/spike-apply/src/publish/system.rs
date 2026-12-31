@@ -89,7 +89,8 @@ impl Host<'_> {
         binary: Option<&Path>,
     ) -> io::Result<()> {
         let mut command = self.ctl(binary);
-        command.arg("check").arg("-f").arg(profile);
+        let staged = crate::check_root::Input::new(self.paths, profile)?;
+        command.arg("check").arg("-f").arg(staged.path());
         if strict {
             command.args(["--compat-strict", "--compat-partial", "warn"]);
         }
@@ -113,7 +114,8 @@ impl Host<'_> {
             "none" | "" => return Ok(()),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
-        command.arg(kind).arg("-f").arg(candidate).arg("--json");
+        let staged = crate::check_root::Input::new(self.paths, candidate)?;
+        command.arg(kind).arg("-f").arg(staged.path()).arg("--json");
         if kind == "tproxy-plan" {
             command
                 .arg("--port")
@@ -143,7 +145,12 @@ impl Host<'_> {
         binary: Option<&Path>,
     ) -> io::Result<()> {
         let mut command = self.ctl(binary);
-        command.arg("doctor").arg("-f").arg(candidate).arg("--json");
+        let staged = crate::check_root::Input::new(self.paths, candidate)?;
+        command
+            .arg("doctor")
+            .arg("-f")
+            .arg(staged.path())
+            .arg("--json");
         if flag(&value("gateway_enabled", frozen, "0")) {
             command.arg("--gateway");
         }

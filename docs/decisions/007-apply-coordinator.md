@@ -8,6 +8,8 @@
 
 渲染前由 `spike-apply profile-text <source> <private-copy>` 复用 `spike-profile` 的格式识别和 YAML 转换。该步骤只写 0600 临时副本，保留原始配置供编辑和兼容性诊断。init 只对转换后的 General 分区执行监听和 DNS 覆盖。
 
+OpenWrt 只在 `profiles/` 下解析草稿、候选、已生效文件和回滚副本。候选检查时将主文档和经过摘要核验的生成模块临时放在该目录，检查结束删除，正式发布才占用不可变模块槽。运行文件 `profiles/.spike-effective` 对 Profile 列表隐藏，快照成员名仍为 `active.effective.conf`。启动指纹包含运行路径，旧进程首次应用时重启。嵌套 include、本地模块和 YAML 文件型 provider 使用原目录内容，源指纹改变会触发重载。恢复沿用同一目录，不把外部文件内容归档进快照。
+
 release tarball 同时包含 `spike` 与 `spike-apply`。LuCI 保留 rpcd、init、定时任务使用的 `/usr/libexec/spike-apply` 入口，由它 exec 唯一活动协调器 `spike-apply.active`。包安装先保留设备上已有的协调器，激活成功才替换该映像。有在途操作或待恢复日志时，旧映像继续服务以完成恢复。禁止按能力回退到另一套状态机，也禁止拆成多次调用 Rust 来做单个事务的分支判断。
 
 **Core 可独立更新或回滚。** Core install/rollback 只以同目录 rename 替换 `/usr/bin/spike`，协调器仍可处理旧运行时和既有日志。协调器只随包升级：包 payload 先暂存，安装步骤在同一生命周期锁下排除运行中的事务和待恢复日志，再原子切换协调器。测试的 `SPIKE_BINARY` 只覆写引擎路径。worker 从已选定的协调器映像重新 exec，并继承同一个 lease。

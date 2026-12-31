@@ -59,17 +59,19 @@ fn client_policy_publication_checks_digest_before_switching_effective_profile() 
         module.to_str().unwrap(),
     ];
     assert!(fixture.command(&args).status.success());
-    let effective = fs::read(fixture.path("etc/effective.conf")).unwrap();
+    let effective = fs::read(fixture.path("etc/profiles/.spike-effective")).unwrap();
     assert_eq!(effective, fs::read(&profile).unwrap());
     assert_eq!(
-        fs::read(fixture.path(&format!("etc/.spike-client-policies-v1/{digest}.sgmodule")))
-            .unwrap(),
+        fs::read(fixture.path(&format!(
+            "etc/profiles/.spike-client-policies-v1/{digest}.sgmodule"
+        )))
+        .unwrap(),
         b"# mock-module\n"
     );
     fs::write(&module, "# mock-other\n").unwrap();
     assert_eq!(fixture.command(&args).status.code(), Some(1));
     assert_eq!(
-        fs::read(fixture.path("etc/effective.conf")).unwrap(),
+        fs::read(fixture.path("etc/profiles/.spike-effective")).unwrap(),
         effective
     );
 }
@@ -161,7 +163,7 @@ fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
     let fixture = Fixture::new();
     let etc = fixture.path("etc");
     let publication = etc.join(".spike-publication");
-    let store = etc.join(".spike-client-policies");
+    let store = etc.join("profiles/.spike-client-policies");
     for (directory, lock, stage) in [
         (&publication, "writer.lock", ".pending-initialization"),
         (&store, ".publisher.lock", ".pending-initialization"),
@@ -184,7 +186,7 @@ fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
             .command(&[
                 "client-policy-publish",
                 module.to_str().unwrap(),
-                etc.to_str().unwrap(),
+                etc.join("profiles").to_str().unwrap(),
             ])
             .status
             .success()
@@ -194,7 +196,7 @@ fn client_policy_publishers_retry_fixed_stages_without_replacing_lock_inodes() {
         profile.to_str().unwrap(),
         module.to_str().unwrap(),
     ];
-    let effective = etc.join("effective.conf");
+    let effective = etc.join("profiles/.spike-effective");
     fs::create_dir(&effective).unwrap();
     assert!(!fixture.command(&activate).status.success());
     assert!(effective.is_dir());
@@ -230,10 +232,10 @@ fn client_policy_activation_tolerates_non_utf8_effective_profile() {
         r#"printf '%s\n' '{"ok":true,"features":{"client_policy_read_lease":1}}'"#,
     );
     let etc = fixture.path("etc");
-    fs::create_dir(&etc).unwrap();
+    fs::create_dir_all(etc.join("profiles")).unwrap();
     // Previous effective.conf contains non-UTF-8 bytes in a comment.
     fs::write(
-        etc.join("effective.conf"),
+        etc.join("profiles/.spike-effective"),
         b"# \xff\xfe mock\n[Rule]\nFINAL,DIRECT\n",
     )
     .unwrap();
@@ -261,5 +263,63 @@ fn client_policy_activation_tolerates_non_utf8_effective_profile() {
         module.to_str().unwrap(),
     ]);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(fs::read(etc.join("effective.conf")).unwrap(), profile_bytes);
+    assert_eq!(
+        fs::read(etc.join("profiles/.spike-effective")).unwrap(),
+        profile_bytes
+    );
+}
+
+#[test]
+fn source_fingerprint_uses_the_profiles_root_for_yaml_file_providers() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.path("etc/profiles")).unwrap();
+    fs::write(fixture.path("etc/profiles/example.conf"),
+        "proxy-providers:\n  nodes: {type: file, path: nodes.yaml}\nproxy-groups:\n  - {name: Proxy, type: select, use: [nodes]}\nrule-providers:\n  blocked: {type: file, behavior: domain, path: blocked.yaml}\nrules:\n  - RULE-SET,blocked,REJECT\n  - MATCH,Proxy\n"
+    ).unwrap();
+    let fingerprint = || {
+        let output = fixture.command(&["source-fingerprint"]);
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let initial = fingerprint();
+    fs::write(fixture.path("etc/nodes.yaml"), "mock-shadow").unwrap();
+    assert_eq!(initial, fingerprint());
+    fs::write(fixture.path("etc/profiles/nodes.yaml"), "proxies: []").unwrap();
+    let nodes = fingerprint();
+    assert_ne!(initial, nodes);
+    fs::write(fixture.path("etc/profiles/blocked.yaml"), "payload: []").unwrap();
+    assert_ne!(nodes, fingerprint());
+}
+
+#[test]
+fn fingerprint_resolves_quoted_modules_absolute_providers_and_logical_parents() {
+    let fixture = Fixture::new();
+    let root = fixture.path("etc/profiles");
+    fs::create_dir_all(root.join("real")).unwrap();
+    fs::create_dir_all(root.join("parts")).unwrap();
+    let installed = fixture.path("state-root/modules");
+    fs::create_dir_all(&installed).unwrap();
+    let nodes = root.join("nodes.list");
+    fs::write(root.join("example.conf"), format!("[Module]\nm = \"mock,main.sgmodule\" # mock\r\nfallback = missing.sgmodule\n[Proxy Group]\nmock = select, policy-path={}\n[Rule]\n#!include parts/stub.conf\n", nodes.display())).unwrap();
+    std::os::unix::fs::symlink("../real/rules.conf", root.join("parts/stub.conf")).unwrap();
+    fs::write(root.join("real/rules.conf"), "#!include inner.conf\r\n").unwrap();
+    let fingerprint = || {
+        let result = fixture.command(&["source-fingerprint"]);
+        assert!(result.status.success());
+        result.stdout
+    };
+    let mut value = fingerprint();
+    for source in [
+        root.join("parts/inner.conf"),
+        root.join("mock,main.sgmodule"),
+        installed.join("fallback.sgmodule"),
+        nodes,
+    ] {
+        fs::write(&source, "# mock-change\n").unwrap();
+        let next = fingerprint();
+        assert_ne!(value, next, "{source:?}");
+        value = next;
+    }
+    fs::write(root.join("real/inner.conf"), "# mock-shadow\n").unwrap();
+    assert_eq!(value, fingerprint());
 }

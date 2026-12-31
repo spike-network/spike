@@ -2,6 +2,9 @@
 #[path = "runtime/activation.rs"]
 mod activation;
 #[cfg(unix)]
+#[path = "config/check_root.rs"]
+mod check_root;
+#[cfg(unix)]
 #[path = "config/configuration.rs"]
 mod configuration;
 #[cfg(unix)]

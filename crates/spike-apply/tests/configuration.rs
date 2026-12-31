@@ -102,7 +102,7 @@ fn apply_uses_one_frozen_uci_for_render_preflight_start_and_snapshot() {
             sync_subscriptions) : ;;
             start)
                 [ "$SPIKE_STARTUP_CONFIG" = candidate ]
-                cmp "$SPIKE_CANDIDATE_PROFILE" "$SPIKE_ETC/effective.conf"
+                cmp "$SPIKE_CANDIDATE_PROFILE" "$SPIKE_ETC/profiles/.spike-effective"
                 : > "$MOCK_ROOT/running" ;;
             *) exit 1 ;;
         esac
@@ -194,7 +194,7 @@ fn snapshot_failure_reports_failed_stop_even_after_the_service_exits() {
 fn snapshot_input_failures_keep_the_previous_archive_and_restore_the_effective_profile() {
     for previous_effective in [Some(b"[Rule]\nFINAL,DIRECT\n".as_slice()), None] {
         let fixture = transaction_fixture();
-        let effective = fixture.path("etc/effective.conf");
+        let effective = fixture.path("etc/profiles/.spike-effective");
         if let Some(profile) = previous_effective {
             fs::write(&effective, profile).unwrap();
         }
@@ -217,7 +217,7 @@ fn snapshot_input_failures_keep_the_previous_archive_and_restore_the_effective_p
             [ "$1" = sync_subscriptions ]
             case "$SPIKE_CANDIDATE_UCI" in
                 */candidate-config/spike)
-                    printf 'mock-uncommitted\n' > "$MOCK_ROOT/etc/effective.conf"
+                    printf 'mock-uncommitted\n' > "$MOCK_ROOT/etc/profiles/.spike-effective"
                     case "$(cat "$MOCK_ROOT/fault")" in
                         missing-input) rm "$SPIKE_CANDIDATE_UCI" ;;
                         symlink-module)
@@ -261,9 +261,10 @@ fn malformed_publication_lease_keeps_the_previous_effective_profile() {
             fs::write(publisher.join(".initialized"), "1\n").unwrap();
         }
         let original = b"[Rule]\nFINAL,DIRECT\n";
-        let target = fixture.path("etc/effective.conf");
+        let target = fixture.path("etc/profiles/.spike-effective");
         let candidate = fixture.path("candidate.conf");
         let module = fixture.path("mock-missing.sgmodule");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, original).unwrap();
         fs::write(&candidate, "[Rule]\nFINAL,REJECT\n").unwrap();
         let output = fixture.command(&[
@@ -505,7 +506,7 @@ fn signal_during_service_mutation_restores_the_precommit_configuration() {
         let baseline = submit(&fixture, if running { "start" } else { "apply" }, None);
         assert_eq!(fixture.terminal(&baseline)["result"], "succeeded");
         let snapshot = bytes(&fixture, "state/active.snapshot");
-        let effective = fs::read(fixture.path("etc/effective.conf")).ok();
+        let effective = fs::read(fixture.path("etc/profiles/.spike-effective")).ok();
         fs::write(fixture.path("fault-command"), action).unwrap();
         let interruption = r#"
             if [ ! -e "$MOCK_ROOT/signal-injected" ]; then
@@ -534,7 +535,10 @@ fn signal_during_service_mutation_restores_the_precommit_configuration() {
         assert_eq!(status["result"], "failed");
         assert_eq!(fixture.path("running").exists(), running);
         assert_eq!(bytes(&fixture, "state/active.snapshot"), snapshot);
-        assert_eq!(fs::read(fixture.path("etc/effective.conf")).ok(), effective);
+        assert_eq!(
+            fs::read(fixture.path("etc/profiles/.spike-effective")).ok(),
+            effective
+        );
         assert!(!fixture.path("state/configuration-recovery").exists());
     }
 }
@@ -737,13 +741,13 @@ fn configuration_recovery_rejects_invalid_evidence_without_mutation() {
     let journal = fixture.path("state/configuration-recovery");
     assert!(journal.join("runtime-intent").is_file());
     let service_actions = bytes(&fixture, "init.log");
-    let effective = bytes(&fixture, "etc/effective.conf");
+    let effective = bytes(&fixture, "etc/profiles/.spike-effective");
     let saved = bytes(&fixture, "spike.uci");
     let snapshot = fixture.path("state/active.snapshot");
     let original_snapshot = fs::read(&snapshot).unwrap();
     let assert_unchanged = || {
         assert_eq!(bytes(&fixture, "init.log"), service_actions);
-        assert_eq!(bytes(&fixture, "etc/effective.conf"), effective);
+        assert_eq!(bytes(&fixture, "etc/profiles/.spike-effective"), effective);
         assert_eq!(bytes(&fixture, "spike.uci"), saved);
         assert!(fixture.path("running").is_file());
         assert!(journal.is_dir());
@@ -1017,7 +1021,7 @@ fn active_profile_write_rolls_back_the_profile_without_overwriting_saved_uci() {
     assert_eq!(status["phase"], "rolled_back", "{status}");
     assert_eq!(fs::read(&profile).unwrap(), applied);
     assert_eq!(
-        fs::read(fixture.path("etc/effective.conf")).unwrap(),
+        fs::read(fixture.path("etc/profiles/.spike-effective")).unwrap(),
         applied
     );
     assert_eq!(
@@ -1079,9 +1083,9 @@ fn client_policy_collection_keeps_versions_while_readers_hold_the_store() {
         r#"printf '%s\n' '{"ok":true,"features":{"client_policy_read_lease":1}}'"#,
     );
     assert_eq!(fixture.command(&["client-policy-version"]).stdout, b"1\n");
-    let root = fixture.path("etc");
+    let root = fixture.path("etc/profiles");
     let module = fixture.path("mock.sgmodule");
-    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&root).unwrap();
     fs::write(&module, "# mock-unused\n").unwrap();
     let published = fixture.command(&[
         "client-policy-publish",
@@ -1235,4 +1239,66 @@ fn fresh_router_profile_write_rolls_back_without_prior_snapshot_baseline() {
     assert_eq!(terminal["result"], "failed", "{terminal}");
     assert_eq!(fs::read(&profile).unwrap(), original);
     assert!(!fixture.path("state/profile-recovery").exists());
+}
+
+#[test]
+fn preflight_and_activation_resolve_the_same_nested_dependencies() {
+    let fixture = transaction_fixture();
+    let profiles = fixture.path("etc/profiles");
+    fs::create_dir(profiles.join("parts")).unwrap();
+    fs::write(
+        profiles.join("example.conf"),
+        "[Module] # mock\r\nmock = mock.sgmodule ; mock\r\n[Rule]\r\n#!include parts/rules.conf # mock\r\n",
+    )
+    .unwrap();
+    fs::write(
+        profiles.join("parts/rules.conf"),
+        "#!include extra.conf // mock\r\n",
+    )
+    .unwrap();
+    fs::write(profiles.join("parts/extra.conf"), "FINAL,DIRECT\n").unwrap();
+    fs::write(profiles.join("mock.sgmodule"), "#!name=mock\n").unwrap();
+    fs::write(fixture.path("etc/mock.sgmodule"), "mock-shadow").unwrap();
+    fixture.script(
+        "mock-ctl",
+        r##"
+        [ "$2" = "-f" ] || exit 1
+        base=${3%/*}
+        [ "$base" = "$SPIKE_ETC/profiles" ] || exit 1
+        [ "$(head -n 1 "$base/mock.sgmodule")" = "#!name=mock" ] || exit 1
+        [ "$(head -n 1 "$base/parts/extra.conf")" = "FINAL,DIRECT" ] || exit 1
+        echo "$1" >> "$MOCK_ROOT/root-checks"
+        printf '%s\n' '{"ok":true}'
+    "##,
+    );
+    let operation = submit(&fixture, "start", None);
+    let result = fixture.terminal(&operation);
+    assert_eq!(result["result"], "succeeded", "{result}");
+    assert!(fixture.path("root-checks").is_file());
+    let apply = || fixture.terminal(&submit(&fixture, "apply", None));
+    assert_eq!(apply()["action_taken"], "none");
+    fs::write(
+        profiles.join("parts/extra.conf"),
+        "FINAL,DIRECT\n# mock-change\n",
+    )
+    .unwrap();
+    let reloaded = apply();
+    assert_eq!(reloaded["result"], "succeeded", "{reloaded}");
+    assert_eq!(reloaded["action_taken"], "reload");
+    fs::write(
+        profiles.join("mock.sgmodule"),
+        "#!name=mock\n# mock-change\n",
+    )
+    .unwrap();
+    assert_eq!(apply()["action_taken"], "reload");
+    assert_eq!(
+        fs::read(profiles.join(".spike-effective")).unwrap(),
+        fs::read(profiles.join("example.conf")).unwrap()
+    );
+    assert!(!fs::read_dir(profiles).unwrap().any(|file| {
+        file.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".spike-check-")
+    }));
 }

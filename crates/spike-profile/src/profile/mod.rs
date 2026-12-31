@@ -127,7 +127,8 @@ pub use clash::{
     yaml_proxy_list,
 };
 pub use comment::{
-    is_full_line_comment, requirement_excludes_current_platform, strip_inline_comment,
+    is_full_line_comment, requirement_excludes_current_platform, split_requirement,
+    strip_inline_comment,
 };
 pub use definition::encode_token as encode_profile_csv_token;
 pub use device::{
@@ -276,7 +277,7 @@ pub use rule_schema::validate_expanded_pre_matching_rule;
 pub use rule_schema::{
     FLAG_MODIFIERS, ParsedRule, RULE_TYPES, RuleArity, RuleTypeSchema, collect_rules,
     lookup_rule_type, parse_rule_line, referenced_rule_scripts, split_rule_csv,
-    supports_pre_matching, validate_rule_line, validate_rules,
+    supports_pre_matching, unquote_token, validate_rule_line, validate_rules,
 };
 pub use ruleset::{
     BUILTIN_RULESETS, DEFAULT_MAX_EXPANDED_RULE_BYTES, DEFAULT_MAX_RULESET_SOURCE_BYTES,

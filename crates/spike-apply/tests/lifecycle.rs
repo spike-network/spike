@@ -59,8 +59,12 @@ fn coordinator_activation_requires_a_free_lease_and_no_pending_recovery() {
 #[test]
 fn capture_recovery_keeps_the_stopped_runtime_guard_and_persistent_cache_path() {
     let fixture = Fixture::new();
-    fs::create_dir_all(fixture.path("etc")).unwrap();
-    fs::write(fixture.path("etc/effective.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::create_dir_all(fixture.path("etc/profiles")).unwrap();
+    fs::write(
+        fixture.path("etc/profiles/.spike-effective"),
+        "[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
     fixture.script(
         "mock-binary",
         r#"printf '%s\n' "$@" > "$MOCK_ROOT/capture-args"
@@ -98,7 +102,7 @@ printf '{"ok":true}\n'
             fixture.path("etc/cache").display(),
             fixture.path("state-root").display(),
             fixture.path("runtime").display(),
-            fixture.path("etc/effective.conf").display(),
+            fixture.path("etc/profiles/.spike-effective").display(),
         )
     );
     let report = fixture.path(&format!("operations/{id}/capture-recovery.json"));
@@ -109,8 +113,12 @@ printf '{"ok":true}\n'
 fn default_control_cache_and_capture_state_keep_the_openwrt_storage_layout() {
     let fixture = Fixture::new();
     let etc = fixture.path("etc");
-    fs::create_dir(&etc).unwrap();
-    fs::write(etc.join("effective.conf"), "[Rule]\nFINAL,DIRECT\n").unwrap();
+    fs::create_dir_all(etc.join("profiles")).unwrap();
+    fs::write(
+        etc.join("profiles/.spike-effective"),
+        "[Rule]\nFINAL,DIRECT\n",
+    )
+    .unwrap();
     fixture.script(
         "mock-binary",
         r#"printf '%s\n' "$@" > "$MOCK_ROOT/capture-args""#,

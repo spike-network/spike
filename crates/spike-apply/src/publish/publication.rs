@@ -79,10 +79,11 @@ pub(crate) fn activate(paths: &Paths, profile: Option<&Path>, module: &Path) -> 
         .map(|profile| validate_pair(profile, module))
         .transpose()?
         .unwrap_or((0, None));
-    let effective = paths.etc.join("effective.conf");
+    let profiles = crate::check_root::profiles(paths)?;
+    let effective = paths.etc.join(crate::check_root::EFFECTIVE);
     let current_module = paths.etc.join(CURRENT_MODULE);
     if let Some(bytes) = optional_module(module)? {
-        let store = paths.etc.join(store_name(version));
+        let store = profiles.join(store_name(version));
         let _guard = store_lock(&store, version)?;
         if version == 1 && supports_leases(paths) {
             collect(&store, &effective, incoming.as_deref())?;
