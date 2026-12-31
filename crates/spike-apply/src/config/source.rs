@@ -48,6 +48,22 @@ pub(crate) fn uci(key: &str, frozen: Option<&Path>) -> io::Result<String> {
         .into())
 }
 
+/// Convert the input before OpenWrt applies its INI-only listener overrides.
+/// Never send configuration content or parse diagnostics to a terminal.
+pub(crate) fn profile_text(input: &Path, output: &Path) -> io::Result<()> {
+    use std::io::Read;
+    let mut source = String::new();
+    read_regular(input)?
+        .take(2_097_153)
+        .read_to_string(&mut source)?;
+    if source.len() > 2_097_152 || input == output {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let text =
+        spike_profile::profile::profile_text(&source).map_err(|_| io::ErrorKind::InvalidData)?;
+    crate::private_file::sibling_write(output, text.as_bytes())
+}
+
 pub(crate) fn fingerprint(paths: &Paths, frozen: Option<&Path>) -> io::Result<String> {
     let profile = uci("spike.main.profile", frozen).unwrap_or_else(|_| "example.conf".into());
     let profile = Path::new(&profile)

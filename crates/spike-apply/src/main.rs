@@ -94,6 +94,18 @@ fn main() -> std::process::ExitCode {
             let action = args.next().unwrap_or_default();
             return worker::run(&paths, &id, &action, &args.next().unwrap_or_default()).into();
         }
+        Some("profile-text") => {
+            let (Some(input), Some(output), None) = (args.next(), args.next(), args.next()) else {
+                return 2.into();
+            };
+            return if source::profile_text(input.as_ref(), output.as_ref()).is_ok() {
+                0
+            } else {
+                eprintln!("could not prepare the runtime profile");
+                1
+            }
+            .into();
+        }
         Some("client-policy-version") => {
             println!("{}", u8::from(publication::supports_leases(&paths)));
             return 0.into();
