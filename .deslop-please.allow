@@ -1,6 +1,1 @@
-# Existing architectural debt suppressed by `deslop-please --allow`.
-# Fixing an entry here never fails CI; new issues not listed here fail.
-shallow-module spike_control_types
-wide-directory crates/
-wide-directory crates/spike-app/tests/
-wide-directory tests/
+# No outstanding exceptions for the default deslop-please check.
