@@ -69,8 +69,19 @@ fn values_after<'a>(workflow: &'a str, marker: &str) -> Vec<&'a str> {
         .lines()
         .filter_map(|line| line.split_once(marker))
         .filter_map(|(_, rest)| rest.split_whitespace().next())
-        .filter(|value| !value.starts_with(['"', '$']))
+        .map(|value| value.trim_matches(['"', '\'']))
+        .filter(|value| !value.is_empty() && !value.starts_with('$'))
         .collect()
+}
+
+#[test]
+fn version_pins_include_quoted_literals_but_skip_variable_references() {
+    let pins = r#"node-version: 26
+        node-version: "22"
+        node-version: '24'
+        node-version: "$NODE_VERSION"
+        node-version: ${{ matrix.node }}"#;
+    assert_eq!(values_after(pins, "node-version: "), ["26", "22", "24"]);
 }
 
 #[test]
@@ -108,11 +119,12 @@ fn workflows_share_one_rust_toolchain_that_satisfies_the_msrv() {
 
 #[test]
 fn workflows_share_one_node_major_that_satisfies_the_dashboard_engine() {
+    let interop = values_after(INTEROP_SETUP, "node-version: ");
+    assert!(!interop.is_empty(), "interop setup does not pin Node");
     let majors: BTreeSet<_> = WORKFLOWS
         .into_iter()
-        .map(|(_, workflow)| workflow)
-        .chain([INTEROP_SETUP])
-        .flat_map(|workflow| values_after(workflow, "node-version: "))
+        .flat_map(|(_, workflow)| values_after(workflow, "node-version: "))
+        .chain(interop)
         .collect();
     assert_eq!(majors.len(), 1, "workflows disagree: {majors:?}");
 
