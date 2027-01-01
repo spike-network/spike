@@ -81,7 +81,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-          cargo test --locked --workspace --all-targets --all-features
+          cargo test --locked --workspace --all-targets --all-features --no-fail-fast
 
   build:
     name: Build ${{ matrix.target }}
