@@ -407,6 +407,13 @@ fn text_logging_remains_the_default_compatible_format() {
     assert!(!logs.contains(QUERY_SECRET), "{logs}");
 }
 
+fn relay_start(logs: &str) -> Option<&str> {
+    logs.lines().find(|line| {
+        line.contains("relay: starting single-task bidirectional copy")
+            || (cfg!(target_os = "linux") && line.contains("relay: starting bidirectional splice"))
+    })
+}
+
 #[test]
 fn text_logs_keep_one_chain_field_on_relay_events() {
     let _guard = serial_runtime();
@@ -415,10 +422,7 @@ fn text_logs_keep_one_chain_field_on_relay_events() {
     runtime.connect_request(origin.address);
     origin.finish();
     let logs = runtime.finish();
-    let relay = logs
-        .lines()
-        .find(|line| line.contains("relay: starting single-task bidirectional copy"))
-        .expect("missing relay debug event");
+    let relay = relay_start(&logs).expect("missing relay debug event");
 
     assert_eq!(relay.matches(" chain=").count(), 1, "{relay}");
     assert!(!relay.contains(" policy="), "{relay}");
@@ -485,7 +489,7 @@ fn log_level_overrides_rust_log_and_profile() {
     let logs = runtime.finish();
 
     assert!(
-        logs.contains("relay: starting single-task bidirectional copy"),
+        relay_start(&logs).is_some(),
         "CLI verbose must override RUST_LOG=error and Profile warning: {logs}"
     );
 }
@@ -508,7 +512,7 @@ fn loglevel_alias_overrides_rust_log_and_profile() {
 
     assert!(logs.contains("invalid HTTP request line"), "{logs}");
     assert!(
-        !logs.contains("relay: starting single-task bidirectional copy"),
+        relay_start(&logs).is_none(),
         "--loglevel warning must override RUST_LOG and Profile verbose: {logs}"
     );
 }
@@ -537,7 +541,7 @@ fn reload_updates_profile_logging_but_preserves_explicit_cli_override() {
         origin.finish();
         let logs = runtime.finish();
         assert_eq!(
-            logs.contains("relay: starting single-task bidirectional copy"),
+            relay_start(&logs).is_some(),
             override_level.is_none(),
             "{logs}"
         );

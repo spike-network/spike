@@ -159,6 +159,7 @@ where
 {
     #[cfg(target_os = "linux")]
     if let Some(pipes) = splice::prepare(&a, &b) {
+        tracing::debug!("relay: starting bidirectional splice");
         return finish_relay_tasks(splice::tasks(a, b, pipes, observers)).await;
     }
     relay_copy(a, b, observers).await
