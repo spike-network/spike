@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::http_capture::RecentFilterCache;
 
 pub struct TrackedConnection {
     id: u64,
@@ -284,6 +285,7 @@ pub struct ConnectionLog {
     // lock while readers wait. This is separate from connection admission.
     snapshot_permits: tokio::sync::Semaphore,
     max_recent: usize,
+    recent_filter: Arc<RecentFilterCache>,
     // Distinguishes recent cursors issued by different logs or processes.
     epoch: u64,
     events: Option<Arc<RuntimeEventLog>>,
@@ -299,6 +301,7 @@ pub(crate) struct ConnectionSnapshot {
     pub live: Vec<ControlConnection>,
     /// Newest first; finished records never change.
     pub recent: Vec<Arc<ControlConnection>>,
+    pub recent_filter: Arc<RecentFilterCache>,
     /// Connections this log has moved into `recent` so far.
     pub finished: u64,
     pub epoch: u64,
@@ -337,7 +340,7 @@ impl ConnectionChangesCursor {
     }
 }
 
-/// The connection log as seen from `since`, before the memory filter applies.
+/// Live updates and the visible portion of the immutable recent history.
 pub(crate) struct ConnectionChangesSnapshot {
     pub epoch: u64,
     pub sequence: u64,
@@ -348,10 +351,10 @@ pub(crate) struct ConnectionChangesSnapshot {
     pub live: Vec<LiveConnectionSnapshot>,
     /// Live ids that finished after `since`; empty without `since`.
     pub removed_live_ids: Vec<u64>,
-    /// Newest first.
+    /// Visible records completed after the cursor, newest first.
     pub recent: Vec<Arc<ControlConnection>>,
-    /// Leading `recent` records finished after `since`; all without `since`.
-    pub recent_newer: usize,
+    /// All visible IDs, including those the client already has.
+    pub recent_ids: Vec<u64>,
 }
 
 impl ConnectionSnapshot {
@@ -423,6 +426,7 @@ impl ConnectionLog {
                 ..Default::default()
             }),
             max_recent: max_recent.max(16),
+            recent_filter: Arc::default(),
             epoch: started.wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
             events,
             runtime_metrics,
@@ -1084,6 +1088,7 @@ impl ConnectionLog {
             sequence,
             live: materialize_live_connections(live),
             recent,
+            recent_filter: Arc::clone(&self.recent_filter),
             finished,
             epoch: self.epoch,
         }
@@ -1094,12 +1099,14 @@ impl ConnectionLog {
     pub(crate) async fn snapshot_changes(
         &self,
         since: Option<ConnectionChangesCursor>,
+        filter: &crate::runtime::ControlHttpCaptureFilter,
     ) -> ConnectionChangesSnapshot {
-        let _permit = self
+        let permit = self
             .snapshot_permits
             .acquire()
             .await
             .expect("snapshot semaphore closed");
+        let cached = self.recent_filter.cached(filter);
         let state = self.state.read().await;
         let since = since.filter(|cursor| {
             cursor.epoch == self.epoch
@@ -1108,10 +1115,12 @@ impl ConnectionLog {
         });
         let removed_live_ids = since
             .map(|cursor| {
+                let first = state
+                    .live_removals
+                    .partition_point(|(sequence, _)| *sequence <= cursor.sequence);
                 state
                     .live_removals
-                    .iter()
-                    .filter(|(sequence, _)| *sequence > cursor.sequence)
+                    .range(first..)
                     .map(|(_, id)| *id)
                     .collect()
             })
@@ -1119,18 +1128,37 @@ impl ConnectionLog {
         let recent_newer = since.map_or(usize::MAX, |cursor| {
             usize::try_from(state.finished_total - cursor.finished).unwrap_or(usize::MAX)
         });
-        let snapshot = ConnectionChangesSnapshot {
-            epoch: self.epoch,
-            sequence: state.sequence,
-            finished: state.finished_total,
-            since,
-            live: snapshot_live_connections(&state),
-            removed_live_ids,
-            recent: state.recent.iter().cloned().collect(),
-            recent_newer,
+        let sequence = state.sequence;
+        let finished = state.finished_total;
+        let live = snapshot_live_connections(&state);
+        // Another reader may already have filtered this exact window. In
+        // that case only the caller's new rows need to leave the read lock.
+        let cached = cached.filter(|entry| entry.finished == finished);
+        let take = if cached.is_some() {
+            recent_newer
+        } else {
+            state.recent.len()
         };
+        let rows = state.recent.iter().take(take).cloned().collect::<Vec<_>>();
         drop(state);
-        snapshot
+        drop(permit);
+        let mask = cached.unwrap_or_else(|| self.recent_filter.evaluate(filter, finished, &rows));
+        let recent = rows
+            .into_iter()
+            .take(recent_newer)
+            .zip(mask.visible.iter())
+            .filter_map(|(row, &show)| show.then_some(row))
+            .collect();
+        ConnectionChangesSnapshot {
+            epoch: self.epoch,
+            sequence,
+            finished,
+            since,
+            live,
+            removed_live_ids,
+            recent,
+            recent_ids: mask.ids.to_vec(),
+        }
     }
 
     pub(crate) async fn snapshot_live(&self) -> (u64, Vec<ControlConnection>) {

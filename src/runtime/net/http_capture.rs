@@ -891,6 +891,75 @@ fn validate_settings(settings: &ControlHttpCaptureSettings) -> Result<()> {
     Ok(())
 }
 
+/// Only completed connections are immutable. Keep one filter's visibility
+/// flags and IDs per log, never a second copy of the records or their URLs.
+#[derive(Debug, Default)]
+pub(crate) struct RecentFilterCache(arc_swap::ArcSwapOption<RecentVisibility>);
+
+#[derive(Debug)]
+pub(crate) struct RecentVisibility {
+    filter: ControlHttpCaptureFilter,
+    pub finished: u64,
+    pub visible: Box<[bool]>,
+    pub ids: Box<[u64]>,
+}
+
+impl RecentFilterCache {
+    pub(crate) fn cached(
+        &self,
+        filter: &ControlHttpCaptureFilter,
+    ) -> Option<Arc<RecentVisibility>> {
+        self.0
+            .load_full()
+            .filter(|entry| entry.finished != u64::MAX && entry.filter == *filter)
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        filter: &ControlHttpCaptureFilter,
+        finished: u64,
+        recent: &[Arc<crate::runtime::ControlConnection>],
+    ) -> Arc<RecentVisibility> {
+        let previous = self.cached(filter);
+        if let Some(entry) = &previous
+            && entry.finished == finished
+        {
+            return Arc::clone(entry);
+        }
+        // Finishes push to the front, capacity evicts only from the back.
+        let retained = previous
+            .as_ref()
+            .and_then(|entry| {
+                let added = usize::try_from(finished.checked_sub(entry.finished)?).ok()?;
+                entry.visible.get(..recent.len().checked_sub(added)?)
+            })
+            .unwrap_or_default();
+        let added = recent.len() - retained.len();
+        let mut visible = Vec::with_capacity(recent.len());
+        visible.extend(
+            recent[..added]
+                .iter()
+                .map(|row| connection_filter_allows(filter, row)),
+        );
+        visible.extend_from_slice(retained);
+        let ids = recent
+            .iter()
+            .zip(&visible)
+            .filter_map(|(row, &show)| show.then_some(row.id))
+            .collect();
+        let next = Arc::new(RecentVisibility {
+            filter: filter.clone(),
+            finished,
+            visible: visible.into_boxed_slice(),
+            ids,
+        });
+        // Readers may finish out of order. A newer entry cannot answer an
+        // older snapshot, and publishing an older one only costs extra work.
+        self.0.store(Some(Arc::clone(&next)));
+        next
+    }
+}
+
 pub(crate) fn connection_filter_allows(
     filter: &ControlHttpCaptureFilter,
     connection: &crate::runtime::ControlConnection,
@@ -915,6 +984,12 @@ fn capture_filter_allows(
     if filter.hide_udp && is_udp || filter.only_http && !is_http {
         return false;
     }
+    if !filter.hide_apple
+        && !filter.hide_crash_reporters
+        && filter.mode == ControlHttpCaptureFilterMode::None
+    {
+        return true;
+    }
     let host = capture_target_host(target);
     if filter.hide_apple
         && (domain_has_suffix(host, "apple.com") || domain_has_suffix(host, "icloud.com"))
@@ -924,21 +999,18 @@ fn capture_filter_allows(
     if filter.hide_crash_reporters && is_crash_reporter_host(host) {
         return false;
     }
-    let target_lower = target.to_ascii_lowercase();
     match filter.mode {
         ControlHttpCaptureFilterMode::None => true,
-        ControlHttpCaptureFilterMode::Include => filter
-            .keywords
-            .iter()
-            .map(|keyword| keyword.trim().to_ascii_lowercase())
-            .filter(|keyword| !keyword.is_empty())
-            .any(|keyword| target_lower.contains(&keyword)),
-        ControlHttpCaptureFilterMode::Exclude => !filter
-            .keywords
-            .iter()
-            .map(|keyword| keyword.trim().to_ascii_lowercase())
-            .filter(|keyword| !keyword.is_empty())
-            .any(|keyword| target_lower.contains(&keyword)),
+        ControlHttpCaptureFilterMode::Include | ControlHttpCaptureFilterMode::Exclude => {
+            let target_lower = target.to_ascii_lowercase();
+            let found = filter
+                .keywords
+                .iter()
+                .map(|keyword| keyword.trim())
+                .filter(|keyword| !keyword.is_empty())
+                .any(|keyword| target_lower.contains(&keyword.to_ascii_lowercase()));
+            found == (filter.mode == ControlHttpCaptureFilterMode::Include)
+        }
         ControlHttpCaptureFilterMode::Wildcard => {
             ordered_url_patterns_allow(&filter.keywords, target, host)
         }
@@ -967,12 +1039,11 @@ fn capture_target_host(target: &str) -> &str {
 }
 
 fn domain_has_suffix(host: &str, suffix: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let suffix = suffix.to_ascii_lowercase();
-    host == suffix
-        || host
-            .strip_suffix(&suffix)
-            .is_some_and(|prefix| prefix.ends_with('.'))
+    let Some(start) = host.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    (start == 0 || host.as_bytes()[start - 1] == b'.')
+        && host.as_bytes()[start..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn is_crash_reporter_host(host: &str) -> bool {
@@ -997,7 +1068,9 @@ fn ordered_url_patterns_allow(patterns: &[String], target: &str, host: &str) -> 
             continue;
         }
         let candidate = if excluded { host } else { target };
-        if wildcard_matches(pattern, candidate) || (!excluded && wildcard_matches(pattern, host)) {
+        if wildcard_matches(pattern, candidate)
+            || (!excluded && target != host && wildcard_matches(pattern, host))
+        {
             return !excluded;
         }
     }
@@ -1024,25 +1097,46 @@ fn ordered_host_patterns_allow(patterns: &[String], host: &str) -> bool {
 }
 
 fn wildcard_matches(pattern: &str, value: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase().into_bytes();
-    let value = value.to_ascii_lowercase().into_bytes();
-    let mut previous = vec![false; value.len() + 1];
-    previous[0] = true;
-    for token in pattern {
-        let mut current = vec![false; value.len() + 1];
-        if token == b'*' {
-            current[0] = previous[0];
-        }
-        for index in 1..=value.len() {
-            current[index] = match token {
-                b'*' => previous[index] || current[index - 1],
-                b'?' => previous[index - 1],
-                byte => previous[index - 1] && byte == value[index - 1],
-            };
-        }
-        previous = current;
+    // Capture filters count '?' in bytes and fold only ASCII. Splitting on
+    // '*' lets us anchor both ends, then take the earliest possible match
+    // for each interior part, leaving maximum room for the rest.
+    fn matches_part(pattern: &[u8], value: &[u8]) -> bool {
+        pattern.len() == value.len()
+            && pattern
+                .iter()
+                .zip(value)
+                .all(|(p, v)| *p == b'?' || p.eq_ignore_ascii_case(v))
     }
-    previous[value.len()]
+
+    let value = value.as_bytes();
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return matches_part(pattern.as_bytes(), value);
+    };
+    let Some((start, rest_value)) = value.split_at_checked(prefix.len()) else {
+        return false;
+    };
+    if !matches_part(prefix.as_bytes(), start) {
+        return false;
+    }
+    let mut parts = rest.split('*');
+    let suffix = parts.next_back().unwrap();
+    let Some(end) = rest_value.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    if !matches_part(suffix.as_bytes(), &rest_value[end..]) {
+        return false;
+    }
+    let mut remaining = &rest_value[..end];
+    for part in parts.filter(|part| !part.is_empty()) {
+        let Some(offset) = remaining
+            .windows(part.len())
+            .position(|window| matches_part(part.as_bytes(), window))
+        else {
+            return false;
+        };
+        remaining = &remaining[offset + part.len()..];
+    }
+    true
 }
 
 fn capture_begin_size(begin: &HttpCaptureBegin) -> u64 {
@@ -1783,6 +1877,91 @@ mod tests {
             .unwrap();
         assert!(body.starts_with(&first));
         assert!(body.len() < first.len() + second.len());
+    }
+
+    #[test]
+    fn capture_globs_agree_with_the_byte_matcher() {
+        // Original dynamic program, including literal '*' bytes in the URL.
+        fn reference(pattern: &str, value: &str) -> bool {
+            let pattern = pattern.to_ascii_lowercase().into_bytes();
+            let value = value.to_ascii_lowercase().into_bytes();
+            let mut previous = vec![false; value.len() + 1];
+            previous[0] = true;
+            for token in pattern {
+                let mut current = vec![false; value.len() + 1];
+                if token == b'*' {
+                    current[0] = previous[0];
+                }
+                for index in 1..=value.len() {
+                    current[index] = match token {
+                        b'*' => previous[index] || current[index - 1],
+                        b'?' => previous[index - 1],
+                        byte => previous[index - 1] && byte == value[index - 1],
+                    };
+                }
+                previous = current;
+            }
+            previous[value.len()]
+        }
+
+        let mut words = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..3 {
+            let end = words.len();
+            for index in start..end {
+                for token in ["a", "A", "*", "?", "é", "/"] {
+                    words.push(format!("{}{token}", words[index]));
+                }
+            }
+            start = end;
+        }
+        for pattern in &words {
+            for value in &words {
+                assert_eq!(
+                    wildcard_matches(pattern, value),
+                    reference(pattern, value),
+                    "{pattern:?} {value:?}"
+                );
+            }
+        }
+        for (pattern, value) in [
+            ("a*ab*ab*a", "aabababababa"),
+            ("a*a*a", "aa"),
+            ("*ab**?c*ab", "ababcab"),
+            ("*ab**?c*ab", "ababcac"),
+            ("[ab]*", "abc"),
+            ("[ab]*", "[AB]c"),
+            ("*???/a", "例/A"),
+        ] {
+            assert_eq!(wildcard_matches(pattern, value), reference(pattern, value));
+        }
+    }
+
+    #[test]
+    fn capture_filters_keep_host_boundaries_and_first_match_precedence() {
+        assert!(domain_has_suffix("子.EXAMPLE.Test", "example.test"));
+        assert!(!domain_has_suffix("子example.test", "example.test"));
+        assert!(!domain_has_suffix("例", "aa"));
+        let url = "https://MOCK.example.test:443/private";
+        let host = capture_target_host(url);
+        let mut patterns = vec!["-*private*".into(), "*.example.test".into(), "-*".into()];
+        assert!(ordered_url_patterns_allow(&patterns, url, host));
+        patterns.swap(1, 2);
+        assert!(!ordered_url_patterns_allow(&patterns, url, host));
+
+        let mut filter = ControlHttpCaptureFilter {
+            hide_crash_reporters: false,
+            only_http: true,
+            hide_udp: true,
+            ..Default::default()
+        };
+        assert!(!capture_filter_allows(&filter, url, false, false));
+        assert!(!capture_filter_allows(&filter, url, true, true));
+        assert!(capture_filter_allows(&filter, url, false, true));
+        filter.mode = ControlHttpCaptureFilterMode::Exclude;
+        filter.keywords = vec![" ".into(), " PRIVATE  ".into()];
+        assert!(!capture_filter_allows(&filter, url, false, true));
+        assert!(capture_filter_allows(&filter, "example.test", false, true));
     }
 
     #[test]

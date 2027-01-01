@@ -270,16 +270,24 @@ fn dashboard_reads(c: &mut Criterion) {
     for patterns in [0, 1, 16] {
         let poll = std::cell::LazyCell::new(|| {
             let poll = dashboard::connection_poll(1000, patterns);
-            let delta = poll();
+            let delta = poll(false);
             assert!(!delta.reset && delta.recent.is_empty());
             assert_eq!(
                 delta.recent_ids.len(),
                 if patterns == 0 { 1000 } else { 500 }
             );
+            for _ in 0..2 {
+                let alternate = poll(true);
+                assert!(!alternate.reset && alternate.recent.is_empty());
+                assert_eq!(alternate.recent_ids, delta.recent_ids);
+            }
             poll
         });
         group.bench_function(BenchmarkId::new("recent_1000", patterns), |b| {
-            b.iter(&*poll);
+            b.iter(|| poll(false));
+        });
+        group.bench_function(BenchmarkId::new("alternating_1000", patterns), |b| {
+            b.iter(|| poll(true));
         });
     }
     group.finish();

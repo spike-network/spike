@@ -200,6 +200,94 @@ mod connections_changes_tests {
     }
 
     #[tokio::test]
+    async fn recent_visibility_follows_filter_changes_evictions_and_out_of_order_reads() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter {
+            mode: crate::runtime::ControlHttpCaptureFilterMode::Wildcard,
+            keywords: vec!["mock-?.example.test".into()],
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        let mut cursor = None;
+        let mut earlier = None;
+        for id in 0..24 {
+            let host = format!("mock-{id}.example.test");
+            let connection = log
+                .start(
+                    "192.0.2.1:1234".into(),
+                    host,
+                    443,
+                    "DIRECT".into(),
+                    "connect",
+                )
+                .await;
+            log.finish(connection.id(), true, None).await;
+            if id < 10 {
+                expected.insert(0, connection.id());
+            } else if id >= 16 {
+                expected.pop();
+            }
+            let delta = connections_changes(&log, &filter, cursor.as_deref()).await;
+            assert_eq!(delta.recent_ids, expected);
+            assert_eq!(delta.recent.len(), usize::from(id < 10));
+            cursor = Some(delta.cursor);
+            if id == 4 {
+                earlier = Some(log.snapshot_shared().await);
+            }
+        }
+        let snapshot = log.snapshot_shared().await;
+        let visible = || {
+            snapshot
+                .recent_filter
+                .evaluate(&filter, snapshot.finished, &snapshot.recent)
+        };
+        assert!(Arc::ptr_eq(&visible(), &visible()));
+        let old = connections_view(earlier.unwrap(), &filter, None);
+        assert_eq!(old.recent.len(), 5);
+        let unchanged = connections_changes(&log, &filter, cursor.as_deref()).await;
+        assert_eq!(unchanged.recent_ids, expected);
+        assert!(unchanged.recent.is_empty());
+        let open = ControlHttpCaptureFilter::default();
+        let widened = connections_changes(&log, &open, Some(&unchanged.cursor)).await;
+        assert!(widened.reset);
+        assert_eq!(widened.recent_ids.len(), 16);
+        let narrowed = connections_changes(&log, &filter, Some(&widened.cursor)).await;
+        assert!(narrowed.reset);
+        assert_eq!(ids(&narrowed.recent), expected);
+    }
+
+    #[tokio::test]
+    async fn cached_history_keeps_each_readers_cursor_and_rechecks_live_connections() {
+        let log = ConnectionLog::new(16);
+        let filter = ControlHttpCaptureFilter {
+            hide_udp: true,
+            ..Default::default()
+        };
+        let a = start(&log, "a.example.test", "connect").await;
+        let b = start(&log, "b.example.test", "connect").await;
+        let hidden = start(&log, "c.example.test", "udp").await;
+        let oldest = connections_changes(&log, &filter, None).await;
+        log.finish(b, true, None).await;
+        let middle = connections_changes(&log, &filter, Some(&oldest.cursor)).await;
+        log.finish(hidden, true, None).await;
+        log.finish(a, true, None).await;
+        let latest = connections_changes(&log, &filter, None).await;
+        assert_eq!(latest.recent_ids, [a, b]);
+        let slow = connections_changes(&log, &filter, Some(&oldest.cursor)).await;
+        assert_eq!(ids(&slow.recent), [a, b]);
+        assert_eq!(slow.removed_live_ids, [a, b, hidden]);
+        let fast = connections_changes(&log, &filter, Some(&middle.cursor)).await;
+        assert_eq!(ids(&fast.recent), [a]);
+        assert_eq!(fast.recent_ids, [a, b]);
+        assert_eq!(fast.removed_live_ids, [a, hidden]);
+        let live = start(&log, "live.example.test", "connect").await;
+        let delta = connections_changes(&log, &filter, Some(&latest.cursor)).await;
+        assert_eq!(ids(&delta.live), [live]);
+        assert!(delta.recent.is_empty() && delta.removed_live_ids.is_empty());
+        assert_eq!(delta.recent_ids, [a, b]);
+    }
+
+    #[tokio::test]
     async fn changing_the_memory_filter_invalidates_cursors() {
         let log = ConnectionLog::new(16);
         let open = ControlHttpCaptureFilter::default();

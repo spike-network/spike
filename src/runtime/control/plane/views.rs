@@ -712,11 +712,14 @@ pub(super) fn connections_view(
     let newer = recent_after.and_then(|cursor| snapshot.recent_newer_than(cursor));
     let mut live = snapshot.live;
     live.retain(|connection| connection_filter_allows(filter, connection));
+    let mask = snapshot
+        .recent_filter
+        .evaluate(filter, snapshot.finished, &snapshot.recent);
     let visible = snapshot
         .recent
         .into_iter()
         .enumerate()
-        .filter(|(_, connection)| connection_filter_allows(filter, connection));
+        .filter(|(index, _)| mask.visible[*index]);
     let (recent, recent_ids) = match newer {
         Some(newer) => {
             let mut ids = Vec::new();
@@ -768,7 +771,7 @@ pub(super) async fn connections_changes(
     let since = since
         .and_then(crate::runtime::stats::ConnectionChangesCursor::parse)
         .filter(|cursor| cursor.filter == fingerprint);
-    let snapshot = log.snapshot_changes(since).await;
+    let snapshot = log.snapshot_changes(since, filter).await;
     connections_changes_view(snapshot, filter, fingerprint)
 }
 
@@ -807,17 +810,6 @@ pub(super) fn connections_changes_view(
     live_stats.sort_unstable_by_key(|stat| stat.id);
     removed_live_ids.sort_unstable();
     removed_live_ids.dedup();
-    let mut recent = Vec::new();
-    let mut recent_ids = Vec::new();
-    for (index, connection) in snapshot.recent.into_iter().enumerate() {
-        if !connection_filter_allows(filter, &connection) {
-            continue;
-        }
-        recent_ids.push(connection.id);
-        if index < snapshot.recent_newer {
-            recent.push(Arc::unwrap_or_clone(connection));
-        }
-    }
     let cursor = crate::runtime::stats::ConnectionChangesCursor {
         epoch: snapshot.epoch,
         sequence: snapshot.sequence,
@@ -833,8 +825,12 @@ pub(super) fn connections_changes_view(
         live,
         removed_live_ids,
         live_stats,
-        recent,
-        recent_ids,
+        recent: snapshot
+            .recent
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect(),
+        recent_ids: snapshot.recent_ids,
     }
 }
 
@@ -845,15 +841,21 @@ pub(super) fn processes_view(
     use crate::runtime::http_capture::connection_filter_allows;
 
     let mut processes = BTreeMap::<String, crate::runtime::ControlProcess>::new();
-    let live = snapshot.live.iter().map(|connection| (connection, true));
+    let live = snapshot
+        .live
+        .iter()
+        .filter(|connection| connection_filter_allows(filter, connection))
+        .map(|connection| (connection, true));
+    let mask = snapshot
+        .recent_filter
+        .evaluate(filter, snapshot.finished, &snapshot.recent);
     let recent = snapshot
         .recent
         .iter()
-        .map(|connection| (connection.as_ref(), false));
+        .zip(mask.visible.iter())
+        .filter(|(_, visible)| **visible)
+        .map(|(connection, _)| (connection.as_ref(), false));
     for (connection, active) in live.chain(recent) {
-        if !connection_filter_allows(filter, connection) {
-            continue;
-        }
         let metadata = connection.process.as_ref();
         let name = metadata
             .and_then(|process| process.name.as_deref().or(process.path.as_deref()))

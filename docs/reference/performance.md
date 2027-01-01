@@ -296,6 +296,32 @@ cargo bench --locked --features bench-internals --bench connection_contention
 该测量用于同机比较 connection snapshot 读取对生命周期写入的争用，不是产品使用
 示例，也不构成跨硬件性能承诺。
 
+## Dashboard 连接增量轮询
+
+`capture_filter` 通过连接日志和控制层读取 1,000 条已结束的 HTTP 连接。计时包含游标校验、
+筛选、生成返回的 ID 列表，不含 HTTP 传输、JSON 编码或客户端绘制。默认过滤条件保留
+全部 ID。通配符用例保留一半 ID，命中项总在最后一条。所有游标都有效，轮询期间没有新增连接。
+
+同一日志只保留一组过滤条件下的可见标记和 ID，空间受历史窗口限制。新连接结束时只匹配新增的
+前缀，尾部淘汰的记录随之移出。活动连接每次重新检查，客户端拿到的新增行始终按各自的游标确定。
+`alternating_1000` 让两个客户端交替查询，它们只在是否隐藏 UDP 上有区别，得到的 HTTP 记录
+相同，每轮都要重新筛选。通配符匹配按字节处理 `?`，先匹配 `*` 两侧固定的开头和结尾，
+再依次查找中间片段。
+
+Apple M5 Max、aarch64 macOS、Rust 1.100.1，release 配置。基线为 `894a927`，
+每个二进制分别运行三轮，取 Criterion 估计值的中位数。交替筛选列只测新实现。
+
+| 过滤条件 | 原重复轮询 | 现重复轮询 | 加速比 | 现交替筛选 |
+|---|---:|---:|---:|---:|
+| 默认 | 134.07 µs | 0.453 µs | 296× | 36.59 µs |
+| 1 条通配符 | 1.001 ms | 0.431 µs | 2,324× | 62.07 µs |
+| 16 条通配符 | 17.42 ms | 0.807 µs | 21,577× | 395.42 µs |
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- \
+  '^capture_filter/' --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --nresamples 5000 --noplot
+```
+
 ## 连接记录与事件日志
 
 `connection_log_lifecycle/<W>` 和 `connection_log_recorded/<W>` 在 W 个 worker 上并发运行 W 个任务，每个任务

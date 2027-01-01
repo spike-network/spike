@@ -41,7 +41,10 @@ pub fn dns_records(count: usize) -> impl Fn() -> Vec<u8> {
     }
 }
 
-pub fn connection_poll(count: usize, patterns: usize) -> impl Fn() -> ControlConnectionsChanges {
+pub fn connection_poll(
+    count: usize,
+    patterns: usize,
+) -> impl Fn(bool) -> ControlConnectionsChanges {
     let runtime = runtime();
     let log = ConnectionLog::new(count);
     let mut filter = ControlHttpCaptureFilter::default();
@@ -67,6 +70,21 @@ pub fn connection_poll(count: usize, patterns: usize) -> impl Fn() -> ControlCon
         }
         super::connections_changes(&log, &filter, None).await
     });
-    let cursor = first.cursor;
-    move || runtime.block_on(super::connections_changes(&log, &filter, Some(&cursor)))
+    // Two clients see the same HTTP rows but their filters differ. Alternating
+    // between their valid cursors forces a fresh decision for every record.
+    let alternate = ControlHttpCaptureFilter {
+        hide_udp: true,
+        ..filter.clone()
+    };
+    let second = runtime.block_on(super::connections_changes(&log, &alternate, None));
+    let use_alternate = std::cell::Cell::new(false);
+    move |alternate_clients| {
+        use_alternate.set(alternate_clients && !use_alternate.get());
+        let (filter, cursor) = if use_alternate.get() {
+            (&alternate, &second.cursor)
+        } else {
+            (&filter, &first.cursor)
+        };
+        runtime.block_on(super::connections_changes(&log, filter, Some(cursor)))
+    }
 }
