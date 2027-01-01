@@ -22,18 +22,33 @@ const TOOLCHAIN: &str = include_str!("../../rust-toolchain.toml");
 const UI_PACKAGE: &str = include_str!("../../ui/package.json");
 
 #[test]
-fn workflows_use_github_hosted_linux_runners() {
+fn workflows_use_github_hosted_runners() {
     for (name, workflow) in WORKFLOWS {
         let mut runners = workflow
             .lines()
             .filter_map(|line| line.trim().strip_prefix("runs-on: "))
             .peekable();
         assert!(runners.peek().is_some(), "{name} has no runner");
+        let desktop = name == "release";
         for runner in runners {
             assert!(
-                runner.starts_with("ubuntu-"),
+                runner == "ubuntu-24.04" || (desktop && runner == "${{ matrix.runner }}"),
                 "{name}: unexpected runner {runner}"
             );
+        }
+        let images = values_after(workflow, "runner: ");
+        if desktop {
+            assert_eq!(
+                images,
+                [
+                    "windows-2025",
+                    "windows-11-arm",
+                    "macos-15-intel",
+                    "macos-15"
+                ]
+            );
+        } else {
+            assert!(images.is_empty(), "{name}: unexpected runners {images:?}");
         }
     }
 }

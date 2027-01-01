@@ -52,6 +52,8 @@ action: reject
 
 **Linux 预编译包。** 从[同一个 GitHub 发布版本](https://github.com/spike-network/spike/releases)下载适合 x86_64 或 aarch64 的压缩包和 `SHA256SUMS`。先[校验压缩包](docs/guides/release.md#下载与验证)，解压后把 `spike` 放进 `PATH` 包含的目录。随包提供的 `spike-apply` 用于 OpenWrt 软件包集成。文件名带 `-mimalloc` 的压缩包新建连接更快，流量高峰过后占用的内存更多，可先看[两者的对比](docs/guides/release.md#选择内存分配器)再选。
 
+**Windows 和 macOS 命令行。** 从[同一发布版本](https://github.com/spike-network/spike/releases)选择 `pc-windows-msvc` 或 `apple-darwin`。64 位 Intel 和 AMD 处理器选 `x86_64`，Windows on Arm 和 Apple 芯片选 `aarch64`。校验压缩包后，Windows 解压使用 `spike.exe`，macOS 解压使用 `spike`。两者都内置 Web 面板。
+
 稳定版使用 `vX.Y.Z`。GitHub 会将测试版（`vX.Y.Z-beta.N`）和带时间戳的开发版标为预发布。运行 `spike --version` 可核对[版本号和提交](docs/guides/release.md#发布通道)。
 
 **从源码构建。** 仓库指定 Rust 1.100.1，构建内置 Web 面板还需要 Node.js 26 和 npm。以下命令适用于 Linux，假设 `~/.local/bin` 已在 `PATH` 中。

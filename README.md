@@ -68,6 +68,12 @@ is for OpenWrt package integration. Archives ending in `-mimalloc` open new
 connections faster and keep more memory after a burst;
 [compare the two](docs/guides/release.md#选择内存分配器) before choosing one.
 
+**Windows and macOS binaries.** Choose `pc-windows-msvc` or `apple-darwin`
+from the [same release](https://github.com/spike-network/spike/releases).
+Use `x86_64` for 64-bit Intel and AMD processors, or `aarch64` for Windows on
+Arm and Apple silicon. Verify the archive, then extract `spike.exe` on Windows
+or `spike` on macOS. Both CLIs include the web dashboard.
+
 Stable builds use `vX.Y.Z`. GitHub marks beta builds (`vX.Y.Z-beta.N`) and
 timestamped development builds as prereleases. Run `spike --version` to
 compare the installed [release version and commit](docs/guides/release.md#发布通道).

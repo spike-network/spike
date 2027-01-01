@@ -133,7 +133,7 @@ fn main() {
 
     println!("cargo:warning=rebuilding embedded spike-web SPA (ui/ changed)");
     ensure_ui_dependencies(&ui_dir);
-    run(&ui_dir, "npm", &["run", "build"]);
+    npm(&ui_dir, &["run", "build"]);
 
     let dist = ui_dir.join("dist");
     std::fs::create_dir_all(out_dir.join("assets")).expect("create output dir");
@@ -265,7 +265,7 @@ fn ensure_ui_dependencies(ui_dir: &Path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("remove stale UI dependency stamp: {error}"),
     }
-    run(ui_dir, "npm", &["ci", "--no-audit", "--no-fund"]);
+    npm(ui_dir, &["ci", "--no-audit", "--no-fund"]);
     std::fs::write(&stamp, fingerprint).expect("write UI dependency stamp");
 }
 
@@ -341,7 +341,9 @@ fn compress_brotli(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn run(dir: &Path, program: &str, args: &[&str]) {
+fn npm(dir: &Path, args: &[&str]) {
+    // npm is a command script on Windows. Select it for the build host.
+    let program = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let status = Command::new(program)
         .args(args)
         .current_dir(dir)

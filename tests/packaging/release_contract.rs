@@ -1,4 +1,4 @@
-//! Static contracts for the tag-driven and manually retriggered Linux release workflow.
+//! Static contracts for the tag-driven and manually retriggered release workflow.
 
 const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
 const CI: &str = include_str!("../../.github/workflows/ci.yml");
@@ -40,7 +40,7 @@ fn workflow_builds_both_supported_linux_architectures_from_tags() {
 }
 
 #[test]
-fn every_target_ships_with_the_default_allocator_and_with_mimalloc() {
+fn linux_targets_ship_with_the_default_allocator_and_with_mimalloc() {
     assert!(WORKFLOW.contains(r#"for suffix in "" -mimalloc; do"#));
     assert!(WORKFLOW.contains("features=(--features spike-app/mimalloc)"));
     assert!(WORKFLOW.contains(r#""\"allocator\": \"${allocator}\"" <<< "${api_info}""#));
@@ -52,6 +52,34 @@ fn every_target_ships_with_the_default_allocator_and_with_mimalloc() {
             assert!(publish.contains(&format!(" \"dist/{archive}")), "{target}");
             assert!(publish.contains(&format!(" \"{target}\"")), "{target}");
         }
+    }
+}
+
+#[test]
+fn desktop_clis_are_verified_on_native_runners_and_included_in_the_release() {
+    let (build, publish) = WORKFLOW.split_once("  publish:\n").unwrap();
+    let desktop = build.split_once("  desktop:\n").unwrap().1;
+    assert!(desktop.contains("runs-on: ${{ matrix.runner }}"));
+    assert!(desktop.contains("cargo build --locked --package spike-app --release --target"));
+    assert!(desktop.contains(r#""${binary}" --version"#));
+    assert!(desktop.contains(r#""${binary}" api-info"#));
+    assert!(desktop.contains("needs: [validate, desktop]"));
+    assert!(publish.contains("      - package-desktop\n"));
+    for (target, runner, program) in [
+        ("x86_64-pc-windows-msvc", "windows-2025", "spike.exe"),
+        ("aarch64-pc-windows-msvc", "windows-11-arm", "spike.exe"),
+        ("x86_64-apple-darwin", "macos-15-intel", "spike"),
+        ("aarch64-apple-darwin", "macos-15", "spike"),
+    ] {
+        let job = format!(
+            "- target: {target}\n            runner: {runner}\n            program: {program}\n"
+        );
+        assert!(desktop.contains(&job), "{target}");
+        let archive = format!("spike-v${{RELEASE_VERSION}}-{target}.tar.gz");
+        assert!(publish.contains(&format!(r#""{archive}""#)));
+        assert!(publish.contains(&format!(r#""dist/{archive}""#)));
+        assert!(publish.contains(&format!(r#""{target}""#)));
+        assert!(!publish.contains(&format!("{target}-mimalloc")));
     }
 }
 

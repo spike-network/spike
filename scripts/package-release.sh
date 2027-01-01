@@ -28,10 +28,17 @@ output_dir="$6"
 [[ "${output_dir}" = /* ]] || output_dir="${project_root}/${output_dir}"
 [[ -f "${binary_path}" && ! -L "${binary_path}" ]] || fail "binary is not a regular file: ${binary_path}"
 [[ -x "${binary_path}" ]] || fail "binary is not executable: ${binary_path}"
-coordinator_path="$(dirname "${binary_path}")/spike-apply"
-[[ -f "${coordinator_path}" && ! -L "${coordinator_path}" && -x "${coordinator_path}" ]] ||
-  fail "spike-apply must be an executable regular file next to spike"
-[[ "${target}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || fail "invalid target: ${target}"
+program=spike
+case "${target}" in
+  x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|x86_64-unknown-linux-musl-mimalloc|aarch64-unknown-linux-musl-mimalloc)
+    coordinator_path="$(dirname "${binary_path}")/spike-apply"
+    [[ -f "${coordinator_path}" && ! -L "${coordinator_path}" && -x "${coordinator_path}" ]] ||
+      fail "spike-apply must be an executable regular file next to spike"
+    ;;
+  x86_64-pc-windows-msvc|aarch64-pc-windows-msvc) program=spike.exe ;;
+  x86_64-apple-darwin|aarch64-apple-darwin) ;;
+  *) fail "invalid target: ${target}" ;;
+esac
 # Keep these SemVer rules aligned with scripts/release_version.py.
 number='(0|[1-9][0-9]*)'
 prerelease="(${number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -82,10 +89,8 @@ archive_tmp="${release_tmp}/${archive_name}"
 
 install -d -m 0755 \
   "${package_dir}/docs/reference" \
-  "${package_dir}/docs/guides" \
-  "${package_dir}/systemd"
-install -m 0755 "${binary_path}" "${package_dir}/spike"
-install -m 0755 "${coordinator_path}" "${package_dir}/spike-apply"
+  "${package_dir}/docs/guides"
+install -m 0755 "${binary_path}" "${package_dir}/${program}"
 install -m 0644 \
   "${project_root}/README.md" \
   "${project_root}/README.zh-CN.md" \
@@ -97,17 +102,21 @@ install -m 0644 \
   "${project_root}/docs/reference/surge-compatibility.md" \
   "${project_root}/docs/reference/protocol-maturity.md" \
   "${package_dir}/docs/reference/"
-install -m 0644 \
-  "${project_root}/docs/guides/container.md" \
-  "${project_root}/docs/guides/linux-capture.md" \
-  "${project_root}/docs/guides/release.md" \
-  "${project_root}/docs/guides/systemd.md" \
-  "${package_dir}/docs/guides/"
-install -m 0644 \
-  "${project_root}/packaging/systemd/spike.service" \
-  "${project_root}/packaging/systemd/spike.sysusers" \
-  "${project_root}/packaging/systemd/spike.tmpfiles" \
-  "${package_dir}/systemd/"
+install -m 0644 "${project_root}/docs/guides/release.md" "${package_dir}/docs/guides/"
+if [[ "${target}" == *-unknown-linux-musl* ]]; then
+  install -m 0755 "${coordinator_path}" "${package_dir}/spike-apply"
+  install -m 0644 \
+    "${project_root}/docs/guides/container.md" \
+    "${project_root}/docs/guides/linux-capture.md" \
+    "${project_root}/docs/guides/systemd.md" \
+    "${package_dir}/docs/guides/"
+  install -d -m 0755 "${package_dir}/systemd"
+  install -m 0644 \
+    "${project_root}/packaging/systemd/spike.service" \
+    "${project_root}/packaging/systemd/spike.sysusers" \
+    "${project_root}/packaging/systemd/spike.tmpfiles" \
+    "${package_dir}/systemd/"
+fi
 
 rustc_version="$(rustc --version)" || fail "cannot read rustc version"
 {
