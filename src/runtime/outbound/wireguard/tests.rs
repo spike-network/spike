@@ -1377,58 +1377,63 @@ async fn passive_responder_records_last_handshake_and_ready_status() {
 #[tokio::test]
 async fn direct_peer_survives_transient_udp_connection_refused() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        // Reserve and immediately close a loopback UDP port so sends trigger ECONNREFUSED.
-        let closed = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
-
+        // The kernel can suppress ICMP or reuse a released port. Inject the refusal
+        // on the first real reply and require the same socket to carry the next one.
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = server.local_addr().unwrap();
         let peer_config = parse_peer(&format!(
-            "public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {closed_addr}",
+            "public-key = {}, allowed-ips = 192.0.2.0/24, endpoint = {endpoint}",
             key(17),
         ))
         .unwrap();
-        let socket = connect_direct_endpoint(&peer_config, &[closed_addr], DialOptions::default())
+        let socket = connect_direct_endpoint(&peer_config, &[endpoint], DialOptions::default())
             .await
             .unwrap();
-        let runtime = Arc::new(Mutex::new(WireGuardSessionRuntime {
-            peers: vec![WireGuardPeerRuntime {
-                transport: "direct".into(),
-                transport_endpoint: Some(closed_addr.to_string()),
-                handshake_started: None,
-                last_handshake: None,
-                error: None,
-            }],
-            error: None,
-        }));
+        let runtime = driver_tests::mock_direct_runtime();
         let (send, outgoing) = peer_channel(4);
         let (incoming, mut received) = peer_event_channel(4);
-        let worker = tokio::spawn(run_direct_peer(
+        let worker = tokio::spawn(run_direct_peer_loop(
             PeerWorker {
                 peer: 0,
                 outgoing,
                 incoming,
                 runtime: Arc::clone(&runtime),
             },
-            peer_config,
-            socket,
-            EndpointResolver::default(),
-            RuntimeMetrics::new(),
-            DialOptions::default(),
+            driver_tests::MockDirectSocket::RefuseFirstReply {
+                socket,
+                pending: AtomicBool::new(true),
+            },
+            false,
+            RebindPolicy::default(),
+            || async { panic!("transient refusal must not rebind the socket") },
+            |_| async { Ok(None) },
         ));
 
         send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
-        // The worker records the refusal of the first probe on the peer status.
+        let mut buf = [0; 32];
+        let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"\x04probe");
+        server.send_to(b"first", peer).await.unwrap();
         while runtime.lock().unwrap().peers[0].error.is_none() {
+            assert!(!worker.is_finished());
             tokio::task::yield_now().await;
         }
-        assert!(
-            !worker.is_finished(),
-            "transient ICMP/UDP error must not terminate direct peer worker"
+        assert_eq!(
+            runtime.lock().unwrap().peers[0].error.as_deref(),
+            Some("mock refusal")
         );
-        for _ in 0..2 {
-            send.try_send_packet(0, b"\x04probe".to_vec()).unwrap();
-        }
-        // Queued probes are sent before the worker sees the closed channel.
+        send.try_send_packet(0, b"\x04retry".to_vec()).unwrap();
+        let (n, after) = server.recv_from(&mut buf).await.unwrap();
+        assert_eq!(after, peer);
+        assert_eq!(&buf[..n], b"\x04retry");
+        server.send_to(b"recovered", peer).await.unwrap();
+        let Some(PeerEvent::Packet {
+            peer: 0, packet, ..
+        }) = received.recv().await
+        else {
+            panic!("expected reply after transient refusal");
+        };
+        assert_eq!(packet, b"recovered");
         drop(send);
         worker.await.unwrap();
         assert!(

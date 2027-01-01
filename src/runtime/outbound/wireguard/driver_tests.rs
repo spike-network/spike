@@ -520,10 +520,14 @@ fn udp_error_classification_separates_transient_rebind_and_fatal() {
     }
 }
 
-enum MockDirectSocket {
+pub(super) enum MockDirectSocket {
     FailSend(io::ErrorKind),
     FailRecv(io::ErrorKind),
     Real(Arc<UdpSocket>),
+    RefuseFirstReply {
+        socket: Arc<UdpSocket>,
+        pending: AtomicBool,
+    },
     Scripted {
         socket: Arc<UdpSocket>,
         send_errors: Arc<Mutex<std::collections::VecDeque<Option<io::ErrorKind>>>>,
@@ -535,7 +539,9 @@ impl DirectSocketSession for &MockDirectSocket {
         match self {
             MockDirectSocket::FailSend(kind) => Err(io::Error::new(*kind, "mock send failure")),
             MockDirectSocket::FailRecv(_) => Ok(packet.len()),
-            MockDirectSocket::Real(socket) => socket.send(packet).await,
+            MockDirectSocket::Real(socket) | MockDirectSocket::RefuseFirstReply { socket, .. } => {
+                socket.send(packet).await
+            }
             MockDirectSocket::Scripted {
                 socket,
                 send_errors,
@@ -553,6 +559,16 @@ impl DirectSocketSession for &MockDirectSocket {
         match self {
             MockDirectSocket::FailSend(_) => std::future::pending().await,
             MockDirectSocket::FailRecv(kind) => Err(io::Error::new(*kind, "mock recv failure")),
+            MockDirectSocket::RefuseFirstReply { socket, pending } => {
+                let len = socket.recv(buffer).await?;
+                if pending.swap(false, Ordering::Relaxed) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "mock refusal",
+                    ));
+                }
+                Ok(len)
+            }
             MockDirectSocket::Real(socket) | MockDirectSocket::Scripted { socket, .. } => {
                 socket.recv(buffer).await
             }
@@ -561,9 +577,9 @@ impl DirectSocketSession for &MockDirectSocket {
 
     fn peer_addr(&self) -> Option<SocketAddr> {
         match self {
-            MockDirectSocket::Real(socket) | MockDirectSocket::Scripted { socket, .. } => {
-                socket.peer_addr().ok()
-            }
+            MockDirectSocket::Real(socket)
+            | MockDirectSocket::RefuseFirstReply { socket, .. }
+            | MockDirectSocket::Scripted { socket, .. } => socket.peer_addr().ok(),
             MockDirectSocket::FailSend(_) | MockDirectSocket::FailRecv(_) => None,
         }
     }
@@ -577,7 +593,7 @@ impl DirectSocketOwner for MockDirectSocket {
     }
 }
 
-fn mock_direct_runtime() -> Arc<Mutex<WireGuardSessionRuntime>> {
+pub(super) fn mock_direct_runtime() -> Arc<Mutex<WireGuardSessionRuntime>> {
     Arc::new(Mutex::new(WireGuardSessionRuntime {
         peers: vec![WireGuardPeerRuntime {
             transport: "direct".into(),
