@@ -11,6 +11,7 @@
     "dns_cache_eviction": { "max_regression_pct": 20.0, "required": false },
     "dns_records": { "max_regression_pct": 20.0, "required": false },
     "capture_filter": { "max_regression_pct": 20.0, "required": false },
+    "mitm_hosts": { "max_regression_pct": 15.0, "required": false },
     "endpoint_dns": { "max_regression_pct": 20.0, "required": false },
     "process_lookup": { "max_regression_pct": 20.0, "required": false },
     "connection_log_recorded": { "max_regression_pct": 20.0, "required": false },

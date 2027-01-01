@@ -335,6 +335,8 @@ impl HttpInspectConfig {
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod bench {
+    pub use super::mitm::hostname_matcher;
+
     pub fn decode_content_coding(coding: &str, body: &[u8], limit: usize) -> usize {
         super::content_coding::decode(coding, body, limit)
             .expect("valid compressed benchmark payload")

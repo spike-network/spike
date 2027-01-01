@@ -229,6 +229,36 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
   '^dns_records/' --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --nresamples 5000 --noplot
 ```
 
+## HTTPS 检查名单匹配
+
+`mitm_hosts` 测量从已解析的名单判断主机和端口是否匹配。名单包含多条 `*.子域` 模式和最后
+一条精确排除项。普通请求使用 443 端口，SNI 用例在 8443 上同时命中包含项和排除项。
+计时不含名单解析、索引构建、证书或 TLS 握手。
+
+不足 32 项时沿用顺序匹配。较大的名单按端口分别索引精确域名和简单子域名。
+任意一条匹配的排除项都能否决包含项。复杂通配符、IP、CIDR 和特殊主机标记仍逐项匹配，
+全部由这些模式组成的名单没有索引收益。
+
+在 Apple M5 Max、aarch64 macOS、Rust 1.100.1 上使用相同 release 配置，
+以加入同一基准的顺序匹配实现为对照。每组各三轮，取 Criterion 估计值的中位数。
+
+| 项数 | 匹配场景 | 原耗时 | 现耗时 | 加速比 |
+|---:|---|---:|---:|---:|
+| 8 | 尾部命中 | 36.67 ns | 35.94 ns | 1.02× |
+| 8 | 未命中 | 37.18 ns | 34.36 ns | 1.08× |
+| 8 | SNI 排除 | 40.16 ns | 38.52 ns | 1.04× |
+| 1,000 | 尾部命中 | 4.40 µs | 84.54 ns | 52× |
+| 1,000 | 未命中 | 3.85 µs | 72.29 ns | 53× |
+| 1,000 | SNI 排除 | 4.29 µs | 73.43 ns | 58× |
+| 10,000 | 尾部命中 | 42.85 µs | 85.31 ns | 502× |
+| 10,000 | 未命中 | 37.49 µs | 72.27 ns | 519× |
+| 10,000 | SNI 排除 | 40.41 µs | 75.61 ns | 534× |
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- \
+  '^mitm_hosts/' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --nresamples 5000 --noplot
+```
+
 ## 代理端点解析
 
 `endpoint_dns/capture_hostname` 测量 helper TUN 下 connector 每次拨号解析代理服务器域名的开销。fixture

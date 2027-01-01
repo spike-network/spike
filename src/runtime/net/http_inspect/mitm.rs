@@ -1,7 +1,7 @@
 //! MITM hostname matching and leaf-certificate minting.
 
 use crate::profile::{Entry, MitmProfileSettings, Profile};
-use crate::runtime::domain_pattern::DomainWildcardPattern;
+use crate::runtime::domain_pattern::{DomainIndex, DomainWildcardPattern};
 use crate::runtime::general::HostListEntry;
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
@@ -38,6 +38,8 @@ enum MitmHostMatcher {
 
 #[derive(Debug, Clone, Default)]
 struct MitmHostList {
+    // A bare name, :0 and a specific port have distinct SNI semantics.
+    by_port: HashMap<Option<u16>, DomainIndex>,
     entries: Vec<MitmHostEntry>,
 }
 
@@ -119,9 +121,15 @@ impl LeafCache {
     }
 }
 
+#[cfg(feature = "bench-internals")]
+pub fn hostname_matcher(raw: &str) -> impl Fn(&str, u16, bool) -> bool {
+    let list = MitmHostList::parse(raw);
+    move |host, port, sniffed| list.matches_inner(host, port, sniffed)
+}
+
 impl MitmHostList {
     fn parse(raw: &str) -> Self {
-        let entries = raw
+        let mut entries = raw
             .split(',')
             .filter_map(|token| {
                 let parsed = HostListEntry::parse(token)?;
@@ -131,8 +139,30 @@ impl MitmHostList {
                     matcher: MitmHostMatcher::from_host_list(&parsed),
                 })
             })
-            .collect();
-        Self { entries }
+            .collect::<Vec<_>>();
+        let mut by_port = HashMap::<Option<u16>, DomainIndex>::new();
+        if entries.len() >= 32 {
+            entries.retain(|entry| {
+                let MitmHostMatcher::Wildcard(pattern) = &entry.matcher else {
+                    return true;
+                };
+                let Some(key) = pattern.key() else {
+                    return true;
+                };
+                // DomainIndex returns the lowest rank. An exclusion (0)
+                // always beats an inclusion (1), regardless of list order.
+                by_port
+                    .entry(entry.port)
+                    .or_default()
+                    .insert(key, usize::from(!entry.exclude));
+                false
+            });
+            for index in by_port.values_mut() {
+                index.shrink_to_fit();
+            }
+            entries.shrink_to_fit();
+        }
+        Self { by_port, entries }
     }
 
     fn matches(&self, host: &str, port: u16) -> bool {
@@ -145,6 +175,29 @@ impl MitmHostList {
 
     fn matches_inner(&self, host: &str, port: u16, sniffed_sni: bool) -> bool {
         let mut included = false;
+        if !self.by_port.is_empty() {
+            let trimmed = host.trim().trim_end_matches('.');
+            let lowercase = trimmed
+                .bytes()
+                .any(|b| b.is_ascii_uppercase())
+                .then(|| trimmed.to_ascii_lowercase());
+            let normalized = lowercase.as_deref().unwrap_or(trimmed);
+            for scope in [None, Some(0), Some(port)] {
+                if scope.is_none() && !sniffed_sni && port != 443 {
+                    continue;
+                }
+                if let Some(rank) = self
+                    .by_port
+                    .get(&scope)
+                    .and_then(|index| index.first_match(normalized))
+                {
+                    if rank == 0 {
+                        return false;
+                    }
+                    included = true;
+                }
+            }
+        }
         for entry in &self.entries {
             if !entry.matches(host, port, sniffed_sni) {
                 continue;
@@ -158,7 +211,7 @@ impl MitmHostList {
     }
 
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.by_port.is_empty()
     }
 }
 
@@ -802,6 +855,58 @@ pub(crate) mod tests {
         assert!(!list.matches("store.apple.com", 443));
         assert!(list.matches("icloud.com", 443));
         assert!(list.matches("example.com", 8443));
+    }
+
+    #[test]
+    fn indexed_hostnames_match_linear_decisions_for_ports_exclusions_and_special_entries() {
+        let filler = (0..64)
+            .map(|id| format!("mock-{id}.example.test"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let names = MitmHostList::parse(&filler);
+        assert!(names.entries.is_empty());
+        assert!(!names.is_empty());
+        assert!(names.matches(" MOCK-1.EXAMPLE.TEST. ", 443));
+        assert!(!names.matches("mock-1.example.test", 80));
+        assert!(names.matches_sni("mock-1.example.test", 80));
+        assert!(MitmHostList::parse("").is_empty());
+
+        for raw in [
+            "*.example.test, -deny.example.test, -api.example.test:8443",
+            "-*.example.test, api.example.test:0, example.test:80",
+            "api.example.test:443, -api.example.test:443, *.example.test:0",
+            "-api.example.test:0, api.example.test, *.example.test:8443",
+            "*, -deny.example.test, -blocked.*:443, -<ipv6-address>",
+            "a?i.example.test:0, -*.sub.example.test, <simple-hostname>",
+            "*.example.test:8443, -[ad]*.example.test:0, 192.0.2.0/24",
+            "*.例.example.test, [2001:db8::1]:443, <ipv4-address>:0",
+        ] {
+            let linear = MitmHostList::parse(raw);
+            let indexed = MitmHostList::parse(&format!("{raw},{filler}"));
+            assert!(linear.by_port.is_empty() && !indexed.by_port.is_empty());
+            for host in [
+                "example.test",
+                "api.example.test",
+                " API.Example.Test.. ",
+                "deny.example.test",
+                "blocked.example.test",
+                "api.sub.example.test",
+                "api.例.example.test",
+                "mock-host",
+                "192.0.2.1",
+                "2001:db8::1",
+            ] {
+                for port in [0, 80, 443, 8443] {
+                    for sniffed in [false, true] {
+                        assert_eq!(
+                            indexed.matches_inner(host, port, sniffed),
+                            linear.matches_inner(host, port, sniffed),
+                            "{raw} {host} {port} {sniffed}",
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

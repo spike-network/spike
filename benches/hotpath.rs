@@ -245,6 +245,46 @@ fn smart_priority(c: &mut Criterion) {
     group.finish();
 }
 
+fn mitm_hosts(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mitm_hosts");
+    for size in [8, 1000, 10_000] {
+        let last = size - 2;
+        let raw = std::cell::LazyCell::new(|| {
+            let mut raw = (0..=last)
+                .map(|id| format!("*.mock-{id}.example.test"))
+                .collect::<Vec<_>>();
+            raw.push(format!("-blocked.mock-{last}.example.test"));
+            raw.join(",")
+        });
+        let lookup = std::cell::LazyCell::new(|| {
+            spike_core::runtime::bench::http_inspect::hostname_matcher(&raw)
+        });
+        for (name, host, port, sniffed, expected) in [
+            (
+                "late_hit",
+                format!("api.mock-{last}.example.test"),
+                443,
+                false,
+                true,
+            ),
+            ("miss", "miss.example.test".to_owned(), 443, false, false),
+            (
+                "sni_exclusion",
+                format!("blocked.mock-{last}.example.test"),
+                8443,
+                true,
+                false,
+            ),
+        ] {
+            group.bench_function(BenchmarkId::new(name, size), |b| {
+                assert_eq!(lookup(&host, port, sniffed), expected);
+                b.iter(|| lookup(black_box(&host), black_box(port), black_box(sniffed)));
+            });
+        }
+    }
+    group.finish();
+}
+
 fn dashboard_reads(c: &mut Criterion) {
     let mut group = c.benchmark_group("dns_records");
     for count in [32, 4096, 32_768] {
@@ -540,6 +580,7 @@ criterion_group!(
     router_address_compatibility,
     policy_lookup,
     smart_priority,
+    mitm_hosts,
     dashboard_reads,
     connection_log_snapshot,
     tun_flow_transitions,
