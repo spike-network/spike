@@ -3,6 +3,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -15,6 +17,9 @@ use crate::snapshot::valid_digest;
 use crate::system::value;
 
 use crate::product::Product;
+
+#[path = "release_ranges.rs"]
+mod ranges;
 
 pub(crate) const API: &str = "https://api.github.com";
 const MANIFEST: &str = "RELEASE-MANIFEST.json";
@@ -216,6 +221,30 @@ pub(crate) struct Transfer {
     mirror: bool,
 }
 
+fn curl_request(limit: u64, seconds: u64, accept: &str) -> Command {
+    let mut curl = Command::new("curl");
+    curl.args([
+        "--disable",
+        "--config",
+        "-",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        &limit.to_string(),
+        "--max-time",
+        &seconds.to_string(),
+        "--header",
+        &format!("Accept: {accept}"),
+    ]);
+    curl
+}
+
+fn resumable(status: std::process::ExitStatus) -> bool {
+    matches!(status.code(), Some(16 | 18 | 28 | 52 | 55 | 56 | 92))
+}
+
 impl Transfer {
     pub(crate) fn new() -> io::Result<Self> {
         let source = value("core_download_source", None, "auto");
@@ -248,7 +277,6 @@ impl Transfer {
         path: &Path,
         download: Download,
     ) -> io::Result<()> {
-        use std::time::Instant;
         let (limit, seconds, accept) = match download {
             Download::Catalogue => (4 << 20, 30_u64, "application/vnd.github+json"),
             Download::Metadata => (2 << 20, 90, "application/vnd.github+json"),
@@ -264,8 +292,7 @@ impl Transfer {
             if crate::signal::interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let mut curl = Command::new("curl");
-            curl.arg("--disable");
+            let mut curl = curl_request(limit - offset, remaining, accept);
             if let Download::Archive { size, .. } = download {
                 // Reconnect when a sustained stall would exhaust the archive budget.
                 let rate = size
@@ -280,26 +307,10 @@ impl Transfer {
             } else {
                 curl.arg("--continue-at").arg(offset.to_string());
             }
-            curl.args([
-                "--config",
-                "-",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-filesize",
-                &(limit - offset).to_string(),
-                "--max-time",
-                &remaining.to_string(),
-                "--header",
-                &format!("Accept: {accept}"),
-                "--write-out",
-                "%{http_connect}",
-                "--output",
-            ])
-            .arg(path)
-            .arg(url);
-            self.run_curl(curl, proxy)
+            curl.args(["--write-out", "%{http_connect}", "--output"])
+                .arg(path)
+                .arg(url);
+            self.run_curl(curl, proxy, None)
         };
         let mut started = Instant::now();
         let mut proxy = match self.source.as_str() {
@@ -320,10 +331,11 @@ impl Transfer {
             started = Instant::now();
             output = attempt(None, 0, seconds)?;
         }
+        let mut complete = output.status.success();
         if let Download::Archive { size, .. } = download {
             let mut offset = 0;
             for _ in 0..4 {
-                if !matches!(output.status.code(), Some(16 | 18 | 28 | 52 | 55 | 56 | 92)) {
+                if !resumable(output.status) {
                     break;
                 }
                 let remaining = seconds.saturating_sub(started.elapsed().as_secs());
@@ -331,11 +343,26 @@ impl Transfer {
                 if remaining == 0 || written <= offset || written >= size.unwrap_or(limit) {
                     break;
                 }
+                if proxy.is_none()
+                    && !self.mirror
+                    && let Some(end) = size
+                    && end - written >= 4 << 20
+                {
+                    self.resume_ranges(
+                        url,
+                        path,
+                        written..end,
+                        started + Duration::from_secs(seconds),
+                    )?;
+                    complete = true;
+                    break;
+                }
                 offset = written;
                 output = attempt(proxy.as_deref(), offset, remaining)?;
+                complete = output.status.success();
             }
         }
-        if !output.status.success() {
+        if !complete {
             return Err(io::Error::other("asset transfer was incomplete"));
         }
         let length = read_regular(path)?.metadata()?.len();
@@ -347,7 +374,12 @@ impl Transfer {
         Ok(())
     }
 
-    fn run_curl(&self, mut curl: Command, proxy: Option<&str>) -> io::Result<std::process::Output> {
+    fn run_curl(
+        &self,
+        mut curl: Command,
+        proxy: Option<&str>,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<std::process::Output> {
         use std::io::Write;
         use std::process::Stdio;
 
@@ -372,13 +404,15 @@ impl Transfer {
             return Err(error);
         }
         loop {
-            if crate::signal::interrupted() {
+            if crate::signal::interrupted()
+                || cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
                 let _ = child.kill();
                 child.wait()?;
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if child.try_wait()?.is_some() {
-                // Only the three-digit CONNECT status goes to stdout.
+                // Only a three-digit HTTP status goes to stdout.
                 return child.wait_with_output();
             }
             std::thread::sleep(std::time::Duration::from_millis(25));

@@ -85,17 +85,20 @@ case "${{1:-}}" in
 esac
 "#
     );
-    let compressed = flate2::write::GzEncoder::new(
-        File::create(release.join("archive")).unwrap(),
-        flate2::Compression::fast(),
-    );
+    let (coordinator, compression) = if fixture.path("ranges").exists() {
+        (vec![b'x'; 4 << 20], flate2::Compression::none())
+    } else {
+        (
+            b"mock-ignore-coordinator".to_vec(),
+            flate2::Compression::fast(),
+        )
+    };
+    let compressed =
+        flate2::write::GzEncoder::new(File::create(release.join("archive")).unwrap(), compression);
     let mut tar = tar::Builder::new(compressed);
     for (path, bytes) in [
         (format!("{package}/spike"), payload.as_bytes()),
-        (
-            format!("{package}/spike-apply"),
-            b"mock-ignore-coordinator".as_slice(),
-        ),
+        (format!("{package}/spike-apply"), coordinator.as_slice()),
     ] {
         let mut header = tar::Header::new_ustar();
         header.set_mode(0o755);
@@ -120,10 +123,13 @@ esac
     fixture.script("curl", r#"
         offset=0
         speed=
+        range=
         while [ "$1" != --output ]; do
             case "$1" in
                 --continue-at) offset="$2" ;;
                 --speed-limit) speed="$2" ;;
+                --range) range="$2" ;;
+                --max-filesize) limit="$2" ;;
             esac
             shift
         done
@@ -134,10 +140,35 @@ esac
             */tags/v9.8.7)
                 base="${url%/tags/*}/assets"
                 archive=$(cat "$MOCK_ROOT/mock-release/filename")
-                printf '{"tag_name":"v9.8.7","assets":[{"name":"RELEASE-MANIFEST.json","url":"%s/1"},{"name":"%s","url":"%s/2"}]}\n' "$base" "$archive" "$base" > "$output" ;;
+                size=null
+                if [ -f "$MOCK_ROOT/ranges" ]; then size=$(wc -c < "$MOCK_ROOT/mock-release/archive"); fi
+                printf '{"tag_name":"v9.8.7","assets":[{"name":"RELEASE-MANIFEST.json","url":"%s/1"},{"name":"%s","url":"%s/2","size":%s}]}\n' "$base" "$archive" "$base" "$size" > "$output" ;;
             */assets/1) cp "$MOCK_ROOT/mock-release/manifest" "$output" ;;
             */assets/2)
                 archive="$MOCK_ROOT/mock-release/archive"
+                if [ -f "$MOCK_ROOT/ranges" ]; then
+                    if [ -z "$range" ]; then
+                        head -c 10 "$archive" > "$output"
+                        exit 28
+                    fi
+                    echo "$range" >> "$MOCK_ROOT/requests"
+                    start=${range%-*}
+                    count=$((${range#*-} - start + 1))
+                    test "$limit" -eq "$count"
+                    status=206
+                    rc=0
+                    case "$(cat "$MOCK_ROOT/ranges")" in
+                        resume) if [ "$start" = 10 ]; then count=17; rc=28; fi ;;
+                        ignored) status=200 ;;
+                        short) count=$((count-1)) ;;
+                        oversized) count=$((count+1)) ;;
+                        stalled) count=0; rc=28 ;;
+                        partial) count=7; rc=18 ;;
+                    esac
+                    tail -c "+$((start+1))" "$archive" | head -c "$count" > "$output"
+                    printf '%s' "$status"
+                    exit "$rc"
+                fi
                 if [ -f "$MOCK_ROOT/interrupt" ]; then
                     echo "$offset" >> "$MOCK_ROOT/offsets"
                     test "$speed" -gt 0 || exit 1
@@ -161,6 +192,36 @@ esac
             *) exit 1 ;;
         esac
     "#);
+}
+
+#[test]
+fn stalled_large_direct_archives_use_bounded_ranges_and_verify_reassembled_bytes() {
+    for (mode, trusted, prepared) in [
+        ("resume", true, true),
+        ("resume", false, false),
+        ("ignored", true, false),
+        ("short", true, false),
+        ("oversized", true, false),
+        ("stalled", true, false),
+        ("partial", true, false),
+    ] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        fs::write(fixture.path("ranges"), mode).unwrap();
+        make_core_release(&fixture, trusted);
+        let state = fixture.terminal(&submit(&fixture, "core-prepare", Some("9.8.7")));
+        assert_eq!(state["phase"] == "prepared", prepared, "{mode}: {state}");
+        let requests = fs::read_to_string(fixture.path("requests")).unwrap();
+        assert!((1..=16).contains(&requests.lines().count()));
+        if mode == "resume" {
+            assert_eq!(requests.lines().count(), 5);
+            assert!(requests.lines().any(|line| line.starts_with("27-")));
+        }
+        assert_eq!(
+            fixture.reply(&["update-status"], 0)["core"]["prepared"],
+            if prepared { "9.8.7" } else { "" }
+        );
+    }
 }
 
 #[test]
