@@ -320,6 +320,8 @@ async fn recorded_cleanup_does_not_certify_changed_original_bindings() {
             .unwrap()
             .into_parts();
         assert!(verify_cached_managed_profile_graph_rollback_complete(&restored).is_err());
+        // Prevent immediate inode reuse when recreating the target with identical bytes.
+        let _target = std::fs::File::open(restored.target()).unwrap();
         for file in files {
             std::fs::remove_file(file.path).unwrap();
         }

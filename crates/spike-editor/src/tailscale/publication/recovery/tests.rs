@@ -950,6 +950,8 @@ async fn restart_inspection_validates_file_checkpoint_schema_without_adopting_fi
             .chain(&h.restores)
             .all(|file| file.path.exists())
     );
+    // Keep the original inode allocated until the equal-byte foreign file is created.
+    let _original = std::fs::File::open(&h.owner).unwrap();
     std::fs::rename(&h.candidates[0].path, &h.owner).unwrap();
     assert_eq!(state(&h.fixture), CandidateSourcesUnconfirmed);
     let held_candidate = h.owner.with_extension("held-candidate");
