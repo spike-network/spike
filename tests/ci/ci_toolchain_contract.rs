@@ -16,9 +16,27 @@ const WORKFLOWS: [(&str, &str); 4] = [
         include_str!("../../.github/workflows/release.yml"),
     ),
 ];
+const INTEROP_SETUP: &str = include_str!("../../.github/actions/prepare-interop-cargo/action.yml");
 const MANIFEST: &str = include_str!("../../Cargo.toml");
 const TOOLCHAIN: &str = include_str!("../../rust-toolchain.toml");
 const UI_PACKAGE: &str = include_str!("../../ui/package.json");
+
+#[test]
+fn workflows_use_github_hosted_linux_runners() {
+    for (name, workflow) in WORKFLOWS {
+        let mut runners = workflow
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("runs-on: "))
+            .peekable();
+        assert!(runners.peek().is_some(), "{name} has no runner");
+        for runner in runners {
+            assert!(
+                runner.starts_with("ubuntu-"),
+                "{name}: unexpected runner {runner}"
+            );
+        }
+    }
+}
 
 fn version(value: &str) -> Vec<u32> {
     value
@@ -77,7 +95,9 @@ fn workflows_share_one_rust_toolchain_that_satisfies_the_msrv() {
 fn workflows_share_one_node_major_that_satisfies_the_dashboard_engine() {
     let majors: BTreeSet<_> = WORKFLOWS
         .into_iter()
-        .flat_map(|(_, workflow)| values_after(workflow, "node-version: "))
+        .map(|(_, workflow)| workflow)
+        .chain([INTEROP_SETUP])
+        .flat_map(|workflow| values_after(workflow, "node-version: "))
         .collect();
     assert_eq!(majors.len(), 1, "workflows disagree: {majors:?}");
 

@@ -6,7 +6,7 @@
 
 ## 回归门禁
 
-手工触发的 `performance.yml` 会在同一台 self-hosted runner、同一个 job 内依次运行指定 base ref 和当前提交。两轮使用相同 Rust toolchain、release profile、benchmark fixture 和 Criterion target 目录，避免把不同硬件的差异误判为回归。
+手工触发的 `performance.yml` 会在同一台 GitHub 托管的 Ubuntu 虚拟机上、同一个任务内依次运行指定 base ref 和当前提交。两轮使用相同 Rust toolchain、release profile、benchmark fixture 和 Criterion target 目录，避免把不同硬件的差异误判为回归。
 
 阈值位于 `performance/criterion-policy.json`。缺少必需 benchmark group 时门禁失败；只有 Criterion 95% 置信区间下界仍超过该 group 阈值时才判定性能回归。workflow artifact 会保存 JSON 报告和原始 change estimates。普通 CI 继续运行 release-only router 复杂度 guardrail，不运行噪声较大的微基准。
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ensure rustup is on PATH for self-hosted CI runners.
+# Ensure rustup is on PATH for CI runners.
 #
 # Some runners only expose cargo/rustup through login profiles, and freshly
 # provisioned hosts may not have rustup at all. GitHub Actions steps use a

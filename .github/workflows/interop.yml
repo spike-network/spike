@@ -1,5 +1,4 @@
 name: Interoperability
-# Custom runner labels (groot, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   workflow_dispatch:
@@ -11,11 +10,16 @@ concurrency:
   group: interop-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  SPIKE_BUILD_GIT_COMMIT: ${{ github.sha }}
+
 jobs:
   harness:
     name: Reference-server harness
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs
@@ -33,7 +37,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate pinned reference inventory
@@ -77,12 +81,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload interop service logs
@@ -96,8 +100,8 @@ jobs:
 
   shadowsocks:
     name: Shadowsocks modern/legacy
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/shadowsocks
@@ -115,7 +119,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Shadowsocks suite without Docker startup
@@ -139,12 +143,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Shadowsocks service logs
@@ -158,8 +162,8 @@ jobs:
 
   shadow-tls:
     name: ShadowTLS v2/v3 auth/TCP
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/shadow-tls
@@ -177,7 +181,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate ShadowTLS suite without Docker startup
@@ -195,12 +199,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload ShadowTLS service logs
@@ -214,8 +218,8 @@ jobs:
 
   ssh:
     name: SSH auth/pin/reuse/restart/idle/chain
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/ssh
@@ -233,7 +237,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate SSH suite without Docker startup
@@ -251,12 +255,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload SSH service logs
@@ -270,8 +274,8 @@ jobs:
 
   wireguard:
     name: WireGuard TCP/UDP/DNS/auth/chain
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/wireguard
@@ -289,7 +293,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate WireGuard suite without Docker startup
@@ -307,12 +311,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload WireGuard service logs
@@ -326,8 +330,8 @@ jobs:
 
   tailscale:
     name: Tailscale TCP/UDP/MagicDNS/auth/restart
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/tailscale
@@ -337,11 +341,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node.js for the embedded web dashboard
-        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
-        with:
-          node-version: 26
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -350,17 +349,8 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
-
-      - name: Drop an incomplete cached Go toolchain
-        shell: bash
-        run: |
-          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
-          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
-            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
-            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
-          fi
 
       - name: Install Go toolchain for the relay reference
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -396,12 +386,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Tailscale service logs
@@ -415,8 +405,8 @@ jobs:
 
   external:
     name: External process TCP/UDP/restart/shutdown
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/external
@@ -426,11 +416,6 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Node.js for the embedded web dashboard
-        uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
-        with:
-          node-version: 26
-
       - name: Install Rust toolchain
         run: |
           . scripts/ci-ensure-rustup.sh
@@ -439,7 +424,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate External suite without Docker startup
@@ -457,12 +442,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload External process logs
@@ -476,8 +461,8 @@ jobs:
 
   snell:
     name: Snell v1-v6 TCP/UDP/QPM/chain/reuse/modes/obfs/auth
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/snell
@@ -495,7 +480,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Snell v1-v5 suite without Docker startup
@@ -522,12 +507,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Snell service logs
@@ -541,8 +526,8 @@ jobs:
 
   h2-connect:
     name: HTTP/2 CONNECT and CONNECT-UDP reference suites
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_H2_IDLE_SECONDS: "30"
@@ -561,17 +546,8 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
-
-      - name: Drop an incomplete cached Go toolchain
-        shell: bash
-        run: |
-          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
-          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
-            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
-            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
-          fi
 
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -601,12 +577,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload HTTP/2 CONNECT service logs
@@ -620,8 +596,8 @@ jobs:
 
   trust-tunnel:
     name: Trust Tunnel h2/h3/auth/cert/concurrency/rebuild/chaining
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/trust-tunnel
@@ -640,7 +616,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Download official Trust Tunnel endpoint
@@ -683,12 +659,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Trust Tunnel service logs
@@ -702,8 +678,8 @@ jobs:
 
   masque:
     name: MASQUE CONNECT TCP/UDP/auth/cert/hopping/recovery/chaining
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/masque
@@ -721,17 +697,8 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
-
-      - name: Drop an incomplete cached Go toolchain
-        shell: bash
-        run: |
-          go_root="${RUNNER_TOOL_CACHE}/go/1.26.5/x64"
-          if [[ -d "${go_root}" ]] && ! GOROOT="${go_root}" "${go_root}/bin/go" list -deps std >/dev/null 2>&1; then
-            echo "::warning::removing incomplete Go toolchain cache at ${go_root}"
-            rm -rf "${RUNNER_TOOL_CACHE}/go/1.26.5"
-          fi
 
       - name: Install Go toolchain
         uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
@@ -774,12 +741,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload MASQUE service logs
@@ -793,8 +760,8 @@ jobs:
 
   trojan:
     name: Trojan TLS/UDP/WebSocket/concurrency/idle/recovery
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_TROJAN_IDLE_SECONDS: "30"
@@ -813,7 +780,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Trojan suite without Docker startup
@@ -831,12 +798,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Trojan service logs
@@ -850,8 +817,8 @@ jobs:
 
   vmess:
     name: VMess AEAD/legacy TCP/TLS/WebSocket/UDP/concurrency/idle/chaining/recovery/failures
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_VMESS_IDLE_SECONDS: "30"
@@ -870,7 +837,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate VMess suite without Docker startup
@@ -894,12 +861,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload VMess service logs
@@ -913,8 +880,8 @@ jobs:
 
   hysteria2:
     name: Hysteria2 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_HYSTERIA2_HOP_CYCLES: "30"
@@ -933,7 +900,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate Hysteria2 suite without Docker startup
@@ -951,12 +918,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload Hysteria2 service logs
@@ -970,8 +937,8 @@ jobs:
 
   tuic:
     name: TUIC v4/v5 TCP/UDP/chaining/reuse/restart/failures/long migration
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_TUIC_HOP_CYCLES: "30"
@@ -990,7 +957,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate TUIC suite without Docker startup
@@ -1007,12 +974,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload TUIC service logs
@@ -1026,8 +993,8 @@ jobs:
 
   anytls:
     name: AnyTLS TLS/TCP/UDP/concurrency/idle/chaining/failures/rebuild
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_ANYTLS_IDLE_SECONDS: "30"
@@ -1046,7 +1013,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate AnyTLS suite without Docker startup
@@ -1064,12 +1031,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload AnyTLS service logs
@@ -1083,8 +1050,8 @@ jobs:
 
   encrypted-dns:
     name: TCP/DoH/DoT/DoQ/DoH3 reference server
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_ALLOW_PULL: "1"
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/dns
@@ -1102,7 +1069,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Validate dedicated-DNS suite without Docker startup
@@ -1150,12 +1117,12 @@ jobs:
         run: |
           containers="$(docker ps --all --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${containers}" ]]; then
-            docker rm --force ${containers}
+            xargs -r docker rm --force <<< "${containers}"
           fi
 
           networks="$(docker network ls --quiet --filter "label=org.spike.interop.run=${SPIKE_INTEROP_RUN_ID}")"
           if [[ -n "${networks}" ]]; then
-            docker network rm ${networks}
+            xargs -r docker network rm <<< "${networks}"
           fi
 
       - name: Upload encrypted-DNS service logs
@@ -1169,8 +1136,8 @@ jobs:
 
   mtproto:
     name: MTProto inbound codecs/auth/failover/reconnect
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       SPIKE_INTEROP_LOG_DIR: ${{ github.workspace }}/target/interop-logs/mtproto
 
@@ -1186,7 +1153,7 @@ jobs:
       - name: Select Rust toolchain
         run: rustup default 1.100.1
 
-      - name: Prepare shared Cargo target
+      - name: Set up the dashboard toolchain and Cargo cache
         uses: ./.github/actions/prepare-interop-cargo
 
       - name: Install fixed MTProto reference client

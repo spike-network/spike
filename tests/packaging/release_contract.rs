@@ -56,7 +56,7 @@ fn every_target_ships_with_the_default_allocator_and_with_mimalloc() {
 }
 
 #[test]
-fn ensure_rustup_bootstraps_missing_toolchains_for_self_hosted_runners() {
+fn ensure_rustup_bootstraps_missing_toolchains() {
     for required in [
         "CARGO_HOME",
         "GITHUB_PATH",

@@ -1,66 +1,18 @@
-name: Prepare shared interop Cargo target
-description: Reuse and prebuild bounded Cargo artifacts across self-hosted interop jobs
+name: Prepare interop build
+description: Set up Node.js and restore Cargo dependencies for this job
 
 runs:
   using: composite
   steps:
-    - name: Configure shared target directory
-      shell: bash
-      run: |
-        set -euo pipefail
+    - name: Set up Node.js for the embedded web dashboard
+      uses: actions/setup-node@e51e5fe84fc33b4c73ebe40526b2694712b5b858 # v4
+      with:
+        node-version: 26
 
-        cache_root="$(dirname "${GITHUB_WORKSPACE}")/.spike-cargo-target"
-        target_dir="${cache_root}/interop"
-        marker="${cache_root}/last-size-check"
-        run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        max_size_kib=$((12 * 1024 * 1024))
-        mkdir -p "${cache_root}"
-        export CARGO_TARGET_DIR="${target_dir}"
-        export CARGO_INCREMENTAL=0
-        export SPIKE_BUILD_GIT_COMMIT="${GITHUB_SHA}"
-        {
-          printf 'CARGO_TARGET_DIR=%s\n' "${target_dir}"
-          printf 'CARGO_INCREMENTAL=0\n'
-          printf 'SPIKE_BUILD_GIT_COMMIT=%s\n' "${GITHUB_SHA}"
-        } >>"${GITHUB_ENV}"
-
-        (
-          flock 9
-          previous_run=""
-          if [[ -f "${marker}" ]]; then
-            previous_run="$(<"${marker}")"
-          fi
-          if [[ "${previous_run}" != "${run_key}" ]]; then
-            size_kib=0
-            if [[ -d "${target_dir}" ]]; then
-              size_kib="$(du -sk "${target_dir}" | awk '{print $1}')"
-            fi
-            if (( size_kib > max_size_kib )); then
-              echo "::notice::Pruning shared Cargo target (${size_kib} KiB)"
-              rm -rf "${target_dir}"
-            fi
-            printf '%s\n' "${run_key}" >"${marker}"
-          fi
-          mkdir -p "${target_dir}"
-          cargo test --package spike-app --all-features --no-run --jobs 4 \
-            --test interop_harness \
-            --test interop_standard_proxy \
-            --test interop_shadowsocks \
-            --test interop_shadow_tls \
-            --test interop_ssh \
-            --test interop_wireguard \
-            --test interop_tailscale \
-            --test interop_external \
-            --test interop_trojan \
-            --test interop_vmess \
-            --test interop_hysteria2 \
-            --test interop_h2_connect_udp \
-            --test interop_tuic \
-            --test interop_anytls \
-            --test interop_snell \
-            --test interop_snell_v6 \
-            --test interop_trust_tunnel \
-            --test interop_masque \
-            --test interop_dns \
-            --test interop_mtproto
-        ) 9>"${cache_root}/prepare.lock"
+    - name: Restore Cargo dependencies
+      uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      with:
+        cache-bin: "false"
+        shared-key: interop
+        # Each VM runs just its own suites. Only one job uploads the shared cache.
+        save-if: ${{ github.job == 'harness' }}

@@ -1,5 +1,4 @@
 name: CI
-# Custom runner labels (groot, neo) are declared in .github/actionlint.yaml / .yamllint.yml.
 
 on:
   workflow_dispatch:
@@ -11,10 +10,14 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
 jobs:
   test:
-    runs-on: [self-hosted, Linux, X64, groot]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
     steps:
       - name: Check out repository
@@ -106,8 +109,8 @@ jobs:
 
   windows:
     name: Windows cross-check
-    runs-on: [self-hosted, Linux, X64, groot]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
@@ -158,8 +161,8 @@ jobs:
 
   capture:
     name: Privileged Linux capture (${{ matrix.capture }})
-    runs-on: [self-hosted, Linux, X64, groot]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -302,8 +305,8 @@ jobs:
 
   container:
     name: Non-root read-only container
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
       SPIKE_CONTAINER_NAME: spike-ci-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -374,8 +377,8 @@ jobs:
 
   systemd:
     name: Hardened systemd service
-    runs-on: [self-hosted, Linux, X64, neo]
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
 
     steps:
       - name: Check out repository
