@@ -212,6 +212,86 @@ pub fn match_miss(table: &DomainTable) -> String {
     })
 }
 
+/// Exercise the public routing and DNS entry points without upstream traffic.
+pub struct WildcardTable {
+    router: Router,
+    dns: Arc<crate::runtime::dns::DnsResolver>,
+    runtime: tokio::runtime::Runtime,
+    rule_hit: RequestMeta,
+    local: RequestMeta,
+}
+
+impl WildcardTable {
+    pub fn new(count: usize) -> Self {
+        use crate::runtime::dns::{DnsConfig, DnsResolver};
+        use std::fmt::Write;
+
+        let mut text = String::from("[Host]\n");
+        for i in 0..count {
+            let prefix = if i % 2 == 0 { "" } else { "*." };
+            writeln!(text, "{prefix}local-{i}.example.test = 192.0.2.1").unwrap();
+        }
+        text.push_str("[Rule]\n");
+        for i in 0..count {
+            writeln!(text, "DOMAIN-WILDCARD,*.zone-{i}.example.test,REJECT").unwrap();
+        }
+        text.push_str("IP-CIDR,192.0.2.0/24,DIRECT\nFINAL,REJECT\n");
+        let profile = parse_str(&text, &ParseOptions::default()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dns = DnsResolver::new(DnsConfig::from_general(
+            &profile,
+            &crate::runtime::general::GeneralSettings {
+                read_etc_hosts: false,
+                ..Default::default()
+            },
+        ));
+        let request = |host| RequestMeta {
+            host,
+            port: 443,
+            ..Default::default()
+        };
+        let table = Self {
+            router: Router::from_profile(&profile, PathBuf::from(".")),
+            dns,
+            runtime,
+            rule_hit: request(format!("app.zone-{}.example.test", count - 1)),
+            local: request(format!("app.local-{}.example.test", count - 1)),
+        };
+        assert_eq!(table.router.rule_count(), count + 2);
+        assert!(table.host_hit());
+        assert!(!table.host_miss());
+        assert_eq!(table.rule_hit(), Some(count - 1));
+        assert_eq!(table.route_with_dns(), Some(count));
+        table
+    }
+
+    pub fn host_hit(&self) -> bool {
+        self.dns.must_real_ip(&self.local.host, self.local.port)
+    }
+
+    pub fn host_miss(&self) -> bool {
+        self.dns
+            .must_real_ip(&self.rule_hit.host, self.rule_hit.port)
+    }
+
+    pub fn rule_hit(&self) -> Option<usize> {
+        self.router.match_detail(&self.rule_hit, None).rule_index
+    }
+
+    pub fn route_with_dns(&self) -> Option<usize> {
+        let mut meta = self.local.clone();
+        self.runtime
+            .block_on(
+                self.router
+                    .match_detail_async(&mut meta, Some(&self.dns), None),
+            )
+            .rule_index
+    }
+}
+
 pub fn gateway_table(rule_count: usize) -> GatewayTable {
     let mut config = String::from("[Ruleset Large]\n");
     let mut domain_late_hit = String::new();

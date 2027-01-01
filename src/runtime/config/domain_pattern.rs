@@ -1,8 +1,142 @@
 //! Case-insensitive wildcard matching shared by domain rules and host maps.
 
+use std::collections::HashMap;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DomainWildcardPattern {
-    tokens: Vec<Token>,
+pub(crate) enum DomainWildcardPattern {
+    Exact(Box<str>),
+    Subdomains(Box<str>),
+    Glob(Glob),
+}
+
+impl DomainWildcardPattern {
+    pub(crate) fn new(pattern: &str) -> Self {
+        let pattern = pattern.to_ascii_lowercase();
+        if !pattern.contains(['*', '?', '[']) {
+            return Self::Exact(pattern.into_boxed_str());
+        }
+        if let Some(suffix) = pattern.strip_prefix("*.")
+            && !suffix.contains(['*', '?', '['])
+        {
+            return Self::Subdomains(suffix.into());
+        }
+        Self::Glob(Glob::new(&pattern))
+    }
+
+    pub(crate) fn is_match(&self, host: &str) -> bool {
+        match self {
+            Self::Exact(name) => host.eq_ignore_ascii_case(name),
+            Self::Subdomains(suffix) => {
+                host.len() > suffix.len()
+                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                    && host.as_bytes()[host.len() - suffix.len()..]
+                        .eq_ignore_ascii_case(suffix.as_bytes())
+            }
+            Self::Glob(glob) => glob.is_match(host),
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<DomainKey<'_>> {
+        match self {
+            Self::Exact(name) => Some(DomainKey::Exact(name)),
+            Self::Subdomains(suffix) => Some(DomainKey::Subdomains(suffix)),
+            Self::Glob(_) => None,
+        }
+    }
+}
+
+/// Both callers provide ASCII-lowercased patterns and query names.
+pub(crate) enum DomainKey<'a> {
+    Exact(&'a str),
+    Suffix(&'a str),
+    Subdomains(&'a str),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DomainIndex {
+    exact: HashMap<Box<str>, usize>,
+    // Flat storage keeps clone and drop independent of pattern depth.
+    suffixes: Vec<SuffixNode>,
+}
+
+// Each node keeps the first rule for the suffix itself separately from the
+// first rule for its descendants. A leading "*." never matches the apex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SuffixNode {
+    children: HashMap<Box<str>, usize>,
+    apex: usize,
+    descendants: usize,
+}
+
+impl Default for SuffixNode {
+    fn default() -> Self {
+        Self {
+            children: HashMap::new(),
+            apex: usize::MAX,
+            descendants: usize::MAX,
+        }
+    }
+}
+
+impl DomainIndex {
+    pub(crate) fn insert(&mut self, key: DomainKey<'_>, index: usize) {
+        let (suffix, include_apex) = match key {
+            DomainKey::Exact(name) => {
+                let first = self.exact.entry(name.into()).or_insert(index);
+                *first = (*first).min(index);
+                return;
+            }
+            DomainKey::Suffix(name) => (name, true),
+            DomainKey::Subdomains(name) => (name, false),
+        };
+        if self.suffixes.is_empty() {
+            self.suffixes.push(SuffixNode::default());
+        }
+        let mut current = 0;
+        // Keep empty labels: the original matchers also check literal dots.
+        for label in suffix.rsplit('.') {
+            current = if let Some(&next) = self.suffixes[current].children.get(label) {
+                next
+            } else {
+                let next = self.suffixes.len();
+                self.suffixes[current].children.insert(label.into(), next);
+                self.suffixes.push(SuffixNode::default());
+                next
+            };
+        }
+        let node = &mut self.suffixes[current];
+        if include_apex {
+            node.apex = node.apex.min(index);
+        }
+        node.descendants = node.descendants.min(index);
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.exact.shrink_to_fit();
+        self.suffixes.shrink_to_fit();
+    }
+
+    pub(crate) fn first_match(&self, host: &str) -> Option<usize> {
+        let exact = self.exact.get(host).copied();
+        let Some(mut node) = self.suffixes.first() else {
+            return exact;
+        };
+        let mut best = exact.unwrap_or(usize::MAX);
+        for label in host.rsplit('.') {
+            best = best.min(node.descendants);
+            let Some(next) = node.children.get(label) else {
+                return (best != usize::MAX).then_some(best);
+            };
+            node = &self.suffixes[*next];
+        }
+        best = best.min(node.apex);
+        (best != usize::MAX).then_some(best)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Glob {
+    tokens: Box<[Token]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,9 +150,8 @@ enum Token {
     },
 }
 
-impl DomainWildcardPattern {
-    pub(crate) fn new(pattern: &str) -> Self {
-        let pattern = pattern.to_ascii_lowercase();
+impl Glob {
+    fn new(pattern: &str) -> Self {
         let bytes = pattern.as_bytes();
         let mut tokens = Vec::with_capacity(bytes.len());
         let mut index = 0;
@@ -49,10 +182,12 @@ impl DomainWildcardPattern {
                 }
             }
         }
-        Self { tokens }
+        Self {
+            tokens: tokens.into_boxed_slice(),
+        }
     }
 
-    pub(crate) fn is_match(&self, host: &str) -> bool {
+    fn is_match(&self, host: &str) -> bool {
         let host = host.as_bytes();
         let (mut token_index, mut host_index) = (0, 0);
         let mut star: Option<(usize, usize)> = None;
@@ -129,6 +264,44 @@ fn parse_class(input: &[u8]) -> Option<(Token, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_patterns_agree_with_the_full_wildcard_matcher() {
+        for pattern in [
+            "*",
+            "*.",
+            "*.example.test",
+            "*.a..example.test",
+            "a.example.test",
+            "??.example.test",
+            "a[.example.test",
+            "*.数据.example.test",
+            "**.example.test",
+        ] {
+            let compiled = DomainWildcardPattern::new(pattern);
+            let original = Glob::new(pattern);
+            for host in [
+                "",
+                ".",
+                "example.test",
+                ".example.test",
+                "A.EXAMPLE.TEST",
+                "a..example.test",
+                "x.a..example.test",
+                "x.y.example.test",
+                "a[.example.test",
+                "数据.example.test",
+                "a.数据.example.test",
+                "a.notexample.test",
+            ] {
+                assert_eq!(
+                    compiled.is_match(host),
+                    original.is_match(host),
+                    "{pattern}, {host}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn wildcard_tokens_match_whole_hosts_case_insensitively() {

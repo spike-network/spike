@@ -59,7 +59,9 @@ jobs:
 
       - name: Benchmark current commit
         working-directory: current
-        run: cargo bench --locked --features bench-internals --bench hotpath -- --baseline base --noplot
+        # A new benchmark may not exist on the base ref. The policy below
+        # still requires comparison data for every mandatory group.
+        run: cargo bench --locked --features bench-internals --bench hotpath -- --baseline-lenient base --noplot
 
       - name: Enforce regression policy
         working-directory: current

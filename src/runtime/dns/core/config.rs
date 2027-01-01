@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::domain_pattern::{DomainIndex, DomainKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DnsHijackRule {
@@ -76,7 +77,7 @@ pub struct DnsConfig {
     /// Legacy exact-domain projection of plain `[Host] server:…` endpoints.
     /// Ordered runtime matching uses `host_mappings`.
     pub domain_servers: HashMap<String, Vec<SocketAddr>>,
-    pub(crate) host_mappings: Vec<HostMapping>,
+    pub(crate) host_mappings: Arc<HostMappings>,
     /// Domains that must receive real IPs (never fake-ip).
     pub always_real_ip: HostList,
     /// Enable fake-IP answers on hijack for domains not in always_real_ip.
@@ -107,7 +108,7 @@ impl Default for DnsConfig {
             ipv6: false,
             static_hosts: HashMap::new(),
             domain_servers: HashMap::new(),
-            host_mappings: Vec::new(),
+            host_mappings: Arc::default(),
             always_real_ip: HostList::default(),
             fake_ip_enabled: false,
             hijack_binds: Vec::new(),
@@ -153,7 +154,7 @@ impl DnsConfig {
             tfo_override: None,
             static_hosts: host.static_hosts,
             domain_servers: host.domain_servers,
-            host_mappings: host.mappings,
+            host_mappings: HostMappings::compile(host.mappings),
             hijack_binds: hijack.binds,
             hijack_rules: hijack.rules,
             fake_ip_enabled,
@@ -191,44 +192,54 @@ impl DnsConfig {
     }
 
     pub(crate) fn with_host_set_mappings(
-        mut self,
+        self,
         profile: &Profile,
         base_dir: std::path::PathBuf,
         remote_texts: &HashMap<String, String>,
         geosite: &HashMap<String, GeoSiteDatabase>,
     ) -> Result<Self> {
-        self.host_mappings = expand_host_set_mappings_inner(
-            profile,
-            ExpandOptions {
-                geosite: geosite.clone(),
-                ..host_set_options(base_dir, remote_texts)
-            },
-        )?;
-        Ok(self)
+        self.with_host_sets(profile, || ExpandOptions {
+            geosite: geosite.clone(),
+            ..host_set_options(base_dir, remote_texts)
+        })
     }
 
     pub(crate) fn with_loaded_host_set_mappings(
-        mut self,
+        self,
         profile: &Profile,
         base_dir: std::path::PathBuf,
         remote_texts: &HashMap<String, String>,
         local_texts: &HashMap<std::path::PathBuf, std::sync::Arc<str>>,
         geosite: &HashMap<String, GeoSiteDatabase>,
     ) -> Result<Self> {
-        self.host_mappings = expand_host_set_mappings_inner(
-            profile,
-            ExpandOptions {
-                base_dir,
-                remote_texts: remote_texts.clone(),
-                local_texts: local_texts
-                    .iter()
-                    .map(|(path, text)| (path.clone(), text.to_string()))
-                    .collect(),
-                local_texts_only: true,
-                geosite: geosite.clone(),
-                ..Default::default()
-            },
-        )?;
+        self.with_host_sets(profile, || ExpandOptions {
+            base_dir,
+            remote_texts: remote_texts.clone(),
+            local_texts: local_texts
+                .iter()
+                .map(|(path, text)| (path.clone(), text.to_string()))
+                .collect(),
+            local_texts_only: true,
+            geosite: geosite.clone(),
+            ..Default::default()
+        })
+    }
+
+    fn with_host_sets(
+        mut self,
+        profile: &Profile,
+        options: impl FnOnce() -> ExpandOptions,
+    ) -> Result<Self> {
+        let bindings = collect_host_set_bindings(profile);
+        // from_general already compiled the direct mappings for this profile.
+        // Avoid copying rule resources and rebuilding that index on every reload.
+        if !bindings.is_empty() {
+            self.host_mappings = HostMappings::compile(expand_host_set_mappings_inner(
+                profile,
+                bindings,
+                options(),
+            )?);
+        }
         Ok(self)
     }
 
@@ -311,7 +322,7 @@ impl DnsConfig {
         for upstream in &self.encrypted {
             encrypted(upstream)?;
         }
-        for mapping in &self.host_mappings {
+        for mapping in self.host_mappings.iter() {
             if let Some(resolvers) = mapping.action.resolvers() {
                 for resolver in resolvers {
                     match resolver {
@@ -961,15 +972,20 @@ pub(super) fn expand_host_set_mappings(
     base_dir: std::path::PathBuf,
     remote_texts: &HashMap<String, String>,
 ) -> Result<Vec<HostMapping>> {
-    expand_host_set_mappings_inner(profile, host_set_options(base_dir, remote_texts))
+    expand_host_set_mappings_inner(
+        profile,
+        collect_host_set_bindings(profile),
+        host_set_options(base_dir, remote_texts),
+    )
 }
 
 fn expand_host_set_mappings_inner(
     profile: &Profile,
+    bindings: Vec<HostSetBinding>,
     options: ExpandOptions,
 ) -> Result<Vec<HostMapping>> {
     let mut expanded_bindings = Vec::new();
-    for binding in collect_host_set_bindings(profile) {
+    for binding in bindings {
         if binding.reference.is_empty() || !binding.action.supports_set_binding() {
             bail!("invalid [Host] {} binding", binding.set_type);
         }
@@ -1110,30 +1126,159 @@ fn parse_plain_dns_endpoint(endpoint: &str) -> Option<SocketAddr> {
         .map(|ip| SocketAddr::new(ip, 53))
 }
 
-pub(super) fn matching_host_mapping<'a>(
-    mappings: &'a [HostMapping],
-    host: &str,
-) -> Option<&'a HostMapping> {
-    if let Some((_, mapping)) = mappings
-        .iter()
-        .enumerate()
-        .find(|(_, mapping)| mapping.matcher.is_match(host))
-    {
-        return Some(mapping);
+/// The ordered entries and their indexes travel together across resolver forks.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HostMappings {
+    entries: Box<[HostMapping]>,
+    domains: DomainIndex,
+    globs: Vec<usize>,
+    parent_resolvers: HashMap<String, usize>,
+}
+
+impl std::ops::Deref for HostMappings {
+    type Target = [HostMapping];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
     }
-    mappings
-        .iter()
-        .enumerate()
-        .filter(|mapping| {
-            matches!(mapping.1.action, HostMappingAction::Resolvers(_))
-                && mapping.1.resolver_parent_suffix
-                && !mapping.1.pattern.contains(['*', '?', '['])
-                && host
-                    .strip_suffix(&mapping.1.pattern)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+impl HostMappings {
+    fn compile(entries: Vec<HostMapping>) -> Arc<Self> {
+        let mut domains = DomainIndex::default();
+        let mut globs = Vec::new();
+        let mut parent_resolvers = HashMap::new();
+        for (index, mapping) in entries.iter().enumerate() {
+            let Some(key) = mapping.matcher.key() else {
+                globs.push(index);
+                continue;
+            };
+            if matches!(key, DomainKey::Exact(_))
+                && mapping.resolver_parent_suffix
+                && matches!(mapping.action, HostMappingAction::Resolvers(_))
+            {
+                parent_resolvers
+                    .entry(mapping.pattern.clone())
+                    .or_insert(index);
+            }
+            domains.insert(key, index);
+        }
+        domains.shrink_to_fit();
+        Arc::new(Self {
+            entries: entries.into_boxed_slice(),
+            domains,
+            globs,
+            parent_resolvers,
         })
-        .max_by_key(|(index, mapping)| (mapping.pattern.len(), std::cmp::Reverse(*index)))
-        .map(|(_, mapping)| mapping)
+    }
+
+    pub(super) fn lookup(&self, host: &str) -> Option<&HostMapping> {
+        let indexed = self.domains.first_match(host);
+        for &index in &self.globs {
+            if indexed.is_some_and(|first| index >= first) {
+                break;
+            }
+            if self.entries[index].matcher.is_match(host) {
+                return Some(&self.entries[index]);
+            }
+        }
+        if let Some(index) = indexed {
+            return Some(&self.entries[index]);
+        }
+        // Only explicit server: items inherit to children, and only after
+        // every direct match has missed. The longest parent takes precedence.
+        if self.parent_resolvers.is_empty() {
+            return None;
+        }
+        let (_, parent) = host.split_once('.')?;
+        longest_domain_suffix(&self.parent_resolvers, parent).map(|&index| &self.entries[index])
+    }
+}
+
+#[cfg(test)]
+mod host_index_tests {
+    use super::*;
+
+    #[test]
+    fn plain_host_mappings_reuse_the_index_without_loading_rule_resources() {
+        let profile =
+            crate::parse_str("[Host]\n*.example.test = 192.0.2.1\n", &Default::default()).unwrap();
+        let config = DnsConfig::from_profile(&profile, false, false, None);
+        let original = Arc::clone(&config.host_mappings);
+        let config = config
+            .with_host_sets(&profile, || panic!("no set bindings"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &config.host_mappings));
+        assert!(config.host_mappings.lookup("app.example.test").is_some());
+    }
+
+    #[test]
+    fn ordered_candidates_and_resolver_fallback_match_a_linear_scan() {
+        let templates = [
+            ("example.test", true),
+            ("child.example.test", true),
+            ("child.example.test", true),
+            ("set.child.example.test", false),
+            ("*.zone.example.test", false),
+            ("api.zone.example.test", false),
+            ("*.sub.zone.example.test", false),
+            ("api-?.*.example.test", false),
+            ("cdn[1-4].zone.example.test", false),
+            ("*needle*", false),
+        ];
+        for start in 0..templates.len() {
+            let entries = templates
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(templates.len())
+                .map(|&(pattern, parent)| {
+                    HostMapping::new(
+                        pattern.into(),
+                        HostMappingAction::Resolvers(vec![HostResolverEndpoint::System]),
+                        parent,
+                    )
+                })
+                .collect();
+            let mappings = HostMappings::compile(entries);
+            assert_eq!(mappings.globs.len(), 3);
+            for host in [
+                "example.test",
+                "child.example.test",
+                "a.child.example.test",
+                "b.set.child.example.test",
+                "zone.example.test",
+                "api.zone.example.test",
+                "api-x.child.example.test",
+                "api-x.sub.zone.example.test",
+                "cdn2.zone.example.test",
+                "needle.example.test",
+                "x..zone.example.test",
+                "other.test",
+            ] {
+                let expected = mappings
+                    .iter()
+                    .position(|m| m.matcher.is_match(host))
+                    .or_else(|| {
+                        mappings
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, m)| {
+                                m.resolver_parent_suffix
+                                    && host
+                                        .strip_suffix(&m.pattern)
+                                        .is_some_and(|prefix| prefix.ends_with('.'))
+                            })
+                            .max_by_key(|(i, m)| (m.pattern.len(), std::cmp::Reverse(*i)))
+                            .map(|(i, _)| i)
+                    });
+                let actual = mappings
+                    .lookup(host)
+                    .map(|hit| mappings.iter().position(|m| std::ptr::eq(m, hit)).unwrap());
+                assert_eq!(actual, expected, "rotation {start}, {host}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1147,11 +1292,11 @@ mod traditional_tun_system_resolver_tests {
             .unwrap();
         for token in ["system", "syslib", "force-syslib"] {
             let config = DnsConfig {
-                host_mappings: vec![HostMapping::new(
+                host_mappings: HostMappings::compile(vec![HostMapping::new(
                     "internal.example".into(),
                     HostMappingAction::Resolvers(parse_host_resolvers(token).unwrap()),
                     true,
-                )],
+                )]),
                 ..Default::default()
             };
             config.validate_capture_dns_endpoints().unwrap();
@@ -1166,11 +1311,11 @@ mod traditional_tun_system_resolver_tests {
             "https://198.18.0.2/dns-query",
         ] {
             let config = DnsConfig {
-                host_mappings: vec![HostMapping::new(
+                host_mappings: HostMappings::compile(vec![HostMapping::new(
                     "internal.example".into(),
                     HostMappingAction::Resolvers(parse_host_resolvers(endpoint).unwrap()),
                     true,
-                )],
+                )]),
                 ..Default::default()
             };
             assert!(config.validate_capture_dns_endpoints().is_err());

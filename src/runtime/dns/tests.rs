@@ -918,7 +918,7 @@ fn resolver_suffix_matching_prefers_the_longest_item() {
     )
     .unwrap();
     let config = DnsConfig::from_profile(&profile, false, false, None);
-    let endpoint = |host| match matching_host_mapping(&config.host_mappings, host) {
+    let endpoint = |host| match config.host_mappings.lookup(host) {
         Some(mapping) => match &mapping.action {
             HostMappingAction::Resolvers(endpoints) => endpoints[0].clone(),
             _ => panic!("missing resolver mapping for {host}"),
@@ -1084,7 +1084,7 @@ fn explicit_wildcard_keeps_declaration_order_over_suffix_fallback() {
     )
     .unwrap();
     let config = DnsConfig::from_profile(&profile, false, false, None);
-    let mapping = matching_host_mapping(&config.host_mappings, "child.example.test").unwrap();
+    let mapping = config.host_mappings.lookup("child.example.test").unwrap();
     assert_eq!(mapping.pattern, "*.example.test");
 }
 

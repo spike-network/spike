@@ -120,6 +120,26 @@ fn router_domains(c: &mut Criterion) {
     group.finish();
 }
 
+fn wildcard_routing(c: &mut Criterion) {
+    let mut group = c.benchmark_group("wildcard_routing");
+    for size in [8, 1_000, 10_000] {
+        let table = router::WildcardTable::new(size);
+        group.bench_function(BenchmarkId::new("host_late_hit", size), |b| {
+            b.iter(|| black_box(&table).host_hit());
+        });
+        group.bench_function(BenchmarkId::new("host_miss", size), |b| {
+            b.iter(|| black_box(&table).host_miss());
+        });
+        group.bench_function(BenchmarkId::new("rule_late_hit", size), |b| {
+            b.iter(|| black_box(&table).rule_hit());
+        });
+        group.bench_function(BenchmarkId::new("route_with_dns", size), |b| {
+            b.iter(|| black_box(&table).route_with_dns());
+        });
+    }
+    group.finish();
+}
+
 fn router_glob(c: &mut Criterion) {
     let mut group = c.benchmark_group("router_glob");
     let cases = [
@@ -461,6 +481,7 @@ criterion_group!(
     vmess_frames,
     snell_frames,
     router_domains,
+    wildcard_routing,
     router_glob,
     router_gateway_rules,
     router_address_compatibility,

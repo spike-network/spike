@@ -724,6 +724,11 @@ fn reference_linear_match(router: &Router, meta: &RequestMeta) -> (Option<usize>
             } => reference_domain_candidates(meta, &host, *extended)
                 .iter()
                 .any(|candidate| candidate.contains(keyword)),
+            compiled::MatchRule::DomainWildcard {
+                pattern, extended, ..
+            } => reference_domain_candidates(meta, &host, *extended)
+                .iter()
+                .any(|candidate| pattern.is_match(candidate)),
             compiled::MatchRule::IpCidr { net, .. } => ip.is_some_and(|addr| net.contains(addr)),
             compiled::MatchRule::DestPort { ports, .. } => ports.contains(meta.port),
             compiled::MatchRule::And { children, .. } => children
@@ -760,6 +765,92 @@ fn assert_matches_linear(router: &Router, meta: &RequestMeta) {
         (detail.rule_index, detail.policy, detail.rule_type),
         expected,
         "mismatch for meta={meta:?}"
+    );
+}
+
+#[test]
+fn wildcard_candidates_merge_with_other_rules_in_declaration_order() {
+    let r = router(
+        "[Rule]\n\
+         DOMAIN-WILDCARD,*.early.example.test,REJECT,pre-matching\n\
+         DOMAIN-WILDCARD,*.sni.example.test,SNI,extended-matching\n\
+         DOMAIN-WILDCARD,app-?.zone.example.test,GLOB\n\
+         DOMAIN,first.zone.example.test,EXACT\n\
+         DOMAIN-KEYWORD,needle,KEYWORD\n\
+         DOMAIN-WILDCARD,*.zone.example.test,CHILD\n\
+         DOMAIN-SUFFIX,zone.example.test,APEX\n\
+         DOMAIN-WILDCARD,*.nested.zone.example.test,LATER\n\
+         DOMAIN-WILDCARD,PLAIN.example.test.,LITERAL\n\
+         DOMAIN-WILDCARD,*.early.example.test,OTHER\n\
+         FINAL,DIRECT\n",
+    );
+    assert_eq!(r.compiled.pre_matching_rules, [0]);
+    assert_eq!(r.compiled.unindexed_rules(), [1, 2, 10]);
+    for host in [
+        "app-a.zone.example.test",
+        "first.zone.example.test",
+        "needle.zone.example.test",
+        "zone.example.test",
+        "x.nested.zone.example.test",
+        "notzone.example.test",
+        "zone.example.test.extra",
+        ".zone.example.test",
+        "a..zone.example.test",
+        "x.early.example.test",
+        "PLAIN.EXAMPLE.TEST.",
+        "missing.example.test",
+    ] {
+        for sni in [None, Some("app.sni.example.test")] {
+            assert_matches_linear(
+                &r,
+                &RequestMeta {
+                    host: host.into(),
+                    tls_sni: sni.map(str::to_owned),
+                    port: 443,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn wildcard_routing_keeps_dns_boundaries_and_address_filtering() {
+    let profile = parse_str(
+        "[Host]\n\
+         *.early.example.test = 192.0.2.1\n\
+         *.late.example.test = 192.0.2.2, 198.51.100.1\n\
+         [Rule]\n\
+         DOMAIN-WILDCARD,*.early.example.test,EARLY\n\
+         IP-CIDR,192.0.2.0/24,SKIP,no-resolve\n\
+         IP-CIDR,198.51.100.0/24,OTHER\n\
+         DOMAIN-WILDCARD,*.late.example.test,LATE\n\
+         FINAL,REJECT\n",
+        &ParseOptions::default(),
+    )
+    .unwrap();
+    let dns = DnsResolver::new(crate::runtime::dns::DnsConfig::from_profile(
+        &profile, false, false, None,
+    ));
+    let router = Router::from_profile(&profile, PathBuf::from("."));
+    let meta = |host: &str| RequestMeta {
+        host: host.into(),
+        port: 443,
+        ..Default::default()
+    };
+    let early = router
+        .match_meta_async(meta("a.early.example.test"), Some(&dns), None)
+        .await;
+    assert_eq!(early.policy, "EARLY");
+    assert!(early.resolved_addresses.is_unresolved());
+    let late = router
+        .match_meta_async(meta("a.late.example.test"), Some(&dns), None)
+        .await;
+    assert_eq!(late.policy, "LATE");
+    assert_eq!(late.rule_type, "DOMAIN-WILDCARD");
+    assert_eq!(
+        late.resolved_addresses.addresses(),
+        Some(["192.0.2.2".parse().unwrap()].as_slice())
     );
 }
 

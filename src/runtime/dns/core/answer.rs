@@ -124,6 +124,13 @@ pub(crate) fn domain_servers_for<'a>(
     map: &'a HashMap<String, Vec<SocketAddr>>,
     host: &str,
 ) -> Option<&'a Vec<SocketAddr>> {
+    longest_domain_suffix(map, host)
+}
+
+pub(super) fn longest_domain_suffix<'a, T>(
+    map: &'a HashMap<String, T>,
+    host: &str,
+) -> Option<&'a T> {
     if let Some(s) = map.get(host) {
         return Some(s);
     }

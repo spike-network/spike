@@ -8,7 +8,7 @@
 
 手工触发的 `performance.yml` 会在同一台 GitHub 托管的 Ubuntu 虚拟机上、同一个任务内依次运行指定 base ref 和当前提交。两轮使用相同 Rust toolchain、release profile、benchmark fixture 和 Criterion target 目录，避免把不同硬件的差异误判为回归。
 
-阈值位于 `performance/criterion-policy.json`。缺少必需 benchmark group 时门禁失败；只有 Criterion 95% 置信区间下界仍超过该 group 阈值时才判定性能回归。workflow artifact 会保存 JSON 报告和原始 change estimates。普通 CI 继续运行 release-only router 复杂度 guardrail，不运行噪声较大的微基准。
+阈值位于 `performance/criterion-policy.json`。旧版没有的新用例只采样，缺少必需 benchmark group 的对比数据时门禁仍失败。只有 Criterion 95% 置信区间下界仍超过该 group 阈值时才判定性能回归。workflow artifact 会保存 JSON 报告和原始 change estimates。普通 CI 继续运行 release-only router 复杂度 guardrail，不运行噪声较大的微基准。
 
 ## 大规则集路由
 
@@ -35,6 +35,38 @@ cargo bench --features bench-internals -- router_gateway_rules
 Criterion 的 `router_gateway_rules` 同样覆盖三档规模和三种匹配路径。任何索引优化都必须先通过路由语义测试，再在相同编译配置、硬件和 fixture 上比较；不能以改变首条命中、逻辑规则或 DNS resolve 顺序换取数字。
 
 Router 在构建 snapshot 时为普通 `DOMAIN`/`DOMAIN-SUFFIX` 与 `IP-CIDR`/`IP-CIDR6` 建立索引，并把最早的 domain、CIDR 和非索引候选按原始 rule index 合并。需要 DNS 的 CIDR 仍在其声明位置才触发解析；解析前跳过的 `no-resolve` 规则不会在得到地址后倒序生效。逻辑规则、GEOIP/IP-ASN、metadata matcher 与 FINAL 保留在有序候选列表，因此首条命中语义不变。构建时间、输入大小和 RSS 由上述基线持续报告。
+
+### 通配域名和本地解析
+
+`[Host]` 和普通 `DOMAIN-WILDCARD` 的完整域名按名称查找，`*.example.test` 按逆序域名标签查找。
+后者只匹配子域，`DOMAIN-SUFFIX` 也匹配域名本身。索引返回最早的声明位置，排在它前面的复杂
+通配符仍按顺序检查。所有直接匹配都落空后，才为显式 `server:` 映射查找最长父域。
+预匹配、扩展匹配和带条件的路由规则保留各自的执行路径。没有引用规则集的 `[Host]`
+直接复用已建索引，跳过资源内容复制和重新展开。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- \
+  '^wildcard_routing/' --warm-up-time 0.3 --measurement-time 1 --sample-size 30 --nresamples 5000 --noplot
+```
+
+每档有等量的 `[Host]` 条目和通配路由规则。前者一半精确、一半子域，后者均为不同的
+`*.zone-N.example.test`。前两项通过 `must_real_ip` 判断静态映射，第三项通过 `match_detail`
+命中末尾规则。第四项通过 `match_detail_async` 跳过未命中的通配规则，解析末尾的本地映射，
+再命中 `IP-CIDR`。计时排除配置构建，不含上游 DNS、建连和数据传输。
+
+Apple M5 Max、aarch64 macOS、Rust 1.100.1、项目 bench 配置。基线为 `424a23c` 加同一套
+测量代码。新旧二进制交替各跑三轮，取 Criterion 每轮耗时估计的中位数。表内为每次调用的
+纳秒数，箭头左侧为基线，右侧为使用索引的结果。
+
+| 每类条目数 | 本地映射尾部命中 | 本地映射未命中 | 通配规则尾部命中 | 本地解析和选路 |
+|---:|---:|---:|---:|---:|
+| 8 | 128 → 90 | 118 → 86 | 246 → 108 | 848 → 559 |
+| 1,000 | 12,276 → 91 | 10,010 → 81 | 24,134 → 110 | 60,432 → 568 |
+| 10,000 | 133,059 → 89 | 116,055 → 83 | 301,625 → 109 | 756,798 → 576 |
+
+同轮对照的 10,000 条 `router_gateway_rules` 混合规则中，域名命中为 124 → 121 ns，
+CIDR 命中为 270 → 271 ns，落入 FINAL 为 206 → 210 ns。复杂通配符仍可能逐条检查，
+不能将表中的倍数外推到任意配置或网络吞吐量。
 
 ### 大量内联规则的驻留内存
 

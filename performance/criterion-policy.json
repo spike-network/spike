@@ -3,6 +3,7 @@
   "default_max_regression_pct": 20.0,
   "groups": {
     "router_domains": { "max_regression_pct": 15.0 },
+    "wildcard_routing": { "max_regression_pct": 15.0, "required": false },
     "router_gateway_rules": { "max_regression_pct": 15.0 },
     "router_address_compatibility": { "max_regression_pct": 15.0, "required": false },
     "policy_lookup": { "max_regression_pct": 15.0, "required": false },

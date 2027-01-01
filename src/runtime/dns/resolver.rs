@@ -734,7 +734,7 @@ impl DnsResolver {
         let addresses = if self.cfg.host_mappings.is_empty() {
             self.cfg.static_hosts.get(&host)?
         } else {
-            let mapping = matching_host_mapping(&self.cfg.host_mappings, &host)?;
+            let mapping = self.cfg.host_mappings.lookup(&host)?;
             match &mapping.action {
                 HostMappingAction::Addresses(addresses) => addresses,
                 HostMappingAction::Alias { target, .. } => {
@@ -764,7 +764,7 @@ impl DnsResolver {
             }
             return HostLookup::None { name: current };
         }
-        let Some(mapping) = matching_host_mapping(&self.cfg.host_mappings, &current) else {
+        let Some(mapping) = self.cfg.host_mappings.lookup(&current) else {
             return HostLookup::None { name: current };
         };
         match &mapping.action {

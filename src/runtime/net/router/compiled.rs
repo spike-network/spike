@@ -5,7 +5,7 @@ use crate::profile::{
     ExpandedRule, ExpandedRuleDeclaration, ExpandedSetScope, ParsedRule, RuleGuard,
     parse_rule_line, split_rule_csv,
 };
-use crate::runtime::domain_pattern::DomainWildcardPattern;
+use crate::runtime::domain_pattern::{DomainIndex, DomainKey, DomainWildcardPattern};
 use crate::runtime::network::NetworkExpression;
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::Regex;
@@ -30,10 +30,8 @@ pub(super) struct CompiledRules {
     address_dependent_unindexed_rules: Vec<usize>,
     /// Named scripts from `[Script]` (name → body) for SCRIPT rules.
     scripts: HashMap<String, String>,
-    /// Plain (non-extended) DOMAIN rules by host → lowest rule index.
-    domain_exact: HashMap<String, usize>,
-    /// Plain (non-extended) DOMAIN-SUFFIX rules in a reversed-label trie.
-    domain_suffix: DomainSuffixTrie,
+    /// Non-extended exact, suffix and simple wildcard rules in profile order.
+    domains: DomainIndex,
     /// Plain (non-extended) DOMAIN-KEYWORD rules in an Aho-Corasick index.
     domain_keyword: Option<DomainKeywordIndex>,
     /// Plain IP-CIDR/IP-CIDR6 rules indexed by family, prefix, and network.
@@ -185,39 +183,26 @@ impl CompiledRules {
                 .then_some(idx)
             })
             .collect();
-        let mut domain_exact = HashMap::new();
-        let mut domain_suffix = DomainSuffixTrie::default();
+        let mut domains = DomainIndex::default();
         let mut cidr = IpCidrIndex::default();
         let mut first_resolving_cidr_rule = None;
         for (idx, compiled) in rules.iter().enumerate() {
-            match &compiled.matcher {
-                MatchRule::Domain {
-                    host,
-                    extended: false,
-                    ..
-                } if !compiled.pre_matching => {
-                    domain_exact
-                        .entry(host.clone())
-                        .and_modify(|existing: &mut usize| *existing = (*existing).min(idx))
-                        .or_insert(idx);
+            if compiled.pre_matching {
+                continue;
+            }
+            if let Some(key) = domain_key(&compiled.matcher) {
+                domains.insert(key, idx);
+            } else if let MatchRule::IpCidr {
+                net, no_resolve, ..
+            } = &compiled.matcher
+            {
+                cidr.insert(net, idx);
+                if !no_resolve && first_resolving_cidr_rule.is_none() {
+                    first_resolving_cidr_rule = Some(idx);
                 }
-                MatchRule::DomainSuffix {
-                    suffix,
-                    extended: false,
-                    ..
-                } if !compiled.pre_matching => domain_suffix.insert(suffix, idx),
-                MatchRule::IpCidr {
-                    net, no_resolve, ..
-                } if !compiled.pre_matching => {
-                    cidr.insert(net, idx);
-                    if !no_resolve && first_resolving_cidr_rule.is_none() {
-                        first_resolving_cidr_rule = Some(idx);
-                    }
-                }
-                _ => {}
             }
         }
-        domain_exact.shrink_to_fit();
+        domains.shrink_to_fit();
         let unindexed_rules = rules
             .iter()
             .enumerate()
@@ -236,8 +221,7 @@ impl CompiledRules {
             pre_matching_rules,
             address_dependent_unindexed_rules,
             scripts,
-            domain_exact,
-            domain_suffix,
+            domains,
             domain_keyword,
             cidr,
             first_resolving_cidr_rule,
@@ -246,14 +230,9 @@ impl CompiledRules {
         }
     }
 
-    /// Lowest-index indexed domain rule (exact, suffix, or keyword) matching `host`.
+    /// Lowest-index indexed domain rule matching `host`.
     pub(super) fn domain_index_hit(&self, host: &str) -> Option<usize> {
-        let exact = self.domain_exact.get(host).copied();
-        let suffix = self.domain_suffix.lowest_match(host);
-        let best = match (exact, suffix) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let best = self.domains.first_match(host);
         let keyword = self
             .domain_keyword
             .as_ref()
@@ -425,43 +404,6 @@ impl CompiledRules {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
-    }
-}
-
-/// Reversed-label trie mapping hosts to the lowest-index matching
-/// DOMAIN-SUFFIX rule. Splitting on dots gives the label-boundary semantics
-/// of `domain_suffix_match` for free.
-#[derive(Debug, Clone, Default)]
-struct DomainSuffixTrie {
-    children: HashMap<String, DomainSuffixTrie>,
-    rule: Option<usize>,
-}
-
-impl DomainSuffixTrie {
-    fn insert(&mut self, suffix: &str, idx: usize) {
-        let mut node = self;
-        for label in suffix.rsplit('.') {
-            // Keep empty labels: the literal suffix match evaluates them too
-            // (".example.com", "a..b"), so the index must not normalize.
-            node = node.children.entry(label.to_string()).or_default();
-        }
-        node.rule = Some(node.rule.map_or(idx, |existing| existing.min(idx)));
-    }
-
-    /// Lowest rule index among all suffixes of `host`, if any match.
-    fn lowest_match(&self, host: &str) -> Option<usize> {
-        let mut node = self;
-        let mut best: Option<usize> = None;
-        for label in host.rsplit('.') {
-            let Some(next) = node.children.get(label) else {
-                break;
-            };
-            node = next;
-            if let Some(idx) = node.rule {
-                best = Some(best.map_or(idx, |existing| existing.min(idx)));
-            }
-        }
-        best
     }
 }
 
@@ -1488,24 +1430,37 @@ fn compile_cond_from_text(text: &str, inherited: InheritedModifiers) -> MatchCon
     }
 }
 
-fn is_indexed_domain_rule(rule: &MatchRule, keywords_indexed: bool) -> bool {
-    matches!(
-        rule,
+fn domain_key(rule: &MatchRule) -> Option<DomainKey<'_>> {
+    match rule {
         MatchRule::Domain {
+            host,
             extended: false,
             ..
-        } | MatchRule::DomainSuffix {
+        } => Some(DomainKey::Exact(host)),
+        MatchRule::DomainSuffix {
+            suffix,
             extended: false,
             ..
-        }
-    ) || (keywords_indexed
-        && matches!(
-            rule,
-            MatchRule::DomainKeyword {
-                extended: false,
-                ..
-            }
-        ))
+        } => Some(DomainKey::Suffix(suffix)),
+        MatchRule::DomainWildcard {
+            pattern,
+            extended: false,
+            ..
+        } => pattern.key(),
+        _ => None,
+    }
+}
+
+fn is_indexed_domain_rule(rule: &MatchRule, keywords_indexed: bool) -> bool {
+    domain_key(rule).is_some()
+        || (keywords_indexed
+            && matches!(
+                rule,
+                MatchRule::DomainKeyword {
+                    extended: false,
+                    ..
+                }
+            ))
 }
 
 fn is_indexed_rule(rule: &MatchRule, keywords_indexed: bool) -> bool {
