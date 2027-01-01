@@ -130,6 +130,7 @@ esac
                 --speed-limit) speed="$2" ;;
                 --range) range="$2" ;;
                 --max-filesize) limit="$2" ;;
+                --max-time) seconds="$2" ;;
             esac
             shift
         done
@@ -146,6 +147,7 @@ esac
             */assets/1) cp "$MOCK_ROOT/mock-release/manifest" "$output" ;;
             */assets/2)
                 archive="$MOCK_ROOT/mock-release/archive"
+                test "$seconds" -gt 0 && test "$seconds" -le 600 || exit 1
                 if [ -f "$MOCK_ROOT/ranges" ]; then
                     if [ -z "$range" ]; then
                         head -c 10 "$archive" > "$output"
@@ -159,6 +161,7 @@ esac
                     rc=0
                     case "$(cat "$MOCK_ROOT/ranges")" in
                         resume) if [ "$start" = 10 ]; then count=17; rc=28; fi ;;
+                        slow) if [ "$speed" -gt 7168 ]; then count=215040; rc=28; fi ;;
                         ignored) status=200 ;;
                         short) count=$((count-1)) ;;
                         oversized) count=$((count+1)) ;;
@@ -173,7 +176,8 @@ esac
                     echo "$offset" >> "$MOCK_ROOT/offsets"
                     test "$speed" -gt 0 || exit 1
                     mode=$(cat "$MOCK_ROOT/interrupt")
-                    if [ "$offset" = 0 ] || [ "$mode" = repeated ]; then
+                    if [ "$offset" = 0 ] || [ "$mode" = repeated ] ||
+                        { [ "$mode" = slow ] && [ "$speed" -gt 512 ]; }; then
                         dd if="$archive" bs=1 skip="$offset" count=10 2>/dev/null >> "$output"
                         case "$mode" in
                             certificate) exit 60 ;;
@@ -198,6 +202,7 @@ esac
 fn stalled_large_direct_archives_use_bounded_ranges_and_verify_reassembled_bytes() {
     for (mode, trusted, prepared) in [
         ("resume", true, true),
+        ("slow", true, true),
         ("resume", false, false),
         ("ignored", true, false),
         ("short", true, false),
@@ -217,6 +222,9 @@ fn stalled_large_direct_archives_use_bounded_ranges_and_verify_reassembled_bytes
             assert_eq!(requests.lines().count(), 5);
             assert!(requests.lines().any(|line| line.starts_with("27-")));
         }
+        if mode == "slow" {
+            assert_eq!(requests.lines().count(), 16);
+        }
         assert_eq!(
             fixture.reply(&["update-status"], 0)["core"]["prepared"],
             if prepared { "9.8.7" } else { "" }
@@ -228,6 +236,7 @@ fn stalled_large_direct_archives_use_bounded_ranges_and_verify_reassembled_bytes
 fn interrupted_archives_resume_only_with_progress_and_still_require_the_full_digest() {
     for (mode, trusted, offsets, prepared) in [
         ("resume", true, "0\n10\n", true),
+        ("slow", true, "0\n10\n20\n30\n40\n", true),
         ("resume", false, "0\n10\n", false),
         ("certificate", true, "0\n", false),
         ("http", true, "0\n", false),

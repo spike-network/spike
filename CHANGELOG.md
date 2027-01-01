@@ -340,7 +340,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 - OpenWrt resumes interrupted release downloads within the original transfer
   deadline. When a direct GitHub download stalls with at least 4 MiB left,
   the coordinator fetches the remaining bytes in four parallel ranges and
-  verifies the complete archive before preparing an update.
+  verifies the complete archive before preparing an update. The last retry
+  lets a slow connection finish within the remaining time.
 - OpenWrt update checks and downloads in automatic mode now retry directly
   when the local proxy returns 502, 503 or 504 while opening the HTTPS tunnel.
   HTTP errors from the release server still stop the update.

@@ -25,6 +25,7 @@ pub(crate) const API: &str = "https://api.github.com";
 const MANIFEST: &str = "RELEASE-MANIFEST.json";
 const MAX_ARCHIVE: u64 = 64 << 20;
 const MAX_UNPACKED: u64 = 128 << 20;
+const MAX_RESUME_REQUESTS: u8 = 4;
 
 #[derive(Deserialize)]
 pub(crate) struct Metadata {
@@ -245,6 +246,17 @@ fn resumable(status: std::process::ExitStatus) -> bool {
     matches!(status.code(), Some(16 | 18 | 28 | 52 | 55 | 56 | 92))
 }
 
+fn watch_transfer(curl: &mut Command, resume: u8, reconnect_rate: u64) {
+    // On the last attempt there is no connection left to try. Keep the
+    // deadline and stall detection, but let a slow transfer make progress.
+    let rate = if resume == MAX_RESUME_REQUESTS {
+        1
+    } else {
+        reconnect_rate
+    };
+    curl.args(["--speed-time", "30", "--speed-limit", &rate.to_string()]);
+}
+
 impl Transfer {
     pub(crate) fn new() -> io::Result<Self> {
         let source = value("core_download_source", None, "auto");
@@ -288,7 +300,7 @@ impl Transfer {
                 (limit, 600, "application/octet-stream")
             }
         };
-        let attempt = |proxy: Option<&str>, offset: u64, remaining: u64| {
+        let attempt = |proxy: Option<&str>, offset: u64, remaining: u64, resume: u8| {
             if crate::signal::interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -300,7 +312,7 @@ impl Transfer {
                     .saturating_sub(offset)
                     .div_ceil(remaining)
                     .max(1024);
-                curl.args(["--speed-time", "30", "--speed-limit", &rate.to_string()]);
+                watch_transfer(&mut curl, resume, rate);
             }
             if offset == 0 {
                 remove(path)?;
@@ -318,7 +330,7 @@ impl Transfer {
             "auto" => active_proxy(session).ok(),
             _ => None,
         };
-        let mut output = attempt(proxy.as_deref(), 0, seconds)?;
+        let mut output = attempt(proxy.as_deref(), 0, seconds, 0)?;
         let transport_failed = match output.status.code() {
             Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97) => true,
             // --fail also returns 22 for origin errors after a successful CONNECT.
@@ -329,12 +341,12 @@ impl Transfer {
             // Do not carry partial bytes or proxy credentials across routes.
             proxy = None;
             started = Instant::now();
-            output = attempt(None, 0, seconds)?;
+            output = attempt(None, 0, seconds, 0)?;
         }
         let mut complete = output.status.success();
         if let Download::Archive { size, .. } = download {
             let mut offset = 0;
-            for _ in 0..4 {
+            for resume in 1..=MAX_RESUME_REQUESTS {
                 if !resumable(output.status) {
                     break;
                 }
@@ -358,7 +370,7 @@ impl Transfer {
                     break;
                 }
                 offset = written;
-                output = attempt(proxy.as_deref(), offset, remaining)?;
+                output = attempt(proxy.as_deref(), offset, remaining, resume)?;
                 complete = output.status.success();
             }
         }

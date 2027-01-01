@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::{Transfer, curl_request, resumable};
+use super::{MAX_RESUME_REQUESTS, Transfer, curl_request, resumable, watch_transfer};
 
 impl Transfer {
     pub(super) fn resume_ranges(
@@ -56,7 +56,7 @@ impl Transfer {
             .open(path)?;
         archive.seek(SeekFrom::Start(range.start))?;
         let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        for _ in 0..4 {
+        for resume in 1..=MAX_RESUME_REQUESTS {
             let seconds = deadline.saturating_duration_since(Instant::now()).as_secs();
             if seconds == 0 || cancelled.load(Ordering::Relaxed) || crate::signal::interrupted() {
                 break;
@@ -64,13 +64,10 @@ impl Transfer {
             let length = range.end - range.start;
             let mut part = tempfile::NamedTempFile::new_in(dir)?;
             let mut curl = curl_request(length, seconds, "application/octet-stream");
+            watch_transfer(&mut curl, resume, length.div_ceil(seconds).max(8192));
             curl.args([
                 "--range",
                 &format!("{}-{}", range.start, range.end - 1),
-                "--speed-time",
-                "30",
-                "--speed-limit",
-                &length.div_ceil(seconds).max(8192).to_string(),
                 "--write-out",
                 "%{response_code}",
                 "--output",
