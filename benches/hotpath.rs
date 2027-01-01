@@ -182,10 +182,15 @@ fn router_gateway_rules(c: &mut Criterion) {
     let mut group = c.benchmark_group("router_gateway_rules");
     for rule_count in [1_000usize, 10_000, 100_000] {
         let table = router::gateway_table(rule_count);
+        assert_eq!(
+            router::match_gateway(&table, router::GatewayMatchCase::DnsFailure),
+            "DIRECT"
+        );
         for (name, case) in [
             ("domain_late_hit", router::GatewayMatchCase::DomainLateHit),
             ("cidr_late_hit", router::GatewayMatchCase::CidrLateHit),
             ("miss_to_final", router::GatewayMatchCase::MissToFinal),
+            ("dns_failure", router::GatewayMatchCase::DnsFailure),
         ] {
             group.bench_with_input(BenchmarkId::new(name, rule_count), &table, |b, table| {
                 b.iter(|| router::match_gateway(black_box(table), case))

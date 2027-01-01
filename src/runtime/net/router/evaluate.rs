@@ -1129,6 +1129,9 @@ impl Router {
         host: &str,
         resolved_addresses: ResolvedAddresses,
     ) -> MatchDetail {
+        let Some(idx) = self.compiled.dns_failure_final else {
+            return Self::default_detail(None, resolved_addresses);
+        };
         let ctx = MatchCtx::new(
             meta,
             geoip,
@@ -1138,19 +1141,7 @@ impl Router {
             host,
             self.network_context.as_deref(),
         );
-        self.compiled
-            .iter_rules()
-            .find_map(|(idx, compiled)| {
-                matches!(
-                    compiled.matcher,
-                    MatchRule::Final {
-                        accepts_dns_failure: true,
-                        ..
-                    }
-                )
-                .then(|| Self::eval_rule(&ctx, idx, compiled, &resolved_addresses))
-                .flatten()
-            })
+        Self::eval_rule(&ctx, idx, self.compiled.rule_at(idx), &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(None, resolved_addresses))
     }
 

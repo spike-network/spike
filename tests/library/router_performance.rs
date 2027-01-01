@@ -97,6 +97,10 @@ fn router_performance_measurement_worker() {
         match_gateway(&table, GatewayMatchCase::MissToFinal),
         "DIRECT"
     );
+    assert_eq!(
+        match_gateway(&table, GatewayMatchCase::DnsFailure),
+        "DIRECT"
+    );
     let samples = (2_000_000usize / rule_count).clamp(64, 2_000);
     let report = json!({
         "requested_rules": rule_count,
@@ -107,6 +111,7 @@ fn router_performance_measurement_worker() {
         "domain_late_hit": measure(&table, GatewayMatchCase::DomainLateHit, samples),
         "cidr_late_hit": measure(&table, GatewayMatchCase::CidrLateHit, samples),
         "miss_to_final": measure(&table, GatewayMatchCase::MissToFinal, samples),
+        "dns_failure": measure(&table, GatewayMatchCase::DnsFailure, samples),
     });
     println!("{RESULT_PREFIX}{report}");
 }
@@ -151,7 +156,7 @@ fn router_performance_baseline() {
         assert!(metric(&report, &["build_ms"]) < 120_000);
         assert!(metric(&report, &["resident_bytes"]) < 2 * 1024 * 1024 * 1024);
         assert!(metric(&report, &["domain_late_hit", "p99_ns"]) < 10_000_000);
-        for case in ["cidr_late_hit", "miss_to_final"] {
+        for case in ["cidr_late_hit", "miss_to_final", "dns_failure"] {
             assert!(metric(&report, &[case, "p99_ns"]) < 500_000_000);
             assert!(metric(&report, &[case, "requests_per_second"]) >= 2);
         }

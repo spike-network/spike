@@ -38,6 +38,8 @@ pub(super) struct CompiledRules {
     cidr: IpCidrIndex,
     /// First indexed CIDR rule which may initiate lazy DNS resolution.
     pub(super) first_resolving_cidr_rule: Option<usize>,
+    /// Only the effective top-level FINAL may handle a failed lookup.
+    pub(super) dns_failure_final: Option<usize>,
     /// Sorted indices of rules that cannot be decided by the domain/CIDR
     /// indexes. Matching merges these with the lowest indexed hit, preserving
     /// first-rule ordering without scanning irrelevant exact matchers.
@@ -131,11 +133,6 @@ impl CompiledRules {
                         compile_rule(&rule)
                     };
                     CompiledMatchRule {
-                        rule_type: rule.rtype.clone(),
-                        raw: rule.raw.clone(),
-                        origin,
-                        line: line.and_then(|line| u32::try_from(line).ok()),
-                        value: rule.value.clone(),
                         // Validation rejects `pre-matching` in sub-rule lists.
                         pre_matching: guard.is_none() && has_flag(&rule.flags, "pre-matching"),
                         always_capture: rule
@@ -147,6 +144,11 @@ impl CompiledRules {
                             })
                             .map(|(_, value)| value.trim().to_string()),
                         notification: super::notification::RuleNotification::from_rule(&rule),
+                        rule_type: rule.rtype,
+                        raw: rule.raw,
+                        origin,
+                        line: line.and_then(|line| u32::try_from(line).ok()),
+                        value: rule.value,
                         matcher: match guard {
                             Some(guard) => guards.wrap(matcher, guard),
                             None => matcher,
@@ -214,6 +216,15 @@ impl CompiledRules {
         let observes_process = rules
             .iter()
             .any(|compiled| rule_observes_process(&compiled.matcher));
+        let dns_failure_final = effective_final.filter(|&index| {
+            matches!(
+                rules[index].matcher,
+                MatchRule::Final {
+                    accepts_dns_failure: true,
+                    ..
+                }
+            )
+        });
         Self {
             rules,
             declarations: Vec::new(),
@@ -225,6 +236,7 @@ impl CompiledRules {
             domain_keyword,
             cidr,
             first_resolving_cidr_rule,
+            dns_failure_final,
             unindexed_rules,
             observes_process,
         }

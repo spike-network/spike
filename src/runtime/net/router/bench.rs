@@ -121,6 +121,7 @@ pub enum GatewayMatchCase {
     DomainLateHit,
     CidrLateHit,
     MissToFinal,
+    DnsFailure,
 }
 
 pub struct GatewayTable {
@@ -361,6 +362,12 @@ pub fn match_gateway(table: &GatewayTable, case: GatewayMatchCase) -> String {
             host: "2001:db8:ffff:ffff::1".into(),
             port: 443,
             ip: Some("2001:db8:ffff:ffff::1".parse().unwrap()),
+            ..Default::default()
+        }),
+        GatewayMatchCase::DnsFailure => table.router.match_policy(&RequestMeta {
+            host: table.domain_late_hit.clone(),
+            port: 443,
+            dns_failed: true,
             ..Default::default()
         }),
     }

@@ -16,7 +16,7 @@
 
 - Profile 展开与 matcher 构建时间；
 - 输入文本大小与进程 resident bytes；
-- 尾部 domain 命中、尾部 CIDR 命中和 miss-to-FINAL 的 requests/s、p50、p99。
+- 尾部 domain 命中、尾部 CIDR 命中、miss-to-FINAL 和 DNS 失败后选路的 requests/s、p50、p99。
 
 运行完整基线：
 
@@ -32,9 +32,31 @@ CI 使用非常宽松的上限，只拦截失控的复杂度、内存膨胀或�
 cargo bench --features bench-internals -- router_gateway_rules
 ```
 
-Criterion 的 `router_gateway_rules` 同样覆盖三档规模和三种匹配路径。任何索引优化都必须先通过路由语义测试，再在相同编译配置、硬件和 fixture 上比较；不能以改变首条命中、逻辑规则或 DNS resolve 顺序换取数字。
+Criterion 的 `router_gateway_rules` 同样覆盖三档规模和四种匹配路径。任何索引优化都必须先通过路由语义测试，再在相同编译配置、硬件和 fixture 上比较；不能以改变首条命中、逻辑规则或 DNS resolve 顺序换取数字。
 
 Router 在构建 snapshot 时为普通 `DOMAIN`/`DOMAIN-SUFFIX` 与 `IP-CIDR`/`IP-CIDR6` 建立索引，并把最早的 domain、CIDR 和非索引候选按原始 rule index 合并。需要 DNS 的 CIDR 仍在其声明位置才触发解析；解析前跳过的 `no-resolve` 规则不会在得到地址后倒序生效。逻辑规则、GEOIP/IP-ASN、metadata matcher 与 FINAL 保留在有序候选列表，因此首条命中语义不变。构建时间、输入大小和 RSS 由上述基线持续报告。
+
+### DNS 失败后的选路
+
+加载规则时记下最后一条顶层 `FINAL` 的位置，仅当它带有 `dns-failed` 时用于处理解析失败。
+没有可用规则时直接返回原有的默认决策。被覆盖的 `FINAL` 和子规则列表内的 `FINAL` 都不会被选中。
+
+`router_gateway_rules/dns_failure` 和上面的 release 测试使用同一份混合规则。测试将本可命中
+域名规则的请求标记为解析失败，检查它是否仍按默认策略处理。计时从已知 DNS 失败开始，
+不包含 DNS 查询或超时等待。
+
+在 Apple M5 Max、aarch64 macOS、Rust 1.100.1 上，用 `1e71b1c` 加相同用例作为基线。
+交替运行 release 测试五轮，各列取五轮中位数，箭头指向优化后。单次计时分辨率约 42 ns，
+接近这个量级时更适合看整批吞吐量。10 万条这一档每轮 64 个样本，P99 等于当轮最大值。
+
+| 混合规则数 | P50（ns） | P99（ns） | 每秒选路次数（含计时开销） |
+|---:|---:|---:|---:|
+| 1,000 | 333 → 83 | 417 → 84 | 2,800,465 → 10,909,051 |
+| 10,000 | 5,333 → 42 | 5,667 → 125 | 186,299 → 12,091,167 |
+| 100,000 | 68,125 → 42 | 83,208 → 84 | 14,599 → 13,128,205 |
+
+构建匹配器时直接接收已解析规则的类型、原文和匹配值，省去临时字符串复制。同轮 10 万条
+规则的构建耗时中位数为 123 → 119 ms，子进程峰值 RSS 为 85.7 → 82.7 MiB。
 
 ### 通配域名和本地解析
 

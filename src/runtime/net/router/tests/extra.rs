@@ -866,6 +866,38 @@ fn final_dns_failed_option_does_not_restrict_normal_final_match() {
 }
 
 #[test]
+fn failed_dns_uses_only_the_effective_top_level_final() {
+    let failed = RequestMeta {
+        host: "missing.example.test".into(),
+        port: 443,
+        dns_failed: true,
+        ..Default::default()
+    };
+    for (last, expected, index) in [
+        ("FINAL,RECOVER,dns-failed", "RECOVER", Some(2)),
+        ("FINAL,NORMAL", "DIRECT", None),
+    ] {
+        let r = router(&format!(
+            "[Sub Rule child]\n\
+             FINAL,CHILD,dns-failed\n\
+             [Rule]\n\
+             FINAL,SUPERSEDED,dns-failed\n\
+             SUB-RULE,(DOMAIN,missing.example.test),child\n\
+             {last}\n"
+        ));
+        assert_eq!(r.rule_count(), 3);
+        let detail = r.match_detail(&failed, None);
+        assert_eq!(detail.policy, expected);
+        assert_eq!(detail.rule_index, index);
+        assert_eq!(detail.resolved_addresses.addresses(), Some([].as_slice()));
+    }
+    let detail =
+        router("[Rule]\nDOMAIN,missing.example.test,UNREACHED\n").match_detail(&failed, None);
+    assert_eq!(detail.policy, "DIRECT");
+    assert_eq!(detail.rule_index, None);
+}
+
+#[test]
 fn last_final_rule_is_the_effective_fallback() {
     let r = router(
         "[Rule]\n\
