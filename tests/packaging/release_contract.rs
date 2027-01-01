@@ -84,6 +84,23 @@ fn desktop_clis_are_verified_on_native_runners_and_included_in_the_release() {
 }
 
 #[test]
+fn windows_releases_link_the_crt_statically_and_check_imports_before_packaging() {
+    let desktop = WORKFLOW.split_once("  desktop:\n").unwrap().1;
+    let (build, package) = desktop.split_once("  package-desktop:\n").unwrap();
+    let (before_build, _) = build.split_once("cargo build --locked").unwrap();
+    assert!(before_build.contains(
+        r#"if [[ "$RUST_TARGET" == *-windows-msvc ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi"#
+    ));
+
+    let (before_package, _) = package.split_once("scripts/package-release.sh").unwrap();
+    assert!(before_package.contains(r#"llvm-readobj --coff-imports "$binary""#));
+    assert!(before_package.contains("vcruntime"));
+    assert!(before_package.contains("api-ms-win-crt-"));
+}
+
+#[test]
 fn ensure_rustup_bootstraps_missing_toolchains() {
     for required in [
         "CARGO_HOME",

@@ -13,7 +13,7 @@
 - `SHA256SUMS`
 - `RELEASE-MANIFEST.json`
 
-Windows 和 macOS 压缩包分别提供 `spike.exe` 和 `spike`，均内置 Web 面板，使用系统分配器。图形客户端由各自的项目单独发布。
+Windows 和 macOS 压缩包分别提供 `spike.exe` 和 `spike`，均内置 Web 面板，使用系统分配器。Windows 版静态链接 C 运行库，无需另装 Visual C++ 可再发行组件。图形客户端由各自的项目单独发布。
 
 每个 Linux 压缩包包含 `spike` 引擎和 OpenWrt 使用的独立协调器 `spike-apply`。安装支持[在线更新](openwrt-updates.md)的 OpenWrt 软件包后，两者可以分别预检、安装和回退。更新 Core 只替换引擎。
 
@@ -44,7 +44,7 @@ ARM64、TUN 和加密节点没有做性能对比，实际差距以自己的设�
 
 ## 发布通道
 
-工作流使用 GitHub 托管的运行器。Linux 版在 Ubuntu 上构建，ARM64 交叉编译后用 QEMU 验证。Windows 和 macOS 版在对应系统与架构上构建并运行 `--version` 和 `api-info`。所有压缩包统一在 Ubuntu 上生成。
+工作流使用 GitHub 托管的运行器。Linux 版在 Ubuntu 上构建，ARM64 交叉编译后用 QEMU 验证。Windows 和 macOS 版在对应系统与架构上构建并运行 `--version` 和 `api-info`。所有压缩包统一在 Ubuntu 上生成。打包前使用 `llvm-readobj` 检查两个 Windows 程序的 DLL 导入表，发现动态 C 运行库依赖即停止发布。
 
 | 通道 | 标签示例 | 触发方式 |
 | --- | --- | --- |

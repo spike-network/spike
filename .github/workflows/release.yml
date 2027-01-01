@@ -269,6 +269,9 @@ jobs:
         run: |
           . scripts/ci-ensure-rustup.sh
           rustup toolchain install 1.100.1 --profile minimal --target "${RUST_TARGET}"
+          if [[ "$RUST_TARGET" == *-windows-msvc ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
           cargo build --locked --package spike-app --release --target "${RUST_TARGET}"
           binary="target/${RUST_TARGET}/release/${PROGRAM}"
           version="$("${binary}" --version | tr -d '\r')"
@@ -307,6 +310,11 @@ jobs:
           RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
           SOURCE_DATE_EPOCH: ${{ needs.validate.outputs.source_date_epoch }}
         run: |
+          if ! command -v llvm-readobj > /dev/null; then
+            sudo apt-get update
+            sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+              apt-get install --yes --no-install-recommends llvm
+          fi
           for dir in binaries/cli-*; do
             target="${dir#binaries/cli-}"
             program=spike
@@ -314,6 +322,14 @@ jobs:
             binary="$dir/$program"
             test -s "$binary"
             test ! -L "$binary"
+            if [[ "$program" == spike.exe ]]; then
+              imports="$(llvm-readobj --coff-imports "$binary")"
+              grep -qi 'Name: kernel32\.dll' <<< "$imports"
+              if grep -Ei 'Name: (vcruntime|msvcp[0-9]|msvcr[0-9]|concrt[0-9]|ucrtbase|api-ms-win-crt-)' <<< "$imports"; then
+                echo "Unexpected dynamic C runtime dependency in $target" >&2
+                exit 1
+              fi
+            fi
             chmod 755 "$binary"
             scripts/package-release.sh "$binary" "$target" "$RELEASE_VERSION" "$RELEASE_TAG" "$RELEASE_COMMIT" dist
           done

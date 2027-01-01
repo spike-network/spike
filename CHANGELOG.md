@@ -9,6 +9,8 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 - Windows and macOS CLI archives for x86_64 and ARM64 now ship alongside the
   Linux builds, with the embedded web dashboard and per-target checksums.
+  The Windows CLI links the C runtime statically so it runs without a separate
+  Visual C++ Redistributable installation.
 - Linux releases offer a second archive for each architecture, with a target
   ending in `-mimalloc`. It replaces the musl allocator with mimalloc, which
   makes new connections cheaper and keeps more memory after a burst. The
