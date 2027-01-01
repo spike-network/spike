@@ -317,20 +317,22 @@ pub(super) struct MatchCtx<'a> {
 
 impl<'a> MatchCtx<'a> {
     pub(super) fn new(
+        router: &'a Router,
         meta: &'a RequestMeta,
         geoip: Option<&'a GeoDb>,
-        compiled: &'a CompiledRules,
-        script_runtime: Option<Arc<dyn super::RuleScriptEvaluator>>,
         ip: Option<IpAddr>,
         host: &'a str,
-        network: Option<&'a crate::profile::SubnetNetwork>,
     ) -> Self {
         Self {
             meta,
-            network,
+            network: router.network_context.as_deref(),
             geoip,
-            compiled,
-            script_runtime,
+            compiled: &router.compiled,
+            script_runtime: if router.compiled.uses_scripts {
+                router.current_script_runtime()
+            } else {
+                None
+            },
             ip,
             host,
             geo_country: std::cell::RefCell::new(None),
@@ -849,19 +851,9 @@ impl Router {
         }
         let host = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host.parse().ok());
-        let resolved_addresses = ip.map_or_else(
-            || ResolvedAddresses::Unresolved,
-            |address| ResolvedAddresses::resolved([address]),
-        );
-        let ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            ip,
-            &host,
-            self.network_context.as_deref(),
-        );
+        let resolved_addresses =
+            ip.map_or(ResolvedAddresses::Unresolved, ResolvedAddresses::literal);
+        let ctx = MatchCtx::new(self, meta, geoip, ip, &host);
         for &idx in &self.compiled.pre_matching_rules {
             let compiled = self.compiled.rule_at(idx);
             if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
@@ -890,12 +882,10 @@ impl Router {
         let mut resolved_addresses = if meta.dns_failed {
             ResolvedAddresses::resolved([])
         } else {
-            meta.ip.map_or_else(
-                || ResolvedAddresses::Unresolved,
-                |ip| ResolvedAddresses::resolved([ip]),
-            )
+            meta.ip
+                .map_or(ResolvedAddresses::Unresolved, ResolvedAddresses::literal)
         };
-        if let Some(detail) = self.outbound_override(meta.ip, resolved_addresses.clone()) {
+        if let Some(detail) = self.outbound_override(meta.ip, &resolved_addresses) {
             return detail;
         }
         if let Some((temporary, rules)) = self.temporary_matcher() {
@@ -907,8 +897,7 @@ impl Router {
             }
             resolved_addresses = detail.resolved_addresses;
         }
-        if let Some(detail) = self.dynamic_override(&host_cmp, meta.ip, resolved_addresses.clone())
-        {
+        if let Some(detail) = self.dynamic_override(&host_cmp, meta.ip, &resolved_addresses) {
             return detail;
         }
         if meta.dns_failed {
@@ -922,15 +911,7 @@ impl Router {
         let mut resolution_start_idx = 0;
         let mut cidr_start_idx = 0;
         let mut scan_start_idx = 0;
-        let mut ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            meta.ip,
-            &host_cmp,
-            self.network_context.as_deref(),
-        );
+        let mut ctx = MatchCtx::new(self, meta, geoip, meta.ip, &host_cmp);
         loop {
             let indexed_hit = self
                 .compiled
@@ -965,15 +946,7 @@ impl Router {
                             return detail;
                         }
                     }
-                    ctx = MatchCtx::new(
-                        meta,
-                        geoip,
-                        &self.compiled,
-                        self.current_script_runtime(),
-                        meta.ip,
-                        &host_cmp,
-                        self.network_context.as_deref(),
-                    );
+                    ctx = MatchCtx::new(self, meta, geoip, meta.ip, &host_cmp);
                     if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses)
                     {
                         return self.retain_compatible_addresses(
@@ -1023,15 +996,7 @@ impl Router {
                         return detail;
                     }
                 }
-                ctx = MatchCtx::new(
-                    meta,
-                    geoip,
-                    &self.compiled,
-                    self.current_script_runtime(),
-                    meta.ip,
-                    &host_cmp,
-                    self.network_context.as_deref(),
-                );
+                ctx = MatchCtx::new(self, meta, geoip, meta.ip, &host_cmp);
                 continue;
             }
 
@@ -1073,15 +1038,7 @@ impl Router {
                             return detail;
                         }
                     }
-                    ctx = MatchCtx::new(
-                        meta,
-                        geoip,
-                        &self.compiled,
-                        self.current_script_runtime(),
-                        meta.ip,
-                        &host_cmp,
-                        self.network_context.as_deref(),
-                    );
+                    ctx = MatchCtx::new(self, meta, geoip, meta.ip, &host_cmp);
                 }
                 if let Some(detail) = Self::eval_rule(&ctx, idx, compiled, &resolved_addresses) {
                     return self.retain_compatible_addresses(
@@ -1132,15 +1089,7 @@ impl Router {
         let Some(idx) = self.compiled.dns_failure_final else {
             return Self::default_detail(None, resolved_addresses);
         };
-        let ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            None,
-            host,
-            self.network_context.as_deref(),
-        );
+        let ctx = MatchCtx::new(self, meta, geoip, None, host);
         Self::eval_rule(&ctx, idx, self.compiled.rule_at(idx), &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(None, resolved_addresses))
     }
@@ -1180,7 +1129,7 @@ impl Router {
     ) -> MatchDetail {
         let host_cmp = normalize_host(&meta.host);
         let ip = meta.ip.or_else(|| host_cmp.parse().ok());
-        if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
+        if let Some(detail) = self.outbound_override(ip, &resolved_addresses) {
             return detail;
         }
         if let Some((temporary, rules)) = self.temporary_matcher() {
@@ -1193,22 +1142,14 @@ impl Router {
                 return Self::temporary_detail(detail, &rules);
             }
         }
-        if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
+        if let Some(detail) = self.dynamic_override(&host_cmp, ip, &resolved_addresses) {
             return detail;
         }
         if meta.dns_failed {
             return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
         let indexed_hit = self.compiled.indexed_hit(&host_cmp, ip, 0);
-        let ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            ip,
-            &host_cmp,
-            self.network_context.as_deref(),
-        );
+        let ctx = MatchCtx::new(self, meta, geoip, ip, &host_cmp);
         let detail = self
             .match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses.clone()));
@@ -1221,12 +1162,9 @@ impl Router {
         let resolved_addresses = if meta.dns_failed {
             ResolvedAddresses::resolved([])
         } else {
-            ip.map_or_else(
-                || ResolvedAddresses::Unresolved,
-                |ip| ResolvedAddresses::resolved([ip]),
-            )
+            ip.map_or(ResolvedAddresses::Unresolved, ResolvedAddresses::literal)
         };
-        if let Some(detail) = self.outbound_override(ip, resolved_addresses.clone()) {
+        if let Some(detail) = self.outbound_override(ip, &resolved_addresses) {
             return detail;
         }
         if let Some((temporary, rules)) = self.temporary_matcher() {
@@ -1235,22 +1173,14 @@ impl Router {
                 return Self::temporary_detail(detail, &rules);
             }
         }
-        if let Some(detail) = self.dynamic_override(&host_cmp, ip, resolved_addresses.clone()) {
+        if let Some(detail) = self.dynamic_override(&host_cmp, ip, &resolved_addresses) {
             return detail;
         }
         if meta.dns_failed {
             return self.dns_failure_detail(meta, geoip, &host_cmp, resolved_addresses);
         }
         let indexed_hit = self.compiled.indexed_hit(&host_cmp, ip, 0);
-        let ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            ip,
-            &host_cmp,
-            self.network_context.as_deref(),
-        );
+        let ctx = MatchCtx::new(self, meta, geoip, ip, &host_cmp);
         self.match_indexed_candidates(&ctx, indexed_hit, &resolved_addresses)
             .unwrap_or_else(|| Self::default_detail(ip, resolved_addresses))
     }
@@ -1364,15 +1294,7 @@ impl Router {
             return detail;
         }
 
-        let ctx = MatchCtx::new(
-            meta,
-            geoip,
-            &self.compiled,
-            self.current_script_runtime(),
-            meta.ip,
-            host,
-            self.network_context.as_deref(),
-        );
+        let ctx = MatchCtx::new(self, meta, geoip, meta.ip, host);
         let plan = self.address_compatibility_plan(&ctx, resolution_start_idx);
 
         // The first address produced the selected detail and is therefore

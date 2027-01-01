@@ -46,6 +46,7 @@ pub(super) struct CompiledRules {
     unindexed_rules: Vec<usize>,
     /// Whether any rule can observe process metadata while matching.
     pub(super) observes_process: bool,
+    pub(super) uses_scripts: bool,
 }
 
 /// A `[Rule]` declaration kept for diagnostics after compilation.
@@ -188,7 +189,11 @@ impl CompiledRules {
         let mut domains = DomainIndex::default();
         let mut cidr = IpCidrIndex::default();
         let mut first_resolving_cidr_rule = None;
+        let mut input = RuleInput::Basic;
         for (idx, compiled) in rules.iter().enumerate() {
+            if input != RuleInput::Script {
+                input = input.max(rule_input(&compiled.matcher));
+            }
             if compiled.pre_matching {
                 continue;
             }
@@ -213,9 +218,6 @@ impl CompiledRules {
                     .then_some(idx)
             })
             .collect();
-        let observes_process = rules
-            .iter()
-            .any(|compiled| rule_observes_process(&compiled.matcher));
         let dns_failure_final = effective_final.filter(|&index| {
             matches!(
                 rules[index].matcher,
@@ -238,7 +240,8 @@ impl CompiledRules {
             first_resolving_cidr_rule,
             dns_failure_final,
             unindexed_rules,
-            observes_process,
+            observes_process: input != RuleInput::Basic,
+            uses_scripts: input == RuleInput::Script,
         }
     }
 
@@ -1513,35 +1516,47 @@ fn cond_depends_on_destination_ip(cond: &MatchCond) -> bool {
     }
 }
 
-/// SCRIPT rules receive `processPath`, so they count as process consumers.
-fn rule_observes_process(rule: &MatchRule) -> bool {
+/// SCRIPT rules also receive `processPath`, so their requirements subsume
+/// those of process matchers.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RuleInput {
+    Basic,
+    Process,
+    Script,
+}
+
+fn rule_input(rule: &MatchRule) -> RuleInput {
     match rule {
         MatchRule::ProcessName { .. }
         | MatchRule::ProcessPath { .. }
-        | MatchRule::ProcessCgroup { .. }
-        | MatchRule::Script { .. } => true,
+        | MatchRule::ProcessCgroup { .. } => RuleInput::Process,
+        MatchRule::Script { .. } => RuleInput::Script,
         MatchRule::And { children, .. } | MatchRule::Or { children, .. } => {
-            children.iter().any(cond_observes_process)
+            conditions_input(children)
         }
-        MatchRule::Not { child, .. } => cond_observes_process(child),
-        MatchRule::Guarded { guards, inner } => {
-            rule_observes_process(inner) || guards.iter().any(cond_observes_process)
-        }
-        _ => false,
+        MatchRule::Not { child, .. } => condition_input(child),
+        MatchRule::Guarded { guards, inner } => rule_input(inner).max(conditions_input(guards)),
+        _ => RuleInput::Basic,
     }
 }
 
-fn cond_observes_process(cond: &MatchCond) -> bool {
+fn conditions_input(conditions: &[MatchCond]) -> RuleInput {
+    conditions
+        .iter()
+        .map(condition_input)
+        .max()
+        .unwrap_or(RuleInput::Basic)
+}
+
+fn condition_input(cond: &MatchCond) -> RuleInput {
     match cond {
         MatchCond::ProcessName { .. }
         | MatchCond::ProcessPath { .. }
-        | MatchCond::ProcessCgroup { .. }
-        | MatchCond::Script { .. } => true,
-        MatchCond::And { children } | MatchCond::Or { children } => {
-            children.iter().any(cond_observes_process)
-        }
-        MatchCond::Not { child } => cond_observes_process(child),
-        _ => false,
+        | MatchCond::ProcessCgroup { .. } => RuleInput::Process,
+        MatchCond::Script { .. } => RuleInput::Script,
+        MatchCond::And { children } | MatchCond::Or { children } => conditions_input(children),
+        MatchCond::Not { child } => condition_input(child),
+        _ => RuleInput::Basic,
     }
 }
 

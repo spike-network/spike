@@ -54,6 +54,15 @@ impl ResolvedAddresses {
         }
     }
 
+    /// A single literal needs no deduplication or family interleaving.
+    /// Unlike a selected endpoint it still follows the ordinary IPv6 setting.
+    pub(crate) fn literal(address: std::net::IpAddr) -> Self {
+        Self::Resolved {
+            addresses: Arc::from([address]),
+            allow_selected_ipv6: false,
+        }
+    }
+
     /// Preserve an endpoint family already selected by an upper-layer
     /// protocol while retaining an explicit leaf `ip-version` restriction.
     pub(crate) fn selected_endpoint(address: std::net::IpAddr) -> Self {

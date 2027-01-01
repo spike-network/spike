@@ -122,15 +122,7 @@ FINAL,DIRECT
         ..Default::default()
     };
     let host = normalize_host(&meta.host);
-    let ctx = MatchCtx::new(
-        &meta,
-        None,
-        &r.compiled,
-        r.current_script_runtime(),
-        meta.ip,
-        &host,
-        None,
-    );
+    let ctx = MatchCtx::new(&r, &meta, None, meta.ip, &host);
     let plan = r.address_compatibility_plan(&ctx, 2);
 
     // Index 1 is before resolution, index 8 is after the invariant cutoff,
@@ -1747,6 +1739,54 @@ fn always_capture_session_is_attached_to_the_matching_rule_detail() {
         None,
     );
     assert_eq!(ordinary.always_capture, None);
+}
+
+#[test]
+fn rule_inputs_include_scripts_in_logical_rules_and_sub_rule_guards() {
+    let process = router("[Rule]\nPROCESS-NAME,mock-app,DIRECT\nFINAL,REJECT\n");
+    assert!(process.observes_process());
+    assert!(!process.compiled.uses_scripts);
+
+    for condition in [
+        "AND,((DOMAIN,example.test),(NOT,((SCRIPT,mock-gate)))),REJECT",
+        "SUB-RULE,(SCRIPT,mock-gate),child",
+        "SUB-RULE,(DOMAIN,example.test),scripted",
+    ] {
+        let r = router(&format!(
+            "[Script]\nmock-gate = true\n\
+             [Sub Rule child]\nFINAL,REJECT\n\
+             [Sub Rule scripted]\nSCRIPT,mock-gate,REJECT\n\
+             [Rule]\nPROCESS-NAME,mock-app,DIRECT\n{condition}\nFINAL,DIRECT\n"
+        ));
+        assert!(r.compiled.uses_scripts, "{condition}");
+        assert!(r.observes_process(), "{condition}");
+    }
+}
+
+#[tokio::test]
+async fn literal_routes_keep_the_normal_address_family_policy() {
+    let r = router("[Rule]\nFINAL,DIRECT\n");
+    for host in ["192.0.2.1", "2001:db8::1"] {
+        let meta = RequestMeta {
+            host: host.into(),
+            port: 443,
+            ..Default::default()
+        };
+        for detail in [
+            r.match_detail(&meta, None),
+            r.match_meta_async(meta, None, None).await,
+        ] {
+            let ResolvedAddresses::Resolved {
+                addresses,
+                allow_selected_ipv6,
+            } = detail.resolved_addresses
+            else {
+                panic!("literal address must be resolved");
+            };
+            assert_eq!(&*addresses, &[host.parse::<IpAddr>().unwrap()]);
+            assert!(!allow_selected_ipv6);
+        }
+    }
 }
 
 #[test]

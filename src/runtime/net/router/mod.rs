@@ -782,9 +782,9 @@ impl Router {
     }
 
     fn temporary_matcher(&self) -> Option<TemporaryMatcher> {
-        let state = self.temporary_rules.load_full();
+        let state = self.temporary_rules.load();
         let matcher = state.matcher.as_ref().cloned()?;
-        Some((matcher, state))
+        Some((matcher, arc_swap::Guard::into_inner(state)))
     }
 
     pub fn rule_count(&self) -> usize {
@@ -891,7 +891,7 @@ impl Router {
         &self,
         host: &str,
         ip: Option<IpAddr>,
-        resolved_addresses: ResolvedAddresses,
+        resolved_addresses: &ResolvedAddresses,
     ) -> Option<MatchDetail> {
         let policy = self.dynamic_policy(host, ip)?;
         Some(MatchDetail {
@@ -905,7 +905,7 @@ impl Router {
             rule_value: None,
             matched_sub_rules: Vec::new(),
             resolved_ip: ip.map(|address| address.to_string()),
-            resolved_addresses,
+            resolved_addresses: resolved_addresses.clone(),
         })
     }
 
@@ -1033,7 +1033,7 @@ impl Router {
     fn outbound_override(
         &self,
         ip: Option<IpAddr>,
-        resolved_addresses: ResolvedAddresses,
+        resolved_addresses: &ResolvedAddresses,
     ) -> Option<MatchDetail> {
         let state = self
             .outbound
@@ -1055,7 +1055,7 @@ impl Router {
             rule_value: Some(state.mode.as_str().into()),
             matched_sub_rules: Vec::new(),
             resolved_ip: ip.map(|address| address.to_string()),
-            resolved_addresses,
+            resolved_addresses: resolved_addresses.clone(),
         })
     }
 }
