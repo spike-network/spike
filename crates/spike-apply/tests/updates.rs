@@ -93,7 +93,12 @@ fn updates_fixture() -> Fixture {
         "curl",
         r#"
         config="$(cat)"
-        while [ "$1" != --output ]; do shift; done
+        while [ "$1" != --output ]; do
+            if [ "$1" = --write-out ] && [ "$2" = '%{http_connect}' ]; then
+                write_connect=yes
+            fi
+            shift
+        done
         case "$3" in
             */spike/releases\?*) name=spike ;;
             */luci-app-spike/releases\?*) name=luci-app-spike ;;
@@ -103,6 +108,9 @@ fn updates_fixture() -> Fixture {
             *'proxy = "http://127.0.0.1:6152"'*'proxy-user = "mock-user:mock-pass"'*)
                 echo proxy >> "$MOCK_ROOT/log"
                 if [ -f "$MOCK_ROOT/transport-error" ]; then
+                    if [ "${write_connect:-}" = yes ] && [ -f "$MOCK_ROOT/connect" ]; then
+                        cat "$MOCK_ROOT/connect"
+                    fi
                     echo partial > "$2"; exit "$(cat "$MOCK_ROOT/transport-error")"
                 fi ;;
             *'proxy = "http://[::1]:6152"'*'proxy-user = "mock-user:mock-pass"'*) echo ipv6 >> "$MOCK_ROOT/log" ;;
@@ -252,6 +260,33 @@ fn interrupted_check_keeps_the_cache_and_stops_before_direct_retry_or_next_produ
     assert_eq!(f.terminal(&op)["result"], "failed");
     assert_eq!(bytes(&f, "core-updates.json"), before);
     assert_eq!(bytes(&f, "interrupted"), b"called\n");
+}
+
+#[test]
+fn auto_retries_connect_gateway_errors_but_never_origin_or_auth_errors() {
+    for (source, connect, retry) in [
+        ("auto", "502", true),
+        ("auto", "503", true),
+        ("auto", "504", true),
+        ("auto", "200", false),
+        ("auto", "403", false),
+        ("auto", "407", false),
+        ("auto", "", false),
+        ("spike", "502", false),
+    ] {
+        let f = updates_fixture();
+        fs::write(f.path("source"), source).unwrap();
+        fs::write(f.path("transport-error"), "22").unwrap();
+        fs::write(f.path("connect"), connect).unwrap();
+        let op = submit(&f, "check-updates", None);
+        let (result, log) = if retry {
+            ("succeeded", "proxy\ndirect\nproxy\ndirect\n")
+        } else {
+            ("failed", "proxy\nproxy\n")
+        };
+        assert_eq!(f.terminal(&op)["result"], result, "{source} {connect}");
+        assert_eq!(bytes(&f, "log"), log.as_bytes(), "{source} {connect}");
+    }
 }
 
 #[test]

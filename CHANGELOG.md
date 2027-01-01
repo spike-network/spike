@@ -335,6 +335,9 @@ in the compatibility, protocol maturity, interoperability, and performance docum
 
 ### Fixed
 
+- OpenWrt update checks and downloads in automatic mode now retry directly
+  when the local proxy returns 502, 503 or 504 while opening the HTTPS tunnel.
+  HTTP errors from the release server still stop the update.
 - Runtime and effective configuration agree on declaration order for
   include-all-proxies. If providers supply the same proxy name, ownership
   now follows group declaration order across reloads.

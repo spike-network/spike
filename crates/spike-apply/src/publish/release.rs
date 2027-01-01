@@ -252,7 +252,7 @@ impl Transfer {
     ) -> io::Result<()> {
         use std::io::Write;
         use std::process::Stdio;
-        let attempt = |proxy: Option<&str>| -> io::Result<Option<i32>> {
+        let attempt = |proxy: Option<&str>| -> io::Result<std::process::Output> {
             if crate::signal::interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
@@ -272,13 +272,15 @@ impl Transfer {
                     &seconds.to_string(),
                     "--header",
                     &format!("Accept: {accept}"),
+                    "--write-out",
+                    "%{http_connect}",
                     "--output",
                 ])
                 .arg(path)
                 .arg(url)
                 .stdin(Stdio::piped())
                 .stderr(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .spawn()?;
             // Avoid credentials in argv, the operation log and on-disk staging.
             let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -295,35 +297,35 @@ impl Transfer {
                 child.wait()?;
                 return Err(error);
             }
-            let status = loop {
+            loop {
                 if crate::signal::interrupted() {
                     let _ = child.kill();
                     child.wait()?;
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                if let Some(status) = child.try_wait()? {
-                    break status;
+                if child.try_wait()?.is_some() {
+                    // Only the three-digit CONNECT status goes to stdout.
+                    return child.wait_with_output();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
-            };
-            Ok(status.code())
+            }
         };
         let proxy = match self.source.as_str() {
             "spike" => Some(active_proxy(session)?),
             "auto" => active_proxy(session).ok(),
             _ => None,
         };
-        let mut code = attempt(proxy.as_deref())?;
-        if self.source == "auto"
-            && proxy.is_some()
-            && matches!(
-                code,
-                Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97)
-            )
-        {
-            code = attempt(None)?;
+        let mut output = attempt(proxy.as_deref())?;
+        let transport_failed = match output.status.code() {
+            Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97) => true,
+            // --fail also returns 22 for origin errors after a successful CONNECT.
+            Some(22) => matches!(output.stdout.as_slice(), b"502" | b"503" | b"504"),
+            _ => false,
+        };
+        if self.source == "auto" && proxy.is_some() && transport_failed {
+            output = attempt(None)?;
         }
-        if code != Some(0) || read_regular(path)?.metadata()?.len() > limit {
+        if !output.status.success() || read_regular(path)?.metadata()?.len() > limit {
             return Err(io::Error::other("asset transfer was incomplete"));
         }
         Ok(())
