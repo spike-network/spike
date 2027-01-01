@@ -1,5 +1,13 @@
 use super::*;
 
+/// Keep only the requested prefix before formatting addresses or cloning names.
+fn take_page<T, K: Ord>(rows: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> K) {
+    if rows.len() > limit {
+        rows.select_nth_unstable_by_key(limit, key);
+        rows.truncate(limit);
+    }
+}
+
 impl DnsResolver {
     /// Resolve for data-plane dial: **always real IPs** (never fake).
     pub async fn resolve(&self, host: &str) -> Vec<IpAddr> {
@@ -337,8 +345,10 @@ impl DnsResolver {
     pub(crate) async fn dump_cache(&self, limit: usize) -> Vec<DnsCacheDumpEntry> {
         let now = Instant::now();
         let cache = self.cache.read().await;
-        let mut entries = cache
-            .iter()
+        let mut rows = cache.iter().collect::<Vec<_>>();
+        take_page(&mut rows, limit, |(name, _)| *name);
+        let mut entries = rows
+            .into_iter()
             .map(|(name, entry)| DnsCacheDumpEntry {
                 domain: name.clone(),
                 address: entry.ips.iter().map(ToString::to_string).collect(),
@@ -347,10 +357,7 @@ impl DnsResolver {
             })
             .collect::<Vec<_>>();
         drop(cache);
-        entries.sort_by(|left, right| left.domain.cmp(&right.domain));
-        if entries.len() > limit {
-            entries.truncate(limit);
-        }
+        entries.sort_unstable_by(|left, right| left.domain.cmp(&right.domain));
         entries
     }
 
@@ -370,21 +377,51 @@ impl DnsResolver {
         Ok(started.elapsed().as_millis().max(1) as u64)
     }
 
-    pub(crate) async fn dump_records(&self, limit: usize) -> Vec<DnsRecordDumpEntry> {
-        let mut records = self
-            .cfg
-            .host_mappings
+    fn local_records(&self, limit: usize) -> Vec<DnsRecordDumpEntry> {
+        // Declaration order breaks ties even when a page cuts through repeated names.
+        let mappings = &self.cfg.host_mappings;
+        let mut rows = mappings
             .iter()
-            .map(|mapping| {
+            .enumerate()
+            .map(|(index, mapping)| (mapping.pattern.as_str(), Some(index)))
+            .collect::<Vec<_>>();
+        if !self.cfg.static_hosts.is_empty() {
+            // Legacy programmatic entries supplement the profile. Only identical
+            // spelling counts as a duplicate, not a wildcard or suffix match.
+            let declared = rows
+                .iter()
+                .map(|row| row.0)
+                .collect::<std::collections::HashSet<_>>();
+            rows.extend(
+                self.cfg
+                    .static_hosts
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|name| !declared.contains(name))
+                    .map(|name| (name, None)),
+            );
+        }
+        take_page(&mut rows, limit, |row| *row);
+        rows.sort_unstable();
+        rows.into_iter()
+            .map(|(domain, index)| {
                 let mut record = DnsRecordDumpEntry {
                     kind: "local",
-                    domain: mapping.pattern.clone(),
+                    domain: domain.to_owned(),
                     value: Vec::new(),
                     server: None,
                     interface: None,
                     comment: None,
                     expires: None,
                 };
+                let Some(index) = index else {
+                    record.value = self.cfg.static_hosts[domain]
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    return record;
+                };
+                let mapping = &mappings[index];
                 match &mapping.action {
                     HostMappingAction::Addresses(ips) => {
                         record.value = ips.iter().map(ToString::to_string).collect()
@@ -416,38 +453,41 @@ impl DnsResolver {
                 }
                 record
             })
-            .collect::<Vec<_>>();
-        // Preserve legacy programmatic configurations without duplicating profile mappings.
-        for (domain, ips) in &self.cfg.static_hosts {
-            if !records.iter().any(|record| record.domain == *domain) {
-                records.push(DnsRecordDumpEntry {
-                    kind: "local",
-                    domain: domain.clone(),
-                    value: ips.iter().map(ToString::to_string).collect(),
-                    server: None,
-                    interface: None,
-                    comment: None,
-                    expires: None,
-                });
-            }
+            .collect()
+    }
+
+    pub(crate) async fn dump_records(
+        &self,
+        limit: usize,
+        cache_limit: usize,
+    ) -> (Vec<DnsRecordDumpEntry>, Vec<DnsCacheDumpEntry>) {
+        let mut records = self.local_records(limit);
+        if self.cfg.read_etc_hosts && records.len() < limit {
+            let hosts = crate::runtime::etc_hosts::snapshot().await;
+            let mut rows = hosts.iter().collect::<Vec<_>>();
+            take_page(&mut rows, limit - records.len(), |(domain, _)| *domain);
+            rows.sort_unstable_by_key(|(domain, _)| *domain);
+            records.extend(rows.into_iter().map(|(domain, ips)| DnsRecordDumpEntry {
+                kind: "system",
+                domain: domain.clone(),
+                value: ips.iter().map(ToString::to_string).collect(),
+                server: None,
+                interface: None,
+                comment: Some("/etc/hosts".into()),
+                expires: None,
+            }));
         }
-        if self.cfg.read_etc_hosts {
-            records.extend(crate::runtime::etc_hosts::snapshot().await.iter().map(
-                |(domain, ips)| DnsRecordDumpEntry {
-                    kind: "system",
-                    domain: domain.clone(),
-                    value: ips.iter().map(ToString::to_string).collect(),
-                    server: None,
-                    interface: None,
-                    comment: Some("/etc/hosts".into()),
-                    expires: None,
-                },
-            ));
+        // Both API arrays must see the same cache and remaining lifetimes.
+        let remaining = limit - records.len();
+        let cache = self.dump_cache(remaining.max(cache_limit)).await;
+        if remaining == 0 {
+            return (records, cache);
         }
+        let summary = cache.iter().take(cache_limit).cloned().collect();
         records.extend(
-            self.dump_cache(limit)
-                .await
+            cache
                 .into_iter()
+                .take(remaining)
                 .map(|entry| DnsRecordDumpEntry {
                     kind: "dynamic",
                     domain: entry.domain,
@@ -458,18 +498,7 @@ impl DnsResolver {
                     expires: Some(entry.expires_in),
                 }),
         );
-        records.sort_by(|left, right| {
-            let order = |kind| match kind {
-                "local" => 0,
-                "system" => 1,
-                _ => 2,
-            };
-            order(left.kind)
-                .cmp(&order(right.kind))
-                .then(left.domain.cmp(&right.domain))
-        });
-        records.truncate(limit);
-        records
+        (records, summary)
     }
 
     pub(crate) async fn probe_upstreams(&self) -> Vec<DnsUpstreamProbe> {

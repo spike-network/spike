@@ -266,21 +266,25 @@ pub(crate) async fn dns_cache_value(
     dns: &DnsResolver,
     geoip: &crate::runtime::geoip::GeoDb,
 ) -> Value {
-    let entries = dns.dump_cache(256).await;
-    let records = dns
-        .dump_records(4096)
-        .await
+    let (records, entries) = dns.dump_records(4096, 256).await;
+    let records = records
         .into_iter()
         .map(|record| dns_record_value(record, geoip))
         .collect::<Vec<_>>();
-    serde_json::json!({
-        "records": records,
-        "dnsCache": entries.into_iter().map(|entry| serde_json::json!({
-            "domain": entry.domain,
-            "address": entry.address,
-            "expires": entry.expires_in,
-        })).collect::<Vec<_>>(),
-    })
+    let cache = entries
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "domain": entry.domain,
+                "address": entry.address,
+                "expires": entry.expires_in,
+            })
+        })
+        .collect();
+    Value::Object(serde_json::Map::from_iter([
+        ("records".into(), Value::Array(records)),
+        ("dnsCache".into(), Value::Array(cache)),
+    ]))
 }
 
 fn dns_record_value(

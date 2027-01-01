@@ -174,6 +174,7 @@ pub struct DnsQueryDiagnostic {
     pub steps: Vec<ControlDnsStep>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DnsCacheDumpEntry {
     pub domain: String,
     pub address: Vec<String>,

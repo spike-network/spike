@@ -249,6 +249,96 @@ fn empty_response(query: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn dns_record_dump_preserves_declaration_order_and_exact_legacy_names_across_page_cuts() {
+    let profile = parse_str(
+        "[General]\nread-etc-hosts = false\n[Host]\n\
+         z.example.test = 192.0.2.3\n\
+         b.example.test = target.example.test\n\
+         *.example.test = 192.0.2.1\n\
+         b.example.test = 192.0.2.2\n",
+        &ParseOptions {
+            expand_includes: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut config = DnsConfig::from_general(&profile, &GeneralSettings::from_profile(&profile));
+    for name in [
+        "a.example.test",
+        "B.example.test",
+        "*.example.test",
+        "z.example.test",
+    ] {
+        config
+            .static_hosts
+            .insert(name.into(), vec!["192.0.2.4".parse().unwrap()]);
+    }
+    let resolver = DnsResolver::new(config);
+    let expected = [
+        ("*.example.test", "192.0.2.1"),
+        ("B.example.test", "192.0.2.4"),
+        ("a.example.test", "192.0.2.4"),
+        ("b.example.test", "target.example.test"),
+        ("b.example.test", "192.0.2.2"),
+        ("z.example.test", "192.0.2.3"),
+    ];
+    for limit in 0..=expected.len() + 1 {
+        let (records, cache) = resolver.dump_records(limit, 1).await;
+        assert!(cache.is_empty());
+        let actual = records
+            .iter()
+            .map(|record| {
+                assert_eq!(record.kind, "local");
+                (record.domain.as_str(), record.value[0].as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, &expected[..limit.min(expected.len())]);
+    }
+}
+
+#[tokio::test]
+async fn dns_record_dump_limits_cache_and_records_independently_and_reflects_live_changes() {
+    let resolver = DnsResolver::new(DnsConfig {
+        read_etc_hosts: false,
+        ..Default::default()
+    });
+    for id in (1..=5).rev() {
+        resolver.cache.write().await.insert(
+            format!("mock-{id}.example.test"),
+            CacheEntry {
+                ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, id))],
+                expires: Instant::now() - Duration::from_secs(1),
+                has_upstream_ttl: true,
+                server: Some("192.0.2.53".into()),
+                last_access: AtomicU64::new(1),
+            },
+        );
+    }
+    for (rows, summary) in [(0, 3), (1, 0), (2, 4), (5, 2)] {
+        let (records, cache) = resolver.dump_records(rows, summary).await;
+        assert_eq!((records.len(), cache.len()), (rows, summary));
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.domain, format!("mock-{}.example.test", index + 1));
+            assert_eq!(record.expires, Some(0));
+            assert_eq!(record.kind, "dynamic");
+        }
+        for (index, entry) in cache.iter().enumerate() {
+            assert_eq!(entry.domain, format!("mock-{}.example.test", index + 1));
+        }
+    }
+    resolver.cache.write().await.remove("mock-1.example.test");
+    let page = crate::runtime::http_api::context::dns_cache_value(&resolver, &GeoDb::empty()).await;
+    assert_eq!(
+        page["dnsCache"][0],
+        serde_json::json!({
+            "domain": "mock-2.example.test", "address": ["192.0.2.2"], "expires": 0,
+        })
+    );
+    assert_eq!(page["records"][0]["server"], "192.0.2.53");
+    assert_eq!(page["records"][0]["addresses"][0]["address"], "192.0.2.2");
+}
+
+#[tokio::test]
 async fn dns_record_dump_preserves_host_actions_and_answering_server() {
     let profile = parse_str(
         "[General]\nread-etc-hosts = false\n[Host]\nmapped.example.test = 192.0.2.1\nalias.example.test = mapped.example.test\n*.custom.example.test = server:192.0.2.53\n",
@@ -268,7 +358,7 @@ async fn dns_record_dump_preserves_host_actions_and_answering_server() {
         .await
         .unwrap();
     task.await.unwrap();
-    let records = resolver.dump_records(20).await;
+    let (records, cache) = resolver.dump_records(20, 10).await;
     let mapped = records
         .iter()
         .find(|record| record.domain == "mapped.example.test")
@@ -300,7 +390,11 @@ async fn dns_record_dump_preserves_host_actions_and_answering_server() {
     assert!(dynamic.expires.is_some_and(|ttl| ttl > 0));
     assert!(dynamic.interface.is_none());
     assert!(!records.iter().any(|record| record.kind == "system"));
-    assert_eq!(resolver.dump_records(2).await.len(), 2);
+    assert_eq!(cache[0].domain, dynamic.domain);
+    assert_eq!(Some(cache[0].expires_in), dynamic.expires);
+    let (limited, cache) = resolver.dump_records(2, 10).await;
+    assert_eq!(limited.len(), 2);
+    assert_eq!(cache[0].domain, dynamic.domain);
 }
 
 #[tokio::test]

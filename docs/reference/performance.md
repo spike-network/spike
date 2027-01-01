@@ -205,6 +205,30 @@ cargo bench --locked --features bench-internals --bench hotpath -- \
   'dns_cache_eviction|event_log_snapshot'
 ```
 
+## Dashboard DNS 记录
+
+`dns_records/json` 按域名倒序生成本地 IPv4 映射，关闭系统 hosts 文件读取，使用空的地理数据库。
+计时包含读取记录、生成地址信息、构造两个返回数组和序列化 JSON。配置解析和网络传输不计时。
+每次请求都会重新读取数据。先按名称去掉旧配置接口中已有对应映射的条目，再选取可见前缀。
+同名映射仍按声明顺序返回。系统记录和动态记录依次补足剩余行，动态记录和缓存摘要共用一次快照。
+
+在 Apple M5 Max、aarch64 macOS、Rust 1.100.1 上，以 `894a927` 为基线，使用同一 release 配置，
+轮换运行两个二进制各三轮，取 Criterion 每轮耗时估计的中位数。
+
+| 本地映射 | 返回记录 | 原耗时 | 现耗时 | 加速比 |
+|---:|---:|---:|---:|---:|
+| 32 | 32 | 28.61 µs | 20.08 µs | 1.42× |
+| 4,096 | 4,096 | 15.31 ms | 2.42 ms | 6.32× |
+| 32,768 | 4,096 | 755.19 ms | 3.52 ms | 214× |
+
+最大一组的三轮耗时为 750–823 ms 和 3.49–6.57 ms。收益随本地映射数增长，
+只反映记录页的生成时间，不代表 DNS 查询延迟。
+
+```bash
+cargo bench --locked --features bench-internals --bench hotpath -- \
+  '^dns_records/' --warm-up-time 0.3 --measurement-time 1 --sample-size 10 --nresamples 5000 --noplot
+```
+
 ## 代理端点解析
 
 `endpoint_dns/capture_hostname` 测量 helper TUN 下 connector 每次拨号解析代理服务器域名的开销。fixture
