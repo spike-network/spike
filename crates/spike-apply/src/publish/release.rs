@@ -44,6 +44,7 @@ struct Asset {
     name: String,
     url: String,
     browser_download_url: Option<String>,
+    size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -126,9 +127,7 @@ pub(crate) fn verified_archive(
             session,
             &format!("{API}/repos/{repo}/releases/tags/{tag}"),
             &metadata,
-            2 << 20,
-            90,
-            "application/vnd.github+json",
+            Download::Metadata,
         )
         .message(error)?;
     let release: Metadata = decode(&metadata).message(error)?;
@@ -148,14 +147,7 @@ pub(crate) fn verified_archive(
     )?;
     let manifest = dir.join(MANIFEST);
     transfer
-        .fetch(
-            session,
-            &manifest_asset.url,
-            &manifest,
-            1 << 20,
-            90,
-            "application/octet-stream",
-        )
+        .fetch(session, &manifest_asset.url, &manifest, Download::Manifest)
         .message(error)?;
     let release_manifest: Manifest = decode(&manifest).message(error)?;
     let expected = artifact(&release_manifest, &tag, version, &target, &filename).ok_or(error)?;
@@ -184,13 +176,14 @@ pub(crate) fn verified_archive(
             session,
             &url,
             &archive,
-            if product != Product::Luci {
-                MAX_ARCHIVE
-            } else {
-                8 << 20
+            Download::Archive {
+                limit: if product == Product::Luci {
+                    8 << 20
+                } else {
+                    MAX_ARCHIVE
+                },
+                size: archive_asset.size,
             },
-            600,
-            "application/octet-stream",
         )
         .message(error)?;
     match product {
@@ -208,6 +201,13 @@ pub(crate) fn verified_archive(
         return Err(error.into());
     }
     Ok((package, archive))
+}
+
+pub(crate) enum Download {
+    Catalogue,
+    Metadata,
+    Manifest,
+    Archive { limit: u64, size: Option<u64> },
 }
 
 pub(crate) struct Transfer {
@@ -246,76 +246,68 @@ impl Transfer {
         session: &Session<'_>,
         url: &str,
         path: &Path,
-        limit: u64,
-        seconds: u16,
-        accept: &str,
+        download: Download,
     ) -> io::Result<()> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let attempt = |proxy: Option<&str>| -> io::Result<std::process::Output> {
+        use std::time::Instant;
+        let (limit, seconds, accept) = match download {
+            Download::Catalogue => (4 << 20, 30_u64, "application/vnd.github+json"),
+            Download::Metadata => (2 << 20, 90, "application/vnd.github+json"),
+            Download::Manifest => (1 << 20, 90, "application/octet-stream"),
+            Download::Archive { limit, size } => {
+                if size.is_some_and(|n| n == 0 || n > limit) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                (limit, 600, "application/octet-stream")
+            }
+        };
+        let attempt = |proxy: Option<&str>, offset: u64, remaining: u64| {
             if crate::signal::interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            remove(path)?;
-            let mut child = Command::new("curl")
-                .args([
-                    "--disable",
-                    "--config",
-                    "-",
-                    "--proto",
-                    "=https",
-                    "--proto-redir",
-                    "=https",
-                    "--max-filesize",
-                    &limit.to_string(),
-                    "--max-time",
-                    &seconds.to_string(),
-                    "--header",
-                    &format!("Accept: {accept}"),
-                    "--write-out",
-                    "%{http_connect}",
-                    "--output",
-                ])
-                .arg(path)
-                .arg(url)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()?;
-            // Avoid credentials in argv, the operation log and on-disk staging.
-            let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-            let write = input.write_all(self.config.as_bytes()).and_then(|()| {
-                input.write_all(
-                    proxy
-                        .unwrap_or("proxy = \"\"\nnoproxy = \"*\"\n")
-                        .as_bytes(),
-                )
-            });
-            drop(input);
-            if let Err(error) = write {
-                let _ = child.kill();
-                child.wait()?;
-                return Err(error);
+            let mut curl = Command::new("curl");
+            curl.arg("--disable");
+            if let Download::Archive { size, .. } = download {
+                // Reconnect when a sustained stall would exhaust the archive budget.
+                let rate = size
+                    .unwrap_or(1)
+                    .saturating_sub(offset)
+                    .div_ceil(remaining)
+                    .max(1024);
+                curl.args(["--speed-time", "30", "--speed-limit", &rate.to_string()]);
             }
-            loop {
-                if crate::signal::interrupted() {
-                    let _ = child.kill();
-                    child.wait()?;
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if child.try_wait()?.is_some() {
-                    // Only the three-digit CONNECT status goes to stdout.
-                    return child.wait_with_output();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+            if offset == 0 {
+                remove(path)?;
+            } else {
+                curl.arg("--continue-at").arg(offset.to_string());
             }
+            curl.args([
+                "--config",
+                "-",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-filesize",
+                &(limit - offset).to_string(),
+                "--max-time",
+                &remaining.to_string(),
+                "--header",
+                &format!("Accept: {accept}"),
+                "--write-out",
+                "%{http_connect}",
+                "--output",
+            ])
+            .arg(path)
+            .arg(url);
+            self.run_curl(curl, proxy)
         };
-        let proxy = match self.source.as_str() {
+        let mut started = Instant::now();
+        let mut proxy = match self.source.as_str() {
             "spike" => Some(active_proxy(session)?),
             "auto" => active_proxy(session).ok(),
             _ => None,
         };
-        let mut output = attempt(proxy.as_deref())?;
+        let mut output = attempt(proxy.as_deref(), 0, seconds)?;
         let transport_failed = match output.status.code() {
             Some(5 | 6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92 | 97) => true,
             // --fail also returns 22 for origin errors after a successful CONNECT.
@@ -323,12 +315,74 @@ impl Transfer {
             _ => false,
         };
         if self.source == "auto" && proxy.is_some() && transport_failed {
-            output = attempt(None)?;
+            // Do not carry partial bytes or proxy credentials across routes.
+            proxy = None;
+            started = Instant::now();
+            output = attempt(None, 0, seconds)?;
         }
-        if !output.status.success() || read_regular(path)?.metadata()?.len() > limit {
+        if let Download::Archive { size, .. } = download {
+            let mut offset = 0;
+            for _ in 0..4 {
+                if !matches!(output.status.code(), Some(16 | 18 | 28 | 52 | 55 | 56 | 92)) {
+                    break;
+                }
+                let remaining = seconds.saturating_sub(started.elapsed().as_secs());
+                let written = read_regular(path)?.metadata()?.len();
+                if remaining == 0 || written <= offset || written >= size.unwrap_or(limit) {
+                    break;
+                }
+                offset = written;
+                output = attempt(proxy.as_deref(), offset, remaining)?;
+            }
+        }
+        if !output.status.success() {
             return Err(io::Error::other("asset transfer was incomplete"));
         }
+        let length = read_regular(path)?.metadata()?.len();
+        if length > limit
+            || matches!(download, Download::Archive { size: Some(n), .. } if n != length)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(())
+    }
+
+    fn run_curl(&self, mut curl: Command, proxy: Option<&str>) -> io::Result<std::process::Output> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = curl
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // Avoid credentials in argv, the operation log and on-disk staging.
+        let mut input = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let write = input.write_all(self.config.as_bytes()).and_then(|()| {
+            input.write_all(
+                proxy
+                    .unwrap_or("proxy = \"\"\nnoproxy = \"*\"\n")
+                    .as_bytes(),
+            )
+        });
+        drop(input);
+        if let Err(error) = write {
+            let _ = child.kill();
+            child.wait()?;
+            return Err(error);
+        }
+        loop {
+            if crate::signal::interrupted() {
+                let _ = child.kill();
+                child.wait()?;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if child.try_wait()?.is_some() {
+                // Only the three-digit CONNECT status goes to stdout.
+                return child.wait_with_output();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 }
 

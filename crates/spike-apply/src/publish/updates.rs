@@ -151,14 +151,7 @@ fn discover(session: &Session<'_>, checks: &mut [(Product, Check)]) -> io::Resul
             release::API,
             product.repo()
         );
-        transfer.fetch(
-            session,
-            &url,
-            &listing,
-            4 << 20,
-            30,
-            "application/vnd.github+json",
-        )?;
+        transfer.fetch(session, &url, &listing, release::Download::Catalogue)?;
         let entries: Vec<Metadata> = release::decode(&listing)?;
         let last = entries.len() < 50;
         for entry in entries {

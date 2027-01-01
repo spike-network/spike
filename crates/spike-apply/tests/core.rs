@@ -118,7 +118,15 @@ esac
     .unwrap();
     fs::write(release.join("filename"), filename).unwrap();
     fixture.script("curl", r#"
-        while [ "$1" != --output ]; do shift; done
+        offset=0
+        speed=
+        while [ "$1" != --output ]; do
+            case "$1" in
+                --continue-at) offset="$2" ;;
+                --speed-limit) speed="$2" ;;
+            esac
+            shift
+        done
         shift
         output="$1"
         url="$2"
@@ -128,10 +136,55 @@ esac
                 archive=$(cat "$MOCK_ROOT/mock-release/filename")
                 printf '{"tag_name":"v9.8.7","assets":[{"name":"RELEASE-MANIFEST.json","url":"%s/1"},{"name":"%s","url":"%s/2"}]}\n' "$base" "$archive" "$base" > "$output" ;;
             */assets/1) cp "$MOCK_ROOT/mock-release/manifest" "$output" ;;
-            */assets/2) cp "$MOCK_ROOT/mock-release/archive" "$output" ;;
+            */assets/2)
+                archive="$MOCK_ROOT/mock-release/archive"
+                if [ -f "$MOCK_ROOT/interrupt" ]; then
+                    echo "$offset" >> "$MOCK_ROOT/offsets"
+                    test "$speed" -gt 0 || exit 1
+                    mode=$(cat "$MOCK_ROOT/interrupt")
+                    if [ "$offset" = 0 ] || [ "$mode" = repeated ]; then
+                        dd if="$archive" bs=1 skip="$offset" count=10 2>/dev/null >> "$output"
+                        case "$mode" in
+                            certificate) exit 60 ;;
+                            http) exit 22 ;;
+                            stopped) exit 56 ;;
+                            *) exit 28 ;;
+                        esac
+                    fi
+                    test "$(wc -c < "$output")" -eq "$offset" || exit 1
+                    if [ "$mode" = stopped ]; then exit 28; fi
+                    dd if="$archive" bs=1 skip="$offset" 2>/dev/null >> "$output"
+                else
+                    cp "$archive" "$output"
+                fi ;;
+
             *) exit 1 ;;
         esac
     "#);
+}
+
+#[test]
+fn interrupted_archives_resume_only_with_progress_and_still_require_the_full_digest() {
+    for (mode, trusted, offsets, prepared) in [
+        ("resume", true, "0\n10\n", true),
+        ("resume", false, "0\n10\n", false),
+        ("certificate", true, "0\n", false),
+        ("http", true, "0\n", false),
+        ("stopped", true, "0\n10\n", false),
+        ("repeated", true, "0\n10\n20\n30\n40\n", false),
+    ] {
+        let fixture = transaction_fixture();
+        write_legacy_engine(&fixture);
+        make_core_release(&fixture, trusted);
+        fs::write(fixture.path("interrupt"), mode).unwrap();
+        let state = fixture.terminal(&submit(&fixture, "core-prepare", Some("9.8.7")));
+        assert_eq!(bytes(&fixture, "offsets"), offsets.as_bytes(), "{mode}");
+        assert_eq!(state["phase"] == "prepared", prepared, "{state}");
+        assert_eq!(
+            fixture.reply(&["update-status"], 0)["core"]["prepared"],
+            if prepared { "9.8.7" } else { "" }
+        );
+    }
 }
 
 #[test]
