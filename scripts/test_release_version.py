@@ -65,38 +65,42 @@ class ReleaseVersionTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "release packaging uses GNU tar")
     def test_native_archives_keep_executable_modes_and_only_linux_ships_apply(self):
         package = Path(__file__).resolve().with_name("package-release.sh")
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            binary = root / "spike"
-            binary.write_bytes(b"mock-cli")
-            binary.chmod(0o755)
 
-            def build(target):
-                return subprocess.run(
-                    [package, binary, target, "1.2.3", "v1.2.3", self.commit, root],
-                    env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000", TMPDIR=tmp),
-                    capture_output=True, text=True,
-                )
+        def build(binary, target):
+            return subprocess.run(
+                [package, binary, target, "1.2.3", "v1.2.3", self.commit, binary.parent],
+                env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000", TMPDIR=str(binary.parent)),
+                capture_output=True, text=True,
+            )
 
-            linux = "x86_64-unknown-linux-musl"
-            self.assertNotEqual(build(linux).returncode, 0)
-            apply = root / "spike-apply"
-            apply.write_bytes(b"mock-apply")
-            apply.chmod(0o755)
-            for target, program in [
-                (linux, "spike"),
-                ("aarch64-apple-darwin", "spike"),
-                ("x86_64-pc-windows-msvc", "spike.exe"),
+        for arch in ("x86_64", "aarch64"):
+            for platform, program, needs_apply in [
+                ("apple-darwin", "spike", False),
+                ("pc-windows-msvc", "spike.exe", False),
+                ("unknown-linux-musl", "spike", True),
+                ("unknown-linux-musl-mimalloc", "spike", True),
             ]:
-                result = build(target)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                prefix = f"spike-v1.2.3-{target}/"
-                with tarfile.open(result.stdout.strip()) as archive:
-                    self.assertEqual(archive.getmember(prefix + program).mode, 0o755)
-                    self.assertEqual(archive.extractfile(prefix + program).read(), b"mock-cli")
-                    self.assertEqual(prefix + "spike-apply" in archive.getnames(), target == linux)
-                    self.assertEqual(prefix + "systemd" in archive.getnames(), target == linux)
-                    self.assertIn(f"target={target}\n", archive.extractfile(prefix + "VERSION").read().decode())
+                target = f"{arch}-{platform}"
+                with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                    binary = Path(tmp, program)
+                    binary.write_bytes(b"mock-cli")
+                    binary.chmod(0o755)
+                    if needs_apply:
+                        missing = build(binary, target)
+                        self.assertNotEqual(missing.returncode, 0)
+                        self.assertIn("spike-apply", missing.stderr)
+                        apply = Path(tmp, "spike-apply")
+                        apply.write_bytes(b"mock-apply")
+                        apply.chmod(0o755)
+                    result = build(binary, target)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    prefix = f"spike-v1.2.3-{target}/"
+                    with tarfile.open(result.stdout.strip()) as archive:
+                        self.assertEqual(archive.getmember(prefix + program).mode, 0o755)
+                        self.assertEqual(archive.extractfile(prefix + program).read(), b"mock-cli")
+                        self.assertEqual(prefix + "spike-apply" in archive.getnames(), needs_apply)
+                        self.assertEqual(prefix + "systemd" in archive.getnames(), needs_apply)
+                        self.assertIn(f"target={target}\n", archive.extractfile(prefix + "VERSION").read().decode())
 
     def test_cleanup_owns_the_draft_even_when_create_loses_its_response(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
