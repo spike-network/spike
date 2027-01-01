@@ -4,8 +4,8 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use spike_core::runtime::bench::{
-    connection_log, dns_cache, endpoint_dns, event_log, policy, process_lookup, router, snell, ss,
-    transparent_udp, tun, udp_direct, vmess,
+    connection_log, dashboard, dns_cache, endpoint_dns, event_log, policy, process_lookup, router,
+    snell, ss, transparent_udp, tun, udp_direct, vmess,
 };
 use std::hint::black_box;
 
@@ -241,6 +241,46 @@ fn smart_priority(c: &mut Criterion) {
             &fixture,
             |b, fixture| b.iter(|| policy::evaluate_smart_priorities(black_box(fixture))),
         );
+    }
+    group.finish();
+}
+
+fn dashboard_reads(c: &mut Criterion) {
+    let mut group = c.benchmark_group("dns_records");
+    for count in [32, 4096, 32_768] {
+        let read = std::cell::LazyCell::new(|| {
+            let read = dashboard::dns_records(count);
+            let page: serde_json::Value = serde_json::from_slice(&read()).unwrap();
+            let records = page["records"].as_array().unwrap();
+            assert_eq!(records.len(), count.min(4096));
+            assert_eq!(records[0]["domain"], "mock-00000.example.test");
+            assert_eq!(
+                records.last().unwrap()["domain"],
+                format!("mock-{:05}.example.test", records.len() - 1)
+            );
+            read
+        });
+        group.bench_function(BenchmarkId::new("json", count), |b| {
+            b.iter(&*read);
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("capture_filter");
+    for patterns in [0, 1, 16] {
+        let poll = std::cell::LazyCell::new(|| {
+            let poll = dashboard::connection_poll(1000, patterns);
+            let delta = poll();
+            assert!(!delta.reset && delta.recent.is_empty());
+            assert_eq!(
+                delta.recent_ids.len(),
+                if patterns == 0 { 1000 } else { 500 }
+            );
+            poll
+        });
+        group.bench_function(BenchmarkId::new("recent_1000", patterns), |b| {
+            b.iter(&*poll);
+        });
     }
     group.finish();
 }
@@ -492,6 +532,7 @@ criterion_group!(
     router_address_compatibility,
     policy_lookup,
     smart_priority,
+    dashboard_reads,
     connection_log_snapshot,
     tun_flow_transitions,
     tun_tcp_transfer,

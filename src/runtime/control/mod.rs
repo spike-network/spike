@@ -1568,5 +1568,7 @@ mod listener_default_tests {
 
 mod plane;
 pub use plane::EditorActivationGuard;
+#[cfg(feature = "bench-internals")]
+pub use plane::bench;
 #[path = "features/provider_health.rs"]
 mod provider_health;

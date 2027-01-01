@@ -1,6 +1,8 @@
 use super::*;
 use crate::runtime::geoip;
 
+#[cfg(feature = "bench-internals")]
+pub mod bench;
 mod gateway;
 mod http_dispatch;
 mod modules;
