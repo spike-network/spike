@@ -570,6 +570,9 @@ impl<S: KtlsSocket> AsyncRead for KtlsStream<S> {
                     return Poll::Ready(Ok(()));
                 }
             }
+            if this.has_pending_tx_control() {
+                ready!(this.poll_flush_tx_control(cx))?;
+            }
             ready!(this.inner.ktls_poll_read_ready(cx))?;
             let fd = this.inner.ktls_raw_fd();
             let result = this.inner.ktls_try_io(Interest::READABLE, || {

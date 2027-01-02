@@ -76,6 +76,9 @@ impl AsyncRead for SocketIo {
             if this.ktls_eof {
                 return Poll::Ready(Ok(()));
             }
+            if this.io.has_ktls_pending_tx_control() {
+                ready!(this.poll_flush_ktls_tx_control(cx))?;
+            }
             ready!(this.io.poll_read_ready(cx))?;
             match this.io.try_read(buf.initialize_unfilled()) {
                 Ok(0) => {

@@ -83,15 +83,30 @@ function $done(value) {
     if (value.body !== undefined) {
       var u8 = __spike_to_u8(value.body);
       if (u8 !== null) {
+        var marker = {__spike_binary_slot: 0};
+        try { value.body = marker; } catch (_) {}
+        if (value.body !== marker) {
+          value = Object.assign({}, value);
+          value.body = marker;
+        }
         __spike_stash_binary(0, u8);
-        value.body = {__spike_binary_slot: 0};
       }
     }
     if (value.response && typeof value.response === 'object' && value.response.body !== undefined) {
       var ru8 = __spike_to_u8(value.response.body);
       if (ru8 !== null) {
+        var rmarker = {__spike_binary_slot: 1};
+        try { value.response.body = rmarker; } catch (_) {}
+        if (value.response.body !== rmarker) {
+          var respCopy = Object.assign({}, value.response);
+          respCopy.body = rmarker;
+          try { value.response = respCopy; } catch (_) {}
+          if (value.response !== respCopy) {
+            value = Object.assign({}, value);
+            value.response = respCopy;
+          }
+        }
         __spike_stash_binary(1, ru8);
-        value.response.body = {__spike_binary_slot: 1};
       }
     }
   }
