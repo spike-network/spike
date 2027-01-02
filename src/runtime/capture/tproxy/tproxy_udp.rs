@@ -2,7 +2,9 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::runtime::capture::CaptureSnapshot;
-use crate::runtime::capture::tproxy::{TproxyUdpReplyPool, recv_tproxy_udp};
+use crate::runtime::capture::tproxy::{
+    TproxyUdpDatagram, TproxyUdpReplyPool, recv_tproxy_udp, try_recv_tproxy_udp,
+};
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
     TransparentUdpSessionTable,
@@ -108,6 +110,164 @@ impl TproxyUdpRuntime {
     }
 }
 
+const TPROXY_UDP_READ_BATCH: usize = 64;
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tproxy_datagram<S: CaptureSnapshot>(
+    datagram: TproxyUdpDatagram,
+    snapshot: &Arc<S>,
+    traffic: &spike_transport::UdpTrafficContext,
+    dns_permits: &Arc<Semaphore>,
+    reply_pool: &Arc<TproxyUdpReplyPool>,
+    sessions: &mut TransparentUdpSessionTable,
+    conn_log: &Arc<ConnectionLog>,
+    semaphore: &Arc<Semaphore>,
+    idle_timeout: Duration,
+) {
+    traffic.received_on_index(datagram.ingress_interface, datagram.payload.len());
+    dispatch_tproxy_datagram_inner(
+        datagram,
+        snapshot,
+        Some(traffic),
+        dns_permits,
+        reply_pool,
+        sessions,
+        conn_log,
+        semaphore,
+        idle_timeout,
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tproxy_datagram<S: CaptureSnapshot>(
+    datagram: TproxyUdpDatagram,
+    snapshot: &Arc<S>,
+    dns_permits: &Arc<Semaphore>,
+    reply_pool: &Arc<TproxyUdpReplyPool>,
+    sessions: &mut TransparentUdpSessionTable,
+    conn_log: &Arc<ConnectionLog>,
+    semaphore: &Arc<Semaphore>,
+    idle_timeout: Duration,
+) {
+    dispatch_tproxy_datagram_inner(
+        datagram,
+        snapshot,
+        dns_permits,
+        reply_pool,
+        sessions,
+        conn_log,
+        semaphore,
+        idle_timeout,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_tproxy_datagram_inner<S: CaptureSnapshot>(
+    datagram: TproxyUdpDatagram,
+    snapshot: &Arc<S>,
+    #[cfg(target_os = "linux")] traffic: Option<&spike_transport::UdpTrafficContext>,
+    dns_permits: &Arc<Semaphore>,
+    reply_pool: &Arc<TproxyUdpReplyPool>,
+    sessions: &mut TransparentUdpSessionTable,
+    conn_log: &Arc<ConnectionLog>,
+    semaphore: &Arc<Semaphore>,
+    idle_timeout: Duration,
+) {
+    let Some(gateway) = snapshot.gateway() else {
+        tracing::error!(
+            source = %datagram.source,
+            destination = %datagram.destination,
+            "TPROXY UDP datagram has no gateway policy"
+        );
+        return;
+    };
+    let Ok(client_scope) = gateway.authorize(datagram.source, datagram.destination, "TPROXY")
+    else {
+        return;
+    };
+    if snapshot.dns().should_hijack(datagram.destination)
+        || snapshot.engine().is_tunnel_self_dns(datagram.destination)
+    {
+        let permit = match Arc::clone(dns_permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::debug!(
+                    source = %datagram.source,
+                    destination = %datagram.destination,
+                    "dropping TPROXY DNS query at concurrency limit"
+                );
+                return;
+            }
+        };
+        let resolver = Arc::clone(snapshot.dns());
+        let reply_pool = Arc::clone(reply_pool);
+        #[cfg(target_os = "linux")]
+        let traffic = traffic.cloned();
+        sessions.spawn_auxiliary(async move {
+            let _permit = permit;
+            match crate::runtime::dns::answer_udp_query_for_client(
+                &resolver,
+                &datagram.payload,
+                u16::MAX as usize,
+                datagram.source,
+            )
+            .await
+            {
+                Ok(Some(response)) => {
+                    match reply_pool
+                        .send(datagram.destination, datagram.source, &response)
+                        .await
+                    {
+                        // Like the DNS hijack listener, the reply counts
+                        // on the query's ingress interface.
+                        #[cfg(target_os = "linux")]
+                        Ok(()) => {
+                            if let Some(traffic) = &traffic {
+                                traffic.sent_on_index(datagram.ingress_interface, response.len());
+                            }
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::debug!(error = %error, "dropping TPROXY DNS reply");
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(error = %error, "dropping malformed TPROXY DNS query");
+                }
+            }
+        });
+        return;
+    }
+    let flow = TransparentUdpFlow {
+        source: datagram.source,
+        destination: datagram.destination,
+    };
+    #[cfg(target_os = "linux")]
+    let ingress_interface = datagram.ingress_interface;
+    #[cfg(not(target_os = "linux"))]
+    let ingress_interface = 0;
+    let snapshot: Arc<dyn CaptureSnapshot> = Arc::clone(snapshot) as Arc<dyn CaptureSnapshot>;
+    if let Err(error) = sessions.handle_tproxy_datagram(
+        flow,
+        datagram.payload,
+        ingress_interface,
+        crate::runtime::capture::udp_session_table::UdpDatagramContext {
+            snapshot,
+            conn_log,
+            semaphore,
+            idle_timeout,
+            client_scope,
+        },
+    ) {
+        tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
+    }
+}
+
 async fn run_manager<S: CaptureSnapshot>(
     socket: UdpSocket,
     state: Arc<ArcSwap<S>>,
@@ -183,99 +343,89 @@ async fn run_manager<S: CaptureSnapshot>(
                         }
                     }
                 };
-                #[cfg(target_os = "linux")]
-                traffic.received_on_index(datagram.ingress_interface, datagram.payload.len());
                 let snapshot = state.load_full();
-                let Some(gateway) = snapshot.gateway() else {
-                    tracing::error!(
-                        source = %datagram.source,
-                        destination = %datagram.destination,
-                        "TPROXY UDP datagram has no gateway policy"
-                    );
-                    continue;
-                };
-                let client_scope = match gateway.authorize(
-                    datagram.source,
-                    datagram.destination,
-                    "TPROXY",
-                ) {
-                    Ok(scope) => scope,
-                    Err(_) => continue,
-                };
-                if snapshot.dns().should_hijack(datagram.destination)
-                    || snapshot.engine().is_tunnel_self_dns(datagram.destination)
-                {
-                    let permit = match Arc::clone(&dns_permits).try_acquire_owned() {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            tracing::debug!(
-                                source = %datagram.source,
-                                destination = %datagram.destination,
-                                "dropping TPROXY DNS query at concurrency limit"
+                #[cfg(target_os = "linux")]
+                dispatch_tproxy_datagram(
+                    datagram,
+                    &snapshot,
+                    &traffic,
+                    &dns_permits,
+                    &reply_pool,
+                    &mut sessions,
+                    &conn_log,
+                    &semaphore,
+                    idle_timeout,
+                );
+                #[cfg(not(target_os = "linux"))]
+                dispatch_tproxy_datagram(
+                    datagram,
+                    &snapshot,
+                    &dns_permits,
+                    &reply_pool,
+                    &mut sessions,
+                    &conn_log,
+                    &semaphore,
+                    idle_timeout,
+                );
+                // Drain ready bursts without re-entering tokio::select! or reloading
+                // the snapshot on every datagram.
+                for _ in 1..TPROXY_UDP_READ_BATCH {
+                    tokio::task::consume_budget().await;
+                    match try_recv_tproxy_udp(&socket, &mut recv_buf, listener_port) {
+                        Ok(next) => {
+                            consecutive_recv_errors = 0;
+                            #[cfg(target_os = "linux")]
+                            dispatch_tproxy_datagram(
+                                next,
+                                &snapshot,
+                                &traffic,
+                                &dns_permits,
+                                &reply_pool,
+                                &mut sessions,
+                                &conn_log,
+                                &semaphore,
+                                idle_timeout,
                             );
-                            continue;
+                            #[cfg(not(target_os = "linux"))]
+                            dispatch_tproxy_datagram(
+                                next,
+                                &snapshot,
+                                &dns_permits,
+                                &reply_pool,
+                                &mut sessions,
+                                &conn_log,
+                                &semaphore,
+                                idle_timeout,
+                            );
                         }
-                    };
-                    let resolver = Arc::clone(snapshot.dns());
-                    let reply_pool = Arc::clone(&reply_pool);
-                    #[cfg(target_os = "linux")]
-                    let traffic = traffic.clone();
-                    sessions.spawn_auxiliary(async move {
-                        let _permit = permit;
-                        match crate::runtime::dns::answer_udp_query_for_client(
-                            &resolver,
-                            &datagram.payload,
-                            u16::MAX as usize,
-                            datagram.source,
-                        ).await {
-                            Ok(Some(response)) => {
-                                match reply_pool.send(
-                                    datagram.destination,
-                                    datagram.source,
-                                    &response,
-                                ).await {
-                                    // Like the DNS hijack listener, the reply counts
-                                    // on the query's ingress interface.
-                                    #[cfg(target_os = "linux")]
-                                    Ok(()) => traffic
-                                        .sent_on_index(datagram.ingress_interface, response.len()),
-                                    #[cfg(not(target_os = "linux"))]
-                                    Ok(()) => {}
-                                    Err(error) => {
-                                        tracing::debug!(error = %error, "dropping TPROXY DNS reply");
-                                    }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) => {
+                            let error = anyhow::Error::new(error);
+                            match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
+                                TproxyRecvErrorAction::Continue => {
+                                    tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
+                                    continue;
+                                }
+                                TproxyRecvErrorAction::Backoff(delay) => {
+                                    tracing::warn!(
+                                        error = %error,
+                                        consecutive_errors = consecutive_recv_errors,
+                                        backoff_ms = delay.as_millis(),
+                                        "TPROXY UDP recv failed; backing off"
+                                    );
+                                    recv_backoff
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + delay);
+                                    recv_backing_off = true;
+                                    break;
+                                }
+                                TproxyRecvErrorAction::Abort => {
+                                    tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                                    break;
                                 }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::debug!(error = %error, "dropping malformed TPROXY DNS query");
-                            }
                         }
-                    });
-                    continue;
-                }
-                let flow = TransparentUdpFlow {
-                    source: datagram.source,
-                    destination: datagram.destination,
-                };
-                #[cfg(target_os = "linux")]
-                let ingress_interface = datagram.ingress_interface;
-                #[cfg(not(target_os = "linux"))]
-                let ingress_interface = 0;
-                let snapshot: Arc<dyn CaptureSnapshot> = snapshot;
-                if let Err(error) = sessions.handle_tproxy_datagram(
-                    flow,
-                    datagram.payload,
-                    ingress_interface,
-                    crate::runtime::capture::udp_session_table::UdpDatagramContext {
-                        snapshot,
-                        conn_log: &conn_log,
-                        semaphore: &semaphore,
-                        idle_timeout,
-                        client_scope,
-                    },
-                ) {
-                    tracing::debug!(error = %error, "dropping TPROXY UDP datagram");
+                    }
                 }
             }
         }

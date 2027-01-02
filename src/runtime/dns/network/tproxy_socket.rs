@@ -56,6 +56,27 @@ pub(crate) async fn recv_tproxy_udp(
     }
 }
 
+pub(crate) fn try_recv_tproxy_udp(
+    socket: &UdpSocket,
+    scratch: &mut [u8],
+    listener_port: u16,
+) -> std::io::Result<TproxyUdpDatagram> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, scratch, listener_port);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "TPROXY UDP is supported only on Linux",
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket.try_io(Interest::READABLE, || {
+            recv_tproxy_udp_now(socket.as_raw_fd(), scratch, listener_port)
+        })
+    }
+}
+
 pub(crate) struct TproxyUdpReplySocket {
     #[cfg(target_os = "linux")]
     socket: Arc<TproxyUdpSourceSocket>,
