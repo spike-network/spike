@@ -1607,6 +1607,7 @@ pub(super) async fn run_wireguard_driver(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_probes: Vec<PendingProbe> = Vec::new();
     let mut learned: Vec<Option<SocketAddr>> = vec![None; peers.len()];
+    let mut handshake_confirmed: Vec<bool> = vec![false; peers.len()];
     let ipv4_identification = AtomicU16::new(rand::random::<u16>().max(1));
     let ipv6_identification = AtomicU32::new(rand::random::<u32>().max(1));
     let initial_scratch = config.mtu.saturating_add(256).max(2048);
@@ -1855,14 +1856,10 @@ pub(super) async fn run_wireguard_driver(
                                 }
                             }
                             let confirmed_passive = decrypted_data
-                                && peers[peer].tunnel.time_since_last_handshake().is_some()
-                                && runtime
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .peers
-                                    .get(peer)
-                                    .is_some_and(|status| status.last_handshake.is_none());
+                                && !handshake_confirmed[peer]
+                                && peers[peer].tunnel.time_since_last_handshake().is_some();
                             if accepted_handshake || confirmed_passive {
+                                handshake_confirmed[peer] = true;
                                 let mut status = runtime
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
