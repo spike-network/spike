@@ -673,6 +673,11 @@ impl DriverBatchBuffers {
         self.tx_batch.front()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    pub(super) fn tx_queue(&self) -> &VecDeque<Vec<u8>> {
+        &self.tx_batch
+    }
+
     pub(super) fn pop_tx(&mut self) -> Option<Vec<u8>> {
         self.tx_batch.pop_front()
     }

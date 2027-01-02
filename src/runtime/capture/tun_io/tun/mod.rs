@@ -937,6 +937,45 @@ impl TunDevice {
         read_raw_fd(fd, buffer)
     }
 
+    /// Attempts to write 2 or more consecutive TCP segments from `queue` in one
+    /// Linux `virtio_net_hdr` GSO `writev` syscall. Returns `Ok(Some(count))`
+    /// when `count >= 2` segments were coalesced and written, or `Ok(None)`
+    /// when the front packet should be written individually.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    pub(crate) fn write_tcp_gso_batch(
+        &self,
+        queue: &std::collections::VecDeque<Vec<u8>>,
+    ) -> std::io::Result<Option<usize>> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            if self.vnet_rx.is_none() || !self.vnet_csum_offload {
+                return Ok(None);
+            }
+            let Some(plan) = vnet::plan_vnet_tx_tcp_gso(queue) else {
+                return Ok(None);
+            };
+            let mut slices = [std::io::IoSlice::new(&[]); 2 + vnet::MAX_TX_GSO_SEGMENTS];
+            slices[0] = std::io::IoSlice::new(&plan.hdr);
+            slices[1] = std::io::IoSlice::new(plan.ip_tcp_header());
+            for idx in 0..plan.segment_count {
+                slices[2 + idx] = std::io::IoSlice::new(&queue[idx][plan.hdr_total..]);
+            }
+            write_iovec_slices(
+                self.as_raw_fd(),
+                &slices[..2 + plan.segment_count],
+                plan.wire_len(),
+            )?;
+            Ok(Some(plan.segment_count))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = queue;
+            Ok(None)
+        }
+    }
+
     /// Writes `packet` as one frame, sending the framing header from a
     /// separate buffer so the packet is not copied.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]

@@ -997,6 +997,41 @@ async fn run_tun_driver(
                             None => break,
                         }
                     }
+                    if class == TunEgressClass::Tcp && batch.tx_queue().len() >= 2 {
+                        match readiness.try_io(|inner| inner.get_ref().write_tcp_gso_batch(batch.tx_queue())) {
+                            Ok(Ok(Some(coalesced))) => {
+                                for _ in 0..coalesced {
+                                    if let Some(buffer) = batch.pop_tx() {
+                                        batch.recycle_local(buffer, mtu);
+                                    }
+                                    egress_scheduler.record_sent(TunEgressClass::Tcp);
+                                }
+                                write_retry.reset();
+                                wrote_any = true;
+                                continue;
+                            }
+                            Ok(Ok(None)) => {}
+                            Ok(Err(error)) if packet_bridge_backpressure(framing, &error) => {
+                                // GSO only activates on Linux vnet; fall back safely if ever triggered.
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                let Some((attempt, retry_delay)) = write_retry.defer(&error) else {
+                                    return Err(error).with_context(|| format!("write {platform} TUN GSO packet"));
+                                };
+                                tracing::warn!(
+                                    interface = %interface_name,
+                                    platform,
+                                    %error,
+                                    attempt,
+                                    retry_delay_ms = retry_delay.as_millis(),
+                                    "transient TUN GSO write error; retrying"
+                                );
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     let packet = match class {
                         TunEgressClass::Tcp => batch.front_tx(),
                         TunEgressClass::Udp => pending_udp_outbound.as_ref(),

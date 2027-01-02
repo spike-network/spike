@@ -45,8 +45,22 @@ const MAX_IPV6_EXT_HEADERS: usize = 8;
 
 const TCP_FLAG_FIN: u8 = 0x01;
 const TCP_FLAG_SYN: u8 = 0x02;
+const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_PSH: u8 = 0x08;
+const TCP_FLAG_ACK: u8 = 0x10;
+const TCP_FLAG_URG: u8 = 0x20;
+const TCP_FLAG_ECE: u8 = 0x40;
 const TCP_FLAG_CWR: u8 = 0x80;
+
+/// Flags that disqualify a segment from TX GSO coalescing.
+const TX_GSO_FORBIDDEN_TCP_FLAGS: u8 =
+    TCP_FLAG_FIN | TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_URG | TCP_FLAG_ECE | TCP_FLAG_CWR;
+
+/// Maximum TCP segments coalesced into one Linux `virtio_net_hdr` GSO `writev`.
+pub(super) const MAX_TX_GSO_SEGMENTS: usize = 44;
+
+/// Maximum combined L3+L4 header size supported for TX GSO coalescing (60B IPv4 + 60B TCP = 120B).
+const MAX_TX_GSO_HEADER_LEN: usize = 128;
 
 const MAX_GSO_SEGMENTS: usize = 1024;
 
@@ -181,6 +195,249 @@ impl VnetTxFrame {
             },
         }
     }
+}
+
+/// Metadata for a coalesced Linux `virtio_net_hdr` TX TCP GSO super-frame.
+///
+/// Holds the 10-byte `virtio_net_hdr` and the patched combined IP+TCP header on
+/// the stack so `writev` gathers payload slices directly from each queued
+/// packet with zero payload copies.
+pub(super) struct VnetTxGsoPlan {
+    pub(super) hdr: [u8; VIRTIO_NET_HDR_LEN],
+    ip_tcp_hdr: [u8; MAX_TX_GSO_HEADER_LEN],
+    pub(super) hdr_total: usize,
+    pub(super) segment_count: usize,
+    pub(super) total_payload: usize,
+}
+
+impl VnetTxGsoPlan {
+    pub(super) fn ip_tcp_header(&self) -> &[u8] {
+        &self.ip_tcp_hdr[..self.hdr_total]
+    }
+
+    pub(super) fn wire_len(&self) -> usize {
+        VIRTIO_NET_HDR_LEN + self.hdr_total + self.total_payload
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TxTcpSegMeta {
+    is_v4: bool,
+    tcp_offset: usize,
+    hdr_total: usize,
+    payload_len: usize,
+    seq: u32,
+    flags: u8,
+}
+
+fn parse_tx_gso_candidate(packet: &[u8]) -> Option<TxTcpSegMeta> {
+    let version = packet.first().map(|byte| byte >> 4)?;
+    match version {
+        4 => {
+            if packet.len() < 40 {
+                return None;
+            }
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > packet.len() {
+                return None;
+            }
+            let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+            if total_len != packet.len() {
+                return None;
+            }
+            if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+                return None;
+            }
+            if packet[9] != IPPROTO_TCP {
+                return None;
+            }
+            let tcp_hdr_len = parse_tcp_header_len(packet, ihl, total_len).ok()?;
+            let hdr_total = ihl + tcp_hdr_len;
+            if hdr_total > MAX_TX_GSO_HEADER_LEN || hdr_total >= total_len {
+                return None;
+            }
+            let flags = packet[ihl + 13];
+            if (flags & TX_GSO_FORBIDDEN_TCP_FLAGS) != 0 || (flags & TCP_FLAG_ACK) == 0 {
+                return None;
+            }
+            let seq = u32::from_be_bytes(packet[ihl + 4..ihl + 8].try_into().ok()?);
+            Some(TxTcpSegMeta {
+                is_v4: true,
+                tcp_offset: ihl,
+                hdr_total,
+                payload_len: total_len - hdr_total,
+                seq,
+                flags,
+            })
+        }
+        6 => {
+            if packet.len() < 60 {
+                return None;
+            }
+            // Only coalesce plain IPv6 (no extension headers) so GSO header framing stays exact.
+            if packet[6] != IPPROTO_TCP {
+                return None;
+            }
+            let declared_payload = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+            if declared_payload == 0 || 40usize.checked_add(declared_payload) != Some(packet.len())
+            {
+                return None;
+            }
+            let tcp_hdr_len = parse_tcp_header_len(packet, 40, packet.len()).ok()?;
+            let hdr_total = 40 + tcp_hdr_len;
+            if hdr_total > MAX_TX_GSO_HEADER_LEN || hdr_total >= packet.len() {
+                return None;
+            }
+            let flags = packet[40 + 13];
+            if (flags & TX_GSO_FORBIDDEN_TCP_FLAGS) != 0 || (flags & TCP_FLAG_ACK) == 0 {
+                return None;
+            }
+            let seq = u32::from_be_bytes(packet[40 + 4..40 + 8].try_into().ok()?);
+            Some(TxTcpSegMeta {
+                is_v4: false,
+                tcp_offset: 40,
+                hdr_total,
+                payload_len: packet.len() - hdr_total,
+                seq,
+                flags,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn same_tx_gso_flow(first: &[u8], next: &[u8], meta: TxTcpSegMeta) -> bool {
+    let tcp = meta.tcp_offset;
+    // Compare IP addresses + TOS/version/TTL/hop-limit + TCP ports/ack/window/options.
+    let ip_match = if meta.is_v4 {
+        first[0] == next[0]
+            && first[1] == next[1]
+            && first[8] == next[8]
+            && first[12..20] == next[12..20]
+            && first[20..tcp] == next[20..tcp]
+    } else {
+        first[0..4] == next[0..4] && first[7..40] == next[7..40]
+    };
+    if !ip_match {
+        return false;
+    }
+    // TCP src/dst ports (0..4), ack_num (8..12), data_offset (12), window (14..16),
+    // urgent ptr (18..20), and any TCP options (20..tcp_hdr_len) must match.
+    first[tcp..tcp + 4] == next[tcp..tcp + 4]
+        && first[tcp + 8..tcp + 13] == next[tcp + 8..tcp + 13]
+        && first[tcp + 14..tcp + 16] == next[tcp + 14..tcp + 16]
+        && first[tcp + 18..meta.hdr_total] == next[tcp + 18..meta.hdr_total]
+}
+
+/// Inspects the leading packets of `queue` and returns a `VnetTxGsoPlan` when
+/// 2 or more consecutive TCP segments belong to the same flow and can be sent
+/// in a single Linux `virtio_net_hdr` GSO `writev`.
+pub(super) fn plan_vnet_tx_tcp_gso(
+    queue: &std::collections::VecDeque<Vec<u8>>,
+) -> Option<VnetTxGsoPlan> {
+    if queue.len() < 2 {
+        return None;
+    }
+    let first_pkt = queue.front()?;
+    let first = parse_tx_gso_candidate(first_pkt)?;
+    // Preserve explicit PSH boundaries by not merging segments after a PSH.
+    if (first.flags & TCP_FLAG_PSH) != 0 {
+        return None;
+    }
+    let gso_size = first.payload_len;
+    let gso_size_u16 = u16::try_from(gso_size).ok()?;
+    let mut segment_count = 1usize;
+    let mut total_payload = gso_size;
+    let mut last_flags = first.flags;
+    let max_segments = queue.len().min(MAX_TX_GSO_SEGMENTS);
+
+    for pkt in queue.iter().take(max_segments).skip(1) {
+        let Some(next) = parse_tx_gso_candidate(pkt) else {
+            break;
+        };
+        if next.is_v4 != first.is_v4
+            || next.tcp_offset != first.tcp_offset
+            || next.hdr_total != first.hdr_total
+            || next.payload_len > gso_size
+            || next.seq != first.seq.wrapping_add(total_payload as u32)
+            || !same_tx_gso_flow(first_pkt, pkt, first)
+        {
+            break;
+        }
+        let next_total_payload = total_payload + next.payload_len;
+        let next_ip_len = first.hdr_total + next_total_payload;
+        if next_ip_len > usize::from(u16::MAX) {
+            break;
+        }
+        if !first.is_v4 && (next_ip_len - 40) > usize::from(u16::MAX) {
+            break;
+        }
+        segment_count += 1;
+        total_payload = next_total_payload;
+        last_flags = next.flags;
+        if next.payload_len < gso_size || (next.flags & TCP_FLAG_PSH) != 0 {
+            break;
+        }
+    }
+
+    if segment_count < 2 {
+        return None;
+    }
+
+    let mut ip_tcp_hdr = [0_u8; MAX_TX_GSO_HEADER_LEN];
+    ip_tcp_hdr[..first.hdr_total].copy_from_slice(&first_pkt[..first.hdr_total]);
+    let combined_flags = first.flags | (last_flags & TCP_FLAG_PSH);
+    ip_tcp_hdr[first.tcp_offset + 13] = combined_flags;
+
+    let (gso_type, csum_start) = if first.is_v4 {
+        let total_len = u16::try_from(first.hdr_total + total_payload).ok()?;
+        ip_tcp_hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
+        ip_tcp_hdr[10..12].copy_from_slice(&[0, 0]);
+        let ip_csum = internet_checksum(&[&ip_tcp_hdr[..first.tcp_offset]]);
+        ip_tcp_hdr[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        // Linux SKB_GSO_TCPV4 expects the IPv4 pseudo-header checksum with len=0.
+        let mut pseudo = [0_u8; 12];
+        pseudo[0..4].copy_from_slice(&ip_tcp_hdr[12..16]);
+        pseudo[4..8].copy_from_slice(&ip_tcp_hdr[16..20]);
+        pseudo[9] = IPPROTO_TCP;
+        let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
+        ip_tcp_hdr[first.tcp_offset + 16..first.tcp_offset + 18]
+            .copy_from_slice(&pseudo_csum.to_be_bytes());
+        (
+            VIRTIO_NET_HDR_GSO_TCPV4,
+            u16::try_from(first.tcp_offset).ok()?,
+        )
+    } else {
+        let payload_len = u16::try_from((first.hdr_total - 40) + total_payload).ok()?;
+        ip_tcp_hdr[4..6].copy_from_slice(&payload_len.to_be_bytes());
+
+        // Linux SKB_GSO_TCPV6 expects the IPv6 pseudo-header checksum with len=0.
+        let mut pseudo = [0_u8; 40];
+        pseudo[0..16].copy_from_slice(&ip_tcp_hdr[8..24]);
+        pseudo[16..32].copy_from_slice(&ip_tcp_hdr[24..40]);
+        pseudo[39] = IPPROTO_TCP;
+        let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
+        ip_tcp_hdr[40 + 16..40 + 18].copy_from_slice(&pseudo_csum.to_be_bytes());
+        (VIRTIO_NET_HDR_GSO_TCPV6, 40_u16)
+    };
+
+    let hdr = VirtioNetHdr {
+        flags: VIRTIO_NET_HDR_F_NEEDS_CSUM,
+        gso_type,
+        hdr_len: u16::try_from(first.hdr_total).ok()?,
+        gso_size: gso_size_u16,
+        csum_start,
+        csum_offset: TCP_CSUM_OFFSET,
+    };
+
+    Some(VnetTxGsoPlan {
+        hdr: hdr.to_bytes(),
+        ip_tcp_hdr,
+        hdr_total: first.hdr_total,
+        segment_count,
+        total_payload,
+    })
 }
 
 /// Prepares a `virtio_net_hdr` and optional 2-byte TCP pseudo-header checksum
@@ -2052,5 +2309,86 @@ mod tests {
         let mut padded_v6 = valid_v6.clone();
         padded_v6.push(0);
         assert_fallback(&padded_v6);
+    }
+
+    #[test]
+    fn tx_tcp_gso_coalesces_contiguous_segments_and_roundtrips_v4_and_v6() {
+        // IPv4: 3 contiguous segments (1200 + 1200 + 600 with PSH), followed by a FIN segment.
+        let p0 = vec![0x11_u8; 1200];
+        let p1 = vec![0x22_u8; 1200];
+        let p2 = vec![0x33_u8; 600];
+        let p3 = vec![0x44_u8; 100];
+        let seg0 = build_ipv4_tcp(100, &[], 5000, TCP_FLAG_ACK, &[], &p0, false);
+        let seg1 = build_ipv4_tcp(101, &[], 6200, TCP_FLAG_ACK, &[], &p1, false);
+        let seg2 = build_ipv4_tcp(102, &[], 7400, TCP_FLAG_ACK | TCP_FLAG_PSH, &[], &p2, false);
+        let seg3 = build_ipv4_tcp(103, &[], 8000, TCP_FLAG_ACK | TCP_FLAG_FIN, &[], &p3, false);
+
+        let queue = VecDeque::from([seg0, seg1, seg2, seg3]);
+        let plan = plan_vnet_tx_tcp_gso(&queue).expect("expected IPv4 GSO plan");
+        assert_eq!(plan.segment_count, 3);
+        assert_eq!(plan.total_payload, 3000);
+        assert_eq!(plan.hdr[0], VIRTIO_NET_HDR_F_NEEDS_CSUM);
+        assert_eq!(plan.hdr[1], VIRTIO_NET_HDR_GSO_TCPV4);
+
+        let mut wire = Vec::with_capacity(plan.wire_len());
+        wire.extend_from_slice(&plan.hdr);
+        wire.extend_from_slice(plan.ip_tcp_header());
+        for pkt in queue.iter().take(plan.segment_count) {
+            wire.extend_from_slice(&pkt[plan.hdr_total..]);
+        }
+        assert_eq!(wire.len(), plan.wire_len());
+
+        let mut split = Vec::new();
+        strip_and_split_vnet_rx(&wire, &mut |seg| split.push(seg)).unwrap();
+        assert_eq!(split.len(), 3);
+        let mut combined = Vec::new();
+        for (idx, seg) in split.iter().enumerate() {
+            let ip = Ipv4Packet::new_checked(seg).unwrap();
+            assert!(ip.verify_checksum());
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.verify_checksum(&IpAddress::Ipv4(V4_SRC), &IpAddress::Ipv4(V4_DST)));
+            assert_eq!(tcp.psh(), idx == 2);
+            combined.extend_from_slice(tcp.payload());
+        }
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&p0);
+        expected.extend_from_slice(&p1);
+        expected.extend_from_slice(&p2);
+        assert_eq!(combined, expected);
+
+        // Seq gap prevents coalescing.
+        let gap_seg0 = build_ipv4_tcp(1, &[], 1000, TCP_FLAG_ACK, &[], &p0, false);
+        let gap_seg1 = build_ipv4_tcp(2, &[], 9999, TCP_FLAG_ACK, &[], &p1, false);
+        assert!(plan_vnet_tx_tcp_gso(&VecDeque::from([gap_seg0, gap_seg1])).is_none());
+
+        // IPv6: 2 contiguous segments round-trip cleanly.
+        let v6_0 = build_ipv6_tcp(false, 7000, TCP_FLAG_ACK, &[], &p0, false);
+        let v6_1 = build_ipv6_tcp(false, 8200, TCP_FLAG_ACK | TCP_FLAG_PSH, &[], &p2, false);
+        let v6_queue = VecDeque::from([v6_0, v6_1]);
+        let v6_plan = plan_vnet_tx_tcp_gso(&v6_queue).expect("expected IPv6 GSO plan");
+        assert_eq!(v6_plan.segment_count, 2);
+        assert_eq!(v6_plan.total_payload, 1800);
+        assert_eq!(v6_plan.hdr[1], VIRTIO_NET_HDR_GSO_TCPV6);
+
+        let mut v6_wire = Vec::with_capacity(v6_plan.wire_len());
+        v6_wire.extend_from_slice(&v6_plan.hdr);
+        v6_wire.extend_from_slice(v6_plan.ip_tcp_header());
+        for pkt in v6_queue.iter().take(v6_plan.segment_count) {
+            v6_wire.extend_from_slice(&pkt[v6_plan.hdr_total..]);
+        }
+        let mut v6_split = Vec::new();
+        strip_and_split_vnet_rx(&v6_wire, &mut |seg| v6_split.push(seg)).unwrap();
+        assert_eq!(v6_split.len(), 2);
+        let mut v6_combined = Vec::new();
+        for seg in &v6_split {
+            let ip = Ipv6Packet::new_checked(seg).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            assert!(tcp.verify_checksum(&IpAddress::Ipv6(V6_SRC), &IpAddress::Ipv6(V6_DST)));
+            v6_combined.extend_from_slice(tcp.payload());
+        }
+        let mut v6_expected = Vec::new();
+        v6_expected.extend_from_slice(&p0);
+        v6_expected.extend_from_slice(&p2);
+        assert_eq!(v6_combined, v6_expected);
     }
 }
