@@ -3,13 +3,35 @@
 use crate::profile::PortForwardingConfig;
 use crate::runtime::observability::readiness::RuntimeReadiness;
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
+
+const DATA_LISTENER_BACKLOG: i32 = 4096;
+
+fn bind_tcp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = if address.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&SockAddr::from(address))?;
+    socket.listen(DATA_LISTENER_BACKLOG)?;
+    TcpListener::from_std(socket.into())
+}
 
 pub struct AcceptedConnection {
     pub socket: TcpStream,
@@ -27,7 +49,7 @@ pub struct PortForwardAcceptedConnection {
 }
 
 struct LiveDataListener {
-    config: Arc<Mutex<DataListenerConfig>>,
+    config: Arc<ArcSwap<DataListenerConfig>>,
     task: JoinHandle<()>,
 }
 
@@ -38,7 +60,7 @@ struct DataListenerConfig {
 }
 
 struct LiveForward {
-    config: Arc<Mutex<PortForwardingConfig>>,
+    config: Arc<ArcSwap<PortForwardingConfig>>,
     task: JoinHandle<()>,
 }
 
@@ -128,8 +150,7 @@ impl LiveListenerSet {
             if self.data.contains_key(address) {
                 continue;
             }
-            let listener = TcpListener::bind(*address)
-                .await
+            let listener = bind_tcp_listener(*address)
                 .with_context(|| format!("bind {address} ({})", config.kind))?;
             new_data.push((*address, config.clone(), listener));
         }
@@ -141,9 +162,8 @@ impl LiveListenerSet {
                 .as_ref()
                 .is_none_or(|(current, _)| *current != address)
         {
-            let listener = TcpListener::bind(address)
-                .await
-                .with_context(|| format!("bind MTProto {address}"))?;
+            let listener =
+                bind_tcp_listener(address).with_context(|| format!("bind MTProto {address}"))?;
             new_mtproto = Some((address, listener));
         }
 
@@ -152,8 +172,7 @@ impl LiveListenerSet {
             if self.forwards.contains_key(address) {
                 continue;
             }
-            let listener = TcpListener::bind(*address)
-                .await
+            let listener = bind_tcp_listener(*address)
                 .with_context(|| format!("bind port forward {address}"))?;
             new_forwards.push((*address, config.clone(), listener));
         }
@@ -171,10 +190,7 @@ impl LiveListenerSet {
         }
         for (address, listener) in self.data.iter() {
             if let Some(config) = desired_data.get(address) {
-                *listener
-                    .config
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+                listener.config.store(Arc::new(config.clone()));
             }
         }
         self.data.retain(|address, slot| {
@@ -235,10 +251,7 @@ impl LiveListenerSet {
         }
         for (address, slot) in &self.forwards {
             if let Some(config) = desired_forwards.get(address) {
-                *slot
-                    .config
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = config.clone();
+                slot.config.store(Arc::new(config.clone()));
             }
         }
         self.forwards.retain(|address, slot| {
@@ -291,7 +304,7 @@ fn spawn_data_listener(
     accepted_tx: mpsc::UnboundedSender<AcceptedConnection>,
     readiness_guard: crate::runtime::observability::readiness::RuntimeComponentGuard,
 ) -> LiveDataListener {
-    let config = Arc::new(Mutex::new(config));
+    let config = Arc::new(ArcSwap::from_pointee(config));
     let config_for_task = Arc::clone(&config);
     let task = tokio::spawn(async move {
         let _readiness_guard = readiness_guard;
@@ -325,16 +338,13 @@ fn spawn_data_listener(
                 });
                 continue;
             };
-            let config = config_for_task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+            let config = config_for_task.load();
             if accepted_tx
                 .send(AcceptedConnection {
                     socket,
                     peer,
-                    kind: config.kind,
-                    http_auth: config.http_auth,
+                    kind: config.kind.clone(),
+                    http_auth: config.http_auth.clone(),
                     permit,
                 })
                 .is_err()
@@ -398,22 +408,19 @@ fn spawn_forward_listener(
     accepted_tx: mpsc::UnboundedSender<PortForwardAcceptedConnection>,
     readiness_guard: crate::runtime::observability::readiness::RuntimeComponentGuard,
 ) -> LiveForward {
-    let config = Arc::new(Mutex::new(config));
+    let config = Arc::new(ArcSwap::from_pointee(config));
     let config_for_task = Arc::clone(&config);
     let task = tokio::spawn(async move {
         let _readiness_guard = readiness_guard;
         let mut err_count = 0_u32;
         loop {
-            let listen = config_for_task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .listen;
             let (socket, peer) = match listener.accept().await {
                 Ok(value) => {
                     err_count = 0;
                     value
                 }
                 Err(error) => {
+                    let listen = config_for_task.load().listen;
                     err_count += 1;
                     error!(listen = %listen, %error, "port forward accept failed");
                     if err_count >= 10 {
@@ -423,19 +430,16 @@ fn spawn_forward_listener(
                 }
             };
             let _ = socket.set_nodelay(true);
+            let config = config_for_task.load();
             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                warn!(%peer, listen = %listen, "connection limit reached, dropping port forward");
+                warn!(%peer, listen = %config.listen, "connection limit reached, dropping port forward");
                 continue;
             };
-            let config = config_for_task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
             if accepted_tx
                 .send(PortForwardAcceptedConnection {
                     socket,
                     peer,
-                    config,
+                    config: (**config).clone(),
                     permit,
                 })
                 .is_err()
@@ -520,7 +524,7 @@ mod tests {
             &first_kind,
             &set.data.get(&first_addr).unwrap().config
         ));
-        assert_eq!(first_kind.lock().unwrap().kind, "mixed");
+        assert_eq!(first_kind.load().kind, "mixed");
     }
 
     #[tokio::test]
@@ -558,7 +562,7 @@ mod tests {
             .await
             .is_err()
         );
-        assert_eq!(slot.lock().unwrap().http_auth, Some(first.clone()));
+        assert_eq!(slot.load().http_auth, Some(first.clone()));
         set.reconcile_with_http_auth(
             vec![(address, "http")],
             None,
@@ -578,7 +582,7 @@ mod tests {
         set.reconcile(vec![(address, "mixed")], None, vec![])
             .await
             .unwrap();
-        assert!(slot.lock().unwrap().http_auth.is_none());
+        assert!(slot.load().http_auth.is_none());
         set.stop_accepting().await;
     }
 

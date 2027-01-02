@@ -16,11 +16,61 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::{info, warn};
 
+struct HandshakeBuf {
+    buf: [u8; 512],
+    pos: usize,
+    len: usize,
+}
+
+impl HandshakeBuf {
+    fn from_prefix(prefix: &[u8]) -> Self {
+        let mut buf = [0u8; 512];
+        let len = prefix.len().min(buf.len());
+        buf[..len].copy_from_slice(&prefix[..len]);
+        Self { buf, pos: 0, len }
+    }
+
+    async fn read_exact<S: AsyncRead + Unpin>(
+        &mut self,
+        client: &mut S,
+        mut dst: &mut [u8],
+    ) -> std::io::Result<()> {
+        while !dst.is_empty() {
+            if self.pos < self.len {
+                let take = dst.len().min(self.len - self.pos);
+                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                dst = &mut dst[take..];
+                continue;
+            }
+            let n = client.read(&mut self.buf).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "early eof during SOCKS5 handshake",
+                ));
+            }
+            self.pos = 0;
+            self.len = n;
+        }
+        Ok(())
+    }
+
+    fn take_remaining(&mut self) -> Vec<u8> {
+        if self.pos >= self.len {
+            return Vec::new();
+        }
+        let leftover = self.buf[self.pos..self.len].to_vec();
+        self.pos = self.len;
+        leftover
+    }
+}
+
 pub async fn handle_socks5<S>(
     mut client: S,
     peer: SocketAddr,
     local_ip: IpAddr,
-    first: u8,
+    initial: &[u8],
     ctx: InboundCtx,
     engine: Arc<PolicyEngine>,
     conn_log: Arc<ConnectionLog>,
@@ -28,16 +78,21 @@ pub async fn handle_socks5<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Some(&first) = initial.first() else {
+        bail!("empty SOCKS5 greeting");
+    };
     if first != 0x05 {
         bail!("not SOCKS5");
     }
+    let mut handshake = HandshakeBuf::from_prefix(&initial[1..]);
     let mut count = [0u8; 1];
-    client.read_exact(&mut count).await?;
-    let mut methods = vec![0u8; count[0] as usize];
+    handshake.read_exact(&mut client, &mut count).await?;
+    let mut methods_buf = [0u8; 255];
+    let methods = &mut methods_buf[..count[0] as usize];
     if !methods.is_empty() {
-        client.read_exact(&mut methods).await?;
+        handshake.read_exact(&mut client, methods).await?;
     }
-    let selected = select_auth_method(&methods, ctx.proxy_auth.is_some());
+    let selected = select_auth_method(methods, ctx.proxy_auth.is_some());
     client.write_all(&[0x05, selected]).await?;
     if selected == 0xff {
         bail!("SOCKS5 client did not offer an acceptable authentication method");
@@ -47,13 +102,13 @@ where
             .proxy_auth
             .as_ref()
             .expect("selected auth requires config");
-        if !authenticate_username_password(&mut client, auth).await? {
+        if !authenticate_username_password(&mut client, &mut handshake, auth).await? {
             return Ok(());
         }
     }
 
     let mut req = [0u8; 4];
-    client.read_exact(&mut req).await?;
+    handshake.read_exact(&mut client, &mut req).await?;
     if req[0] != 0x05 {
         let _ = client
             .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -63,7 +118,8 @@ where
     match req[1] {
         0x01 => {
             // CONNECT
-            let (host, port) = read_socks_addr(&mut client, req[3]).await?;
+            let (host, port) = read_socks_addr(&mut client, &mut handshake, req[3]).await?;
+            let leftover = handshake.take_remaining();
             let route = ctx
                 .resolve_policy(base_meta(peer, ctx.in_port, &host, port, "TCP"))
                 .await;
@@ -104,13 +160,7 @@ where
                     .run(async {
                         socks_reply(&mut client, 0x00).await?;
                         Box::pin(run_inspect_session(
-                            &ctx,
-                            &engine,
-                            client,
-                            &[],
-                            peer,
-                            named,
-                            port,
+                            &ctx, &engine, client, &leftover, peer, named, port,
                         ))
                         .await
                     })
@@ -135,6 +185,7 @@ where
                 let result = connection
                     .run(async {
                         socks_reply(&mut client, 0x00).await?;
+                        let mut client = PrefixedStream::new(client, leftover);
                         let hint = peek_inspect_hint(&mut client).await;
                         // A peek that timed out before any byte leaves it to the relay.
                         let sniffed = !hint.prefix().is_empty();
@@ -222,7 +273,16 @@ where
                         .run(async {
                             socks_reply(&mut client, 0x00).await?;
                             let observers = RelayObservers::record(&conn_log, cid, true);
-                            relay_observing(client, remote, observers).await
+                            if leftover.is_empty() {
+                                relay_observing(client, remote, observers).await
+                            } else {
+                                relay_observing(
+                                    PrefixedStream::new(client, leftover),
+                                    remote,
+                                    observers,
+                                )
+                                .await
+                            }
                         })
                         .await;
                     let killed = connection.kill_requested();
@@ -261,7 +321,8 @@ where
         }
         0x03 => {
             // UDP ASSOCIATE — consume address (usually 0.0.0.0:0)
-            let (_host, requested_udp_port) = read_socks_addr(&mut client, req[3]).await?;
+            let (_host, requested_udp_port) =
+                read_socks_addr(&mut client, &mut handshake, req[3]).await?;
             let reply_ip = socks5_udp_reply_ip(local_ip, peer);
             let bind_ip = match reply_ip {
                 IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -338,67 +399,72 @@ fn select_auth_method(methods: &[u8], auth_required: bool) -> u8 {
 
 async fn authenticate_username_password<S>(
     client: &mut S,
+    handshake: &mut HandshakeBuf,
     auth: &crate::runtime::ProxyAuth,
 ) -> Result<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut header = [0u8; 2];
-    client.read_exact(&mut header).await?;
+    handshake.read_exact(client, &mut header).await?;
     if header[0] != 0x01 || header[1] == 0 {
         client.write_all(&[0x01, 0x01]).await?;
         return Ok(false);
     }
-    let mut username = vec![0u8; header[1] as usize];
-    client.read_exact(&mut username).await?;
+    let mut username = [0u8; 255];
+    let username = &mut username[..header[1] as usize];
+    handshake.read_exact(client, username).await?;
     let mut password_length = [0u8; 1];
-    client.read_exact(&mut password_length).await?;
+    handshake.read_exact(client, &mut password_length).await?;
     if password_length[0] == 0 {
         client.write_all(&[0x01, 0x01]).await?;
         return Ok(false);
     }
-    let mut password = vec![0u8; password_length[0] as usize];
-    client.read_exact(&mut password).await?;
-    let accepted = auth.verify_bytes(&username, &password);
+    let mut password = [0u8; 255];
+    let password = &mut password[..password_length[0] as usize];
+    handshake.read_exact(client, password).await?;
+    let accepted = auth.verify_bytes(username, password);
     client
         .write_all(&[0x01, if accepted { 0x00 } else { 0x01 }])
         .await?;
     Ok(accepted)
 }
 
-async fn read_socks_addr<S>(client: &mut S, atyp: u8) -> Result<(String, u16)>
+async fn read_socks_addr<S>(
+    client: &mut S,
+    handshake: &mut HandshakeBuf,
+    atyp: u8,
+) -> Result<(String, u16)>
 where
     S: AsyncRead + Unpin,
 {
     match atyp {
         0x01 => {
-            let mut b = [0u8; 4];
-            client.read_exact(&mut b).await?;
-            let mut p = [0u8; 2];
-            client.read_exact(&mut p).await?;
-            let host = format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]);
-            Ok((host, u16::from_be_bytes(p)))
+            let mut b = [0u8; 6];
+            handshake.read_exact(client, &mut b).await?;
+            let host = std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string();
+            Ok((host, u16::from_be_bytes([b[4], b[5]])))
         }
         0x03 => {
             let mut len = [0u8; 1];
-            client.read_exact(&mut len).await?;
-            let mut name = vec![0u8; len[0] as usize];
-            client.read_exact(&mut name).await?;
-            let mut p = [0u8; 2];
-            client.read_exact(&mut p).await?;
+            handshake.read_exact(client, &mut len).await?;
+            let name_len = len[0] as usize;
+            let mut buf = [0u8; 257];
+            handshake
+                .read_exact(client, &mut buf[..name_len + 2])
+                .await?;
             Ok((
-                String::from_utf8_lossy(&name).into_owned(),
-                u16::from_be_bytes(p),
+                String::from_utf8_lossy(&buf[..name_len]).into_owned(),
+                u16::from_be_bytes([buf[name_len], buf[name_len + 1]]),
             ))
         }
         0x04 => {
-            let mut b = [0u8; 16];
-            client.read_exact(&mut b).await?;
-            let mut p = [0u8; 2];
-            client.read_exact(&mut p).await?;
+            let mut b = [0u8; 18];
+            handshake.read_exact(client, &mut b).await?;
+            let ip: [u8; 16] = b[..16].try_into().expect("16-byte IPv6 address");
             Ok((
-                std::net::Ipv6Addr::from(b).to_string(),
-                u16::from_be_bytes(p),
+                std::net::Ipv6Addr::from(ip).to_string(),
+                u16::from_be_bytes([b[16], b[17]]),
             ))
         }
         _ => bail!("unsupported SOCKS atyp {atyp}"),
@@ -546,7 +612,7 @@ mod tests {
             server,
             "[::ffff:192.0.2.20]:50000".parse().unwrap(),
             "::ffff:192.0.2.10".parse().unwrap(),
-            0x05,
+            &[0x05],
             ctx,
             Arc::clone(&engine),
             Arc::clone(&conn_log),
@@ -614,7 +680,7 @@ mod tests {
                 control_server,
                 "127.0.0.1:50001".parse().unwrap(),
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
-                0x05,
+                &[0x05],
                 ctx,
                 engine,
                 conn_log,

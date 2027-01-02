@@ -442,8 +442,28 @@ impl TrafficHistory {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CachedTrafficPeriods {
+    day_start: u64,
+    next_day_start: u64,
+    week_start: u64,
+    month_start: u64,
+}
+
 fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
+    use arc_swap::ArcSwapOption;
     use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<ArcSwapOption<CachedTrafficPeriods>> = OnceLock::new();
+    let cache = CACHE.get_or_init(ArcSwapOption::empty);
+    if let Some(cached) = cache.load().as_deref()
+        && now_seconds >= cached.day_start
+        && now_seconds < cached.next_day_start
+    {
+        return (cached.day_start, cached.week_start, cached.month_start);
+    }
+
     let zone = TimeZone::system();
     let day = i64::try_from(now_seconds)
         .ok()
@@ -451,6 +471,7 @@ fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
         .unwrap_or_else(Timestamp::now)
         .to_zoned_datetime(zone.clone())
         .date();
+    let next_day = day.saturating_add(1.day());
     let week = day.saturating_sub(day.weekday().to_monday_zero_offset().days());
     let month = day.with().day(1).build().expect("valid first day of month");
     let start = |date: Date| {
@@ -459,7 +480,19 @@ fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
             .and_then(|start| u64::try_from(start.timestamp().as_second()).ok())
             .unwrap_or(0)
     };
-    (start(day), start(week), start(month))
+    let day_start = start(day);
+    let next_day_start = start(next_day);
+    let week_start = start(week);
+    let month_start = start(month);
+    if next_day_start > day_start && now_seconds >= day_start && now_seconds < next_day_start {
+        cache.store(Some(Arc::new(CachedTrafficPeriods {
+            day_start,
+            next_day_start,
+            week_start,
+            month_start,
+        })));
+    }
+    (day_start, week_start, month_start)
 }
 
 fn roll_traffic_periods(

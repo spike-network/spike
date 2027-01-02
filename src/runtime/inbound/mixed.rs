@@ -107,20 +107,23 @@ async fn handle_connection_inner(
     conn_log: Arc<ConnectionLog>,
     listener_kind: &str,
 ) -> Result<()> {
-    let mut first = [0u8; 1];
-    let n = client.read(&mut first).await?;
+    // Read the initial request/handshake packet in one syscall instead of
+    // sniffing a single byte and issuing extra reads immediately afterward.
+    let mut initial = [0u8; 512];
+    let n = client.read(&mut initial).await?;
     if n == 0 {
         return Ok(());
     }
 
-    match protocol_for_listener(listener_kind, first[0])? {
+    match protocol_for_listener(listener_kind, initial[0])? {
         InboundProtocol::Socks5 => {
             debug!(listener = listener_kind, "inbound: SOCKS5");
-            socks5::handle_socks5(client, peer, local_ip, first[0], ctx, engine, conn_log).await
+            socks5::handle_socks5(client, peer, local_ip, &initial[..n], ctx, engine, conn_log)
+                .await
         }
         InboundProtocol::Http => {
             debug!(listener = listener_kind, "inbound: HTTP");
-            http::handle_http(client, peer, &first[..n], ctx, engine, conn_log).await
+            http::handle_http(client, peer, &initial[..n], ctx, engine, conn_log).await
         }
     }
 }
