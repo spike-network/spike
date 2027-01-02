@@ -373,6 +373,10 @@ impl MeteredUdpSocket<'_> {
         buffers: &mut [Vec<u8>],
         out: &mut Vec<(usize, SocketAddr)>,
     ) -> io::Result<usize> {
+        if buffers.is_empty() {
+            out.clear();
+            return Ok(0);
+        }
         loop {
             self.readable().await?;
             match self.try_recv_from_batch(buffers, out) {
@@ -419,9 +423,7 @@ impl MeteredUdpSocket<'_> {
             for buf in buffers.iter_mut() {
                 match self.try_recv_from(buf) {
                     Ok(item) => out.push(item),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && !out.is_empty() => {
-                        break;
-                    }
+                    Err(_) if !out.is_empty() => break,
                     Err(error) => return Err(error),
                 }
             }
@@ -473,15 +475,8 @@ impl MeteredUdpSocket<'_> {
                         sent_count += 1;
                         total_bytes = total_bytes.saturating_add(bytes);
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent_count > 0 => {
-                        break;
-                    }
-                    Err(error) => {
-                        if total_bytes > 0 {
-                            self.sent(None, total_bytes);
-                        }
-                        return Err(error);
-                    }
+                    Err(_) if sent_count > 0 => break,
+                    Err(error) => return Err(error),
                 }
             }
             if total_bytes > 0 {

@@ -955,18 +955,17 @@ where
                         continue;
                     }
                 };
-                for idx in 0..count {
-                    let (n, from) = recv_batch[idx];
+                let mut dispatch_raw = |raw: &[u8], from: SocketAddr| {
                     if !bind_udp_source(peer, &mut client_source, from) {
                         warn!(%peer, %from, "drop UDP packet outside SOCKS5 association");
-                        continue;
+                        return;
                     }
                     ctx.activity.mark();
-                    let datagram = match ParsedSocks5Datagram::parse_slice(&recv_bufs[idx][..n]) {
+                    let datagram = match ParsedSocks5Datagram::parse_slice(raw) {
                         Ok(datagram) => datagram,
                         Err(error) => {
                             debug!(error = %error, "socks5 udp packet drop");
-                            continue;
+                            return;
                         }
                     };
                     for (datagram_from, datagram) in
@@ -981,8 +980,29 @@ where
                             &conn_log,
                         );
                     }
+                };
+                for idx in 0..count {
+                    let (n, from) = recv_batch[idx];
+                    dispatch_raw(&recv_bufs[idx][..n], from);
                 }
-                if count == recv_bufs.len() && recv_bufs.len() < SOCKS5_UDP_MAX_BATCH {
+                if recv_bufs.len() == 1 && count == 1 {
+                    // Only expand past the initial 1-buffer pool when a second
+                    // datagram is already queued on the socket (actual burst).
+                    match ingress.try_recv_from(&mut recv_bufs[0]) {
+                        Ok((n2, from2)) => {
+                            dispatch_raw(&recv_bufs[0][..n2], from2);
+                            let next_len = 4.min(SOCKS5_UDP_MAX_BATCH);
+                            recv_bufs.resize_with(next_len, || vec![0u8; 65535]);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(error) => {
+                            warn!(error = %error, "socks5 udp recv");
+                        }
+                    }
+                } else if recv_bufs.len() > 1
+                    && count == recv_bufs.len()
+                    && recv_bufs.len() < SOCKS5_UDP_MAX_BATCH
+                {
                     let next_len = (recv_bufs.len() * 4).min(SOCKS5_UDP_MAX_BATCH);
                     recv_bufs.resize_with(next_len, || vec![0u8; 65535]);
                 }

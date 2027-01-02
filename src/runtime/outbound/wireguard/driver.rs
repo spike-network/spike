@@ -681,7 +681,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
         Rebind {
             context: &'static str,
             error: io::Error,
-            retry_packet: Option<Vec<u8>>,
+            retry_packets: Vec<Vec<u8>>,
         },
         Refresh,
         Stop,
@@ -705,47 +705,54 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
     );
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut rebind_window = RebindWindow::default();
-    let mut pending_retry: Option<Vec<u8>> = None;
+    let mut pending_retry: Vec<Vec<u8>> = Vec::new();
 
     loop {
         let action = {
             let session = socket.session();
-            if let Some(packet) = pending_retry.take() {
-                match session.send_packet(&packet).await {
-                    Ok(_) => {
+            if !pending_retry.is_empty() {
+                let retry_batch = std::mem::take(&mut pending_retry);
+                let mut offset = 0usize;
+                while offset < retry_batch.len() {
+                    let (sent, error) = session.send_packets(&retry_batch[offset..]).await;
+                    if sent > 0 {
                         rebind_window.reset();
                         clear_peer_error(&runtime, peer);
                     }
-                    Err(error) => {
-                        record_peer_error(&runtime, peer, &error.to_string());
-                        match classify_udp_error(&error) {
-                            UdpErrorAction::Transient => {
-                                tracing::debug!(
-                                    peer,
-                                    %error,
-                                    "transient WireGuard endpoint send error after rebind"
-                                );
-                            }
-                            UdpErrorAction::Rebind => {
-                                if let Err(reason) = rebind_window.record_persistent_send_error(
-                                    tokio::time::Instant::now(),
-                                    &rebind_policy,
-                                    peer,
-                                    &error,
-                                ) {
-                                    incoming.send_error(peer, reason).await;
-                                    return;
-                                }
-                            }
-                            UdpErrorAction::Fatal => {
-                                incoming
-                                    .send_error(
-                                        peer,
-                                        format!("send WireGuard endpoint datagram: {error}"),
-                                    )
-                                    .await;
+                    offset += sent;
+                    let Some(error) = error else {
+                        break;
+                    };
+                    record_peer_error(&runtime, peer, &error.to_string());
+                    match classify_udp_error(&error) {
+                        UdpErrorAction::Transient => {
+                            tracing::debug!(
+                                peer,
+                                %error,
+                                "transient WireGuard endpoint send error after rebind"
+                            );
+                            offset += 1;
+                        }
+                        UdpErrorAction::Rebind => {
+                            if let Err(reason) = rebind_window.record_persistent_send_error(
+                                tokio::time::Instant::now(),
+                                &rebind_policy,
+                                peer,
+                                &error,
+                            ) {
+                                incoming.send_error(peer, reason).await;
                                 return;
                             }
+                            break;
+                        }
+                        UdpErrorAction::Fatal => {
+                            incoming
+                                .send_error(
+                                    peer,
+                                    format!("send WireGuard endpoint datagram: {error}"),
+                                )
+                                .await;
+                            return;
                         }
                     }
                 }
@@ -790,11 +797,11 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                                     offset += 1;
                                 }
                                 UdpErrorAction::Rebind => {
-                                    let retry_packet = send_batch.get(offset).cloned();
+                                    let retry_packets = send_batch[offset..].to_vec();
                                     loop_break = Some(LoopAction::Rebind {
                                         context: "send WireGuard endpoint datagram",
                                         error,
-                                        retry_packet,
+                                        retry_packets,
                                     });
                                     break;
                                 }
@@ -847,7 +854,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                                         break LoopAction::Rebind {
                                             context: "receive WireGuard endpoint datagram",
                                             error,
-                                            retry_packet: None,
+                                            retry_packets: Vec::new(),
                                         };
                                     }
                                     UdpErrorAction::Fatal => {
@@ -875,7 +882,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
             LoopAction::Rebind {
                 context,
                 error,
-                mut retry_packet,
+                mut retry_packets,
             } => {
                 rebind_window.prepare_recovery(tokio::time::Instant::now(), &rebind_policy);
 
@@ -901,11 +908,19 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                                 packet = outgoing.recv() => match packet {
                                     None => return,
                                     Some(PeerOutgoing::Packet(latest)) => {
-                                        if retry_packet
-                                            .as_ref()
-                                            .is_none_or(|existing| !is_handshake_packet(existing))
-                                        {
-                                            retry_packet = Some(latest);
+                                        if retry_packets.len() >= WG_SEND_BATCH {
+                                            if let Some(pos) = retry_packets
+                                                .iter()
+                                                .position(|existing| !is_handshake_packet(existing))
+                                            {
+                                                retry_packets.remove(pos);
+                                                retry_packets.push(latest);
+                                            } else if is_handshake_packet(&latest) {
+                                                retry_packets.remove(0);
+                                                retry_packets.push(latest);
+                                            }
+                                        } else {
+                                            retry_packets.push(latest);
                                         }
                                     }
                                     Some(PeerOutgoing::Learn(_) | PeerOutgoing::Transport(_)) => {}
@@ -930,7 +945,7 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                             if let Some(status) = status.peers.get_mut(peer) {
                                 status.transport_endpoint = updated.map(|value| value.to_string());
                             }
-                            pending_retry = retry_packet;
+                            pending_retry = retry_packets;
                             break;
                         }
                         Err(rebind_error) => {

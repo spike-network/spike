@@ -298,7 +298,7 @@ async fn run_manager<S: CaptureSnapshot>(
         .port();
     tracing::info!("Linux TPROXY UDP session manager started");
 
-    let outcome = loop {
+    let outcome = 'manager: loop {
         tokio::select! {
             biased;
             command = commands.recv() => {
@@ -307,7 +307,7 @@ async fn run_manager<S: CaptureSnapshot>(
                         accepting = false;
                         let _ = acknowledge.send(());
                     }
-                    Some(ManagerCommand::Shutdown) | None => break Ok(()),
+                    Some(ManagerCommand::Shutdown) | None => break 'manager Ok(()),
                 }
             }
             _ = maintenance.tick(), if sessions.has_state() => sessions.maintain(),
@@ -335,7 +335,7 @@ async fn run_manager<S: CaptureSnapshot>(
                         }
                         TproxyRecvErrorAction::Abort => {
                             tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
-                            break Err(error);
+                            break 'manager Err(error);
                         }
                     }
                 }
@@ -369,7 +369,7 @@ async fn run_manager<S: CaptureSnapshot>(
                                     }
                                     TproxyRecvErrorAction::Abort => {
                                         tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
-                                        break;
+                                        break 'manager Err(error);
                                     }
                                 }
                             }
@@ -424,6 +424,7 @@ async fn run_manager<S: CaptureSnapshot>(
                                     }
                                     TproxyRecvErrorAction::Abort => {
                                         tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                                        break 'manager Err(error);
                                     }
                                 }
                             }
