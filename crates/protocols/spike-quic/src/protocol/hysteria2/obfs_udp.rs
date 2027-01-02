@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskContext, Poll};
 
 pub(super) const SALAMANDER_OVERHEAD: u16 = 8;
@@ -100,6 +101,7 @@ pub(super) struct ObfsUdp {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
     key: Option<SalamanderKey>,
     gecko: bool,
+    has_queued: AtomicBool,
     write_q: std::sync::Mutex<VecDeque<QueuedObfsTransmit>>,
     pub(super) send_scratch: std::sync::Mutex<Vec<u8>>,
     pub(super) recv: std::sync::Mutex<ObfsRecvState>,
@@ -171,6 +173,7 @@ impl ObfsUdp {
             inner,
             key,
             gecko,
+            has_queued: AtomicBool::new(false),
             write_q: std::sync::Mutex::new(VecDeque::new()),
             send_scratch: std::sync::Mutex::new(Vec::new()),
             recv: std::sync::Mutex::new(ObfsRecvState::new()),
@@ -178,6 +181,9 @@ impl ObfsUdp {
     }
 
     pub(super) fn has_queued_writes(&self) -> std::io::Result<bool> {
+        if !self.has_queued.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         Ok(!self
             .write_q
             .lock()
@@ -186,13 +192,20 @@ impl ObfsUdp {
     }
 
     fn flush_write_q(&self) -> std::io::Result<()> {
+        if !self.has_queued.load(Ordering::Acquire) {
+            return Ok(());
+        }
         loop {
             let next = {
                 let mut q = self
                     .write_q
                     .lock()
                     .map_err(|_| std::io::Error::other("obfs q lock"))?;
-                q.pop_front()
+                let next = q.pop_front();
+                if next.is_none() {
+                    self.has_queued.store(false, Ordering::Release);
+                }
+                next
             };
             let Some(next) = next else {
                 break;
@@ -212,6 +225,7 @@ impl ObfsUdp {
                         .lock()
                         .map_err(|_| std::io::Error::other("obfs q lock"))?;
                     q.push_front(next);
+                    self.has_queued.store(true, Ordering::Release);
                     return Err(e);
                 }
                 Err(e) => return Err(e),
@@ -317,10 +331,14 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
             self.inner.try_send(&first_transmit)?;
         }
         if !queued.is_empty() {
-            self.write_q
-                .lock()
-                .map_err(|_| std::io::Error::other("obfs q lock"))?
-                .append(&mut queued);
+            {
+                let mut q = self
+                    .write_q
+                    .lock()
+                    .map_err(|_| std::io::Error::other("obfs q lock"))?;
+                q.append(&mut queued);
+                self.has_queued.store(true, Ordering::Release);
+            }
             // Segment/fragment 0 was already sent on the wire. Returning
             // WouldBlock here would make Quinn duplicate-transmit segment 0;
             // keep remaining fragments queued (or let QUIC recover) and swallow
@@ -372,6 +390,11 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
             return Poll::Ready(Ok(delivered));
         }
 
+        let headroom = self
+            .inner
+            .max_receive_segments()
+            .saturating_mul((SALAMANDER_OVERHEAD + GECKO_HEADER_OVERHEAD) as usize)
+            .max(OBFS_RECV_HEADROOM);
         if scratch_bufs.len() < cap {
             scratch_bufs.resize_with(cap, Vec::new);
         }
@@ -379,7 +402,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
             scratch_meta.resize(cap, quinn::udp::RecvMeta::default());
         }
         for (scratch, dst) in scratch_bufs[..cap].iter_mut().zip(&bufs[..cap]) {
-            let needed = dst.len().saturating_add(OBFS_RECV_HEADROOM);
+            let needed = dst.len().saturating_add(headroom);
             if scratch.len() < needed {
                 scratch.resize(needed, 0);
             }
@@ -395,7 +418,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                     .zip(scratch_bufs[..cap].iter_mut())
                     .zip(&bufs[..cap])
                 {
-                    let needed = dst.len().saturating_add(OBFS_RECV_HEADROOM);
+                    let needed = dst.len().saturating_add(headroom);
                     *slot = std::io::IoSliceMut::new(&mut scratch[..needed]);
                 }
                 self.inner
@@ -405,7 +428,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                     .iter_mut()
                     .zip(&bufs[..cap])
                     .map(|(scratch, dst)| {
-                        let needed = dst.len().saturating_add(OBFS_RECV_HEADROOM);
+                        let needed = dst.len().saturating_add(headroom);
                         std::io::IoSliceMut::new(&mut scratch[..needed])
                     })
                     .collect();
@@ -419,7 +442,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
                     let count = n.min(cap);
                     for i in 0..count {
                         let src_meta = scratch_meta[i];
-                        let slot_limit = bufs[i].len().saturating_add(OBFS_RECV_HEADROOM);
+                        let slot_limit = bufs[i].len().saturating_add(headroom);
                         let got = src_meta.len.min(slot_limit).min(scratch_bufs[i].len());
                         if got == 0 {
                             continue;
@@ -523,7 +546,7 @@ impl quinn::AsyncUdpSocket for ObfsUdp {
     }
 
     fn max_receive_segments(&self) -> usize {
-        1
+        self.inner.max_receive_segments()
     }
 
     fn may_fragment(&self) -> bool {

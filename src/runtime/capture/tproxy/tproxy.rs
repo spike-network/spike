@@ -469,7 +469,8 @@ impl TproxyListeners {
 }
 
 pub(crate) use crate::runtime::dns::tproxy_socket::{
-    TproxyUdpDatagram, TproxyUdpReplyPool, recv_tproxy_udp, try_recv_tproxy_udp,
+    TPROXY_UDP_RECV_BATCH_SIZE, TproxyUdpDatagram, TproxyUdpRecvBatch, TproxyUdpReplyPool,
+    recv_tproxy_udp_batch, try_recv_tproxy_udp_batch,
 };
 #[cfg(target_os = "linux")]
 use crate::runtime::dns::tproxy_socket::{bind_transparent_tcp, bind_transparent_udp};

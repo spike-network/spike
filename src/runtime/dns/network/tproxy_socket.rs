@@ -34,36 +34,67 @@ pub(crate) struct TproxyUdpDatagram {
     pub(crate) payload: Vec<u8>,
 }
 
-pub(crate) async fn recv_tproxy_udp(
+pub(crate) const TPROXY_UDP_RECV_BATCH_SIZE: usize = 32;
+
+pub(crate) struct TproxyUdpRecvBatch {
+    #[cfg(target_os = "linux")]
+    payloads: Vec<Vec<u8>>,
+    #[cfg(not(target_os = "linux"))]
+    _private: (),
+}
+
+impl TproxyUdpRecvBatch {
+    pub(crate) fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                payloads: vec![vec![0_u8; u16::MAX as usize]; TPROXY_UDP_RECV_BATCH_SIZE],
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self { _private: () }
+        }
+    }
+}
+
+pub(crate) async fn recv_tproxy_udp_batch(
     socket: &UdpSocket,
-    scratch: &mut [u8],
+    batch: &mut TproxyUdpRecvBatch,
     listener_port: u16,
-) -> Result<TproxyUdpDatagram> {
+    out: &mut Vec<std::io::Result<TproxyUdpDatagram>>,
+) -> Result<usize> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (socket, scratch, listener_port);
+        let _ = (socket, batch, listener_port, out);
         bail!("TPROXY UDP is supported only on Linux");
     }
     #[cfg(target_os = "linux")]
     {
-        let datagram = socket
+        let count = socket
             .async_io(Interest::READABLE, || {
-                recv_tproxy_udp_now(socket.as_raw_fd(), scratch, listener_port)
+                recv_tproxy_udp_batch_now(
+                    socket.as_raw_fd(),
+                    &mut batch.payloads,
+                    listener_port,
+                    out,
+                )
             })
             .await
-            .context("receive transparent UDP datagram")?;
-        Ok(datagram)
+            .context("receive transparent UDP datagram batch")?;
+        Ok(count)
     }
 }
 
-pub(crate) fn try_recv_tproxy_udp(
+pub(crate) fn try_recv_tproxy_udp_batch(
     socket: &UdpSocket,
-    scratch: &mut [u8],
+    batch: &mut TproxyUdpRecvBatch,
     listener_port: u16,
-) -> std::io::Result<TproxyUdpDatagram> {
+    out: &mut Vec<std::io::Result<TproxyUdpDatagram>>,
+) -> std::io::Result<usize> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (socket, scratch, listener_port);
+        let _ = (socket, batch, listener_port, out);
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "TPROXY UDP is supported only on Linux",
@@ -72,9 +103,24 @@ pub(crate) fn try_recv_tproxy_udp(
     #[cfg(target_os = "linux")]
     {
         socket.try_io(Interest::READABLE, || {
-            recv_tproxy_udp_now(socket.as_raw_fd(), scratch, listener_port)
+            recv_tproxy_udp_batch_now(socket.as_raw_fd(), &mut batch.payloads, listener_port, out)
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn recv_tproxy_udp(
+    socket: &UdpSocket,
+    scratch: &mut [u8],
+    listener_port: u16,
+) -> Result<TproxyUdpDatagram> {
+    let datagram = socket
+        .async_io(Interest::READABLE, || {
+            recv_tproxy_udp_now(socket.as_raw_fd(), scratch, listener_port)
+        })
+        .await
+        .context("receive transparent UDP datagram")?;
+    Ok(datagram)
 }
 
 pub(crate) struct TproxyUdpReplySocket {
@@ -607,6 +653,68 @@ pub(crate) fn set_bool_socket_option(
 }
 
 #[cfg(target_os = "linux")]
+fn recv_tproxy_udp_batch_now(
+    fd: std::os::fd::RawFd,
+    payloads: &mut [Vec<u8>],
+    local_port: u16,
+    out: &mut Vec<std::io::Result<TproxyUdpDatagram>>,
+) -> std::io::Result<usize> {
+    let count = payloads.len().min(TPROXY_UDP_RECV_BATCH_SIZE);
+    if count == 0 {
+        out.clear();
+        return Ok(0);
+    }
+    // SAFETY: zeroed sockaddr_storage and mmsghdr arrays are valid before setup.
+    let mut sources: [libc::sockaddr_storage; TPROXY_UDP_RECV_BATCH_SIZE] =
+        unsafe { std::mem::zeroed() };
+    let mut controls = [[0_usize; 32]; TPROXY_UDP_RECV_BATCH_SIZE];
+    let mut iovecs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; TPROXY_UDP_RECV_BATCH_SIZE];
+    let mut headers: [libc::mmsghdr; TPROXY_UDP_RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    for i in 0..count {
+        iovecs[i] = libc::iovec {
+            iov_base: payloads[i].as_mut_ptr().cast(),
+            iov_len: payloads[i].len(),
+        };
+        let hdr = &mut headers[i].msg_hdr;
+        hdr.msg_name = (&raw mut sources[i]).cast();
+        hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        hdr.msg_iov = &raw mut iovecs[i];
+        hdr.msg_iovlen = 1 as _;
+        hdr.msg_control = controls[i].as_mut_ptr().cast();
+        hdr.msg_controllen = std::mem::size_of_val(&controls[i]) as _;
+    }
+    // SAFETY: all arrays live for the duration of recvmmsg and hold at least
+    // `count` initialized entries.
+    let received = unsafe {
+        libc::recvmmsg(
+            fd,
+            headers.as_mut_ptr(),
+            count as libc::c_uint,
+            libc::MSG_DONTWAIT as _,
+            std::ptr::null_mut(),
+        )
+    };
+    if received < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let received = received as usize;
+    out.clear();
+    for i in 0..received {
+        out.push(parse_tproxy_msghdr(
+            &headers[i].msg_hdr,
+            headers[i].msg_len as usize,
+            sources[i],
+            &payloads[i],
+            local_port,
+        ));
+    }
+    Ok(received)
+}
+
+#[cfg(target_os = "linux")]
 fn recv_tproxy_udp_now(
     fd: std::os::fd::RawFd,
     payload: &mut [u8],
@@ -622,30 +730,15 @@ fn recv_tproxy_udp_now(
     message.msg_name = source.as_mut_ptr().cast();
     message.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     message.msg_iov = &raw mut iovec;
-    message.msg_iovlen = 1;
+    message.msg_iovlen = 1 as _;
     message.msg_control = control.as_mut_ptr().cast();
-    #[cfg(target_env = "musl")]
-    {
-        message.msg_controllen = std::mem::size_of_val(&control)
-            .try_into()
-            .expect("fixed transparent UDP control buffer fits socklen_t");
-    }
-    #[cfg(not(target_env = "musl"))]
-    {
-        message.msg_controllen = std::mem::size_of_val(&control);
-    }
+    message.msg_controllen = std::mem::size_of_val(&control) as _;
 
     // SAFETY: message points to initialized writable buffers that remain live
     // for the duration of recvmsg; fd belongs to the registered UDP socket.
     let read = unsafe { libc::recvmsg(fd, &raw mut message, 0) };
     if read < 0 {
         return Err(std::io::Error::last_os_error());
-    }
-    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "transparent UDP datagram or original-destination metadata was truncated",
-        ));
     }
     let read = usize::try_from(read).map_err(|_| {
         std::io::Error::new(
@@ -654,14 +747,33 @@ fn recv_tproxy_udp_now(
         )
     })?;
     // SAFETY: recvmsg initialized msg_name up to msg_namelen on success.
-    let source = unsafe { sockaddr_storage(source.assume_init(), message.msg_namelen)? };
+    let source = unsafe { source.assume_init() };
+    parse_tproxy_msghdr(&message, read, source, payload, local_port)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_tproxy_msghdr(
+    message: &libc::msghdr,
+    read: usize,
+    source: libc::sockaddr_storage,
+    payload: &[u8],
+    local_port: u16,
+) -> std::io::Result<TproxyUdpDatagram> {
+    if message.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transparent UDP datagram or original-destination metadata was truncated",
+        ));
+    }
+    // SAFETY: recvmsg/recvmmsg initialized msg_name up to msg_namelen on success.
+    let source = unsafe { sockaddr_storage(source, message.msg_namelen)? };
     let mut destination = None;
     let mut local_destination = None;
     let mut ingress_interface = 0;
-    // SAFETY: recvmsg populated the control buffer and its recorded length;
+    // SAFETY: kernel populated the control buffer and its recorded length;
     // CMSG_* walks only headers within that buffer.
     unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+        let mut header = libc::CMSG_FIRSTHDR(message);
         while !header.is_null() {
             match ((*header).cmsg_level, (*header).cmsg_type) {
                 (libc::IPPROTO_IP, libc::IP_ORIGDSTADDR)
@@ -720,7 +832,7 @@ fn recv_tproxy_udp_now(
                 }
                 _ => {}
             }
-            header = libc::CMSG_NXTHDR(&raw const message, header);
+            header = libc::CMSG_NXTHDR(message, header);
         }
     }
     let destination = destination.ok_or_else(|| {

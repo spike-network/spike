@@ -296,6 +296,10 @@ impl PeerReceiver {
             }
         }
     }
+
+    fn try_recv_packet(&mut self) -> Option<Vec<u8>> {
+        self.packets.try_recv().ok()
+    }
 }
 
 fn peer_channel(packet_capacity: usize) -> (PeerSender, PeerReceiver) {

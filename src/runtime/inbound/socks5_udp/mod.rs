@@ -908,12 +908,16 @@ where
     let local = sock.local_addr()?;
     info!(%peer, %local, "SOCKS5 UDP ASSOCIATE ready");
 
+    const SOCKS5_UDP_MAX_BATCH: usize = 16;
     let sock = Arc::new(sock);
     let metrics = engine.runtime_metrics();
     let ingress = metrics.meter_udp_socket(&sock);
     let mut control = control_tcp;
     let mut ctrl_buf = [0u8; 1];
-    let mut buf = vec![0u8; 65535];
+    // Start with a single 64 KiB buffer for idle/low-rate associations and grow
+    // lazily up to SOCKS5_UDP_MAX_BATCH only when packets arrive in bursts.
+    let mut recv_bufs = vec![vec![0u8; 65535]];
+    let mut recv_batch: Vec<(usize, SocketAddr)> = Vec::with_capacity(SOCKS5_UDP_MAX_BATCH);
     let mut client_source = (requested_udp_port != 0)
         .then(|| SocketAddr::new(peer.ip().to_canonical(), requested_udp_port));
     let mut state = AssociationRuntimeState::default();
@@ -943,29 +947,44 @@ where
                     state.dispatch_datagram(&sock, from, datagram, &ctx, &engine, &conn_log);
                 }
             }
-            r = ingress.recv_from(&mut buf) => {
-                let (n, from) = match r {
+            r = ingress.recv_from_batch(&mut recv_bufs, &mut recv_batch) => {
+                let count = match r {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(error = %e, "socks5 udp recv");
                         continue;
                     }
                 };
-                if !bind_udp_source(peer, &mut client_source, from) {
-                    warn!(%peer, %from, "drop UDP packet outside SOCKS5 association");
-                    continue;
-                }
-                ctx.activity.mark();
-                let datagram = match ParsedSocks5Datagram::parse_slice(&buf[..n]) {
-                    Ok(datagram) => datagram,
-                    Err(error) => {
-                        debug!(error = %error, "socks5 udp packet drop");
+                for idx in 0..count {
+                    let (n, from) = recv_batch[idx];
+                    if !bind_udp_source(peer, &mut client_source, from) {
+                        warn!(%peer, %from, "drop UDP packet outside SOCKS5 association");
                         continue;
                     }
-                };
-                for (datagram_from, datagram) in quic_hellos.admit(&ctx.http_inspect, from, datagram)
-                {
-                    state.dispatch_datagram(&sock, datagram_from, datagram, &ctx, &engine, &conn_log);
+                    ctx.activity.mark();
+                    let datagram = match ParsedSocks5Datagram::parse_slice(&recv_bufs[idx][..n]) {
+                        Ok(datagram) => datagram,
+                        Err(error) => {
+                            debug!(error = %error, "socks5 udp packet drop");
+                            continue;
+                        }
+                    };
+                    for (datagram_from, datagram) in
+                        quic_hellos.admit(&ctx.http_inspect, from, datagram)
+                    {
+                        state.dispatch_datagram(
+                            &sock,
+                            datagram_from,
+                            datagram,
+                            &ctx,
+                            &engine,
+                            &conn_log,
+                        );
+                    }
+                }
+                if count == recv_bufs.len() && recv_bufs.len() < SOCKS5_UDP_MAX_BATCH {
+                    let next_len = (recv_bufs.len() * 4).min(SOCKS5_UDP_MAX_BATCH);
+                    recv_bufs.resize_with(next_len, || vec![0u8; 65535]);
                 }
             }
         }

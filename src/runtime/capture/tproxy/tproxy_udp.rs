@@ -3,7 +3,8 @@
 
 use crate::runtime::capture::CaptureSnapshot;
 use crate::runtime::capture::tproxy::{
-    TproxyUdpDatagram, TproxyUdpReplyPool, recv_tproxy_udp, try_recv_tproxy_udp,
+    TPROXY_UDP_RECV_BATCH_SIZE, TproxyUdpDatagram, TproxyUdpRecvBatch, TproxyUdpReplyPool,
+    recv_tproxy_udp_batch, try_recv_tproxy_udp_batch,
 };
 use crate::runtime::capture::udp_session_table::{
     CLOSED_SESSION_PRUNE_INTERVAL, TransparentUdpCapture, TransparentUdpFlow,
@@ -110,7 +111,7 @@ impl TproxyUdpRuntime {
     }
 }
 
-const TPROXY_UDP_READ_BATCH: usize = 64;
+const TPROXY_UDP_BATCH_ROUNDS: usize = 2;
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
@@ -283,7 +284,8 @@ async fn run_manager<S: CaptureSnapshot>(
     let mut maintenance = tokio::time::interval(CLOSED_SESSION_PRUNE_INTERVAL);
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut accepting = true;
-    let mut recv_buf = vec![0_u8; u16::MAX as usize];
+    let mut recv_batch = TproxyUdpRecvBatch::new();
+    let mut received = Vec::with_capacity(TPROXY_UDP_RECV_BATCH_SIZE);
     let mut consecutive_recv_errors = 0_u32;
     let mut recv_backing_off = false;
     let recv_backoff = tokio::time::sleep(Duration::ZERO);
@@ -313,118 +315,122 @@ async fn run_manager<S: CaptureSnapshot>(
             _ = &mut recv_backoff, if recv_backing_off => {
                 recv_backing_off = false;
             }
-            datagram = recv_tproxy_udp(&socket, &mut recv_buf, listener_port), if accepting && !recv_backing_off => {
-                let datagram = match datagram {
-                    Ok(datagram) => {
-                        consecutive_recv_errors = 0;
-                        datagram
-                    }
-                    Err(error) => {
-                        match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
-                            TproxyRecvErrorAction::Continue => {
-                                tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
-                                continue;
-                            }
-                            TproxyRecvErrorAction::Backoff(delay) => {
-                                tracing::warn!(
-                                    error = %error,
-                                    consecutive_errors = consecutive_recv_errors,
-                                    backoff_ms = delay.as_millis(),
-                                    "TPROXY UDP recv failed; backing off"
-                                );
-                                recv_backoff.as_mut().reset(tokio::time::Instant::now() + delay);
-                                recv_backing_off = true;
-                                continue;
-                            }
-                            TproxyRecvErrorAction::Abort => {
-                                tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
-                                break Err(error);
-                            }
+            batch_res = recv_tproxy_udp_batch(&socket, &mut recv_batch, listener_port, &mut received), if accepting && !recv_backing_off => {
+                if let Err(error) = batch_res {
+                    match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
+                        TproxyRecvErrorAction::Continue => {
+                            tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
+                            continue;
+                        }
+                        TproxyRecvErrorAction::Backoff(delay) => {
+                            tracing::warn!(
+                                error = %error,
+                                consecutive_errors = consecutive_recv_errors,
+                                backoff_ms = delay.as_millis(),
+                                "TPROXY UDP recv failed; backing off"
+                            );
+                            recv_backoff.as_mut().reset(tokio::time::Instant::now() + delay);
+                            recv_backing_off = true;
+                            continue;
+                        }
+                        TproxyRecvErrorAction::Abort => {
+                            tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                            break Err(error);
                         }
                     }
-                };
+                }
                 let snapshot = state.load_full();
-                #[cfg(target_os = "linux")]
-                dispatch_tproxy_datagram(
-                    datagram,
-                    &snapshot,
-                    &traffic,
-                    &dns_permits,
-                    &reply_pool,
-                    &mut sessions,
-                    &conn_log,
-                    &semaphore,
-                    idle_timeout,
-                );
-                #[cfg(not(target_os = "linux"))]
-                dispatch_tproxy_datagram(
-                    datagram,
-                    &snapshot,
-                    &dns_permits,
-                    &reply_pool,
-                    &mut sessions,
-                    &conn_log,
-                    &semaphore,
-                    idle_timeout,
-                );
-                // Drain ready bursts without re-entering tokio::select! or reloading
-                // the snapshot on every datagram.
-                for _ in 1..TPROXY_UDP_READ_BATCH {
-                    tokio::task::consume_budget().await;
-                    match try_recv_tproxy_udp(&socket, &mut recv_buf, listener_port) {
-                        Ok(next) => {
-                            consecutive_recv_errors = 0;
-                            #[cfg(target_os = "linux")]
-                            dispatch_tproxy_datagram(
-                                next,
-                                &snapshot,
-                                &traffic,
-                                &dns_permits,
-                                &reply_pool,
-                                &mut sessions,
-                                &conn_log,
-                                &semaphore,
-                                idle_timeout,
-                            );
-                            #[cfg(not(target_os = "linux"))]
-                            dispatch_tproxy_datagram(
-                                next,
-                                &snapshot,
-                                &dns_permits,
-                                &reply_pool,
-                                &mut sessions,
-                                &conn_log,
-                                &semaphore,
-                                idle_timeout,
-                            );
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(error) => {
-                            let error = anyhow::Error::new(error);
-                            match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
-                                TproxyRecvErrorAction::Continue => {
-                                    tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
-                                    continue;
-                                }
-                                TproxyRecvErrorAction::Backoff(delay) => {
-                                    tracing::warn!(
-                                        error = %error,
-                                        consecutive_errors = consecutive_recv_errors,
-                                        backoff_ms = delay.as_millis(),
-                                        "TPROXY UDP recv failed; backing off"
-                                    );
-                                    recv_backoff
-                                        .as_mut()
-                                        .reset(tokio::time::Instant::now() + delay);
-                                    recv_backing_off = true;
-                                    break;
-                                }
-                                TproxyRecvErrorAction::Abort => {
-                                    tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
-                                    break;
+                for round in 0..TPROXY_UDP_BATCH_ROUNDS {
+                    if round > 0 {
+                        tokio::task::consume_budget().await;
+                        match try_recv_tproxy_udp_batch(&socket, &mut recv_batch, listener_port, &mut received) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => {
+                                let error = anyhow::Error::new(error);
+                                match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
+                                    TproxyRecvErrorAction::Continue => {
+                                        tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
+                                        continue;
+                                    }
+                                    TproxyRecvErrorAction::Backoff(delay) => {
+                                        tracing::warn!(
+                                            error = %error,
+                                            consecutive_errors = consecutive_recv_errors,
+                                            backoff_ms = delay.as_millis(),
+                                            "TPROXY UDP recv failed; backing off"
+                                        );
+                                        recv_backoff
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + delay);
+                                        recv_backing_off = true;
+                                        break;
+                                    }
+                                    TproxyRecvErrorAction::Abort => {
+                                        tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                                        break;
+                                    }
                                 }
                             }
                         }
+                    }
+                    let got = received.len();
+                    for item in received.drain(..) {
+                        match item {
+                            Ok(datagram) => {
+                                consecutive_recv_errors = 0;
+                                #[cfg(target_os = "linux")]
+                                dispatch_tproxy_datagram(
+                                    datagram,
+                                    &snapshot,
+                                    &traffic,
+                                    &dns_permits,
+                                    &reply_pool,
+                                    &mut sessions,
+                                    &conn_log,
+                                    &semaphore,
+                                    idle_timeout,
+                                );
+                                #[cfg(not(target_os = "linux"))]
+                                dispatch_tproxy_datagram(
+                                    datagram,
+                                    &snapshot,
+                                    &dns_permits,
+                                    &reply_pool,
+                                    &mut sessions,
+                                    &conn_log,
+                                    &semaphore,
+                                    idle_timeout,
+                                );
+                            }
+                            Err(error) => {
+                                let error = anyhow::Error::new(error);
+                                match classify_tproxy_recv_error(&error, &mut consecutive_recv_errors) {
+                                    TproxyRecvErrorAction::Continue => {
+                                        tracing::debug!(error = %error, "dropping malformed TPROXY UDP datagram");
+                                    }
+                                    TproxyRecvErrorAction::Backoff(delay) => {
+                                        tracing::warn!(
+                                            error = %error,
+                                            consecutive_errors = consecutive_recv_errors,
+                                            backoff_ms = delay.as_millis(),
+                                            "TPROXY UDP recv failed; backing off"
+                                        );
+                                        recv_backoff
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + delay);
+                                        recv_backing_off = true;
+                                    }
+                                    TproxyRecvErrorAction::Abort => {
+                                        tracing::error!(error = %error, "permanent TPROXY UDP recv failure; stopping manager");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if got < TPROXY_UDP_RECV_BATCH_SIZE || recv_backing_off {
+                        break;
                     }
                 }
             }

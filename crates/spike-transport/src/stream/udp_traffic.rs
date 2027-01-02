@@ -365,6 +365,238 @@ impl MeteredUdpSocket<'_> {
         self.traffic.received(None, bytes);
         Ok((bytes, source))
     }
+
+    /// Receive up to `buffers.len()` datagrams in one readiness wake.
+    /// Uses `recvmmsg(2)` on Linux and nonblocking draining elsewhere.
+    pub async fn recv_from_batch(
+        &self,
+        buffers: &mut [Vec<u8>],
+        out: &mut Vec<(usize, SocketAddr)>,
+    ) -> io::Result<usize> {
+        loop {
+            self.readable().await?;
+            match self.try_recv_from_batch(buffers, out) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
+    }
+
+    pub fn try_recv_from_batch(
+        &self,
+        buffers: &mut [Vec<u8>],
+        out: &mut Vec<(usize, SocketAddr)>,
+    ) -> io::Result<usize> {
+        out.clear();
+        if buffers.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(receiver) = &self.receiver {
+                let mut raw = Vec::with_capacity(buffers.len().min(32));
+                receiver.try_recv_from_batch_interface_names(buffers, &mut raw)?;
+                for (bytes, source, interface) in raw {
+                    self.traffic.received(interface.as_deref(), bytes);
+                    out.push((bytes, source));
+                }
+                return Ok(out.len());
+            }
+            let received = self.socket.try_io(tokio::io::Interest::READABLE, || {
+                recvmmsg_plain(self.socket, buffers, out)
+            })?;
+            let mut total = 0usize;
+            for &(bytes, _) in out.iter() {
+                total = total.saturating_add(bytes);
+            }
+            if total > 0 {
+                self.traffic.received(None, total);
+            }
+            return Ok(received);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for buf in buffers.iter_mut() {
+                match self.try_recv_from(buf) {
+                    Ok(item) => out.push(item),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && !out.is_empty() => {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(out.len())
+        }
+    }
+
+    /// Send up to `packets.len()` datagrams on a connected UDP socket.
+    /// Uses `sendmmsg(2)` on Linux and nonblocking sends elsewhere.
+    pub async fn send_batch(&self, packets: &[Vec<u8>]) -> io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+        if packets.len() == 1 {
+            self.send(&packets[0]).await?;
+            return Ok(1);
+        }
+        loop {
+            self.socket.writable().await?;
+            match self.try_send_batch(packets) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
+    }
+
+    pub fn try_send_batch(&self, packets: &[Vec<u8>]) -> io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (sent_count, total_bytes) =
+                self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+                    sendmmsg_connected(self.socket, packets)
+                })?;
+            if total_bytes > 0 {
+                self.sent(None, total_bytes);
+            }
+            return Ok(sent_count);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut sent_count = 0usize;
+            let mut total_bytes = 0usize;
+            for packet in packets {
+                match self.socket.try_send(packet) {
+                    Ok(bytes) => {
+                        sent_count += 1;
+                        total_bytes = total_bytes.saturating_add(bytes);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent_count > 0 => {
+                        break;
+                    }
+                    Err(error) => {
+                        if total_bytes > 0 {
+                            self.sent(None, total_bytes);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if total_bytes > 0 {
+                self.sent(None, total_bytes);
+            }
+            Ok(sent_count)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recvmmsg_plain(
+    socket: &UdpSocket,
+    buffers: &mut [Vec<u8>],
+    out: &mut Vec<(usize, SocketAddr)>,
+) -> io::Result<usize> {
+    use socket2::{SockAddr, SockAddrStorage};
+    use std::os::fd::AsRawFd;
+
+    const MAX_BATCH: usize = 32;
+    let count = buffers.len().min(MAX_BATCH);
+    if count == 0 {
+        return Ok(0);
+    }
+    let mut sources: [SockAddrStorage; MAX_BATCH] =
+        std::array::from_fn(|_| SockAddrStorage::zeroed());
+    let mut iovecs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; MAX_BATCH];
+    // SAFETY: all-zero mmsghdr is valid before initializing fields.
+    let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    for i in 0..count {
+        iovecs[i] = libc::iovec {
+            iov_base: buffers[i].as_mut_ptr().cast(),
+            iov_len: buffers[i].len(),
+        };
+        let hdr = &mut headers[i].msg_hdr;
+        hdr.msg_name = (&mut sources[i] as *mut SockAddrStorage).cast();
+        hdr.msg_namelen = sources[i].size_of();
+        hdr.msg_iov = &mut iovecs[i];
+        hdr.msg_iovlen = 1 as _;
+    }
+    // SAFETY: all arrays live for the duration of recvmmsg and hold at least
+    // `count` initialized entries.
+    let received = unsafe {
+        libc::recvmmsg(
+            socket.as_raw_fd(),
+            headers.as_mut_ptr(),
+            count as libc::c_uint,
+            libc::MSG_DONTWAIT as _,
+            std::ptr::null_mut(),
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let received = received as usize;
+    out.clear();
+    for i in 0..received {
+        let hdr = &headers[i].msg_hdr;
+        let bytes = headers[i].msg_len as usize;
+        let source_storage = std::mem::replace(&mut sources[i], SockAddrStorage::zeroed());
+        // SAFETY: recvmmsg populated source sockaddr up to msg_namelen.
+        if let Some(source) =
+            (unsafe { SockAddr::new(source_storage, hdr.msg_namelen) }).as_socket()
+        {
+            out.push((bytes, source));
+        }
+    }
+    Ok(out.len())
+}
+
+#[cfg(target_os = "linux")]
+fn sendmmsg_connected(socket: &UdpSocket, packets: &[Vec<u8>]) -> io::Result<(usize, usize)> {
+    use std::os::fd::AsRawFd;
+
+    const MAX_BATCH: usize = 32;
+    let count = packets.len().min(MAX_BATCH);
+    if count == 0 {
+        return Ok((0, 0));
+    }
+    let mut iovecs = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 0,
+    }; MAX_BATCH];
+    // SAFETY: all-zero mmsghdr is valid before initializing fields.
+    let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    for i in 0..count {
+        iovecs[i] = libc::iovec {
+            iov_base: packets[i].as_ptr().cast_mut().cast(),
+            iov_len: packets[i].len(),
+        };
+        let hdr = &mut headers[i].msg_hdr;
+        hdr.msg_iov = &mut iovecs[i];
+        hdr.msg_iovlen = 1 as _;
+    }
+    // SAFETY: all arrays and packet slices live for the duration of sendmmsg.
+    let sent = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            headers.as_mut_ptr(),
+            count as libc::c_uint,
+            libc::MSG_DONTWAIT as _,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sent = sent as usize;
+    let mut total_bytes = 0usize;
+    for header in &headers[..sent] {
+        total_bytes = total_bytes.saturating_add(header.msg_len as usize);
+    }
+    Ok((sent, total_bytes))
 }
 
 #[cfg(test)]

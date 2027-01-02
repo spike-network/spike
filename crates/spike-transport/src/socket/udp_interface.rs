@@ -75,6 +75,17 @@ impl<'a> UdpInterfaceReceiver<'a> {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_recv_from_batch_interface_names(
+        &self,
+        buffers: &mut [Vec<u8>],
+        out: &mut Vec<(usize, SocketAddr, Option<std::sync::Arc<str>>)>,
+    ) -> io::Result<usize> {
+        self.socket.try_io(tokio::io::Interest::READABLE, || {
+            native::receive_batch_interface_names(self.socket, buffers, out)
+        })
+    }
+
     /// Borrow a socket already prepared by `new`, without repeating setsockopt.
     /// Socket options remain enabled when the preparing receiver is dropped.
     pub fn try_recv_from_prepared(
@@ -156,6 +167,89 @@ mod native {
                 .flatten()
         });
         Ok((raw.bytes, raw.source, interface))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn receive_batch_interface_names(
+        socket: &UdpSocket,
+        buffers: &mut [Vec<u8>],
+        out: &mut Vec<(usize, SocketAddr, Option<std::sync::Arc<str>>)>,
+    ) -> io::Result<usize> {
+        const MAX_BATCH: usize = 32;
+        let count = buffers.len().min(MAX_BATCH);
+        if count == 0 {
+            return Ok(0);
+        }
+        let mut sources: [SockAddrStorage; MAX_BATCH] =
+            std::array::from_fn(|_| SockAddrStorage::zeroed());
+        let mut controls = [[0_usize; 32]; MAX_BATCH];
+        let mut iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; MAX_BATCH];
+        // SAFETY: all-zero mmsghdr is valid before initializing fields.
+        let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+        for i in 0..count {
+            iovecs[i] = libc::iovec {
+                iov_base: buffers[i].as_mut_ptr().cast(),
+                iov_len: buffers[i].len(),
+            };
+            let hdr = &mut headers[i].msg_hdr;
+            hdr.msg_name = (&mut sources[i] as *mut SockAddrStorage).cast();
+            hdr.msg_namelen = sources[i].size_of();
+            hdr.msg_iov = &mut iovecs[i];
+            hdr.msg_iovlen = 1 as _;
+            hdr.msg_control = controls[i].as_mut_ptr().cast();
+            hdr.msg_controllen = size_of_val(&controls[i]) as _;
+        }
+        // SAFETY: all arrays live for the duration of recvmmsg and hold at
+        // least `count` initialized entries.
+        let received = unsafe {
+            libc::recvmmsg(
+                socket.as_raw_fd(),
+                headers.as_mut_ptr(),
+                count as libc::c_uint,
+                libc::MSG_DONTWAIT as _,
+                std::ptr::null_mut(),
+            )
+        };
+        if received < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let received = received as usize;
+        out.clear();
+        let mut last_index: Option<(u32, Option<std::sync::Arc<str>>)> = None;
+        for i in 0..received {
+            let hdr = &headers[i].msg_hdr;
+            let bytes = headers[i].msg_len as usize;
+            let source_storage = std::mem::replace(&mut sources[i], SockAddrStorage::zeroed());
+            // SAFETY: recvmmsg populated source sockaddr up to msg_namelen.
+            let Some(source) =
+                (unsafe { SockAddr::new(source_storage, hdr.msg_namelen) }).as_socket()
+            else {
+                continue;
+            };
+            let interface = if hdr.msg_flags & libc::MSG_CTRUNC != 0 {
+                None
+            } else {
+                // SAFETY: kernel wrote valid ancillary records into controls[i].
+                let metadata = unsafe { packet_metadata(hdr) };
+                metadata.interface_index.and_then(|index| {
+                    if let Some((cached_idx, cached_name)) = &last_index
+                        && *cached_idx == index
+                    {
+                        return cached_name.clone();
+                    }
+                    let resolved = crate::socket_interface::interface_name_from_index(index)
+                        .ok()
+                        .flatten();
+                    last_index = Some((index, resolved.clone()));
+                    resolved
+                })
+            };
+            out.push((bytes, source, interface));
+        }
+        Ok(out.len())
     }
 
     pub(super) fn receive_with_control(

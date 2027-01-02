@@ -472,10 +472,39 @@ fn clear_peer_error(runtime: &Arc<Mutex<WireGuardSessionRuntime>>, peer: usize) 
     }
 }
 
-pub(super) trait DirectSocketSession {
+pub(super) trait DirectSocketSession: Sync {
     fn send_packet(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
     fn recv_packet(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
     fn peer_addr(&self) -> Option<SocketAddr>;
+
+    fn send_packets(
+        &self,
+        packets: &[Vec<u8>],
+    ) -> impl Future<Output = (usize, Option<io::Error>)> + Send {
+        async move {
+            let mut sent = 0usize;
+            for packet in packets {
+                match self.send_packet(packet).await {
+                    Ok(_) => sent += 1,
+                    Err(error) => return (sent, Some(error)),
+                }
+            }
+            (sent, None)
+        }
+    }
+
+    fn recv_packets(
+        &self,
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<usize>,
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        async move {
+            lengths.clear();
+            let length = self.recv_packet(&mut buffers[0]).await?;
+            lengths.push(length);
+            Ok(1)
+        }
+    }
 }
 
 pub(super) trait DirectSocketOwner: Send {
@@ -502,6 +531,51 @@ impl DirectSocketSession for DirectUdpSession<'_> {
 
     fn peer_addr(&self) -> Option<SocketAddr> {
         self.socket.peer_addr().ok()
+    }
+
+    async fn send_packets(&self, packets: &[Vec<u8>]) -> (usize, Option<io::Error>) {
+        let mut idx = 0usize;
+        while idx < packets.len() {
+            if is_handshake_packet(&packets[idx]) {
+                match send_direct_peer_packet(&self.metered, &packets[idx]).await {
+                    Ok(_) => idx += 1,
+                    Err(error) => return (idx, Some(error)),
+                }
+                continue;
+            }
+            let mut end = idx + 1;
+            while end < packets.len() && !is_handshake_packet(&packets[end]) {
+                end += 1;
+            }
+            match self.metered.send_batch(&packets[idx..end]).await {
+                Ok(0) => {
+                    return (
+                        idx,
+                        Some(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "WireGuard UDP batch send returned zero packets",
+                        )),
+                    );
+                }
+                Ok(sent) => idx += sent,
+                Err(error) => return (idx, Some(error)),
+            }
+        }
+        (idx, None)
+    }
+
+    async fn recv_packets(
+        &self,
+        buffers: &mut [Vec<u8>],
+        lengths: &mut Vec<usize>,
+    ) -> io::Result<usize> {
+        let mut batch = Vec::with_capacity(buffers.len());
+        self.metered.recv_from_batch(buffers, &mut batch).await?;
+        lengths.clear();
+        for (len, _) in batch {
+            lengths.push(len);
+        }
+        Ok(lengths.len())
     }
 }
 
@@ -613,13 +687,17 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
         Stop,
     }
 
+    const WG_RECV_BATCH: usize = 16;
+    const WG_SEND_BATCH: usize = 32;
     let PeerWorker {
         peer,
         mut outgoing,
         incoming,
         runtime,
     } = worker;
-    let mut buffer = vec![0; 65_535];
+    let mut recv_buffers = vec![vec![0; 65_535]; WG_RECV_BATCH];
+    let mut recv_lengths = Vec::with_capacity(WG_RECV_BATCH);
+    let mut send_batch = Vec::with_capacity(WG_SEND_BATCH);
     let refresh_interval = endpoint_refresh_interval();
     let mut refresh = tokio::time::interval_at(
         tokio::time::Instant::now() + refresh_interval,
@@ -679,52 +757,79 @@ pub(super) async fn run_direct_peer_loop<S, Rebind, RebindFut, Refresh, RefreshF
                         let Some(packet) = packet else {
                             break LoopAction::Stop;
                         };
-                        let PeerOutgoing::Packet(packet) = packet else {
-                            continue;
-                        };
-                        match session.send_packet(&packet).await {
-                            Ok(_) => {
-                                if rebind_window.is_active() {
-                                    rebind_window.reset();
-                                    clear_peer_error(&runtime, peer);
-                                }
+                        send_batch.clear();
+                        if let PeerOutgoing::Packet(packet) = packet {
+                            send_batch.push(packet);
+                        }
+                        while send_batch.len() < WG_SEND_BATCH {
+                            match outgoing.try_recv_packet() {
+                                Some(next) => send_batch.push(next),
+                                None => break,
                             }
-                            Err(error) => {
-                                record_peer_error(&runtime, peer, &error.to_string());
-                                match classify_udp_error(&error) {
-                                    UdpErrorAction::Transient => {
-                                        tracing::debug!(peer, %error, "transient WireGuard endpoint send error");
-                                        continue;
-                                    }
-                                    UdpErrorAction::Rebind => {
-                                        break LoopAction::Rebind {
-                                            context: "send WireGuard endpoint datagram",
-                                            error,
-                                            retry_packet: Some(packet),
-                                        };
-                                    }
-                                    UdpErrorAction::Fatal => {
-                                        incoming
-                                            .send_error(peer, format!("send WireGuard endpoint datagram: {error}"))
-                                            .await;
-                                        break LoopAction::Stop;
-                                    }
+                        }
+                        if send_batch.is_empty() {
+                            continue;
+                        }
+                        let mut offset = 0usize;
+                        let mut loop_break: Option<LoopAction> = None;
+                        while offset < send_batch.len() {
+                            let (sent, error) = session.send_packets(&send_batch[offset..]).await;
+                            if sent > 0 && rebind_window.is_active() {
+                                rebind_window.reset();
+                                clear_peer_error(&runtime, peer);
+                            }
+                            offset += sent;
+                            let Some(error) = error else {
+                                break;
+                            };
+                            record_peer_error(&runtime, peer, &error.to_string());
+                            match classify_udp_error(&error) {
+                                UdpErrorAction::Transient => {
+                                    tracing::debug!(peer, %error, "transient WireGuard endpoint send error");
+                                    // Drop only the failed datagram and continue flushing the rest of the batch.
+                                    offset += 1;
+                                }
+                                UdpErrorAction::Rebind => {
+                                    let retry_packet = send_batch.get(offset).cloned();
+                                    loop_break = Some(LoopAction::Rebind {
+                                        context: "send WireGuard endpoint datagram",
+                                        error,
+                                        retry_packet,
+                                    });
+                                    break;
+                                }
+                                UdpErrorAction::Fatal => {
+                                    incoming
+                                        .send_error(peer, format!("send WireGuard endpoint datagram: {error}"))
+                                        .await;
+                                    loop_break = Some(LoopAction::Stop);
+                                    break;
                                 }
                             }
                         }
+                        if let Some(action) = loop_break {
+                            break action;
+                        }
                     }
-                    received = session.recv_packet(&mut buffer) => {
+                    received = session.recv_packets(&mut recv_buffers, &mut recv_lengths) => {
                         match received {
-                            Ok(length) => {
-                                if rebind_window.is_active() {
+                            Ok(count) => {
+                                if count > 0 && rebind_window.is_active() {
                                     rebind_window.reset();
                                     clear_peer_error(&runtime, peer);
                                 }
-                                if !incoming.try_send_packet(PeerPacketEvent {
-                                    peer,
-                                    packet: buffer[..length].to_vec(),
-                                    source: None,
-                                }) {
+                                let mut stopped = false;
+                                for (buf, &length) in recv_buffers.iter().zip(recv_lengths.iter()).take(count) {
+                                    if !incoming.try_send_packet(PeerPacketEvent {
+                                        peer,
+                                        packet: buf[..length].to_vec(),
+                                        source: None,
+                                    }) {
+                                        stopped = true;
+                                        break;
+                                    }
+                                }
+                                if stopped {
                                     break LoopAction::Stop;
                                 }
                             }
