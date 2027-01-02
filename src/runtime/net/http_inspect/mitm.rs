@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
 
-const MAX_LEAF_CERTS: usize = 256;
+const MAX_LEAF_CERTS: usize = 2048;
 
 #[derive(Debug, Clone)]
 struct MitmHostEntry {
@@ -70,6 +70,8 @@ pub struct MitmRuntime {
     auto_quic_block: bool,
     issuer: Issuer<'static, KeyPair>,
     ca_certificate: CertificateDer<'static>,
+    leaf_key: KeyPair,
+    leaf_key_der: Vec<u8>,
     server_certificates: Vec<MitmServerCertificate>,
     leaves: Mutex<LeafCache>,
 }
@@ -429,6 +431,8 @@ impl MitmRuntime {
         let material = load_mitm_ca_material(profile)
             .context("[MITM] hostname is set but no usable CA certificate is configured")?;
         let (issuer, ca_certificate) = issuer_from_material(&material)?;
+        let leaf_key = KeyPair::generate().context("generate shared MITM leaf keypair")?;
+        let leaf_key_der = leaf_key.serialize_der();
         let server_certificates = load_server_certificates(profile, &settings)?;
         Ok(Some(Arc::new(Self {
             hostname,
@@ -443,6 +447,8 @@ impl MitmRuntime {
             auto_quic_block: settings.auto_quic_block,
             issuer,
             ca_certificate,
+            leaf_key,
+            leaf_key_der,
             server_certificates,
             leaves: Mutex::new(LeafCache::default()),
         })))
@@ -558,13 +564,12 @@ impl MitmRuntime {
         let mut params = CertificateParams::new(vec![host.to_string()])?;
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, host);
-        let key = KeyPair::generate()?;
-        let certificate = params.signed_by(&key, &self.issuer)?;
+        let certificate = params.signed_by(&self.leaf_key, &self.issuer)?;
         let chain = vec![
             CertificateDer::from(certificate.der().to_vec()),
             self.ca_certificate.clone(),
         ];
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key_der.clone()));
         Ok((chain, private_key))
     }
 }

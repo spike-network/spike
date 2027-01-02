@@ -15,6 +15,9 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
 const MAX_MITM_ORIGIN_CONNECTIONS: usize = 16;
 const MAX_IDLE_H1_CONNECTIONS_PER_ORIGIN: usize = 6;
 const MITM_ORIGIN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MITM_ORIGIN_H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const MITM_ORIGIN_H2_CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+const MITM_ORIGIN_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
 pub(super) struct MitmOriginPool {
     inner: Arc<OriginPoolInner>,
@@ -1027,7 +1030,11 @@ impl MitmOriginPool {
         let stream = ActivityStream::remote(stream, ctx.activity.clone());
         if negotiated.as_deref() == Some(b"h2") {
             let (sender, connection) =
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(Some(MITM_ORIGIN_H2_STREAM_WINDOW))
+                    .initial_connection_window_size(Some(MITM_ORIGIN_H2_CONNECTION_WINDOW))
+                    .max_frame_size(Some(MITM_ORIGIN_H2_MAX_FRAME_SIZE))
+                    .handshake(TokioIo::new(stream))
                     .await
                     .context("MITM origin HTTP/2 handshake")?;
             let driver = tokio::spawn(async move {

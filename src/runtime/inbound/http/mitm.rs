@@ -78,6 +78,10 @@ where
     }
 }
 
+const MITM_H2_INITIAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const MITM_H2_INITIAL_CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+const MITM_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+
 pub(super) async fn mitm_h2_session<S>(
     ctx: &InboundCtx,
     engine: &Arc<PolicyEngine>,
@@ -92,6 +96,9 @@ where
     let origin_pool = Arc::new(MitmOriginPool::new());
     let mut connection = h2::server::Builder::new()
         .max_concurrent_streams(MAX_MITM_H2_STREAMS as u32)
+        .initial_window_size(MITM_H2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(MITM_H2_INITIAL_CONNECTION_WINDOW)
+        .max_frame_size(MITM_H2_MAX_FRAME_SIZE)
         .handshake::<_, bytes::Bytes>(tls)
         .await
         .context("MITM HTTP/2 handshake")?;
