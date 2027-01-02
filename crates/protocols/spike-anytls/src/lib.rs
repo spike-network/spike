@@ -35,17 +35,17 @@ const MAX_STREAMS_PER_SESSION: usize = 64;
 const WRITE_QUEUE_FRAMES: u32 = 1024;
 /// Maximum coalesced payload written in a single `write_all` call by the
 /// session writer task (individual frames larger than this still proceed).
-const WRITE_BATCH_MAX_BYTES: usize = 64 * 1024;
+const WRITE_BATCH_MAX_BYTES: usize = 128 * 1024;
 /// Buffer size for the inbound `BufReader` wrapping the TLS read half.
-const READ_BUF_CAPACITY: usize = 32 * 1024;
+const READ_BUF_CAPACITY: usize = 128 * 1024;
 /// Fixed stack buffer used to discard `CMD_WASTE` payloads without heap allocation.
 const WASTE_DISCARD_BUF_SIZE: usize = 4096;
 /// Bound remote bytes retained for one logical stream and for the complete
 /// multiplexed session. AnyTLS has no per-stream receive window, so a full
 /// logical stream applies backpressure to the shared TLS reader. Byte budgets
 /// prevent small frames from stalling prematurely while capping memory usage.
-const READ_QUEUE_BYTES_PER_STREAM: usize = 256 * 1024;
-const READ_QUEUE_BYTES_PER_SESSION: usize = 4 * 1024 * 1024;
+const READ_QUEUE_BYTES_PER_STREAM: usize = 1024 * 1024;
+const READ_QUEUE_BYTES_PER_SESSION: usize = 16 * 1024 * 1024;
 const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
 
 #[derive(Clone)]
