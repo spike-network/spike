@@ -197,10 +197,7 @@ async fn captured_snapshot_retains_metadata_counters_and_lifecycle_version() {
     log.set_process_metadata(id, Some(process("before"))).await;
     let activity = connection.activity_marker();
     activity.add_upload_bytes(5);
-    let (sequence, captured) = {
-        let state = log.state.read().await;
-        (state.sequence, snapshot_live_connections(&state))
-    };
+    let (sequence, captured) = log.snapshot_live_for_test().await;
     log.set_process_metadata(id, Some(process("after"))).await;
     activity.add_upload_bytes(7);
     log.kill(id).await;
@@ -241,8 +238,8 @@ async fn route_update_does_not_mutate_an_already_captured_trace() {
         .await;
     let id = connection.id();
     {
-        let mut state = log.state.write().await;
-        let view = Arc::make_mut(&mut state.live.get_mut(&id).unwrap().view);
+        let mut shard = log.shard(id).write().await;
+        let view = Arc::make_mut(&mut shard.live.get_mut(&id).unwrap().view);
         view.decision_trace = Some(
             serde_json::from_value(serde_json::json!({
                 "rule": "FINAL#1", "rule_policy": "Mock Group", "pre_matching": false,
@@ -253,10 +250,7 @@ async fn route_update_does_not_mutate_an_already_captured_trace() {
             .unwrap(),
         );
     }
-    let captured = {
-        let state = log.state.read().await;
-        snapshot_live_connections(&state)
-    };
+    let (_, captured) = log.snapshot_live_for_test().await;
     log.record_resolved_route(
         id,
         ResolvedRouteIdentity {

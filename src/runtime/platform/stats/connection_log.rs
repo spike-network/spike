@@ -1,5 +1,15 @@
 use super::*;
 use crate::runtime::http_capture::RecentFilterCache;
+use arc_swap::ArcSwap;
+use std::collections::HashSet;
+
+const LIVE_SHARD_COUNT: usize = 32;
+const LIVE_SHARD_MASK: usize = LIVE_SHARD_COUNT - 1;
+
+#[inline]
+fn live_shard_index(id: u64) -> usize {
+    (id as usize) & LIVE_SHARD_MASK
+}
 
 pub struct TrackedConnection {
     id: u64,
@@ -155,72 +165,67 @@ impl LiveConnectionSnapshot {
 }
 
 #[derive(Debug, Default)]
-struct ConnectionState {
-    wake_cutoff: u64,
-    sequence: u64,
+struct LiveShard {
     live: HashMap<u64, LiveConn>,
+    finished_policy_traffic: HashMap<String, TrafficRankValue>,
+}
+
+#[derive(Debug, Default)]
+struct PolicyTrafficLabels {
+    fast: ArcSwap<HashSet<String>>,
+    write_lock: StdMutex<HashSet<String>>,
+}
+
+impl PolicyTrafficLabels {
+    fn reserve(&self, policy: &str) -> String {
+        let fast = self.fast.load();
+        if fast.contains(policy) {
+            return policy.to_owned();
+        }
+        let mut guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let label = if guard.contains(policy) || guard.len() < MAX_POLICY_TRAFFIC_KEYS {
+            policy
+        } else {
+            "Other"
+        };
+        if guard.insert(label.to_owned()) {
+            self.fast.store(Arc::new(guard.clone()));
+        }
+        label.to_owned()
+    }
+
+    fn snapshot_labels(&self) -> Vec<String> {
+        let fast = self.fast.load();
+        fast.iter().cloned().collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct HistoryState {
     recent: VecDeque<Arc<ControlConnection>>,
-    started_total: u64,
     finished_total: u64,
-    succeeded_total: u64,
-    failed_total: u64,
-    idle_timeouts_total: u64,
-    kill_requests_total: u64,
-    finished_policy_traffic: BTreeMap<String, TrafficRankValue>,
     /// `(sequence, id)` for live connections that finished, oldest first,
     /// bounded by `MAX_LIVE_REMOVALS`.
     live_removals: VecDeque<(u64, u64)>,
     /// Change cursors older than this cannot be answered incrementally.
     changes_floor: u64,
-    /// Tells event subscribers that the lists changed.
-    notifier: Option<Arc<ChangeNotifier>>,
 }
 
 /// Finished live ids remembered for change feeds. A poller that falls this
 /// many removals behind gets a full list instead.
 const MAX_LIVE_REMOVALS: usize = 4096;
 
-impl ConnectionState {
-    /// Advances the sequence and stamps connection `id` as changed by it.
-    fn touch(&mut self, id: u64) {
-        self.sequence = self.sequence.saturating_add(1);
-        let sequence = self.sequence;
-        if let Some(connection) = self.live.get_mut(&id) {
-            connection.revision = sequence;
-        }
-        self.notify();
-    }
-
-    fn notify(&self) {
-        if let Some(notifier) = &self.notifier {
-            notifier.note(self.sequence);
-        }
-    }
-
-    /// Advances the sequence for a live connection that just left `live`.
-    fn touch_removed(&mut self, id: u64) {
-        self.sequence = self.sequence.saturating_add(1);
+impl HistoryState {
+    fn record_removal(&mut self, sequence: u64, id: u64) {
         if self.live_removals.len() >= MAX_LIVE_REMOVALS
             && let Some((dropped, _)) = self.live_removals.pop_front()
         {
             self.changes_floor = self.changes_floor.max(dropped);
         }
-        self.live_removals.push_back((self.sequence, id));
-        self.notify();
-    }
-
-    fn reserve_traffic_policy(&mut self, policy: &str) -> String {
-        let label = if self.finished_policy_traffic.contains_key(policy)
-            || self.finished_policy_traffic.len() < MAX_POLICY_TRAFFIC_KEYS
-        {
-            policy
-        } else {
-            "Other"
-        };
-        self.finished_policy_traffic
-            .entry(label.to_owned())
-            .or_default();
-        label.to_owned()
+        self.live_removals.push_back((sequence, id));
     }
 }
 
@@ -280,7 +285,18 @@ struct ConnectionClientEvent<'a> {
 #[derive(Debug)]
 pub struct ConnectionLog {
     next_id: AtomicU64,
-    state: RwLock<ConnectionState>,
+    sequence: AtomicU64,
+    wake_cutoff: AtomicU64,
+    started_total: AtomicU64,
+    finished_total: AtomicU64,
+    succeeded_total: AtomicU64,
+    failed_total: AtomicU64,
+    idle_timeouts_total: AtomicU64,
+    kill_requests_total: AtomicU64,
+    live_shards: Box<[RwLock<LiveShard>; LIVE_SHARD_COUNT]>,
+    history: RwLock<HistoryState>,
+    policy_labels: PolicyTrafficLabels,
+    notifier: Option<Arc<ChangeNotifier>>,
     // Bound concurrent deep-copy work without holding the connection table
     // lock while readers wait. This is separate from connection admission.
     snapshot_permits: tokio::sync::Semaphore,
@@ -415,16 +431,26 @@ impl ConnectionLog {
         let refresh = RefreshChannel::new();
         let connections_notifier = refresh.notifier(RefreshList::Connections);
         let capture_notifier = refresh.notifier(RefreshList::HttpCapture);
+        let live_shards: Box<[RwLock<LiveShard>; LIVE_SHARD_COUNT]> =
+            Box::new(std::array::from_fn(|_| RwLock::new(LiveShard::default())));
         Arc::new(Self {
             next_id: AtomicU64::new(1),
-            snapshot_permits: tokio::sync::Semaphore::new(2),
-            state: RwLock::new(ConnectionState {
-                sequence: 0,
-                live: HashMap::new(),
+            sequence: AtomicU64::new(0),
+            wake_cutoff: AtomicU64::new(0),
+            started_total: AtomicU64::new(0),
+            finished_total: AtomicU64::new(0),
+            succeeded_total: AtomicU64::new(0),
+            failed_total: AtomicU64::new(0),
+            idle_timeouts_total: AtomicU64::new(0),
+            kill_requests_total: AtomicU64::new(0),
+            live_shards,
+            history: RwLock::new(HistoryState {
                 recent: VecDeque::with_capacity(max_recent.min(256)),
-                notifier: Some(connections_notifier),
                 ..Default::default()
             }),
+            policy_labels: PolicyTrafficLabels::default(),
+            notifier: Some(connections_notifier),
+            snapshot_permits: tokio::sync::Semaphore::new(2),
             max_recent: max_recent.max(16),
             recent_filter: Arc::default(),
             epoch: started.wrapping_add(NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)),
@@ -438,6 +464,25 @@ impl ConnectionLog {
             ),
             refresh,
         })
+    }
+
+    #[inline]
+    fn shard(&self, id: u64) -> &RwLock<LiveShard> {
+        &self.live_shards[live_shard_index(id)]
+    }
+
+    #[inline]
+    fn advance_sequence(&self) -> u64 {
+        self.sequence
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    #[inline]
+    fn notify(&self, sequence: u64) {
+        if let Some(notifier) = &self.notifier {
+            notifier.note(sequence);
+        }
     }
 
     /// Receiver of the announced connection and capture revisions.
@@ -480,66 +525,67 @@ impl ConnectionLog {
                 started_unix_ms,
             })
         });
-        let mut state = self.state.write().await;
-        let traffic_policy = state.reserve_traffic_policy(&policy);
-        state.live.insert(
+        let traffic_policy = self.policy_labels.reserve(&policy);
+        let mut live_conn = LiveConn {
             id,
-            LiveConn {
+            view: Arc::new(ControlConnection {
                 id,
-                view: Arc::new(ControlConnection {
-                    id,
-                    peer,
-                    host: host.clone(),
-                    port,
-                    policy,
-                    kind: kind.to_owned(),
-                    ok: true,
-                    error: None,
-                    error_code: None,
-                    end_reason: None,
-                    started_unix_ms,
-                    duration_ms: None,
-                    kill_requested: false,
-                    modified: false,
-                    upload_bytes: 0,
-                    download_bytes: 0,
-                    process: None,
-                    client: None,
-                    http: None,
-                    protocol: None,
-                    application: None,
-                    decision_trace: None,
-                    timeline: vec![spike_control_types::ControlConnectionEvent {
-                        elapsed_us: 0,
-                        category: "Connection".into(),
-                        message: format!("Tracking {kind} connection"),
-                        phase: None,
-                        duration_us: None,
-                    }],
-                }),
-                dial_host: host,
-                resolved_leaf: String::new(),
-                resolved_chain: String::new(),
-                traffic_policy,
-                resolved_route: None,
-                pending_route_retests: std::collections::BTreeSet::new(),
-                started: Instant::now(),
-                cancellation,
-                cancellation_reason: ConnectionCancellation::None,
-                activity: activity.clone(),
-                finished: Arc::clone(&finished),
-                revision: 0,
-            },
-        );
-        state.started_total = state.started_total.saturating_add(1);
-        // A start may have reserved its ID before sleep but waited for this lock
-        // until after wake cleanup. Apply the same cutoff to late admission.
-        if id < state.wake_cutoff {
-            let connection = state.live.get_mut(&id).expect("just inserted connection");
-            cancel_after_system_wake(connection);
-        }
-        state.touch(id);
-        drop(state);
+                peer,
+                host: host.clone(),
+                port,
+                policy,
+                kind: kind.to_owned(),
+                ok: true,
+                error: None,
+                error_code: None,
+                end_reason: None,
+                started_unix_ms,
+                duration_ms: None,
+                kill_requested: false,
+                modified: false,
+                upload_bytes: 0,
+                download_bytes: 0,
+                process: None,
+                client: None,
+                http: None,
+                protocol: None,
+                application: None,
+                decision_trace: None,
+                timeline: vec![spike_control_types::ControlConnectionEvent {
+                    elapsed_us: 0,
+                    category: "Connection".into(),
+                    message: format!("Tracking {kind} connection"),
+                    phase: None,
+                    duration_us: None,
+                }],
+            }),
+            dial_host: host,
+            resolved_leaf: String::new(),
+            resolved_chain: String::new(),
+            traffic_policy,
+            resolved_route: None,
+            pending_route_retests: std::collections::BTreeSet::new(),
+            started: Instant::now(),
+            cancellation,
+            cancellation_reason: ConnectionCancellation::None,
+            activity: activity.clone(),
+            finished: Arc::clone(&finished),
+            revision: 0,
+        };
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            // A start may have reserved its ID before sleep but waited for this lock
+            // until after wake cleanup. Apply the same cutoff to late admission.
+            if id < self.wake_cutoff.load(Ordering::Acquire) {
+                cancel_after_system_wake(&mut live_conn);
+            }
+            let sequence = self.advance_sequence();
+            live_conn.revision = sequence;
+            shard.live.insert(id, live_conn);
+            sequence
+        };
+        self.started_total.fetch_add(1, Ordering::Relaxed);
+        self.notify(sequence);
         if let (Some(events), Some(data)) = (&self.events, started_event) {
             events.publish_value("connection.started", data);
         }
@@ -564,11 +610,19 @@ impl ConnectionLog {
                 process: process.as_ref(),
             })
         });
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            Arc::make_mut(&mut connection.view).process = process;
-            state.touch(id);
-            drop(state);
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                Arc::make_mut(&mut connection.view).process = process;
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
             if let (Some(events), Some(data)) = (&self.events, event) {
                 events.publish_value("connection.process-resolved", data);
             }
@@ -586,11 +640,19 @@ impl ConnectionLog {
                 client: client.as_ref(),
             })
         });
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            Arc::make_mut(&mut connection.view).client = client;
-            state.touch(id);
-            drop(state);
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                Arc::make_mut(&mut connection.view).client = client;
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
             if let (Some(events), Some(data)) = (&self.events, event) {
                 events.publish_value("connection.client-resolved", data);
             }
@@ -598,11 +660,20 @@ impl ConnectionLog {
     }
 
     pub(crate) async fn record_http_request(&self, id: u64, method: String, url: String) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            Arc::make_mut(&mut connection.view).http =
-                Some(crate::runtime::ControlConnectionHttp { method, url });
-            state.touch(id);
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                Arc::make_mut(&mut connection.view).http =
+                    Some(crate::runtime::ControlConnectionHttp { method, url });
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
         }
     }
 
@@ -616,24 +687,42 @@ impl ConnectionLog {
         if protocol.is_none() && application.is_none() {
             return;
         }
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            let view = Arc::make_mut(&mut connection.view);
-            if let Some(protocol) = protocol {
-                view.protocol = Some(protocol.into());
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                let view = Arc::make_mut(&mut connection.view);
+                if let Some(protocol) = protocol {
+                    view.protocol = Some(protocol.into());
+                }
+                if let Some(application) = application {
+                    view.application.get_or_insert_with(|| application.into());
+                }
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
             }
-            if let Some(application) = application {
-                view.application.get_or_insert_with(|| application.into());
-            }
-            state.touch(id);
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
         }
     }
 
     pub(crate) async fn set_protocol(&self, id: u64, protocol: &'static str) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            Arc::make_mut(&mut connection.view).protocol = Some(protocol.into());
-            state.touch(id);
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                Arc::make_mut(&mut connection.view).protocol = Some(protocol.into());
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
         }
     }
 
@@ -652,7 +741,7 @@ impl ConnectionLog {
         acquired: tokio::sync::oneshot::Sender<()>,
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
-        let _state = self.state.write().await;
+        let _history = self.history.write().await;
         let _ = acquired.send(());
         let _ = release.await;
     }
@@ -664,8 +753,8 @@ impl ConnectionLog {
         error: Option<String>,
         end_reason: Option<String>,
     ) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.remove(&id) {
+        let mut shard = self.shard(id).write().await;
+        if let Some(connection) = shard.live.remove(&id) {
             connection.finished.store(true, Ordering::Release);
             let (ok, error, end_reason) = match connection.cancellation_reason {
                 ConnectionCancellation::None => (ok, error, end_reason),
@@ -694,8 +783,9 @@ impl ConnectionLog {
                 .and_then(crate::runtime::user_error::status_message_code);
             record.error = error;
             record.end_reason = end_reason;
-            record.duration_ms = Some(connection.started.elapsed().as_millis());
-            let elapsed_us = connection.started.elapsed().as_micros();
+            let elapsed = connection.started.elapsed();
+            record.duration_ms = Some(elapsed.as_millis());
+            let elapsed_us = elapsed.as_micros();
             let active_us = record
                 .timeline
                 .iter()
@@ -724,30 +814,42 @@ impl ConnectionLog {
             );
             (record.upload_bytes, record.download_bytes) = connection.activity.bytes();
             record.modified |= connection.activity.modified();
+            // Move live bytes into this shard's finished totals under the same
+            // shard write lock so concurrent policy_traffic_totals() scrapes
+            // never drop or double-count bytes.
             add_traffic(
-                state
+                shard
                     .finished_policy_traffic
-                    .get_mut(&connection.traffic_policy)
-                    .expect("policy traffic label was reserved at connection start"),
+                    .entry(connection.traffic_policy)
+                    .or_default(),
                 record.upload_bytes,
                 record.download_bytes,
             );
             let record = Arc::new(record);
-            state.recent.push_front(Arc::clone(&record));
-            while state.recent.len() > self.max_recent {
-                state.recent.pop_back();
-            }
-            state.finished_total = state.finished_total.saturating_add(1);
+            let sequence = {
+                // Lock order is always shard -> history so a snapshot scanning
+                // shards then history never loses a connection in transit.
+                let mut history = self.history.write().await;
+                history.recent.push_front(Arc::clone(&record));
+                while history.recent.len() > self.max_recent {
+                    history.recent.pop_back();
+                }
+                history.finished_total = history.finished_total.saturating_add(1);
+                let sequence = self.advance_sequence();
+                history.record_removal(sequence, id);
+                sequence
+            };
+            drop(shard);
+            self.finished_total.fetch_add(1, Ordering::Relaxed);
             if record.ok {
-                state.succeeded_total = state.succeeded_total.saturating_add(1);
+                self.succeeded_total.fetch_add(1, Ordering::Relaxed);
             } else {
-                state.failed_total = state.failed_total.saturating_add(1);
+                self.failed_total.fetch_add(1, Ordering::Relaxed);
             }
             if idle_timeout {
-                state.idle_timeouts_total = state.idle_timeouts_total.saturating_add(1);
+                self.idle_timeouts_total.fetch_add(1, Ordering::Relaxed);
             }
-            state.touch_removed(id);
-            drop(state);
+            self.notify(sequence);
             self.runtime_metrics
                 .record_finished_connection(record.as_ref());
             if let Some(events) = &self.events {
@@ -756,21 +858,23 @@ impl ConnectionLog {
         }
     }
 
-    /// Start a group route retest under the same lock used to publish a
-    /// completed dial. Unresolved connections remember the group so a late
+    /// Start a group route retest under the same per-shard lock used to publish
+    /// a completed dial. Unresolved connections remember the group so a late
     /// route cannot miss the retest.
     pub(crate) async fn begin_active_route_retest(&self, group: &str) -> ActiveRouteRetestBatch {
-        let mut state = self.state.write().await;
         let mut routes = Vec::new();
         let mut pending = 0usize;
-        for connection in state.live.values_mut() {
-            if let Some(route) = connection.resolved_route.clone() {
-                routes.push(LiveRouteSnapshot {
-                    id: connection.id,
-                    route,
-                });
-            } else if connection.pending_route_retests.insert(group.to_string()) {
-                pending = pending.saturating_add(1);
+        for shard in self.live_shards.iter() {
+            let mut guard = shard.write().await;
+            for connection in guard.live.values_mut() {
+                if let Some(route) = connection.resolved_route.clone() {
+                    routes.push(LiveRouteSnapshot {
+                        id: connection.id,
+                        route,
+                    });
+                } else if connection.pending_route_retests.insert(group.to_string()) {
+                    pending = pending.saturating_add(1);
+                }
             }
         }
         ActiveRouteRetestBatch { routes, pending }
@@ -785,46 +889,54 @@ impl ConnectionLog {
         display_chain: String,
         direct: Option<bool>,
     ) -> Option<RecordedResolvedRoute> {
-        let mut state = self.state.write().await;
-        let connection = state.live.get_mut(&id)?;
-        connection.resolved_leaf = identity.node.clone();
-        connection.resolved_chain = display_chain;
-        connection.resolved_route = Some(identity.clone());
-        let elapsed_us = connection.started.elapsed().as_micros();
-        let view = Arc::make_mut(&mut connection.view);
-        let dial_started = view
-            .timeline
-            .iter()
-            .rev()
-            .find(|event| event.category == "Connector")
-            .map(|event| event.elapsed_us);
-        push_connection_event(
-            view,
-            elapsed_us,
-            "Connector",
-            format!(
-                "Outbound connection established via {}",
-                connection.resolved_chain
-            ),
-            dial_started.map(|_| "establish"),
-            dial_started.map(|start| elapsed_us.saturating_sub(start)),
-        );
-        if let Some(trace) = Arc::make_mut(&mut connection.view).decision_trace.as_mut() {
-            trace.route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
-                identity.policy_chain.clone(),
-                Some(identity.node.clone()),
+        let (recorded, sequence) = {
+            let mut shard = self.shard(id).write().await;
+            let connection = shard.live.get_mut(&id)?;
+            connection.resolved_leaf = identity.node.clone();
+            connection.resolved_chain = display_chain;
+            connection.resolved_route = Some(identity.clone());
+            let elapsed_us = connection.started.elapsed().as_micros();
+            let view = Arc::make_mut(&mut connection.view);
+            let dial_started = view
+                .timeline
+                .iter()
+                .rev()
+                .find(|event| event.category == "Connector")
+                .map(|event| event.elapsed_us);
+            push_connection_event(
+                view,
+                elapsed_us,
+                "Connector",
+                format!(
+                    "Outbound connection established via {}",
+                    connection.resolved_chain
+                ),
+                dial_started.map(|_| "establish"),
+                dial_started.map(|start| elapsed_us.saturating_sub(start)),
             );
-            trace.route.direct = direct;
-        }
-        let pending_groups = std::mem::take(&mut connection.pending_route_retests);
-        state.touch(id);
-        Some(RecordedResolvedRoute {
-            snapshot: LiveRouteSnapshot {
-                id,
-                route: identity,
-            },
-            pending_groups,
-        })
+            if let Some(trace) = Arc::make_mut(&mut connection.view).decision_trace.as_mut() {
+                trace.route = crate::runtime::ControlConnectionRouteDecision::from_policy_chain(
+                    identity.policy_chain.clone(),
+                    Some(identity.node.clone()),
+                );
+                trace.route.direct = direct;
+            }
+            let pending_groups = std::mem::take(&mut connection.pending_route_retests);
+            let sequence = self.advance_sequence();
+            connection.revision = sequence;
+            (
+                RecordedResolvedRoute {
+                    snapshot: LiveRouteSnapshot {
+                        id,
+                        route: identity,
+                    },
+                    pending_groups,
+                },
+                sequence,
+            )
+        };
+        self.notify(sequence);
+        Some(recorded)
     }
 
     pub(crate) async fn record_decision_trace(
@@ -832,106 +944,124 @@ impl ConnectionLog {
         id: u64,
         trace: crate::runtime::ControlConnectionDecisionTrace,
     ) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            let elapsed_us = connection.started.elapsed().as_micros();
-            let view = Arc::make_mut(&mut connection.view);
-            push_connection_event(
-                view,
-                elapsed_us,
-                "DNS",
-                format!(
-                    "Resolution: {}; addresses: {}",
-                    trace.dns.mode,
-                    trace.dns.addresses.join(", ")
-                ),
-                None,
-                None,
-            );
-            push_connection_event(
-                view,
-                elapsed_us,
-                "Rule",
-                format!(
-                    "Rule matched: {} {}",
-                    trace.rule,
-                    trace.rule_value.as_deref().unwrap_or("")
-                ),
-                None,
-                None,
-            );
-            // The trace keeps every sub-rule; the bounded timeline names the first few.
-            const MAX_SUB_RULE_EVENTS: usize = 8;
-            for sub_rule in trace.matched_sub_rules.iter().take(MAX_SUB_RULE_EVENTS) {
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                let elapsed_us = connection.started.elapsed().as_micros();
+                let view = Arc::make_mut(&mut connection.view);
+                push_connection_event(
+                    view,
+                    elapsed_us,
+                    "DNS",
+                    format!(
+                        "Resolution: {}; addresses: {}",
+                        trace.dns.mode,
+                        trace.dns.addresses.join(", ")
+                    ),
+                    None,
+                    None,
+                );
                 push_connection_event(
                     view,
                     elapsed_us,
                     "Rule",
-                    format!("Sub-rule matched: {sub_rule}"),
+                    format!(
+                        "Rule matched: {} {}",
+                        trace.rule,
+                        trace.rule_value.as_deref().unwrap_or("")
+                    ),
                     None,
                     None,
                 );
-            }
-            if let Some(more) = trace
-                .matched_sub_rules
-                .len()
-                .checked_sub(MAX_SUB_RULE_EVENTS)
-                .filter(|more| *more > 0)
-            {
+                // The trace keeps every sub-rule; the bounded timeline names the first few.
+                const MAX_SUB_RULE_EVENTS: usize = 8;
+                for sub_rule in trace.matched_sub_rules.iter().take(MAX_SUB_RULE_EVENTS) {
+                    push_connection_event(
+                        view,
+                        elapsed_us,
+                        "Rule",
+                        format!("Sub-rule matched: {sub_rule}"),
+                        None,
+                        None,
+                    );
+                }
+                if let Some(more) = trace
+                    .matched_sub_rules
+                    .len()
+                    .checked_sub(MAX_SUB_RULE_EVENTS)
+                    .filter(|more| *more > 0)
+                {
+                    push_connection_event(
+                        view,
+                        elapsed_us,
+                        "Rule",
+                        format!("Sub-rules matched: {more} more"),
+                        None,
+                        None,
+                    );
+                }
                 push_connection_event(
                     view,
                     elapsed_us,
                     "Rule",
-                    format!("Sub-rules matched: {more} more"),
+                    format!(
+                        "Policy decision path: {}",
+                        trace.route.policy_chain.join(" → ")
+                    ),
                     None,
                     None,
                 );
+                push_connection_event(
+                    view,
+                    elapsed_us,
+                    "Connector",
+                    format!("Preparing outbound via {}", trace.rule_policy),
+                    None,
+                    None,
+                );
+                Arc::make_mut(&mut connection.view).decision_trace = Some(trace);
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
             }
-            push_connection_event(
-                view,
-                elapsed_us,
-                "Rule",
-                format!(
-                    "Policy decision path: {}",
-                    trace.route.policy_chain.join(" → ")
-                ),
-                None,
-                None,
-            );
-            push_connection_event(
-                view,
-                elapsed_us,
-                "Connector",
-                format!("Preparing outbound via {}", trace.rule_policy),
-                None,
-                None,
-            );
-            Arc::make_mut(&mut connection.view).decision_trace = Some(trace);
-            state.touch(id);
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
         }
     }
 
     pub(crate) async fn record_rule_timing(&self, id: u64, duration: Duration) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            let elapsed = connection.started.elapsed().as_micros();
-            push_connection_event(
-                Arc::make_mut(&mut connection.view),
-                elapsed,
-                "Rule",
-                "Rule evaluation completed (including required DNS lookups)".into(),
-                Some("rule_dns"),
-                Some(duration.as_micros()),
-            );
-            state.touch(id);
+        let sequence = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                let elapsed = connection.started.elapsed().as_micros();
+                push_connection_event(
+                    Arc::make_mut(&mut connection.view),
+                    elapsed,
+                    "Rule",
+                    "Rule evaluation completed (including required DNS lookups)".into(),
+                    Some("rule_dns"),
+                    Some(duration.as_micros()),
+                );
+                let sequence = self.advance_sequence();
+                connection.revision = sequence;
+                Some(sequence)
+            } else {
+                None
+            }
+        };
+        if let Some(sequence) = sequence {
+            self.notify(sequence);
         }
     }
 
     /// Record the host the connection actually dialed against, used by policy
     /// retests so display-only host annotations never skew re-resolution.
     pub(crate) async fn set_dial_host(&self, id: u64, dial_host: String) {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
+        let mut shard = self.shard(id).write().await;
+        if let Some(connection) = shard.live.get_mut(&id) {
             connection.dial_host = dial_host;
         }
     }
@@ -948,23 +1078,25 @@ impl ConnectionLog {
 
     #[cfg(any(target_os = "macos", windows, test))]
     pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
-        let mut state = self.state.write().await;
-        state.wake_cutoff = state.wake_cutoff.max(cutoff);
-        let mut cancelled = 0;
-        let next = state.sequence.saturating_add(1);
-        for connection in state
-            .live
-            .values_mut()
-            .filter(|connection| connection.id < cutoff)
-        {
-            if cancel_after_system_wake(connection) {
-                connection.revision = next;
-                cancelled += 1;
+        self.wake_cutoff.fetch_max(cutoff, Ordering::AcqRel);
+        let mut cancelled = 0usize;
+        let mut next = None;
+        for shard in self.live_shards.iter() {
+            let mut guard = shard.write().await;
+            for connection in guard
+                .live
+                .values_mut()
+                .filter(|connection| connection.id < cutoff)
+            {
+                if cancel_after_system_wake(connection) {
+                    let seq = *next.get_or_insert_with(|| self.advance_sequence());
+                    connection.revision = seq;
+                    cancelled += 1;
+                }
             }
         }
-        if cancelled > 0 {
-            state.sequence = next;
-            state.notify();
+        if let Some(seq) = next {
+            self.notify(seq);
         }
         cancelled
     }
@@ -984,31 +1116,44 @@ impl ConnectionLog {
         id: u64,
         reason: ConnectionCancellation,
     ) -> KillConnectionStatus {
-        let mut state = self.state.write().await;
-        if let Some(connection) = state.live.get_mut(&id) {
-            if connection.cancellation_reason != ConnectionCancellation::None {
-                return KillConnectionStatus::AlreadyRequested;
+        let live_result = {
+            let mut shard = self.shard(id).write().await;
+            if let Some(connection) = shard.live.get_mut(&id) {
+                if connection.cancellation_reason != ConnectionCancellation::None {
+                    Some((KillConnectionStatus::AlreadyRequested, None))
+                } else {
+                    connection.cancellation_reason = reason;
+                    connection.cancellation.send_replace(reason);
+                    let sequence = self.advance_sequence();
+                    connection.revision = sequence;
+                    Some((KillConnectionStatus::Requested, Some(sequence)))
+                }
+            } else {
+                None
             }
-            connection.cancellation_reason = reason;
-            connection.cancellation.send_replace(reason);
-            state.kill_requests_total = state.kill_requests_total.saturating_add(1);
-            state.touch(id);
-            if let Some(events) = &self.events {
-                let reason = match reason {
-                    ConnectionCancellation::Control => "control",
-                    ConnectionCancellation::PolicyChanged => "policy_changed",
-                    ConnectionCancellation::Shutdown => "shutdown",
-                    ConnectionCancellation::SystemWake => "system_wake",
-                    ConnectionCancellation::None => "none",
-                };
-                events.publish(
-                    "connection.kill-requested",
-                    serde_json::json!({ "id": id, "reason": reason }),
-                );
+        };
+        if let Some((status, sequence)) = live_result {
+            if let Some(sequence) = sequence {
+                self.kill_requests_total.fetch_add(1, Ordering::Relaxed);
+                self.notify(sequence);
+                if let Some(events) = &self.events {
+                    let reason = match reason {
+                        ConnectionCancellation::Control => "control",
+                        ConnectionCancellation::PolicyChanged => "policy_changed",
+                        ConnectionCancellation::Shutdown => "shutdown",
+                        ConnectionCancellation::SystemWake => "system_wake",
+                        ConnectionCancellation::None => "none",
+                    };
+                    events.publish(
+                        "connection.kill-requested",
+                        serde_json::json!({ "id": id, "reason": reason }),
+                    );
+                }
             }
-            return KillConnectionStatus::Requested;
+            return status;
         }
-        if state
+        let history = self.history.read().await;
+        if history
             .recent
             .iter()
             .any(|connection| connection.id == id && connection.kill_requested)
@@ -1023,36 +1168,74 @@ impl ConnectionLog {
         &self,
         idle_threshold: Duration,
     ) -> ShutdownConnectionSnapshot {
-        let mut state = self.state.write().await;
-        let mut idle = 0;
-        let mut recently_active = 0;
-        let mut cancelled_idle = 0;
-        let next = state.sequence.saturating_add(1);
-        for connection in state.live.values_mut() {
-            if connection.activity.idle_for() >= idle_threshold {
-                idle += 1;
-                if connection.cancellation_reason == ConnectionCancellation::None {
-                    connection.cancellation_reason = ConnectionCancellation::Shutdown;
-                    connection
-                        .cancellation
-                        .send_replace(ConnectionCancellation::Shutdown);
-                    connection.revision = next;
-                    cancelled_idle += 1;
+        let mut live = 0usize;
+        let mut idle = 0usize;
+        let mut recently_active = 0usize;
+        let mut cancelled_idle = 0usize;
+        let mut next = None;
+        for shard in self.live_shards.iter() {
+            let mut guard = shard.write().await;
+            live = live.saturating_add(guard.live.len());
+            for connection in guard.live.values_mut() {
+                if connection.activity.idle_for() >= idle_threshold {
+                    idle += 1;
+                    if connection.cancellation_reason == ConnectionCancellation::None {
+                        connection.cancellation_reason = ConnectionCancellation::Shutdown;
+                        connection
+                            .cancellation
+                            .send_replace(ConnectionCancellation::Shutdown);
+                        let seq = *next.get_or_insert_with(|| self.advance_sequence());
+                        connection.revision = seq;
+                        cancelled_idle += 1;
+                    }
+                } else {
+                    recently_active += 1;
                 }
-            } else {
-                recently_active += 1;
             }
         }
-        if cancelled_idle > 0 {
-            state.sequence = next;
-            state.notify();
+        if let Some(seq) = next {
+            self.notify(seq);
         }
         ShutdownConnectionSnapshot {
-            live: state.live.len(),
+            live,
             idle,
             recently_active,
             cancelled_idle,
         }
+    }
+
+    async fn snapshot_live_shards(&self) -> Vec<LiveConnectionSnapshot> {
+        let mut live = Vec::new();
+        for shard in self.live_shards.iter() {
+            let guard = shard.read().await;
+            let now = Instant::now();
+            live.reserve(guard.live.len());
+            for connection in guard.live.values() {
+                let (upload_bytes, download_bytes) = connection.activity.bytes();
+                live.push(LiveConnectionSnapshot {
+                    view: Arc::clone(&connection.view),
+                    revision: connection.revision,
+                    duration_ms: now
+                        .saturating_duration_since(connection.started)
+                        .as_millis(),
+                    kill_requested: matches!(
+                        connection.cancellation_reason,
+                        ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
+                    ),
+                    modified: connection.activity.modified(),
+                    upload_bytes,
+                    download_bytes,
+                });
+            }
+        }
+        live
+    }
+
+    #[cfg(test)]
+    async fn snapshot_live_for_test(&self) -> (u64, Vec<LiveConnectionSnapshot>) {
+        let live = self.snapshot_live_shards().await;
+        let sequence = self.sequence.load(Ordering::Acquire);
+        (sequence, live)
     }
 
     #[cfg(any(test, feature = "bench-internals"))]
@@ -1062,11 +1245,16 @@ impl ConnectionLog {
             .acquire()
             .await
             .expect("snapshot semaphore closed");
-        let state = self.state.read().await;
-        let sequence = state.sequence;
-        let live = snapshot_live_connections(&state);
-        let recent: Vec<_> = state.recent.iter().cloned().collect();
-        drop(state);
+        let seq_before = self.sequence.load(Ordering::Acquire);
+        let mut live = self.snapshot_live_shards().await;
+        let (sequence, recent, just_removed) = {
+            let history = self.history.read().await;
+            let sequence = self.sequence.load(Ordering::Acquire);
+            let recent: Vec<_> = history.recent.iter().cloned().collect();
+            let just_removed = collect_removals_after(&history.live_removals, seq_before);
+            (sequence, recent, just_removed)
+        };
+        filter_removed_live(&mut live, &just_removed);
         let live = materialize_live_connections(live);
         let recent = recent.into_iter().map(|record| (*record).clone()).collect();
         (sequence, live, recent)
@@ -1078,12 +1266,17 @@ impl ConnectionLog {
             .acquire()
             .await
             .expect("snapshot semaphore closed");
-        let state = self.state.read().await;
-        let sequence = state.sequence;
-        let finished = state.finished_total;
-        let live = snapshot_live_connections(&state);
-        let recent = state.recent.iter().cloned().collect();
-        drop(state);
+        let seq_before = self.sequence.load(Ordering::Acquire);
+        let mut live = self.snapshot_live_shards().await;
+        let (sequence, finished, recent, just_removed) = {
+            let history = self.history.read().await;
+            let sequence = self.sequence.load(Ordering::Acquire);
+            let finished = history.finished_total;
+            let recent = history.recent.iter().cloned().collect();
+            let just_removed = collect_removals_after(&history.live_removals, seq_before);
+            (sequence, finished, recent, just_removed)
+        };
+        filter_removed_live(&mut live, &just_removed);
         ConnectionSnapshot {
             sequence,
             live: materialize_live_connections(live),
@@ -1107,41 +1300,51 @@ impl ConnectionLog {
             .await
             .expect("snapshot semaphore closed");
         let cached = self.recent_filter.cached(filter);
-        let state = self.state.read().await;
-        let since = since.filter(|cursor| {
-            cursor.epoch == self.epoch
-                && (state.changes_floor..=state.sequence).contains(&cursor.sequence)
-                && cursor.finished <= state.finished_total
-        });
-        let removed_live_ids = since
-            .map(|cursor| {
-                let first = state
-                    .live_removals
-                    .partition_point(|(sequence, _)| *sequence <= cursor.sequence);
-                state
-                    .live_removals
-                    .range(first..)
-                    .map(|(_, id)| *id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let recent_newer = since.map_or(usize::MAX, |cursor| {
-            usize::try_from(state.finished_total - cursor.finished).unwrap_or(usize::MAX)
-        });
-        let sequence = state.sequence;
-        let finished = state.finished_total;
-        let live = snapshot_live_connections(&state);
-        // Another reader may already have filtered this exact window. In
-        // that case only the caller's new rows need to leave the read lock.
-        let cached = cached.filter(|entry| entry.finished == finished);
-        let take = if cached.is_some() {
-            recent_newer
-        } else {
-            state.recent.len()
+        let seq_before = self.sequence.load(Ordering::Acquire);
+        let mut live = self.snapshot_live_shards().await;
+        let (since, removed_live_ids, recent_newer, sequence, finished, cached, rows, just_removed) = {
+            let history = self.history.read().await;
+            let sequence = self.sequence.load(Ordering::Acquire);
+            let since = since.filter(|cursor| {
+                cursor.epoch == self.epoch
+                    && (history.changes_floor..=sequence).contains(&cursor.sequence)
+                    && cursor.finished <= history.finished_total
+            });
+            let removed_live_ids = since
+                .map(|cursor| collect_removals_after(&history.live_removals, cursor.sequence))
+                .unwrap_or_default();
+            let recent_newer = since.map_or(usize::MAX, |cursor| {
+                usize::try_from(history.finished_total - cursor.finished).unwrap_or(usize::MAX)
+            });
+            let finished = history.finished_total;
+            // Another reader may already have filtered this exact window. In
+            // that case only the caller's new rows need to leave the read lock.
+            let cached = cached.filter(|entry| entry.finished == finished);
+            let take = if cached.is_some() {
+                recent_newer
+            } else {
+                history.recent.len()
+            };
+            let rows = history
+                .recent
+                .iter()
+                .take(take)
+                .cloned()
+                .collect::<Vec<_>>();
+            let just_removed = collect_removals_after(&history.live_removals, seq_before);
+            (
+                since,
+                removed_live_ids,
+                recent_newer,
+                sequence,
+                finished,
+                cached,
+                rows,
+                just_removed,
+            )
         };
-        let rows = state.recent.iter().take(take).cloned().collect::<Vec<_>>();
-        drop(state);
         drop(permit);
+        filter_removed_live(&mut live, &just_removed);
         let mask = cached.unwrap_or_else(|| self.recent_filter.evaluate(filter, finished, &rows));
         let recent = rows
             .into_iter()
@@ -1167,10 +1370,8 @@ impl ConnectionLog {
             .acquire()
             .await
             .expect("snapshot semaphore closed");
-        let state = self.state.read().await;
-        let sequence = state.sequence;
-        let live = snapshot_live_connections(&state);
-        drop(state);
+        let live = self.snapshot_live_shards().await;
+        let sequence = self.sequence.load(Ordering::Acquire);
         (sequence, materialize_live_connections(live))
     }
 
@@ -1180,30 +1381,40 @@ impl ConnectionLog {
             .acquire()
             .await
             .expect("snapshot semaphore closed");
-        let state = self.state.read().await;
-        let sequence = state.sequence;
-        let recent: Vec<_> = state.recent.iter().cloned().collect();
-        drop(state);
+        let history = self.history.read().await;
+        let sequence = self.sequence.load(Ordering::Acquire);
+        let recent: Vec<_> = history.recent.iter().cloned().collect();
+        drop(history);
         (
             sequence,
             recent.into_iter().map(|record| (*record).clone()).collect(),
         )
     }
 
-    /// Completed totals plus current live bytes, with one atomic lifecycle view.
+    /// Completed totals plus current live bytes, with per-shard atomic handoff.
     /// This state is not persisted and is shared by retained reload snapshots.
     pub(crate) async fn policy_traffic_totals(&self) -> Vec<crate::runtime::ControlTrafficRank> {
-        let state = self.state.read().await;
-        let mut totals = state.finished_policy_traffic.clone();
-        for connection in state.live.values() {
-            let (upload, download) = connection.activity.bytes();
-            add_traffic(
-                totals
-                    .get_mut(&connection.traffic_policy)
-                    .expect("policy traffic label was reserved at connection start"),
-                upload,
-                download,
-            );
+        let mut totals = BTreeMap::<String, TrafficRankValue>::new();
+        for label in self.policy_labels.snapshot_labels() {
+            totals.entry(label).or_default();
+        }
+        for shard in self.live_shards.iter() {
+            let guard = shard.read().await;
+            for (label, value) in &guard.finished_policy_traffic {
+                add_traffic(
+                    totals.entry(label.clone()).or_default(),
+                    value.upload_bytes,
+                    value.download_bytes,
+                );
+            }
+            for connection in guard.live.values() {
+                let (upload, download) = connection.activity.bytes();
+                add_traffic(
+                    totals.entry(connection.traffic_policy.clone()).or_default(),
+                    upload,
+                    download,
+                );
+            }
         }
         totals
             .into_iter()
@@ -1219,31 +1430,31 @@ impl ConnectionLog {
     /// before `metrics` so a summary never claims a revision newer than its
     /// counters.
     pub(crate) async fn revision_and_recent(&self) -> (u64, usize) {
-        let state = self.state.read().await;
-        (state.sequence, state.recent.len())
+        let history = self.history.read().await;
+        (self.sequence.load(Ordering::Acquire), history.recent.len())
     }
 
     pub(crate) async fn metrics(&self) -> ConnectionMetricsSnapshot {
-        let state = self.state.read().await;
-        let (active_upload_bytes, active_download_bytes) =
-            state
-                .live
-                .values()
-                .fold((0_u64, 0_u64), |(upload, download), connection| {
-                    let (connection_upload, connection_download) = connection.activity.bytes();
-                    (
-                        upload.saturating_add(connection_upload),
-                        download.saturating_add(connection_download),
-                    )
-                });
+        let mut live = 0usize;
+        let mut active_upload_bytes = 0u64;
+        let mut active_download_bytes = 0u64;
+        for shard in self.live_shards.iter() {
+            let guard = shard.read().await;
+            live = live.saturating_add(guard.live.len());
+            for connection in guard.live.values() {
+                let (connection_upload, connection_download) = connection.activity.bytes();
+                active_upload_bytes = active_upload_bytes.saturating_add(connection_upload);
+                active_download_bytes = active_download_bytes.saturating_add(connection_download);
+            }
+        }
         ConnectionMetricsSnapshot {
-            live: state.live.len(),
-            started_total: state.started_total,
-            finished_total: state.finished_total,
-            succeeded_total: state.succeeded_total,
-            failed_total: state.failed_total,
-            idle_timeouts_total: state.idle_timeouts_total,
-            kill_requests_total: state.kill_requests_total,
+            live,
+            started_total: self.started_total.load(Ordering::Relaxed),
+            finished_total: self.finished_total.load(Ordering::Relaxed),
+            succeeded_total: self.succeeded_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            idle_timeouts_total: self.idle_timeouts_total.load(Ordering::Relaxed),
+            kill_requests_total: self.kill_requests_total.load(Ordering::Relaxed),
             active_upload_bytes,
             active_download_bytes,
         }
@@ -1254,45 +1465,40 @@ impl ConnectionLog {
         &self,
         trace: &crate::runtime::ControlConnectionDecisionTrace,
     ) {
-        let mut state = self.state.write().await;
-        for connection in state.live.values_mut() {
-            let view = Arc::make_mut(&mut connection.view);
-            view.decision_trace = Some(trace.clone());
-            view.process = Some(crate::runtime::ControlProcessMetadata {
-                pid: Some(42),
-                uid: Some(1000),
-                name: Some("mock-client".into()),
-                path: Some("/usr/bin/mock-client".into()),
-                cgroup: Some("/mock.slice".into()),
-                container: None,
-                lookup: "matched".into(),
-            });
+        for shard in self.live_shards.iter() {
+            let mut guard = shard.write().await;
+            for connection in guard.live.values_mut() {
+                let view = Arc::make_mut(&mut connection.view);
+                view.decision_trace = Some(trace.clone());
+                view.process = Some(crate::runtime::ControlProcessMetadata {
+                    pid: Some(42),
+                    uid: Some(1000),
+                    name: Some("mock-client".into()),
+                    path: Some("/usr/bin/mock-client".into()),
+                    cgroup: Some("/mock.slice".into()),
+                    container: None,
+                    lookup: "matched".into(),
+                });
+            }
         }
     }
 }
 
-// Capture one metadata version and the live scalar values under the state lock.
-// Deep cloning and sorting happen only after releasing it.
-fn snapshot_live_connections(state: &ConnectionState) -> Vec<LiveConnectionSnapshot> {
-    state
-        .live
-        .values()
-        .map(|connection| {
-            let (upload_bytes, download_bytes) = connection.activity.bytes();
-            LiveConnectionSnapshot {
-                view: Arc::clone(&connection.view),
-                revision: connection.revision,
-                duration_ms: connection.started.elapsed().as_millis(),
-                kill_requested: matches!(
-                    connection.cancellation_reason,
-                    ConnectionCancellation::Control | ConnectionCancellation::PolicyChanged
-                ),
-                modified: connection.activity.modified(),
-                upload_bytes,
-                download_bytes,
-            }
-        })
-        .collect()
+fn collect_removals_after(live_removals: &VecDeque<(u64, u64)>, since: u64) -> Vec<u64> {
+    let first = live_removals.partition_point(|(sequence, _)| *sequence <= since);
+    live_removals.range(first..).map(|(_, id)| *id).collect()
+}
+
+fn filter_removed_live(live: &mut Vec<LiveConnectionSnapshot>, removed: &[u64]) {
+    if removed.is_empty() {
+        return;
+    }
+    if removed.len() <= 8 {
+        live.retain(|connection| !removed.contains(&connection.view.id));
+    } else {
+        let removed_set: HashSet<u64> = removed.iter().copied().collect();
+        live.retain(|connection| !removed_set.contains(&connection.view.id));
+    }
 }
 
 fn materialize_live_connections(snapshots: Vec<LiveConnectionSnapshot>) -> Vec<ControlConnection> {

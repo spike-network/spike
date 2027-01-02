@@ -120,22 +120,21 @@ async fn tcp_and_udp_bytes_aggregate_by_entry_policy_and_keep_labels_sorted() {
 
 #[test]
 fn policy_label_capacity_retains_old_counters_and_aggregates_new_labels() {
-    let mut state = ConnectionState::default();
+    let labels = PolicyTrafficLabels::default();
+    let mut totals = HashMap::<String, TrafficRankValue>::new();
     for index in 0..MAX_POLICY_TRAFFIC_KEYS {
         let label = format!("Mock-{index}");
-        assert_eq!(state.reserve_traffic_policy(&label), label);
+        assert_eq!(labels.reserve(&label), label);
+        totals.entry(label).or_default();
     }
-    let existing = state.finished_policy_traffic.get_mut("Mock-0").unwrap();
+    let existing = totals.get_mut("Mock-0").unwrap();
     add_traffic(existing, 10, 20);
-    assert_eq!(state.reserve_traffic_policy("Mock-New"), "Other");
-    assert_eq!(state.reserve_traffic_policy("Mock-Next"), "Other");
-    assert_eq!(state.reserve_traffic_policy("Mock-0"), "Mock-0");
-    assert_eq!(
-        state.finished_policy_traffic.len(),
-        MAX_POLICY_TRAFFIC_KEYS + 1
-    );
-    assert_eq!(state.finished_policy_traffic["Mock-0"].upload_bytes, 10);
-    assert_eq!(state.finished_policy_traffic["Mock-0"].download_bytes, 20);
+    assert_eq!(labels.reserve("Mock-New"), "Other");
+    assert_eq!(labels.reserve("Mock-Next"), "Other");
+    assert_eq!(labels.reserve("Mock-0"), "Mock-0");
+    assert_eq!(labels.snapshot_labels().len(), MAX_POLICY_TRAFFIC_KEYS + 1);
+    assert_eq!(totals["Mock-0"].upload_bytes, 10);
+    assert_eq!(totals["Mock-0"].download_bytes, 20);
 }
 
 #[tokio::test]
@@ -143,11 +142,14 @@ async fn policy_totals_saturate_instead_of_wrapping() {
     let log = ConnectionLog::new(0);
     let connection = start(&log, "DIRECT", "connect").await;
     {
-        let mut state = log.state.write().await;
-        *state.finished_policy_traffic.get_mut("DIRECT").unwrap() = TrafficRankValue {
-            upload_bytes: u64::MAX,
-            download_bytes: u64::MAX - 1,
-        };
+        let mut shard = log.shard(connection.id()).write().await;
+        shard.finished_policy_traffic.insert(
+            "DIRECT".to_owned(),
+            TrafficRankValue {
+                upload_bytes: u64::MAX,
+                download_bytes: u64::MAX - 1,
+            },
+        );
     }
     connection.activity_marker().add_upload_bytes(2);
     connection.activity_marker().add_download_bytes(2);
