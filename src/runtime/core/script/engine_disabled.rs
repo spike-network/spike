@@ -20,6 +20,9 @@ pub(crate) struct ScriptInput {
     pub trigger: Option<String>,
     pub request: Option<Value>,
     pub response: Option<Value>,
+    pub request_binary_body: Option<Vec<u8>>,
+    pub response_binary_body: Option<Vec<u8>>,
+    pub native_binary_output: bool,
     pub domain: Option<String>,
     pub event: Option<Value>,
     pub cronexp: Option<String>,
@@ -33,6 +36,8 @@ pub(crate) struct ScriptInput {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptOutput {
     pub value: Value,
+    pub binary_body: Option<Vec<u8>>,
+    pub response_binary_body: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -187,24 +187,30 @@ impl ScriptRuntime {
         let Some(_reservation) = reserve_script_body(script, body) else {
             return Ok(None);
         };
+        let (json_body, request_binary_body) = if script.binary_body_mode {
+            (
+                None,
+                body.filter(|body| !body.is_empty()).map(ToOwned::to_owned),
+            )
+        } else {
+            (body, None)
+        };
         let input = ScriptInput {
             request: Some(http_request_object(
                 url,
                 method,
                 headers,
-                body,
+                json_body,
                 script.full_header_mode,
-                script.binary_body_mode,
+                false,
             )),
+            request_binary_body,
+            native_binary_output: true,
             ..ScriptInput::default()
         };
         let output = self.evaluate(script, input).await?;
         Ok(Some(parse_http_request_result(
-            url,
-            headers,
-            body,
-            script,
-            &output.value,
+            url, headers, body, script, output,
         )?))
     }
 
@@ -227,13 +233,13 @@ impl ScriptRuntime {
         let Some(_reservation) = reserve_script_body(script, body) else {
             return Ok(None);
         };
-        let mut response = http_response_object(
-            status,
-            headers,
-            body,
-            script.full_header_mode,
-            script.binary_body_mode,
-        );
+        let (json_body, response_binary_body) = if script.binary_body_mode {
+            (None, body.map(ToOwned::to_owned))
+        } else {
+            (body, None)
+        };
+        let mut response =
+            http_response_object(status, headers, json_body, script.full_header_mode, false);
         if script.requires_body
             && let Value::Object(object) = &mut response
         {
@@ -245,10 +251,12 @@ impl ScriptRuntime {
         let input = ScriptInput {
             request: Some(serde_json::json!({ "url": url, "id": next_request_id() })),
             response: Some(response),
+            response_binary_body,
+            native_binary_output: true,
             ..ScriptInput::default()
         };
         let output = self.evaluate(script, input).await?;
-        Ok(Some(parse_http_response_result(script, &output.value)?))
+        Ok(Some(parse_http_response_result(script, output)?))
     }
 
     pub(crate) async fn run_dns(
@@ -466,8 +474,9 @@ fn parse_http_request_result(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     script: &ScriptDefinition,
-    value: &Value,
+    mut output: ScriptOutput,
 ) -> Result<HttpScriptRequestResult> {
+    let value = &output.value;
     if value.get("abort").and_then(Value::as_bool) == Some(true) {
         return Ok(HttpScriptRequestResult {
             url: url.to_string(),
@@ -488,15 +497,22 @@ fn parse_http_request_result(
         .transpose()?
         .unwrap_or_else(|| headers.to_vec());
     let next_body = if script.requires_body {
-        value
-            .get("body")
-            .map(decode_body)
-            .transpose()?
-            .or_else(|| body.map(ToOwned::to_owned))
+        if let Some(bytes) = output.binary_body.take() {
+            Some(bytes)
+        } else {
+            value
+                .get("body")
+                .map(decode_body)
+                .transpose()?
+                .or_else(|| body.map(ToOwned::to_owned))
+        }
     } else {
         body.map(ToOwned::to_owned)
     };
-    let response = value.get("response").map(parse_mock_response).transpose()?;
+    let response = value
+        .get("response")
+        .map(|response| parse_mock_response(response, output.response_binary_body.take()))
+        .transpose()?;
     Ok(HttpScriptRequestResult {
         url: next_url,
         headers: next_headers,
@@ -508,9 +524,10 @@ fn parse_http_request_result(
 
 fn parse_http_response_result(
     script: &ScriptDefinition,
-    value: &Value,
+    mut output: ScriptOutput,
 ) -> Result<HttpScriptResponseResult> {
-    if !script.requires_body && value.get("body").is_some() {
+    let value = &output.value;
+    if !script.requires_body && (output.binary_body.is_some() || value.get("body").is_some()) {
         bail!("http-response script returned a body without requires-body");
     }
     Ok(HttpScriptResponseResult {
@@ -520,7 +537,11 @@ fn parse_http_response_result(
             .map(|status| status as u16),
         headers: value.get("headers").map(decode_headers).transpose()?,
         body: if script.requires_body {
-            value.get("body").map(decode_body).transpose()?
+            if let Some(bytes) = output.binary_body.take() {
+                Some(bytes)
+            } else {
+                value.get("body").map(decode_body).transpose()?
+            }
         } else {
             None
         },
@@ -533,7 +554,7 @@ fn parse_http_response_result(
     })
 }
 
-fn parse_mock_response(value: &Value) -> Result<MockHttpResponse> {
+fn parse_mock_response(value: &Value, binary_body: Option<Vec<u8>>) -> Result<MockHttpResponse> {
     Ok(MockHttpResponse {
         status: value.get("status").and_then(Value::as_u64).unwrap_or(200) as u16,
         headers: value
@@ -541,11 +562,14 @@ fn parse_mock_response(value: &Value) -> Result<MockHttpResponse> {
             .map(decode_headers)
             .transpose()?
             .unwrap_or_default(),
-        body: value
-            .get("body")
-            .map(decode_body)
-            .transpose()?
-            .unwrap_or_default(),
+        body: match binary_body {
+            Some(bytes) => bytes,
+            None => value
+                .get("body")
+                .map(decode_body)
+                .transpose()?
+                .unwrap_or_default(),
+        },
         trailers: value
             .get("trailers")
             .map(decode_headers)
