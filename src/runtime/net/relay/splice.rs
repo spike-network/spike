@@ -264,8 +264,8 @@ async fn direction<C: Calls>(
     calls: C,
     mut first_chunk: Option<FirstChunk>,
 ) -> io::Result<()> {
-    let mut read = SocketIo(source.clone());
-    let mut write = SocketIo(target.clone());
+    let mut read = SocketIo::new(source.clone());
+    let mut write = SocketIo::new(target.clone());
     let source_fd = source.raw_fd();
     let target_fd = target.raw_fd();
     let pipe_read_fd = pipe.read_fd();
@@ -288,10 +288,38 @@ async fn direction<C: Calls>(
         // The splice loop waits for readability anyway; a non-consuming peek
         // once data is there leaves the zero-copy path and its timing intact.
         let mut head = [0_u8; super::FIRST_CHUNK_PEEK];
-        if let Ok(count @ 1..) = peek_raw(&*source, &mut head).await {
-            observe(&head[..count]);
+        let mut ktls_pending = Vec::new();
+        loop {
+            match peek_raw(&*source, &mut head).await {
+                Ok(count @ 1..) => {
+                    observe(&head[..count]);
+                    break;
+                }
+                Err(e) if source.is_ktls() && e.raw_os_error() == Some(libc::EIO) => {
+                    ktls_pending.clear();
+                    match source.handle_ktls_rx_control(&mut ktls_pending) {
+                        Ok(true) => {
+                            if !ktls_pending.is_empty() {
+                                observe(
+                                    &ktls_pending
+                                        [..ktls_pending.len().min(super::FIRST_CHUNK_PEEK)],
+                                );
+                                write
+                                    .write_all(&ktls_pending)
+                                    .await
+                                    .map_err(|e| super::relay_io_error("write", e))?;
+                                break;
+                            }
+                        }
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+                _ => break,
+            }
         }
     }
+    let mut ktls_pending = Vec::new();
+    let source_is_ktls = source.is_ktls();
     loop {
         debug_assert_eq!(pipe.buffered_bytes(), 0);
         let filled = async_io_raw(&*source, Interest::READABLE, || {
@@ -303,6 +331,9 @@ async fn direction<C: Calls>(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
+                Err(e)
+                    if source_is_ktls
+                        && matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL)) => {}
                 Err(_) => pipe.mark_io_error(),
             }
             result
@@ -319,6 +350,39 @@ async fn direction<C: Calls>(
             }
             Ok(count) => count,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if source_is_ktls && matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL)) =>
+            {
+                ktls_pending.clear();
+                match source.handle_ktls_rx_control(&mut ktls_pending) {
+                    Ok(true) => {
+                        if !ktls_pending.is_empty() {
+                            write
+                                .write_all(&ktls_pending)
+                                .await
+                                .map_err(|err| super::relay_io_error("write", err))?;
+                        }
+                        continue;
+                    }
+                    Ok(false) => {
+                        drop(pipe);
+                        return write
+                            .shutdown()
+                            .await
+                            .map_err(|err| super::relay_io_error("shutdown", err));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) if unsupported(&e) => {
+                        pipe.mark_io_error();
+                        drop(pipe);
+                        return super::copy_then_shutdown(&mut read, &mut write).await;
+                    }
+                    Err(err) => {
+                        pipe.mark_io_error();
+                        return Err(super::relay_io_error("read", err));
+                    }
+                }
+            }
             Err(e) if unsupported(&e) => {
                 pipe.mark_io_error();
                 drop(pipe);

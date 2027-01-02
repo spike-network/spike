@@ -244,9 +244,20 @@ async fn wrap_tls_stream_alpn_inner(
         custom.client_random_hook = Some(rule.hook());
         config = Arc::new(custom);
     }
-    let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_string())
         .map_err(|e| anyhow::anyhow!("invalid SNI `{server_name}`: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if crate::ktls::is_supported() && crate::ktls::stream_eligible(&stream) {
+        return crate::ktls::connect_any(stream, config, name)
+            .await
+            .with_context(|| match settings.client_fingerprint {
+                ClientFingerprint::None => format!("TLS handshake to {server_name}"),
+                fingerprint => {
+                    format!("TLS handshake to {server_name} (client-fingerprint {fingerprint})")
+                }
+            });
+    }
+    let connector = TlsConnector::from(config);
     let tls = connector.connect(name, stream).await.with_context(|| {
         match settings.client_fingerprint {
             ClientFingerprint::None => format!("TLS handshake to {server_name}"),
@@ -558,6 +569,10 @@ fn build_tls_config(
         builder.with_no_client_auth()
     };
     config.enable_sni = !key.disable_sni;
+    #[cfg(target_os = "linux")]
+    {
+        config.enable_secret_extraction = true;
+    }
     if !key.alpn.is_empty() {
         config.alpn_protocols = key.alpn.clone();
     }

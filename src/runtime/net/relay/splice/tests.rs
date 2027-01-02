@@ -729,3 +729,81 @@ async fn splice_io_error_drops_pipe_instead_of_pooling() {
     .await
     .expect("errored pipe drop test timed out");
 }
+
+#[tokio::test]
+async fn ktls_tls13_stream_splices_bidirectionally_and_handles_control_records() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["ktls.example.test".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key.into())
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+    let (mut peer, client) = pair().await;
+    let (remote_tcp, origin_tcp) = pair().await;
+    let outbound_counters = Arc::new(PhysicalTrafficCounters::default());
+    let remote_metered = AnyStream::new(MeteredStream::new(remote_tcp, outbound_counters.clone()));
+
+    let server_task = tokio::spawn(async move {
+        let mut tls_server = acceptor.accept(origin_tcp).await.unwrap();
+        let mut received = vec![0_u8; 512 * 1024];
+        tls_server.read_exact(&mut received).await.unwrap();
+        let reply: Vec<u8> = received.iter().map(|b| b ^ 0x5A).collect();
+        tls_server.write_all(&reply).await.unwrap();
+        tls_server.shutdown().await.unwrap();
+        received
+    });
+
+    let remote_tls = spike_transport::wrap_tls_stream_proxy_configured(
+        remote_metered,
+        "ktls.example.test",
+        Some("ktls.example.test"),
+        true,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+
+    let is_ktls = raw::supported(&remote_tls);
+    if std::env::var_os("SPIKE_DISABLE_KTLS").is_none() {
+        // On kernels with `tls` module loaded, kTLS upgrades the raw TCP stream
+        // so `splice(2)` recognizes it directly.
+        if is_ktls {
+            assert!(prepare(&client, &remote_tls).is_some());
+        }
+    }
+
+    let relay_task = tokio::spawn(relay(client, remote_tls));
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected_reply: Vec<u8> = payload.iter().map(|b| b ^ 0x5A).collect();
+
+    let send_payload = payload.clone();
+    let writer = tokio::spawn(async move {
+        peer.write_all(&send_payload).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).await.unwrap();
+        reply
+    });
+
+    let (server_received, client_reply, relay_res) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (s, c, r) = tokio::join!(server_task, writer, relay_task);
+            (s.unwrap(), c.unwrap(), r.unwrap())
+        })
+        .await
+        .expect("kTLS splice bidirectional relay timed out");
+
+    relay_res.unwrap();
+    assert_eq!(server_received, payload);
+    assert_eq!(client_reply, expected_reply);
+}

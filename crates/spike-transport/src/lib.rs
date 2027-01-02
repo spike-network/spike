@@ -14,6 +14,9 @@ pub mod ech;
 mod fingerprint;
 #[path = "crypto/hpke/mod.rs"]
 mod hpke;
+#[cfg(target_os = "linux")]
+#[path = "crypto/ktls.rs"]
+mod ktls;
 #[path = "crypto/reality/mod.rs"]
 pub mod reality;
 #[cfg(any(target_os = "linux", windows, test))]
@@ -66,6 +69,8 @@ pub use datagram::{
     PolicyDatagramSender, UdpSessionPacket,
 };
 pub use fingerprint::ClientFingerprint;
+#[cfg(target_os = "linux")]
+pub use ktls::{KtlsSocket, KtlsStream};
 #[cfg(target_os = "linux")]
 pub use route_interface::routed_interface;
 pub use socket::{

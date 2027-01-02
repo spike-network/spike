@@ -1,7 +1,7 @@
 //! Closed eligibility list: unknown or transforming adapters stay on buffered copy.
 use crate::runtime::stats::activity::ActivityStream;
 use crate::runtime::transport::PrefixedStream;
-use spike_transport::{AnyStream, MeteredStream, TcpConnection};
+use spike_transport::{AnyStream, KtlsSocket, KtlsStream, MeteredStream, TcpConnection};
 use std::{
     any::Any,
     io,
@@ -34,14 +34,29 @@ pub(super) trait RawIo: Send + Sync {
         Vec::new()
     }
     fn replayed(&self, _: usize, _: usize) {}
+    fn is_ktls(&self) -> bool {
+        false
+    }
+    fn handle_ktls_rx_control(&self, _: &mut Vec<u8>) -> io::Result<bool> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+    fn shutdown_ktls(&self) {}
 }
 
 macro_rules! raw_types {
     ($m:ident, $s:ident) => {
         $m!($s;
             TcpStream, TcpConnection, MeteredStream<TcpStream>, MeteredStream<TcpConnection>,
+            KtlsStream<TcpStream>, KtlsStream<TcpConnection>,
+            KtlsStream<MeteredStream<TcpStream>>, KtlsStream<MeteredStream<TcpConnection>>,
             PrefixedStream<TcpStream>, PrefixedStream<MeteredStream<TcpStream>>,
+            PrefixedStream<KtlsStream<TcpStream>>, PrefixedStream<KtlsStream<TcpConnection>>,
+            PrefixedStream<KtlsStream<MeteredStream<TcpStream>>>,
+            PrefixedStream<KtlsStream<MeteredStream<TcpConnection>>>,
             ActivityStream<TcpStream>, ActivityStream<MeteredStream<TcpStream>>,
+            ActivityStream<KtlsStream<TcpStream>>, ActivityStream<KtlsStream<TcpConnection>>,
+            ActivityStream<KtlsStream<MeteredStream<TcpStream>>>,
+            ActivityStream<KtlsStream<MeteredStream<TcpConnection>>>,
             ActivityStream<PrefixedStream<TcpStream>>,
             ActivityStream<PrefixedStream<MeteredStream<TcpStream>>>,
             PrefixedStream<ActivityStream<TcpStream>>,
@@ -183,6 +198,63 @@ impl RawIo for Box<dyn RawIo> {
     fn replayed(&self, depth: usize, n: usize) {
         (**self).replayed(depth, n);
     }
+    fn is_ktls(&self) -> bool {
+        (**self).is_ktls()
+    }
+    fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
+        (**self).handle_ktls_rx_control(out)
+    }
+    fn shutdown_ktls(&self) {
+        (**self).shutdown_ktls();
+    }
+}
+impl<S: RawIo + KtlsSocket> RawIo for KtlsStream<S> {
+    fn raw_fd(&self) -> RawFd {
+        self.get_ref().raw_fd()
+    }
+    fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_read_ready(cx)
+    }
+    fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_ref().poll_write_ready(cx)
+    }
+    fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.get_ref().try_read(buf)
+    }
+    fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
+        self.get_ref().try_write(buf)
+    }
+    fn try_io(
+        &self,
+        interest: Interest,
+        f: &mut dyn FnMut() -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        self.get_ref().try_io(interest, f)
+    }
+    fn received(&self, n: usize) {
+        self.get_ref().received(n);
+    }
+    fn sent(&self, n: usize) {
+        self.get_ref().sent(n);
+    }
+    fn prefixes(&mut self) -> Vec<Prefix> {
+        let mut bytes = Vec::new();
+        self.take_pending_rx(&mut bytes);
+        if bytes.is_empty() {
+            Vec::new()
+        } else {
+            vec![Prefix { bytes, depth: 0 }]
+        }
+    }
+    fn is_ktls(&self) -> bool {
+        true
+    }
+    fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
+        self.handle_rx_control(out)
+    }
+    fn shutdown_ktls(&self) {
+        self.send_close_notify();
+    }
 }
 impl<S: RawIo> RawIo for MeteredStream<S> {
     fn raw_fd(&self) -> RawFd {
@@ -258,6 +330,15 @@ impl<S: RawIo> RawIo for ActivityStream<S> {
         self.get_ref().replayed(depth - 1, n);
         self.record_read(n);
     }
+    fn is_ktls(&self) -> bool {
+        self.get_ref().is_ktls()
+    }
+    fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
+        self.get_ref().handle_ktls_rx_control(out)
+    }
+    fn shutdown_ktls(&self) {
+        self.get_ref().shutdown_ktls();
+    }
 }
 impl<S: RawIo> RawIo for PrefixedStream<S> {
     fn raw_fd(&self) -> RawFd {
@@ -305,5 +386,14 @@ impl<S: RawIo> RawIo for PrefixedStream<S> {
         if depth > 0 {
             self.get_ref().replayed(depth - 1, n);
         }
+    }
+    fn is_ktls(&self) -> bool {
+        self.get_ref().is_ktls()
+    }
+    fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
+        self.get_ref().handle_ktls_rx_control(out)
+    }
+    fn shutdown_ktls(&self) {
+        self.get_ref().shutdown_ktls();
     }
 }
