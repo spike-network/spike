@@ -346,6 +346,45 @@ opt-level = 3
 [profile.release.package.spike-snell]
 opt-level = 3
 
+[profile.release.package.spike-anytls]
+opt-level = 3
+
+[profile.release.package.spike-trojan]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.boringtun]
+opt-level = 3
+
+[profile.release.package.geiserx_ts_netstack_smoltcp]
+opt-level = 3
+
+[profile.release.package.geiserx_ts_netstack_smoltcp_core]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.tokio-rustls]
+opt-level = 3
+
+[profile.release.package.h2]
+opt-level = 3
+
+[profile.release.package.h3]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
 [profile.release.package.spike-profile]
 opt-level = 3
 

@@ -561,7 +561,7 @@ async fn relay_buffer_grows_only_for_sustained_full_reads() {
 
     let large_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut large = BufferRecordingReader {
-        remaining: MAX_RELAY_BUFFER_SIZE * 2,
+        remaining: MAX_RELAY_BUFFER_SIZE * 4,
         requested: Arc::clone(&large_requests),
     };
     copy_then_shutdown(&mut large, &mut tokio::io::sink())
@@ -571,10 +571,12 @@ async fn relay_buffer_grows_only_for_sustained_full_reads() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     assert_eq!(
-        &requests[..3],
+        &requests[..5],
         &[
             INITIAL_RELAY_BUFFER_SIZE,
             INITIAL_RELAY_BUFFER_SIZE * 2,
+            INITIAL_RELAY_BUFFER_SIZE * 4,
+            INITIAL_RELAY_BUFFER_SIZE * 8,
             MAX_RELAY_BUFFER_SIZE,
         ]
     );
@@ -1262,11 +1264,11 @@ async fn single_task_relay_flushes_tail_bytes_on_expected_disconnect_and_grows_b
         relay_task.abort();
         let _ = relay_task.await;
 
-        // 3) Adaptive buffer growth (8 KiB -> 16 KiB -> 32 KiB) directly through relay.
+        // 3) Adaptive buffer growth (8 KiB -> 16 KiB -> ... -> 128 KiB) directly through relay.
         let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
         let client = ReadWritePair {
             read: BufferRecordingReader {
-                remaining: MAX_RELAY_BUFFER_SIZE * 2,
+                remaining: MAX_RELAY_BUFFER_SIZE * 4,
                 requested: Arc::clone(&requested),
             },
             write: tokio::io::sink(),
@@ -1280,10 +1282,12 @@ async fn single_task_relay_flushes_tail_bytes_on_expected_disconnect_and_grows_b
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(
-            &sizes[..3],
+            &sizes[..5],
             &[
                 INITIAL_RELAY_BUFFER_SIZE,
                 INITIAL_RELAY_BUFFER_SIZE * 2,
+                INITIAL_RELAY_BUFFER_SIZE * 4,
+                INITIAL_RELAY_BUFFER_SIZE * 8,
                 MAX_RELAY_BUFFER_SIZE,
             ]
         );

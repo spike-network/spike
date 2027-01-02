@@ -23,8 +23,8 @@ const INITIAL_RELAY_BUFFER_SIZE: usize = 8 * 1024;
 /// Bytes the splice relay peeks for first-chunk observers; enough for a banner line.
 #[cfg(target_os = "linux")]
 const FIRST_CHUNK_PEEK: usize = 512;
-const MAX_RELAY_BUFFER_SIZE: usize = 32 * 1024;
-const MAX_WRITES_PER_TURN: usize = 8;
+const MAX_RELAY_BUFFER_SIZE: usize = 128 * 1024;
+const MAX_WRITES_PER_TURN: usize = 16;
 const SNELL_HALF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Copy one direction until EOF, then signal EOF on the write side so the
