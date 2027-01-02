@@ -800,6 +800,11 @@ fn take_pooled_runtime() -> Result<JsRuntime> {
 
 fn return_pooled_runtime(rt: JsRuntime) {
     rt.set_interrupt_handler(None);
+    // Drop the runtime instead of pooling if unhandled Promise jobs remain,
+    // since pending QuickJS job entries can retain the dropped context and buffers.
+    if rt.is_job_pending() {
+        return;
+    }
     rt.set_memory_limit(MAX_HEAP);
     rt.run_gc();
     POOLED_JS_RUNTIME.with(|slot| {
@@ -1240,27 +1245,36 @@ fn run_session(
         let mut stashed = stashed_bodies
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let has_body_marker = value
+            .get("body")
+            .is_some_and(|field| is_binary_slot_marker(field, 0));
+        let has_response_body_marker = value
+            .get("response")
+            .and_then(|response| response.get("body"))
+            .is_some_and(|field| is_binary_slot_marker(field, 1));
+        let stashed_body = has_body_marker.then(|| stashed.body.take()).flatten();
+        let stashed_response_body = has_response_body_marker
+            .then(|| stashed.response_body.take())
+            .flatten();
         let (binary_body, response_binary_body) = if native_binary_output {
-            let body = stashed.body.take();
-            let response_body = stashed.response_body.take();
-            if body.is_some()
+            if stashed_body.is_some()
                 && let Some(object) = value.as_object_mut()
             {
                 object.remove("body");
             }
-            if response_body.is_some()
+            if stashed_response_body.is_some()
                 && let Some(response) = value.get_mut("response").and_then(Value::as_object_mut)
             {
                 response.remove("body");
             }
-            (body, response_body)
+            (stashed_body, stashed_response_body)
         } else {
-            if let Some(bytes) = stashed.body.take()
+            if let Some(bytes) = stashed_body
                 && let Some(object) = value.as_object_mut()
             {
                 object.insert("body".into(), super::encode_body(&bytes, true));
             }
-            if let Some(bytes) = stashed.response_body.take()
+            if let Some(bytes) = stashed_response_body
                 && let Some(response) = value.get_mut("response").and_then(Value::as_object_mut)
             {
                 response.insert("body".into(), super::encode_body(&bytes, true));
@@ -1512,10 +1526,18 @@ fn bind_binary(ctx: &Ctx<'_>, stashed: Arc<Mutex<StashedBodies>>) -> Result<()> 
     Ok(())
 }
 
+fn is_binary_slot_marker(value: &Value, expected_slot: u64) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.len() == 1
+        && object.get("__spike_binary_slot").and_then(Value::as_u64) == Some(expected_slot)
+}
+
 fn ungzip_raw<'js>(
     ctx: Ctx<'js>,
     bytes: TypedArray<'js, u8>,
-) -> rquickjs::Result<Option<TypedArray<'js, u8>>> {
+) -> rquickjs::Result<rquickjs::Value<'js>> {
     // SAFETY: no JavaScript runs while the borrowed bytes are read.
     let Some(slice) = (unsafe { bytes.as_bytes() }) else {
         return Err(Exception::throw_type(
@@ -1524,9 +1546,9 @@ fn ungzip_raw<'js>(
         ));
     };
     let Some(decoded) = ungzip_bytes(slice) else {
-        return Ok(None);
+        return Ok(rquickjs::Value::new_null(ctx));
     };
-    Ok(Some(TypedArray::new_copy(ctx, decoded)?))
+    Ok(TypedArray::new_copy(ctx, decoded)?.into_value())
 }
 
 fn base64_encode<'js>(ctx: Ctx<'js>, bytes: TypedArray<'js, u8>) -> rquickjs::Result<String> {

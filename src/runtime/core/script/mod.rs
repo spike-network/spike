@@ -1104,11 +1104,15 @@ mod tests {
             dir.join("globals.js"),
             format!(
                 "var inflated = $utils.ungzip(new Uint8Array([{bytes}]));\n\
+                 var badU8IsNull = $utils.ungzip(new Uint8Array([0])) === null;\n\
+                 var badArrIsNull = $utils.ungzip([0]) === null;\n\
                  $notification.post('title', 'sub', 'body', {{action:'open-url', url:'https://example.test'}});\n\
                  $done({{\n\
                    intent: $intent.parameter,\n\
                    system: $environment.system,\n\
                    unzipped: inflated ? new TextDecoder().decode(inflated) : null,\n\
+                   badU8IsNull: badU8IsNull,\n\
+                   badArrIsNull: badArrIsNull,\n\
                    capture: $surge.setHTTPCaptureEnabled(true)\n\
                  }});\n"
             ),
@@ -1143,6 +1147,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.value.get("intent"), Some(&Value::Null));
+        assert_eq!(output.value.get("badU8IsNull"), Some(&Value::Bool(true)));
+        assert_eq!(output.value.get("badArrIsNull"), Some(&Value::Bool(true)));
         assert_eq!(
             output.value.get("system"),
             Some(&Value::String(std::env::consts::OS.to_string()))
