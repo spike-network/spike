@@ -798,12 +798,10 @@ fn take_pooled_runtime() -> Result<JsRuntime> {
     JsRuntime::new().context("create JavaScript runtime")
 }
 
-fn return_pooled_runtime(rt: JsRuntime, run_gc: bool) {
+fn return_pooled_runtime(rt: JsRuntime) {
     rt.set_interrupt_handler(None);
     rt.set_memory_limit(MAX_HEAP);
-    if run_gc {
-        rt.run_gc();
-    }
+    rt.run_gc();
     POOLED_JS_RUNTIME.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
@@ -999,13 +997,8 @@ fn run_session(
         flag.load(Ordering::Relaxed) || Instant::now() >= deadline
     })));
     let stashed_bodies = Arc::new(Mutex::new(StashedBodies::default()));
-    let large_session = script.requires_body
-        || input.request_binary_body.is_some()
-        || input.response_binary_body.is_some();
-    let native_binary_output = input.native_binary_output;
-    let session_result = (|| -> Result<ScriptOutput> {
-        let ctx = JsContext::full(&rt).context("create JavaScript context")?;
-        let host = HostBindings {
+    let host_slot = Arc::new(Mutex::new(Some(BoundHost {
+        host: HostBindings {
             store: Arc::clone(&runtime.store),
             default_key: script.name.clone(),
             script_name: script.name.clone(),
@@ -1016,7 +1009,13 @@ fn run_session(
             rewrite_enabled: Arc::clone(&runtime.rewrite_enabled),
             capture_enabled: Arc::clone(&runtime.capture_enabled),
             editor: deps.editor.is_some(),
-        };
+        },
+        editor_logs: input.editor_logs.clone(),
+        control_plane: deps.control_plane.clone(),
+    })));
+    let native_binary_output = input.native_binary_output;
+    let session_result = (|| -> Result<ScriptOutput> {
+        let ctx = JsContext::full(&rt).context("create JavaScript context")?;
 
         ctx.with(|ctx| -> Result<()> {
             // Refresh the QuickJS stack watermark for the current stack frame
@@ -1036,10 +1035,8 @@ fn run_session(
             inject_globals(&ctx, &script, &input)?;
             if let Err(error) = bind_host(
                 &ctx,
-                host,
-                input.editor_logs.clone(),
+                Arc::clone(&host_slot),
                 script.kind != ScriptKind::Event || input.allow_notification,
-                deps.control_plane.clone(),
             ) {
                 return Err(error.context("bind script host"));
             }
@@ -1276,8 +1273,16 @@ fn run_session(
             response_binary_body,
         })
     })();
+    // Deterministically release all pinned runtime/editor dependencies before
+    // returning the pooled JsRuntime so retired routing graphs drop at once.
+    drop(
+        host_slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take(),
+    );
     if !interrupt.load(Ordering::Relaxed) && Instant::now() < deadline && session_result.is_ok() {
-        return_pooled_runtime(rt, large_session);
+        return_pooled_runtime(rt);
     } else {
         rt.set_interrupt_handler(None);
     }
@@ -1573,12 +1578,16 @@ struct HostBindings {
     editor: bool,
 }
 
-fn bind_host(
-    ctx: &Ctx<'_>,
+struct BoundHost {
     host: HostBindings,
     editor_logs: Option<Arc<Mutex<super::editor_logs::EditorLogs>>>,
-    allow_notification: bool,
     control_plane: Option<Weak<dyn crate::runtime::control_hooks::ControlHooks>>,
+}
+
+fn bind_host(
+    ctx: &Ctx<'_>,
+    host_slot: Arc<Mutex<Option<BoundHost>>>,
+    allow_notification: bool,
 ) -> Result<()> {
     let globals = ctx.globals();
     globals
@@ -1589,8 +1598,13 @@ fn bind_host(
             "__spike_cmd",
             Function::new(ctx.clone(), {
                 move |payload: String| -> String {
+                    let guard = host_slot.lock().unwrap_or_else(|error| error.into_inner());
+                    let Some(bound) = guard.as_ref() else {
+                        return "null".into();
+                    };
+                    let host = &bound.host;
                     if !host.editor
-                        && let Some(plane) = control_plane.as_ref().and_then(Weak::upgrade)
+                        && let Some(plane) = bound.control_plane.as_ref().and_then(Weak::upgrade)
                         && let Ok(value) = serde_json::from_str::<Value>(&payload)
                         && value.get("op").and_then(Value::as_str) == Some("notify")
                     {
@@ -1609,7 +1623,7 @@ fn bind_host(
                         }
                         plane.post_script_notification(Value::Object(data));
                     }
-                    if let Some(logs) = &editor_logs
+                    if let Some(logs) = &bound.editor_logs
                         && let Ok(value) = serde_json::from_str::<Value>(&payload)
                         && value.get("op").and_then(Value::as_str) == Some("log")
                     {
@@ -1619,7 +1633,7 @@ fn bind_host(
                         // Editor console output stays local to this invocation.
                         return "null".into();
                     }
-                    dispatch_host_cmd(&payload, &host)
+                    dispatch_host_cmd(&payload, host)
                 }
             })
             .map_err(|error| anyhow::anyhow!("create host cmd: {error}"))?,
