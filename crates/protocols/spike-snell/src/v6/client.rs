@@ -307,7 +307,7 @@ impl V6Conn {
     }
 
     #[cfg(test)]
-    fn tx_buffer_metrics(&self) -> (*const u8, usize, *const u8, usize) {
+    fn tx_buffer_metrics(&self) -> (*const u8, usize) {
         self.tx.buffer_metrics()
     }
 
@@ -1605,23 +1605,17 @@ mod tests {
                 for _ in 0..3 {
                     conn.write_all(&block).await.unwrap();
                 }
-                let (buf_ptr, buf_cap, seal_ptr, seal_cap) = conn.tx_buffer_metrics();
+                let (buf_ptr, buf_cap) = conn.tx_buffer_metrics();
                 assert!(buf_cap >= 32 * 1024, "tx buffer must stay allocated ({mode:?})");
 
                 for _ in 0..8 {
                     conn.write_all(&block).await.unwrap();
                 }
-                let (buf_ptr_after, buf_cap_after, seal_ptr_after, seal_cap_after) =
-                    conn.tx_buffer_metrics();
+                let (buf_ptr_after, buf_cap_after) = conn.tx_buffer_metrics();
                 assert_eq!(
                     (buf_ptr_after, buf_cap_after),
                     (buf_ptr, buf_cap),
                     "steady-state writes must reuse tx buffer allocation in {mode:?}"
-                );
-                assert_eq!(
-                    (seal_ptr_after, seal_cap_after),
-                    (seal_ptr, seal_cap),
-                    "steady-state writes must reuse seal scratch allocation in {mode:?}"
                 );
 
                 conn.shutdown().await.unwrap();

@@ -609,7 +609,6 @@ pub(crate) struct TxEncoder {
     mode: TxMode,
     buf: Vec<u8>,
     pos: usize,
-    seal_buf: Vec<u8>,
 }
 
 impl TxEncoder {
@@ -618,7 +617,6 @@ impl TxEncoder {
             mode: TxMode::Raw,
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -627,7 +625,6 @@ impl TxEncoder {
             mode: TxMode::Unshaped { psk, aead: None },
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -640,7 +637,6 @@ impl TxEncoder {
             },
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -658,7 +654,6 @@ impl TxEncoder {
             },
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -680,7 +675,6 @@ impl TxEncoder {
             },
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -699,7 +693,6 @@ impl TxEncoder {
             },
             buf: Vec::new(),
             pos: 0,
-            seal_buf: Vec::new(),
         }
     }
 
@@ -716,13 +709,8 @@ impl TxEncoder {
     }
 
     #[cfg(test)]
-    pub(crate) fn buffer_metrics(&self) -> (*const u8, usize, *const u8, usize) {
-        (
-            self.buf.as_ptr(),
-            self.buf.capacity(),
-            self.seal_buf.as_ptr(),
-            self.seal_buf.capacity(),
-        )
+    pub(crate) fn buffer_metrics(&self) -> (*const u8, usize) {
+        (self.buf.as_ptr(), self.buf.capacity())
     }
 
     fn ensure_tx_ready(&mut self) -> Result<()> {
@@ -751,7 +739,7 @@ impl TxEncoder {
         }
     }
 
-    fn shaped_payload_limit(&mut self) -> usize {
+    fn shaped_payload_limit(&mut self, now: i64) -> usize {
         let TxMode::Shaped {
             profile,
             seq,
@@ -762,7 +750,6 @@ impl TxEncoder {
         else {
             unreachable!("shaped_payload_limit called on non-shaped encoder");
         };
-        let now = now_unix();
         if *last_write_unix == 0 || now - *last_write_unix > profile.idle_reset_sec as i64 {
             *chunk_size = profile.chunk_initial;
         }
@@ -828,27 +815,29 @@ impl TxEncoder {
 
         let mut plain = [0u8; HEADER_PLAIN_LEN];
         put_header(&mut plain, padding_len, payload.len());
-        self.seal_buf.clear();
-        self.seal_buf.extend_from_slice(&plain);
-        aead.seal_in_place(
-            &mut self.seal_buf,
-            &self.buf[prefix_start..prefix_start + prefix_len],
-        )?;
-        self.buf.extend_from_slice(&self.seal_buf);
+        let header_start = self.buf.len();
+        self.buf.extend_from_slice(&plain);
+        let tag = {
+            let (head, header_buf) = self.buf.split_at_mut(header_start);
+            aead.seal_in_place_slice(header_buf, &head[prefix_start..prefix_start + prefix_len])?
+        };
+        self.buf.extend_from_slice(tag.as_ref());
 
         let padding_start = self.buf.len();
         self.buf.resize(padding_start + padding_len, 0);
         profile.fill_padding(rec_seq, &mut self.buf[padding_start..]);
 
         if !payload.is_empty() {
-            self.seal_buf.clear();
-            self.seal_buf.extend_from_slice(payload);
-            aead.seal_in_place(
-                &mut self.seal_buf,
-                &self.buf[padding_start..padding_start + padding_len],
-            )?;
             let payload_start = self.buf.len();
-            self.buf.extend_from_slice(&self.seal_buf);
+            self.buf.extend_from_slice(payload);
+            let tag = {
+                let (head, payload_buf) = self.buf.split_at_mut(payload_start);
+                aead.seal_in_place_slice(
+                    payload_buf,
+                    &head[padding_start..padding_start + padding_len],
+                )?
+            };
+            self.buf.extend_from_slice(tag.as_ref());
             let (left, right) = self.buf.split_at_mut(payload_start);
             profile.mix_padding_payload(
                 rec_seq,
@@ -898,22 +887,25 @@ impl TxEncoder {
                     put_header(&mut plain, 0, chunk_len);
                     self.buf
                         .reserve(HEADER_CIPHER_LEN + chunk_len + AEAD_TAG_LEN);
-                    self.seal_buf.clear();
-                    self.seal_buf.extend_from_slice(&plain);
-                    aead.seal_in_place(&mut self.seal_buf, &[])?;
-                    self.buf.extend_from_slice(&self.seal_buf);
-                    self.seal_buf.clear();
-                    self.seal_buf.extend_from_slice(chunk);
-                    aead.seal_in_place(&mut self.seal_buf, &[])?;
-                    self.buf.extend_from_slice(&self.seal_buf);
+                    let header_start = self.buf.len();
+                    self.buf.extend_from_slice(&plain);
+                    let header_tag =
+                        aead.seal_in_place_slice(&mut self.buf[header_start..], &[])?;
+                    self.buf.extend_from_slice(header_tag.as_ref());
+                    let payload_start = self.buf.len();
+                    self.buf.extend_from_slice(chunk);
+                    let payload_tag =
+                        aead.seal_in_place_slice(&mut self.buf[payload_start..], &[])?;
+                    self.buf.extend_from_slice(payload_tag.as_ref());
                     offset += chunk_len;
                 }
                 Ok(())
             }
             TxMode::Shaped { .. } => {
+                let now = now_unix();
                 let mut offset = 0;
                 while offset < data.len() {
-                    let limit = self.shaped_payload_limit();
+                    let limit = self.shaped_payload_limit(now);
                     let chunk_len = choose_chunk_len(data.len() - offset, limit);
                     self.encode_shaped_record(&data[offset..offset + chunk_len])?;
                     offset += chunk_len;
@@ -936,14 +928,15 @@ impl TxEncoder {
                 let aead = aead.as_mut().expect("unshaped tx aead initialized");
                 let mut plain = [0u8; HEADER_PLAIN_LEN];
                 put_header(&mut plain, 0, 0);
-                self.seal_buf.clear();
-                self.seal_buf.extend_from_slice(&plain);
-                aead.seal_in_place(&mut self.seal_buf, &[])?;
-                self.buf.extend_from_slice(&self.seal_buf);
+                self.buf.reserve(HEADER_CIPHER_LEN);
+                let header_start = self.buf.len();
+                self.buf.extend_from_slice(&plain);
+                let tag = aead.seal_in_place_slice(&mut self.buf[header_start..], &[])?;
+                self.buf.extend_from_slice(tag.as_ref());
                 Ok(())
             }
             TxMode::Shaped { .. } => {
-                let _ = self.shaped_payload_limit();
+                let _ = self.shaped_payload_limit(now_unix());
                 self.encode_shaped_record(&[])
             }
         }
@@ -956,7 +949,7 @@ impl TxEncoder {
         self.ensure_tx_ready()?;
         match &self.mode {
             TxMode::Shaped { .. } => {
-                let _ = self.shaped_payload_limit();
+                let _ = self.shaped_payload_limit(now_unix());
                 self.encode_shaped_record(data)
             }
             TxMode::Raw | TxMode::Unshaped { .. } => self.encode_bytes(data),

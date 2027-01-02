@@ -267,8 +267,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for BufferedStream<S> {
     ) -> std::task::Poll<std::io::Result<()>> {
         if !self.buffered.is_empty() {
             let read = self.buffered.len().min(buffer.remaining());
-            let bytes = self.consume_buffered(read);
-            buffer.put_slice(&bytes);
+            let this = &mut *self;
+            buffer.put_slice(&this.buffered[..read]);
+            if let Some(recorded) = this.recorded.as_mut() {
+                recorded.extend_from_slice(&this.buffered[..read]);
+            }
+            this.buffered.drain(..read);
             return std::task::Poll::Ready(Ok(()));
         }
         let start = buffer.filled().len();
@@ -288,6 +292,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BufferedStream<S> {
         buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         std::pin::Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(context, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
     }
 
     fn poll_flush(

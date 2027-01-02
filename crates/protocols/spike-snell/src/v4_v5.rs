@@ -701,6 +701,18 @@ impl SnellConn {
         padding_len: usize,
         random_padding: bool,
     ) -> Result<()> {
+        self.tx_buf.clear();
+        self.tx_pos = 0;
+        self.append_frame(preface, payload, padding_len, random_padding)
+    }
+
+    fn append_frame(
+        &mut self,
+        preface: &[u8],
+        payload: &[u8],
+        padding_len: usize,
+        random_padding: bool,
+    ) -> Result<()> {
         if payload.len() > MAX_PAYLOAD || padding_len > MAX_PAYLOAD {
             bail!("snell frame too large");
         }
@@ -718,8 +730,6 @@ impl SnellConn {
             payload.len() + TAG_SIZE
         };
         let total_len = preface.len() + salt_len + HEADER_CIPHER + padding_len + payload_cipher_len;
-        self.tx_buf.clear();
-        self.tx_pos = 0;
         self.tx_buf.reserve(total_len);
         self.tx_buf.extend_from_slice(preface);
         if !self.salt_sent {
@@ -1054,14 +1064,26 @@ impl AsyncWrite for SnellConn {
         {
             return Poll::Ready(Ok(flushed.len()));
         }
-        let accepted = buf.len().min(MAX_PAYLOAD);
-        let padding_len = if this.salt_sent {
-            0
-        } else {
-            this.initial_padding
-        };
-        if let Err(error) = this.encode_frame(&[], &buf[..accepted], padding_len, false) {
-            return Poll::Ready(Err(io::Error::other(error.to_string())));
+        // Coalesce up to 128 KiB of plaintext into consecutive Snell frames so
+        // bulk relay transfers emit a single write syscall instead of one per 16 KiB frame.
+        const MAX_COALESCED_WRITE: usize = 128 * 1024;
+        let accepted = buf.len().min(MAX_COALESCED_WRITE);
+        this.tx_buf.clear();
+        this.tx_pos = 0;
+        let mut offset = 0usize;
+        while offset < accepted {
+            let chunk_len = (accepted - offset).min(MAX_PAYLOAD);
+            let padding_len = if this.salt_sent {
+                0
+            } else {
+                this.initial_padding
+            };
+            if let Err(error) =
+                this.append_frame(&[], &buf[offset..offset + chunk_len], padding_len, false)
+            {
+                return Poll::Ready(Err(io::Error::other(error.to_string())));
+            }
+            offset += chunk_len;
         }
         match this.poll_flush_tx(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(accepted)),

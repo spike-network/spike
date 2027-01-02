@@ -18,9 +18,13 @@ impl V6Aead {
         }
     }
 
-    /// Seal `plaintext` in place, appending the 16-byte tag, with `aad`
-    /// authenticated but not encrypted.
-    pub(crate) fn seal_in_place(&mut self, plaintext: &mut Vec<u8>, aad: &[u8]) -> Result<()> {
+    /// Seal `plaintext` in place, returning the 16-byte authentication tag,
+    /// with `aad` authenticated but not encrypted.
+    pub(crate) fn seal_in_place_slice(
+        &mut self,
+        plaintext: &mut [u8],
+        aad: &[u8],
+    ) -> Result<ring::aead::Tag> {
         let tag = self
             .key
             .seal_in_place_separate_tag(
@@ -29,8 +33,16 @@ impl V6Aead {
                 plaintext,
             )
             .map_err(|_| anyhow::anyhow!("snell v6 encrypt failed"))?;
-        plaintext.extend_from_slice(tag.as_ref());
         self.bump_nonce();
+        Ok(tag)
+    }
+
+    /// Seal `plaintext` in place, appending the 16-byte tag, with `aad`
+    /// authenticated but not encrypted.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn seal_in_place(&mut self, plaintext: &mut Vec<u8>, aad: &[u8]) -> Result<()> {
+        let tag = self.seal_in_place_slice(plaintext, aad)?;
+        plaintext.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
