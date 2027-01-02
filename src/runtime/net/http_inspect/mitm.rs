@@ -562,6 +562,16 @@ impl MitmRuntime {
         host: &str,
     ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
         let mut params = CertificateParams::new(vec![host.to_string()])?;
+        // Each leaf signed by the same CA under the shared leaf key MUST have
+        // its own unique positive RFC 5280 serial number (otherwise NSS/Firefox
+        // rejects subsequent hosts with SEC_ERROR_REUSED_ISSUER_AND_SERIAL).
+        let mut serial = [0_u8; 20];
+        rand::fill(&mut serial);
+        serial[0] &= 0x7f;
+        if serial.iter().all(|&byte| byte == 0) {
+            serial[19] = 1;
+        }
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, host);
         let certificate = params.signed_by(&self.leaf_key, &self.issuer)?;
@@ -1138,6 +1148,20 @@ pub(crate) mod tests {
             &crate::profile::ParseOptions::default(),
         ).unwrap();
         assert!(MitmRuntime::from_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn minted_leaves_for_distinct_hosts_have_unique_serial_numbers() {
+        let runtime = sample_runtime("*", false);
+        let (certs_a, _) = runtime.mint_leaf("alpha.example.test").unwrap();
+        let (certs_b, _) = runtime.mint_leaf("beta.example.test").unwrap();
+        let (_, cert_a) = x509_parser::parse_x509_certificate(certs_a[0].as_ref()).unwrap();
+        let (_, cert_b) = x509_parser::parse_x509_certificate(certs_b[0].as_ref()).unwrap();
+        assert_ne!(
+            cert_a.raw_serial(),
+            cert_b.raw_serial(),
+            "minted leaves sharing a key pair under the same CA must have unique RFC 5280 serials"
+        );
     }
 
     #[test]

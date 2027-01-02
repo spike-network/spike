@@ -754,6 +754,13 @@ impl ConnectionLog {
         end_reason: Option<String>,
     ) {
         let mut shard = self.shard(id).write().await;
+        if !shard.live.contains_key(&id) {
+            return;
+        }
+        // Acquire history before mutating `shard.live` or `finished` so future
+        // cancellation at this `.await` leaves the connection intact in `shard.live`
+        // (and maintains strict shard -> history lock order).
+        let mut history = self.history.write().await;
         if let Some(connection) = shard.live.remove(&id) {
             connection.finished.store(true, Ordering::Release);
             let (ok, error, end_reason) = match connection.cancellation_reason {
@@ -826,19 +833,14 @@ impl ConnectionLog {
                 record.download_bytes,
             );
             let record = Arc::new(record);
-            let sequence = {
-                // Lock order is always shard -> history so a snapshot scanning
-                // shards then history never loses a connection in transit.
-                let mut history = self.history.write().await;
-                history.recent.push_front(Arc::clone(&record));
-                while history.recent.len() > self.max_recent {
-                    history.recent.pop_back();
-                }
-                history.finished_total = history.finished_total.saturating_add(1);
-                let sequence = self.advance_sequence();
-                history.record_removal(sequence, id);
-                sequence
-            };
+            history.recent.push_front(Arc::clone(&record));
+            while history.recent.len() > self.max_recent {
+                history.recent.pop_back();
+            }
+            history.finished_total = history.finished_total.saturating_add(1);
+            let sequence = self.advance_sequence();
+            history.record_removal(sequence, id);
+            drop(history);
             drop(shard);
             self.finished_total.fetch_add(1, Ordering::Relaxed);
             if record.ok {
@@ -1080,22 +1082,26 @@ impl ConnectionLog {
     pub(crate) async fn cancel_before_system_wake(&self, cutoff: u64) -> usize {
         self.wake_cutoff.fetch_max(cutoff, Ordering::AcqRel);
         let mut cancelled = 0usize;
-        let mut next = None;
+        let mut latest_seq = None;
         for shard in self.live_shards.iter() {
             let mut guard = shard.write().await;
+            let mut shard_seq = None;
             for connection in guard
                 .live
                 .values_mut()
                 .filter(|connection| connection.id < cutoff)
             {
                 if cancel_after_system_wake(connection) {
-                    let seq = *next.get_or_insert_with(|| self.advance_sequence());
-                    connection.revision = seq;
+                    let seq = *shard_seq.get_or_insert_with(|| self.advance_sequence());
+                    connection.revision = connection.revision.max(seq);
                     cancelled += 1;
                 }
             }
+            if let Some(seq) = shard_seq {
+                latest_seq = Some(latest_seq.map_or(seq, |prev: u64| prev.max(seq)));
+            }
         }
-        if let Some(seq) = next {
+        if let Some(seq) = latest_seq {
             self.notify(seq);
         }
         cancelled
@@ -1172,10 +1178,11 @@ impl ConnectionLog {
         let mut idle = 0usize;
         let mut recently_active = 0usize;
         let mut cancelled_idle = 0usize;
-        let mut next = None;
+        let mut latest_seq = None;
         for shard in self.live_shards.iter() {
             let mut guard = shard.write().await;
             live = live.saturating_add(guard.live.len());
+            let mut shard_seq = None;
             for connection in guard.live.values_mut() {
                 if connection.activity.idle_for() >= idle_threshold {
                     idle += 1;
@@ -1184,16 +1191,19 @@ impl ConnectionLog {
                         connection
                             .cancellation
                             .send_replace(ConnectionCancellation::Shutdown);
-                        let seq = *next.get_or_insert_with(|| self.advance_sequence());
-                        connection.revision = seq;
+                        let seq = *shard_seq.get_or_insert_with(|| self.advance_sequence());
+                        connection.revision = connection.revision.max(seq);
                         cancelled_idle += 1;
                     }
                 } else {
                     recently_active += 1;
                 }
             }
+            if let Some(seq) = shard_seq {
+                latest_seq = Some(latest_seq.map_or(seq, |prev: u64| prev.max(seq)));
+            }
         }
-        if let Some(seq) = next {
+        if let Some(seq) = latest_seq {
             self.notify(seq);
         }
         ShutdownConnectionSnapshot {
@@ -1233,8 +1243,8 @@ impl ConnectionLog {
 
     #[cfg(test)]
     async fn snapshot_live_for_test(&self) -> (u64, Vec<LiveConnectionSnapshot>) {
-        let live = self.snapshot_live_shards().await;
         let sequence = self.sequence.load(Ordering::Acquire);
+        let live = self.snapshot_live_shards().await;
         (sequence, live)
     }
 
@@ -1247,17 +1257,16 @@ impl ConnectionLog {
             .expect("snapshot semaphore closed");
         let seq_before = self.sequence.load(Ordering::Acquire);
         let mut live = self.snapshot_live_shards().await;
-        let (sequence, recent, just_removed) = {
+        let (recent, just_removed) = {
             let history = self.history.read().await;
-            let sequence = self.sequence.load(Ordering::Acquire);
             let recent: Vec<_> = history.recent.iter().cloned().collect();
             let just_removed = collect_removals_after(&history.live_removals, seq_before);
-            (sequence, recent, just_removed)
+            (recent, just_removed)
         };
         filter_removed_live(&mut live, &just_removed);
         let live = materialize_live_connections(live);
         let recent = recent.into_iter().map(|record| (*record).clone()).collect();
-        (sequence, live, recent)
+        (seq_before, live, recent)
     }
 
     pub(crate) async fn snapshot_shared(&self) -> ConnectionSnapshot {
@@ -1268,17 +1277,16 @@ impl ConnectionLog {
             .expect("snapshot semaphore closed");
         let seq_before = self.sequence.load(Ordering::Acquire);
         let mut live = self.snapshot_live_shards().await;
-        let (sequence, finished, recent, just_removed) = {
+        let (finished, recent, just_removed) = {
             let history = self.history.read().await;
-            let sequence = self.sequence.load(Ordering::Acquire);
             let finished = history.finished_total;
             let recent = history.recent.iter().cloned().collect();
             let just_removed = collect_removals_after(&history.live_removals, seq_before);
-            (sequence, finished, recent, just_removed)
+            (finished, recent, just_removed)
         };
         filter_removed_live(&mut live, &just_removed);
         ConnectionSnapshot {
-            sequence,
+            sequence: seq_before,
             live: materialize_live_connections(live),
             recent,
             recent_filter: Arc::clone(&self.recent_filter),
@@ -1300,18 +1308,21 @@ impl ConnectionLog {
             .await
             .expect("snapshot semaphore closed");
         let cached = self.recent_filter.cached(filter);
+        // Capture the watermark BEFORE scanning shards so the returned cursor
+        // never acknowledges updates that landed on an already-scanned shard.
         let seq_before = self.sequence.load(Ordering::Acquire);
         let mut live = self.snapshot_live_shards().await;
-        let (since, removed_live_ids, recent_newer, sequence, finished, cached, rows, just_removed) = {
+        let (since, removed_live_ids, recent_newer, finished, cached, rows, just_removed) = {
             let history = self.history.read().await;
-            let sequence = self.sequence.load(Ordering::Acquire);
             let since = since.filter(|cursor| {
                 cursor.epoch == self.epoch
-                    && (history.changes_floor..=sequence).contains(&cursor.sequence)
+                    && (history.changes_floor..=seq_before).contains(&cursor.sequence)
                     && cursor.finished <= history.finished_total
             });
             let removed_live_ids = since
-                .map(|cursor| collect_removals_after(&history.live_removals, cursor.sequence))
+                .map(|cursor| {
+                    collect_removals_in_range(&history.live_removals, cursor.sequence, seq_before)
+                })
                 .unwrap_or_default();
             let recent_newer = since.map_or(usize::MAX, |cursor| {
                 usize::try_from(history.finished_total - cursor.finished).unwrap_or(usize::MAX)
@@ -1336,7 +1347,6 @@ impl ConnectionLog {
                 since,
                 removed_live_ids,
                 recent_newer,
-                sequence,
                 finished,
                 cached,
                 rows,
@@ -1354,7 +1364,7 @@ impl ConnectionLog {
             .collect();
         ConnectionChangesSnapshot {
             epoch: self.epoch,
-            sequence,
+            sequence: seq_before,
             finished,
             since,
             live,
@@ -1370,9 +1380,9 @@ impl ConnectionLog {
             .acquire()
             .await
             .expect("snapshot semaphore closed");
+        let seq_before = self.sequence.load(Ordering::Acquire);
         let live = self.snapshot_live_shards().await;
-        let sequence = self.sequence.load(Ordering::Acquire);
-        (sequence, materialize_live_connections(live))
+        (seq_before, materialize_live_connections(live))
     }
 
     pub(crate) async fn snapshot_recent(&self) -> (u64, Vec<ControlConnection>) {
@@ -1487,6 +1497,16 @@ impl ConnectionLog {
 fn collect_removals_after(live_removals: &VecDeque<(u64, u64)>, since: u64) -> Vec<u64> {
     let first = live_removals.partition_point(|(sequence, _)| *sequence <= since);
     live_removals.range(first..).map(|(_, id)| *id).collect()
+}
+
+fn collect_removals_in_range(
+    live_removals: &VecDeque<(u64, u64)>,
+    after: u64,
+    up_to: u64,
+) -> Vec<u64> {
+    let first = live_removals.partition_point(|(sequence, _)| *sequence <= after);
+    let end = live_removals.partition_point(|(sequence, _)| *sequence <= up_to);
+    live_removals.range(first..end).map(|(_, id)| *id).collect()
 }
 
 fn filter_removed_live(live: &mut Vec<LiveConnectionSnapshot>, removed: &[u64]) {

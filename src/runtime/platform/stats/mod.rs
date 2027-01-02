@@ -444,11 +444,14 @@ impl TrafficHistory {
 
 #[derive(Clone, Copy)]
 struct CachedTrafficPeriods {
+    cached_at: Instant,
     day_start: u64,
     next_day_start: u64,
     week_start: u64,
     month_start: u64,
 }
+
+const TRAFFIC_PERIOD_CACHE_TTL: Duration = Duration::from_secs(5);
 
 fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
     use arc_swap::ArcSwapOption;
@@ -457,9 +460,11 @@ fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
 
     static CACHE: OnceLock<ArcSwapOption<CachedTrafficPeriods>> = OnceLock::new();
     let cache = CACHE.get_or_init(ArcSwapOption::empty);
+    let now_mono = Instant::now();
     if let Some(cached) = cache.load().as_deref()
         && now_seconds >= cached.day_start
         && now_seconds < cached.next_day_start
+        && now_mono.saturating_duration_since(cached.cached_at) < TRAFFIC_PERIOD_CACHE_TTL
     {
         return (cached.day_start, cached.week_start, cached.month_start);
     }
@@ -486,6 +491,7 @@ fn traffic_period_starts(now_seconds: u64) -> (u64, u64, u64) {
     let month_start = start(month);
     if next_day_start > day_start && now_seconds >= day_start && now_seconds < next_day_start {
         cache.store(Some(Arc::new(CachedTrafficPeriods {
+            cached_at: now_mono,
             day_start,
             next_day_start,
             week_start,
