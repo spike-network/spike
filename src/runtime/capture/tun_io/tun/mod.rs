@@ -617,7 +617,11 @@ impl TunDevice {
                 config,
                 file,
                 created,
-                vnet_rx: vnet_hdr.then(|| std::sync::Mutex::new(vnet::VnetRxBuffer::new())),
+                vnet_rx: vnet_hdr.then(|| {
+                    std::sync::Mutex::new(vnet::VnetRxBuffer::with_skip_tcp_checksum(
+                        vnet_csum_offload,
+                    ))
+                }),
                 vnet_csum_offload,
                 framing: TunPacketFraming::RawIp,
                 platform: "Linux",

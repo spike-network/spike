@@ -12,6 +12,7 @@
 use crate::runtime::network::tun_packet::{
     fold_internet_checksum, internet_checksum, internet_checksum_sum,
 };
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSlice};
@@ -43,6 +44,7 @@ const IPV6_EXT_DEST_OPTIONS: u8 = 60;
 const MAX_IPV6_EXT_HEADERS: usize = 8;
 
 const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_PSH: u8 = 0x08;
 const TCP_FLAG_CWR: u8 = 0x80;
 
@@ -343,7 +345,16 @@ pub(crate) fn strip_and_split_vnet_rx(
 /// Fast-path decoder for non-GSO frames that completes `NEEDS_CSUM` in place
 /// without allocating a `Vec`. Returns `Ok(None)` when the frame requires GSO
 /// segmentation.
-fn decode_single_in_place(frame: &mut [u8]) -> Result<Option<&[u8]>, VnetError> {
+///
+/// When `skip_non_syn_tcp_csum` is true (Linux `TUN_F_CSUM` paired with a
+/// userspace stack configured for `Checksum::None` on TCP), non-SYN TCP frames
+/// skip the full-payload software checksum scan because the stack never verifies
+/// established TCP checksums; UDP, ICMP, and TCP SYN frames still complete
+/// their checksums in place.
+fn decode_single_in_place(
+    frame: &mut [u8],
+    skip_non_syn_tcp_csum: bool,
+) -> Result<Option<&[u8]>, VnetError> {
     let hdr = VirtioNetHdr::parse(frame)?;
     let payload = &mut frame[VIRTIO_NET_HDR_LEN..];
     if payload.is_empty() {
@@ -353,49 +364,284 @@ fn decode_single_in_place(frame: &mut [u8]) -> Result<Option<&[u8]>, VnetError> 
         return Ok(None);
     }
     if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
-        complete_partial_checksum(
-            payload,
-            usize::from(hdr.csum_start),
-            usize::from(hdr.csum_offset),
-        )?;
+        let csum_start = usize::from(hdr.csum_start);
+        let csum_offset = usize::from(hdr.csum_offset);
+        let can_skip = skip_non_syn_tcp_csum
+            && hdr.csum_offset == TCP_CSUM_OFFSET
+            && is_non_syn_tcp_at(payload, csum_start);
+        if !can_skip {
+            complete_partial_checksum(payload, csum_start, csum_offset)?;
+        }
     }
     Ok(Some(payload))
 }
 
-/// Reusable receive buffer and segment queue for one `IFF_VNET_HDR` TUN fd.
+fn is_non_syn_tcp_at(packet: &[u8], l4_offset: usize) -> bool {
+    let Some(version) = packet.first().map(|byte| byte >> 4) else {
+        return false;
+    };
+    let is_tcp = match version {
+        4 => packet.len() >= 20 && packet[9] == IPPROTO_TCP,
+        6 => packet.len() >= 40 && locate_ipv6_tcp_header(packet).ok() == Some(l4_offset),
+        _ => false,
+    };
+    is_tcp
+        && l4_offset
+            .checked_add(14)
+            .is_some_and(|end| end <= packet.len())
+        && (packet[l4_offset + 13] & TCP_FLAG_SYN) == 0
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActiveGsoFamily {
+    Ipv4 {
+        ihl: usize,
+        base_ip_id: u16,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+    },
+    Ipv6 {
+        src_ip: [u8; 16],
+        dst_ip: [u8; 16],
+    },
+}
+
+/// Cursor streaming segmented packets directly out of `VnetRxBuffer::raw_buf`
+/// into the caller's output buffer with zero per-segment heap allocations.
+#[derive(Debug, Clone, Copy)]
+struct ActiveGso {
+    family: ActiveGsoFamily,
+    tcp_offset: usize,
+    hdr_total: usize,
+    effective_len: usize,
+    gso_size: usize,
+    base_seq: u32,
+    orig_flags: u8,
+    next_idx: usize,
+    num_segs: usize,
+}
+
+impl ActiveGso {
+    fn parse(frame: &[u8]) -> Result<Self, VnetError> {
+        let hdr = VirtioNetHdr::parse(frame)?;
+        let packet = &frame[VIRTIO_NET_HDR_LEN..];
+        if packet.is_empty() {
+            return Err(VnetError::EmptyPayload);
+        }
+        let gso_size = usize::from(hdr.gso_size);
+        if gso_size == 0 {
+            return Err(VnetError::ZeroGsoSize);
+        }
+        match hdr.gso_type & !VIRTIO_NET_HDR_GSO_ECN {
+            VIRTIO_NET_HDR_GSO_TCPV4 => {
+                if packet.len() < 20 || (packet[0] >> 4) != 4 {
+                    return Err(VnetError::InvalidIpHeader);
+                }
+                let ihl = usize::from(packet[0] & 0x0f) * 4;
+                if ihl < 20 || ihl > packet.len() {
+                    return Err(VnetError::InvalidIpHeader);
+                }
+                if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
+                    return Err(VnetError::InvalidIpHeader);
+                }
+                if packet[9] != IPPROTO_TCP {
+                    return Err(VnetError::InvalidTransportHeader);
+                }
+                let declared_total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+                let effective_len = if declared_total == 0 {
+                    packet.len()
+                } else if declared_total < ihl + 20 || declared_total > packet.len() {
+                    return Err(VnetError::InvalidIpHeader);
+                } else {
+                    declared_total
+                };
+                let tcp_offset = ihl;
+                let tcp_hdr_len = parse_tcp_header_len(packet, tcp_offset, effective_len)?;
+                let hdr_total = tcp_offset + tcp_hdr_len;
+                if hdr_total
+                    .checked_add(gso_size)
+                    .is_none_or(|len| len > usize::from(u16::MAX))
+                {
+                    return Err(VnetError::SegmentTooLarge);
+                }
+                let payload_len = effective_len - hdr_total;
+                let num_segs = payload_len.div_ceil(gso_size).max(1);
+                if num_segs > MAX_GSO_SEGMENTS {
+                    return Err(VnetError::TooManySegments);
+                }
+                Ok(Self {
+                    family: ActiveGsoFamily::Ipv4 {
+                        ihl,
+                        base_ip_id: u16::from_be_bytes([packet[4], packet[5]]),
+                        src_ip: packet[12..16].try_into().expect("IPv4 source length"),
+                        dst_ip: packet[16..20].try_into().expect("IPv4 destination length"),
+                    },
+                    tcp_offset,
+                    hdr_total,
+                    effective_len,
+                    gso_size,
+                    base_seq: u32::from_be_bytes(
+                        packet[tcp_offset + 4..tcp_offset + 8]
+                            .try_into()
+                            .expect("TCP seq length"),
+                    ),
+                    orig_flags: packet[tcp_offset + 13],
+                    next_idx: 0,
+                    num_segs,
+                })
+            }
+            VIRTIO_NET_HDR_GSO_TCPV6 => {
+                if packet.len() < 40 || (packet[0] >> 4) != 6 {
+                    return Err(VnetError::InvalidIpHeader);
+                }
+                let declared_payload = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+                let effective_len = if declared_payload == 0 {
+                    packet.len()
+                } else {
+                    let declared_total = 40 + declared_payload;
+                    if declared_total > packet.len() {
+                        return Err(VnetError::InvalidIpHeader);
+                    }
+                    declared_total
+                };
+                let tcp_offset = locate_ipv6_tcp_header(&packet[..effective_len])?;
+                let tcp_hdr_len = parse_tcp_header_len(packet, tcp_offset, effective_len)?;
+                let hdr_total = tcp_offset + tcp_hdr_len;
+                let per_seg_payload_limit = (hdr_total - 40).checked_add(gso_size);
+                if per_seg_payload_limit.is_none_or(|len| len > usize::from(u16::MAX)) {
+                    return Err(VnetError::SegmentTooLarge);
+                }
+                let payload_len = effective_len - hdr_total;
+                let num_segs = payload_len.div_ceil(gso_size).max(1);
+                if num_segs > MAX_GSO_SEGMENTS {
+                    return Err(VnetError::TooManySegments);
+                }
+                Ok(Self {
+                    family: ActiveGsoFamily::Ipv6 {
+                        src_ip: packet[8..24].try_into().expect("IPv6 source length"),
+                        dst_ip: packet[24..40].try_into().expect("IPv6 destination length"),
+                    },
+                    tcp_offset,
+                    hdr_total,
+                    effective_len,
+                    gso_size,
+                    base_seq: u32::from_be_bytes(
+                        packet[tcp_offset + 4..tcp_offset + 8]
+                            .try_into()
+                            .expect("TCP seq length"),
+                    ),
+                    orig_flags: packet[tcp_offset + 13],
+                    next_idx: 0,
+                    num_segs,
+                })
+            }
+            other => Err(VnetError::UnsupportedGsoType(other)),
+        }
+    }
+
+    /// Writes the next segment directly into `out` and advances the cursor.
+    /// Returns `None` if the segment exceeds `out.len()`.
+    fn emit_next(&mut self, raw_buf: &[u8], out: &mut [u8], skip_tcp_csum: bool) -> Option<usize> {
+        let idx = self.next_idx;
+        self.next_idx += 1;
+        let packet = &raw_buf[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + self.effective_len];
+        let payload_len = self.effective_len - self.hdr_total;
+        let start = idx * self.gso_size;
+        let end = (start + self.gso_size).min(payload_len);
+        let chunk = &packet[self.hdr_total + start..self.hdr_total + end];
+        let seg_len = self.hdr_total + chunk.len();
+        if seg_len > out.len() {
+            return None;
+        }
+        let seg = &mut out[..seg_len];
+        seg[..self.hdr_total].copy_from_slice(&packet[..self.hdr_total]);
+        seg[self.hdr_total..].copy_from_slice(chunk);
+
+        let is_first = idx == 0;
+        let is_last = idx + 1 == self.num_segs;
+        let seg_flags = segment_tcp_flags(self.orig_flags, is_first, is_last);
+        let seg_seq = self.base_seq.wrapping_add(start as u32);
+        update_tcp_segment_header(&mut seg[self.tcp_offset..], seg_seq, seg_flags);
+
+        match self.family {
+            ActiveGsoFamily::Ipv4 {
+                ihl,
+                base_ip_id,
+                src_ip,
+                dst_ip,
+            } => {
+                let seg_total_len = seg_len as u16;
+                seg[2..4].copy_from_slice(&seg_total_len.to_be_bytes());
+                seg[4..6].copy_from_slice(&base_ip_id.wrapping_add(idx as u16).to_be_bytes());
+                seg[10..12].copy_from_slice(&[0, 0]);
+                let ip_csum = internet_checksum(&[&seg[..ihl]]);
+                seg[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+                if !skip_tcp_csum || (seg_flags & TCP_FLAG_SYN) != 0 {
+                    let tcp_csum = ipv4_tcp_checksum(src_ip, dst_ip, &seg[self.tcp_offset..]);
+                    seg[self.tcp_offset + 16..self.tcp_offset + 18]
+                        .copy_from_slice(&tcp_csum.to_be_bytes());
+                }
+            }
+            ActiveGsoFamily::Ipv6 { src_ip, dst_ip } => {
+                let seg_payload_len = (seg_len - 40) as u16;
+                seg[4..6].copy_from_slice(&seg_payload_len.to_be_bytes());
+                if !skip_tcp_csum || (seg_flags & TCP_FLAG_SYN) != 0 {
+                    let tcp_csum = ipv6_tcp_checksum(src_ip, dst_ip, &seg[self.tcp_offset..]);
+                    seg[self.tcp_offset + 16..self.tcp_offset + 18]
+                        .copy_from_slice(&tcp_csum.to_be_bytes());
+                }
+            }
+        }
+        Some(seg_len)
+    }
+
+    fn has_more(&self) -> bool {
+        self.next_idx < self.num_segs
+    }
+}
+
+/// Reusable receive buffer and zero-allocation GSO segment cursor for one
+/// `IFF_VNET_HDR` TUN fd.
 #[derive(Debug)]
 pub(super) struct VnetRxBuffer {
     raw_buf: Vec<u8>,
-    pending: VecDeque<Vec<u8>>,
+    gso: Option<ActiveGso>,
+    skip_tcp_csum: bool,
 }
 
 impl VnetRxBuffer {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_skip_tcp_checksum(false)
+    }
+
+    pub(super) fn with_skip_tcp_checksum(skip_tcp_csum: bool) -> Self {
         Self {
             raw_buf: vec![0; VNET_RX_BUFFER_LEN],
-            pending: VecDeque::new(),
+            gso: None,
+            skip_tcp_csum,
         }
     }
 
     /// Reads the next decoded L3 packet into `out`.
     ///
-    /// Drains buffered GSO segments before reading from the descriptor so
-    /// `WouldBlock` is only returned once all segments have been delivered.
-    /// Malformed or oversized frames are logged at `debug` and skipped so one
-    /// bad frame cannot terminate the TUN driver loop.
+    /// Streams buffered GSO segments directly out of `raw_buf` before reading
+    /// from the descriptor so `WouldBlock` is only returned once all segments
+    /// have been delivered. Malformed or oversized frames are logged at `debug`
+    /// and skipped so one bad frame cannot terminate the TUN driver loop.
     pub(super) fn read_packet(
         &mut self,
         out: &mut [u8],
         mut read_raw: impl FnMut(&mut [u8]) -> io::Result<usize>,
     ) -> io::Result<usize> {
         loop {
-            if let Some(segment) = self.pending.pop_front() {
-                if segment.len() <= out.len() {
-                    out[..segment.len()].copy_from_slice(&segment);
-                    return Ok(segment.len());
+            if let Some(mut gso) = self.gso {
+                let emitted = gso.emit_next(&self.raw_buf, out, self.skip_tcp_csum);
+                self.gso = gso.has_more().then_some(gso);
+                if let Some(len) = emitted {
+                    return Ok(len);
                 }
                 tracing::debug!(
-                    segment_len = segment.len(),
                     buffer_len = out.len(),
                     "dropping oversized segmented TUN packet"
                 );
@@ -407,7 +653,7 @@ impl VnetRxBuffer {
                 return Ok(0);
             }
 
-            match decode_single_in_place(&mut self.raw_buf[..read]) {
+            match decode_single_in_place(&mut self.raw_buf[..read], self.skip_tcp_csum) {
                 Ok(Some(packet)) => {
                     if packet.len() <= out.len() {
                         out[..packet.len()].copy_from_slice(packet);
@@ -419,14 +665,14 @@ impl VnetRxBuffer {
                         "dropping oversized vnet TUN packet"
                     );
                 }
-                Ok(None) => {
-                    if let Err(error) = strip_and_split_vnet_rx(&self.raw_buf[..read], &mut |seg| {
-                        self.pending.push_back(seg);
-                    }) {
-                        tracing::debug!(%error, frame_len = read, "dropping malformed GSO TUN frame");
-                        self.pending.clear();
+                Ok(None) => match ActiveGso::parse(&self.raw_buf[..read]) {
+                    Ok(gso) => {
+                        self.gso = Some(gso);
                     }
-                }
+                    Err(error) => {
+                        tracing::debug!(%error, frame_len = read, "dropping malformed GSO TUN frame");
+                    }
+                },
                 Err(error) => {
                     tracing::debug!(%error, frame_len = read, "dropping malformed vnet TUN frame");
                 }
