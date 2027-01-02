@@ -931,7 +931,7 @@ impl Drop for TunTcpStream {
 }
 
 /// Packet buffers kept for reuse; enough for a full transmit burst.
-pub(super) const MAX_POOLED_PACKET_BUFFERS: usize = 128;
+pub(super) const MAX_POOLED_PACKET_BUFFERS: usize = 512;
 /// Pooled buffers may exceed the MTU up to this size before being dropped.
 pub(super) const MIN_POOLED_PACKET_CAPACITY: usize = 4096;
 
@@ -1064,7 +1064,7 @@ impl phy::Device for QueueDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = self.mtu;
-        capabilities.max_burst_size = Some(64);
+        capabilities.max_burst_size = Some(128);
         capabilities.medium = Medium::Ip;
         if self.checksum_offload {
             capabilities.checksum.tcp = phy::Checksum::None;

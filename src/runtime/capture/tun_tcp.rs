@@ -51,16 +51,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-const TCP_BUFFER_SIZE: usize = 16 * 1024;
-/// Receive buffer, and so the largest window offered to the client, for flows
-/// within the wide receive budget. A client's upload is capped at one window
-/// per round trip: 16 KiB at 50 ms is about 2.6 Mbit/s, 256 KiB about
-/// 42 Mbit/s. This matters for devices that use this host as their gateway
-/// over Wi-Fi or a tunnel.
-const TCP_WIDE_RECEIVE_BUFFER_SIZE: usize = 256 * 1024;
-/// Bytes all wide receive buffers may hold together. Flows opened past it use
+const TCP_BUFFER_SIZE: usize = 64 * 1024;
+/// Receive and send buffer size for flows within the wide-buffer budget.
+/// A client's upload or download is capped at one window per round trip:
+/// 512 KiB at 50 ms is about 84 Mbit/s, and the 64 KiB fallback avoids the
+/// severe high-RTT cliff once many idle flows are open.
+const TCP_WIDE_RECEIVE_BUFFER_SIZE: usize = 512 * 1024;
+/// Bytes all wide buffers may hold together. Flows opened past it use
 /// `TCP_BUFFER_SIZE` until earlier flows close.
-const TCP_WIDE_RECEIVE_BUDGET: usize = 64 * 1024 * 1024;
+const TCP_WIDE_RECEIVE_BUDGET: usize = 256 * 1024 * 1024;
 const TCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a flow closed for writing may wait for the peer to finish after
 /// its owner is gone.
@@ -68,17 +67,18 @@ const TCP_LINGER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Ownerless half-closed flows hold no connection permit; past this count a
 /// dropped stream resets at once instead of lingering.
 const MAX_LINGERING_FLOWS: usize = 1024;
-const MAX_DEVICE_PACKET_QUEUE: usize = 256;
-const MAX_STACK_POLLS_PER_TURN: usize = 256;
+const MAX_DEVICE_PACKET_QUEUE: usize = 512;
+const MAX_STACK_POLLS_PER_TURN: usize = 512;
 const MAX_DRIVER_SLEEP: Duration = Duration::from_secs(1);
 /// Frames read per readiness before the driver runs the stack again.
+/// Large enough to ingest a full 64 KiB Linux TCP GSO super-frame in one batch.
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
     windows
 ))]
-const TUN_READ_BATCH: usize = 32;
+const TUN_READ_BATCH: usize = 64;
 /// Packets written per readiness before the driver runs the stack again.
 #[cfg(any(
     target_os = "linux",
@@ -86,7 +86,7 @@ const TUN_READ_BATCH: usize = 32;
     target_os = "macos",
     windows
 ))]
-const TUN_WRITE_BATCH: usize = 32;
+const TUN_WRITE_BATCH: usize = 64;
 /// Shorter frames are copied out of the read buffer, which costs less than
 /// preparing a replacement for it.
 #[cfg(any(
@@ -96,9 +96,9 @@ const TUN_WRITE_BATCH: usize = 32;
     windows
 ))]
 const MIN_SWAPPED_FRAME_LEN: usize = 512;
-const UDP_PACKET_CHANNEL_SIZE: usize = 256;
+const UDP_PACKET_CHANNEL_SIZE: usize = 1024;
 /// Maximum consecutive UDP packets while TCP egress is also ready.
-const UDP_PRIORITY_BURST: usize = 8;
+const UDP_PRIORITY_BURST: usize = 16;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

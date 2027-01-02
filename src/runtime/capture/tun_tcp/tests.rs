@@ -1464,11 +1464,12 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
     let metrics = RuntimeMetrics::new();
     let mut batch = DriverBatchBuffers::new(TUN_READ_BATCH, TUN_WRITE_BATCH);
 
-    // Seed local buffer pool with 36 reusable 1500-byte buffers.
-    for _ in 0..36 {
+    // Seed local buffer pool with reusable 1500-byte buffers covering one full batch plus spares.
+    let seeded = TUN_READ_BATCH + 4;
+    for _ in 0..seeded {
         batch.recycle_local(Vec::with_capacity(mtu), mtu);
     }
-    assert_eq!(batch.local_buffer_count(), 36);
+    assert_eq!(batch.local_buffer_count(), seeded);
 
     let batch_now = Instant::now();
     let mut dispatch = IngressDispatchContext {
@@ -1507,7 +1508,7 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
         batch.recycle_local(recycled, mtu);
     }
     assert_eq!(shared.lock_count(), 0);
-    assert_eq!(batch.local_buffer_count(), 36);
+    assert_eq!(batch.local_buffer_count(), seeded);
     assert!(udp_rx.try_recv().is_ok());
     assert!(icmp_rx.try_recv().is_ok());
 
@@ -1563,8 +1564,8 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
     assert_eq!(state.flows.len(), TUN_READ_BATCH);
     assert_eq!(
         batch.local_buffer_count() + state.device.pool.borrow().len(),
-        36,
-        "all 36 pooled buffers must be accounted for after a full 32-packet RW cycle"
+        seeded,
+        "all seeded pooled buffers must be accounted for after a full batch RW cycle"
     );
 }
 
