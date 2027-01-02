@@ -312,6 +312,7 @@ pub(super) fn negotiate_offload(
 
 /// Strips the 10-byte `virtio_net_hdr` from `frame`, finishes any deferred L4
 /// checksum, and segments TCPv4/TCPv6 GSO super-frames into valid L3 packets.
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn strip_and_split_vnet_rx(
     frame: &[u8],
     out: &mut impl FnMut(Vec<u8>),
@@ -716,6 +717,7 @@ fn complete_partial_checksum(
     Ok(())
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 fn split_tcpv4(
     packet: &[u8],
     gso_size: usize,
@@ -806,6 +808,7 @@ fn split_tcpv4(
     Ok(())
 }
 
+#[cfg(any(test, feature = "bench-internals"))]
 fn split_tcpv6(
     packet: &[u8],
     gso_size: usize,
@@ -1751,8 +1754,8 @@ mod tests {
 
         let mut incoming: VecDeque<io::Result<Vec<u8>>> = VecDeque::from([
             Ok(vec![0, 1, 2]), // truncated malformed frame -> must be skipped
-            Ok(udp_frame),
-            Ok(gso_frame),
+            Ok(udp_frame.clone()),
+            Ok(gso_frame.clone()),
             Ok(v6_frame),
             Err(io::Error::from(io::ErrorKind::WouldBlock)),
             Ok(Vec::new()), // EOF -> Ok(0)
@@ -1811,6 +1814,32 @@ mod tests {
         // Call 7 propagates EOF (0).
         assert_eq!(pull(&mut rx, &mut out, &mut raw_reads).unwrap(), 0);
         assert_eq!(raw_reads, 6);
+
+        // Verify skip_tcp_csum still completes UDP checksums and streams IPv4 GSO cleanly.
+        let mut rx_offload = VnetRxBuffer::with_skip_tcp_checksum(true);
+        let mut incoming_offload: VecDeque<Vec<u8>> = VecDeque::from([udp_frame, gso_frame]);
+        let mut pull_offload = |out: &mut [u8]| {
+            rx_offload.read_packet(out, |buf| {
+                let Some(bytes) = incoming_offload.pop_front() else {
+                    return Ok(0);
+                };
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            })
+        };
+        let n = pull_offload(&mut out).unwrap();
+        let ip = Ipv4Packet::new_checked(&out[..n]).unwrap();
+        let parsed_udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert!(parsed_udp.verify_checksum(&IpAddress::Ipv4(V4_SRC), &IpAddress::Ipv4(V4_DST)));
+        let mut offload_reassembled = Vec::new();
+        for _ in 0..3 {
+            let n = pull_offload(&mut out).unwrap();
+            let ip = Ipv4Packet::new_checked(&out[..n]).unwrap();
+            assert!(ip.verify_checksum());
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            offload_reassembled.extend_from_slice(tcp.payload());
+        }
+        assert_eq!(offload_reassembled, gso_payload);
     }
 
     #[test]
