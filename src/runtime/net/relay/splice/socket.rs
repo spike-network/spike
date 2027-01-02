@@ -24,6 +24,30 @@ impl SocketIo {
             ktls_eof: false,
         }
     }
+
+    fn poll_flush_ktls_tx_control(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.io.has_ktls_pending_tx_control() {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(self.io.poll_write_ready(cx))?;
+            match self.io.try_io(tokio::io::Interest::WRITABLE, &mut || {
+                self.io.try_flush_ktls_tx_control()?;
+                Ok(1)
+            }) {
+                Ok(_) => return Poll::Ready(Ok(())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
 }
 
 impl AsyncRead for SocketIo {
@@ -46,6 +70,7 @@ impl AsyncRead for SocketIo {
                     this.ktls_pending.clear();
                     this.ktls_offset = 0;
                 }
+                this.io.received(n);
                 return Poll::Ready(Ok(()));
             }
             if this.ktls_eof {
@@ -53,6 +78,15 @@ impl AsyncRead for SocketIo {
             }
             ready!(this.io.poll_read_ready(cx))?;
             match this.io.try_read(buf.initialize_unfilled()) {
+                Ok(0) => {
+                    if this.io.is_ktls() && !this.io.ktls_rx_eof() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed TLS connection without close_notify",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
                 Ok(n) => {
                     buf.advance(n);
                     this.io.received(n);
@@ -89,6 +123,7 @@ impl AsyncWrite for SocketIo {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        ready!(this.poll_flush_ktls_tx_control(cx))?;
         loop {
             ready!(this.io.poll_write_ready(cx))?;
             match this.io.try_write(buf) {
@@ -108,15 +143,30 @@ impl AsyncWrite for SocketIo {
             }
         }
     }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_ktls_tx_control(cx)
     }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.io.is_ktls() {
-            self.io.shutdown_ktls();
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.io.is_ktls() {
+            this.io.queue_ktls_close_notify();
+            match ready!(this.poll_flush_ktls_tx_control(cx)) {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                    ) =>
+                {
+                    this.io.abort_ktls_pending_tx_control();
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
         }
         // SAFETY: the owning Arc keeps this live socket open for the syscall.
-        let result = unsafe { libc::shutdown(self.io.raw_fd(), libc::SHUT_WR) };
+        let result = unsafe { libc::shutdown(this.io.raw_fd(), libc::SHUT_WR) };
         Poll::Ready(if result == 0 {
             Ok(())
         } else {

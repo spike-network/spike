@@ -37,10 +37,20 @@ pub(super) trait RawIo: Send + Sync {
     fn is_ktls(&self) -> bool {
         false
     }
+    fn ktls_rx_eof(&self) -> bool {
+        false
+    }
+    fn has_ktls_pending_tx_control(&self) -> bool {
+        false
+    }
+    fn try_flush_ktls_tx_control(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn queue_ktls_close_notify(&self) {}
+    fn abort_ktls_pending_tx_control(&self) {}
     fn handle_ktls_rx_control(&self, _: &mut Vec<u8>) -> io::Result<bool> {
         Err(io::Error::from_raw_os_error(libc::EIO))
     }
-    fn shutdown_ktls(&self) {}
 }
 
 macro_rules! raw_types {
@@ -201,11 +211,23 @@ impl RawIo for Box<dyn RawIo> {
     fn is_ktls(&self) -> bool {
         (**self).is_ktls()
     }
+    fn ktls_rx_eof(&self) -> bool {
+        (**self).ktls_rx_eof()
+    }
+    fn has_ktls_pending_tx_control(&self) -> bool {
+        (**self).has_ktls_pending_tx_control()
+    }
+    fn try_flush_ktls_tx_control(&self) -> io::Result<()> {
+        (**self).try_flush_ktls_tx_control()
+    }
+    fn queue_ktls_close_notify(&self) {
+        (**self).queue_ktls_close_notify();
+    }
+    fn abort_ktls_pending_tx_control(&self) {
+        (**self).abort_ktls_pending_tx_control();
+    }
     fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
         (**self).handle_ktls_rx_control(out)
-    }
-    fn shutdown_ktls(&self) {
-        (**self).shutdown_ktls();
     }
 }
 impl<S: RawIo + KtlsSocket> RawIo for KtlsStream<S> {
@@ -249,11 +271,23 @@ impl<S: RawIo + KtlsSocket> RawIo for KtlsStream<S> {
     fn is_ktls(&self) -> bool {
         true
     }
+    fn ktls_rx_eof(&self) -> bool {
+        self.rx_eof_authenticated()
+    }
+    fn has_ktls_pending_tx_control(&self) -> bool {
+        self.has_pending_tx_control()
+    }
+    fn try_flush_ktls_tx_control(&self) -> io::Result<()> {
+        self.try_flush_tx_control()
+    }
+    fn queue_ktls_close_notify(&self) {
+        self.queue_close_notify();
+    }
+    fn abort_ktls_pending_tx_control(&self) {
+        self.abort_pending_tx_control();
+    }
     fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
         self.handle_rx_control(out)
-    }
-    fn shutdown_ktls(&self) {
-        self.send_close_notify();
     }
 }
 impl<S: RawIo> RawIo for MeteredStream<S> {
@@ -333,11 +367,23 @@ impl<S: RawIo> RawIo for ActivityStream<S> {
     fn is_ktls(&self) -> bool {
         self.get_ref().is_ktls()
     }
+    fn ktls_rx_eof(&self) -> bool {
+        self.get_ref().ktls_rx_eof()
+    }
+    fn has_ktls_pending_tx_control(&self) -> bool {
+        self.get_ref().has_ktls_pending_tx_control()
+    }
+    fn try_flush_ktls_tx_control(&self) -> io::Result<()> {
+        self.get_ref().try_flush_ktls_tx_control()
+    }
+    fn queue_ktls_close_notify(&self) {
+        self.get_ref().queue_ktls_close_notify();
+    }
+    fn abort_ktls_pending_tx_control(&self) {
+        self.get_ref().abort_ktls_pending_tx_control();
+    }
     fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
         self.get_ref().handle_ktls_rx_control(out)
-    }
-    fn shutdown_ktls(&self) {
-        self.get_ref().shutdown_ktls();
     }
 }
 impl<S: RawIo> RawIo for PrefixedStream<S> {
@@ -390,10 +436,22 @@ impl<S: RawIo> RawIo for PrefixedStream<S> {
     fn is_ktls(&self) -> bool {
         self.get_ref().is_ktls()
     }
+    fn ktls_rx_eof(&self) -> bool {
+        self.get_ref().ktls_rx_eof()
+    }
+    fn has_ktls_pending_tx_control(&self) -> bool {
+        self.get_ref().has_ktls_pending_tx_control()
+    }
+    fn try_flush_ktls_tx_control(&self) -> io::Result<()> {
+        self.get_ref().try_flush_ktls_tx_control()
+    }
+    fn queue_ktls_close_notify(&self) {
+        self.get_ref().queue_ktls_close_notify();
+    }
+    fn abort_ktls_pending_tx_control(&self) {
+        self.get_ref().abort_ktls_pending_tx_control();
+    }
     fn handle_ktls_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
         self.get_ref().handle_ktls_rx_control(out)
-    }
-    fn shutdown_ktls(&self) {
-        self.get_ref().shutdown_ktls();
     }
 }

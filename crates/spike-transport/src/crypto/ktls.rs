@@ -15,6 +15,7 @@ use rustls::kernel::KernelConnection;
 use rustls::unbuffered::{ConnectionState, EncodeError, InsufficientSizeError, UnbufferedStatus};
 use rustls::{ClientConfig, ConnectionTrafficSecrets, ProtocolVersion};
 use rustls_pki_types::ServerName;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::pin::Pin;
@@ -49,6 +50,7 @@ const TLS_HANDSHAKE_NEW_SESSION_TICKET: u8 = 4;
 const TLS_HANDSHAKE_KEY_UPDATE: u8 = 24;
 
 const MAX_TLS_RECORD_PAYLOAD: usize = 16_384 + 2_048;
+const MAX_PENDING_HANDSHAKE_BYTES: usize = 64 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -165,13 +167,52 @@ impl<S: KtlsSocket> KtlsSocket for MeteredStream<S> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TxControlCompletion {
+    UpdateTxKeys,
+    CloseNotify,
+}
+
+struct PendingTxControl {
+    record_type: u8,
+    payload: [u8; 5],
+    len: usize,
+    offset: usize,
+    completion: TxControlCompletion,
+}
+
+impl PendingTxControl {
+    fn key_update_response() -> Self {
+        Self {
+            record_type: TLS_RECORD_HANDSHAKE,
+            payload: [TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0],
+            len: 5,
+            offset: 0,
+            completion: TxControlCompletion::UpdateTxKeys,
+        }
+    }
+
+    fn close_notify() -> Self {
+        Self {
+            record_type: TLS_RECORD_ALERT,
+            payload: [1, 0, 0, 0, 0],
+            len: 2,
+            offset: 0,
+            completion: TxControlCompletion::CloseNotify,
+        }
+    }
+}
+
 struct KtlsState {
     conn: KernelConnection<ClientConnectionData>,
     version: u16,
     pending_rx: Vec<u8>,
     pending_rx_offset: usize,
+    pending_handshake: Vec<u8>,
+    pending_tx_control: VecDeque<PendingTxControl>,
     rx_eof: bool,
     tx_closed: bool,
+    close_notify_queued: bool,
 }
 
 /// Linux kTLS-offloaded client stream backed by a raw TCP socket.
@@ -195,8 +236,11 @@ impl<S: KtlsSocket> KtlsStream<S> {
                 version,
                 pending_rx: Vec::new(),
                 pending_rx_offset: 0,
+                pending_handshake: Vec::new(),
+                pending_tx_control: VecDeque::new(),
                 rx_eof: false,
                 tx_closed: false,
+                close_notify_queued: false,
             }),
         }
     }
@@ -215,30 +259,98 @@ impl<S: KtlsSocket> KtlsStream<S> {
         }
     }
 
-    /// Service a kernel TLS control record after `recv`/`splice` reported `EIO`.
-    /// Returns `Ok(true)` if the caller should continue reading/splicing (and
-    /// flush any plaintext appended to `out`), or `Ok(false)` on clean TLS EOF
-    /// (`close_notify`).
-    pub fn handle_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
-        let action = self.read_and_process_control_record()?;
-        self.take_pending_rx(out);
-        Ok(matches!(action, ControlAction::Continue))
+    /// Returns true only after an authenticated TLS `close_notify` alert has
+    /// been received from the peer.
+    pub fn rx_eof_authenticated(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .rx_eof
     }
 
-    /// Best-effort TLS `close_notify` alert before TCP half-close.
-    pub fn send_close_notify(&self) {
+    /// Returns true when a TLS TX control record (`KeyUpdate` response or
+    /// `close_notify`) must be flushed before writing further application data.
+    pub fn has_pending_tx_control(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_tx_control
+            .is_empty()
+    }
+
+    /// Attempt to flush all queued TLS TX control records without blocking.
+    /// Installs updated TX keys or marks `tx_closed` only after the kernel
+    /// accepts the full control record.
+    pub fn try_flush_tx_control(&self) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.tx_closed {
-            return;
-        }
-        state.tx_closed = true;
-        let _ = send_tls_record(self.inner.ktls_raw_fd(), TLS_RECORD_ALERT, &[1, 0]);
+        try_flush_tx_control_locked(&mut state, self.inner.ktls_raw_fd())
     }
 
-    fn read_and_process_control_record(&self) -> io::Result<ControlAction> {
+    /// Queue a TLS `close_notify` alert for flushing before TCP half-close.
+    pub fn queue_close_notify(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.tx_closed && !state.close_notify_queued {
+            state.close_notify_queued = true;
+            state
+                .pending_tx_control
+                .push_back(PendingTxControl::close_notify());
+        }
+    }
+
+    /// Discard pending TX control records after an unrecoverable peer disconnect
+    /// during shutdown so `poll_shutdown` can complete TCP half-close.
+    pub fn abort_pending_tx_control(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending_tx_control.clear();
+        state.tx_closed = true;
+    }
+
+    fn poll_flush_tx_control(&self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if !self.has_pending_tx_control() {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(self.inner.ktls_poll_write_ready(cx))?;
+            match self.inner.ktls_try_io(Interest::WRITABLE, || {
+                self.try_flush_tx_control()?;
+                Ok(1)
+            }) {
+                Ok(_) => return Poll::Ready(Ok(())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    /// Service a kernel TLS control record after `recv` reported `EIO` or
+    /// `splice` reported `EINVAL`/`EIO`. Returns `Ok(true)` if the caller
+    /// should continue reading/splicing (and flush/account any plaintext
+    /// appended to `out`), or `Ok(false)` on authenticated TLS EOF
+    /// (`close_notify`).
+    pub fn handle_rx_control(&self, out: &mut Vec<u8>) -> io::Result<bool> {
+        let action = self.read_and_process_control_record(false)?;
+        self.take_pending_rx(out);
+        Ok(matches!(action, ControlAction::Continue))
+    }
+
+    fn read_and_process_control_record(&self, record_received: bool) -> io::Result<ControlAction> {
         let fd = self.inner.ktls_raw_fd();
         let mut buf = vec![0_u8; MAX_TLS_RECORD_PAYLOAD];
         let mut control = [0_usize; 8];
@@ -260,12 +372,17 @@ impl<S: KtlsSocket> KtlsStream<S> {
         }
         let read = read as usize;
         if read == 0 {
-            let mut state = self
+            let state = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.rx_eof = true;
-            return Ok(ControlAction::Eof);
+            if state.rx_eof {
+                return Ok(ControlAction::Eof);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer closed TLS connection without close_notify",
+            ));
         }
 
         let mut record_type = TLS_RECORD_APPLICATION_DATA;
@@ -287,7 +404,9 @@ impl<S: KtlsSocket> KtlsStream<S> {
         let payload = &buf[..read];
         match record_type {
             TLS_RECORD_APPLICATION_DATA => {
-                self.inner.ktls_record_received(read);
+                if record_received {
+                    self.inner.ktls_record_received(read);
+                }
                 let mut state = self
                     .state
                     .lock()
@@ -317,21 +436,36 @@ impl<S: KtlsSocket> KtlsStream<S> {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.pending_handshake.len().saturating_add(payload.len())
+                    > MAX_PENDING_HANDSHAKE_BYTES
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "kTLS post-handshake message exceeds buffer limit",
+                    ));
+                }
+                state.pending_handshake.extend_from_slice(payload);
                 let version = state.version;
-                let mut cursor = payload;
-                while cursor.len() >= 4 {
-                    let msg_type = cursor[0];
-                    let msg_len = ((cursor[1] as usize) << 16)
-                        | ((cursor[2] as usize) << 8)
-                        | (cursor[3] as usize);
-                    if cursor.len() < 4 + msg_len {
+                while state.pending_handshake.len() >= 4 {
+                    let msg_type = state.pending_handshake[0];
+                    let msg_len = ((state.pending_handshake[1] as usize) << 16)
+                        | ((state.pending_handshake[2] as usize) << 8)
+                        | (state.pending_handshake[3] as usize);
+                    let total_len = 4usize.saturating_add(msg_len);
+                    if total_len > MAX_PENDING_HANDSHAKE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "kTLS post-handshake message length exceeds limit",
+                        ));
+                    }
+                    if state.pending_handshake.len() < total_len {
                         break;
                     }
-                    let body = &cursor[4..4 + msg_len];
-                    cursor = &cursor[4 + msg_len..];
+                    let body = state.pending_handshake[4..total_len].to_vec();
+                    state.pending_handshake.drain(..total_len);
                     match msg_type {
                         TLS_HANDSHAKE_NEW_SESSION_TICKET => {
-                            let _ = state.conn.handle_new_session_ticket(body);
+                            let _ = state.conn.handle_new_session_ticket(&body);
                         }
                         TLS_HANDSHAKE_KEY_UPDATE => {
                             let update_requested = body.first().copied().unwrap_or(0);
@@ -341,16 +475,14 @@ impl<S: KtlsSocket> KtlsStream<S> {
                                 })?;
                             install_ktls_direction(fd, TLS_RX, version, rx_seq, rx_secret)?;
                             if update_requested == 1 {
-                                send_tls_record(
-                                    fd,
-                                    TLS_RECORD_HANDSHAKE,
-                                    &[TLS_HANDSHAKE_KEY_UPDATE, 0, 0, 1, 0],
-                                )?;
-                                let (tx_seq, tx_secret) =
-                                    state.conn.update_tx_secret().map_err(|e| {
-                                        io::Error::other(format!("kTLS tx key update: {e}"))
-                                    })?;
-                                install_ktls_direction(fd, TLS_TX, version, tx_seq, tx_secret)?;
+                                state
+                                    .pending_tx_control
+                                    .push_back(PendingTxControl::key_update_response());
+                                match try_flush_tx_control_locked(&mut state, fd) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                                    Err(e) => return Err(e),
+                                }
                             }
                         }
                         _ => {}
@@ -364,6 +496,42 @@ impl<S: KtlsSocket> KtlsStream<S> {
             )),
         }
     }
+}
+
+fn try_flush_tx_control_locked(state: &mut KtlsState, fd: RawFd) -> io::Result<()> {
+    while let Some(front) = state.pending_tx_control.front_mut() {
+        while front.offset < front.len {
+            let written = send_tls_record_partial(
+                fd,
+                front.record_type,
+                &front.payload[front.offset..front.len],
+            )?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "kTLS control record write returned 0 bytes",
+                ));
+            }
+            front.offset += written;
+        }
+        let done = state
+            .pending_tx_control
+            .pop_front()
+            .expect("pending control checked");
+        match done.completion {
+            TxControlCompletion::UpdateTxKeys => {
+                let (tx_seq, tx_secret) = state
+                    .conn
+                    .update_tx_secret()
+                    .map_err(|e| io::Error::other(format!("kTLS tx key update: {e}")))?;
+                install_ktls_direction(fd, TLS_TX, state.version, tx_seq, tx_secret)?;
+            }
+            TxControlCompletion::CloseNotify => {
+                state.tx_closed = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 enum ControlAction {
@@ -418,12 +586,17 @@ impl<S: KtlsSocket> AsyncRead for KtlsStream<S> {
             });
             match result {
                 Ok(0) => {
-                    let mut state = this
+                    let state = this
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.rx_eof = true;
-                    return Poll::Ready(Ok(()));
+                    if state.rx_eof {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed TLS connection without close_notify",
+                    )));
                 }
                 Ok(n) => {
                     buf.advance(n);
@@ -439,7 +612,7 @@ impl<S: KtlsSocket> AsyncRead for KtlsStream<S> {
                     continue;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => {
-                    match this.read_and_process_control_record() {
+                    match this.read_and_process_control_record(true) {
                         Ok(ControlAction::Continue) => continue,
                         Ok(ControlAction::Eof) => return Poll::Ready(Ok(())),
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
@@ -458,16 +631,34 @@ impl<S: KtlsSocket> AsyncWrite for KtlsStream<S> {
         cx: &mut TaskContext<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        ready!(this.poll_flush_tx_control(cx))?;
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        ready!(this.poll_flush_tx_control(cx))?;
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.send_close_notify();
+        this.queue_close_notify();
+        match ready!(this.poll_flush_tx_control(cx)) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                this.abort_pending_tx_control();
+            }
+            Err(e) => return Poll::Ready(Err(e)),
+        }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -513,50 +704,56 @@ fn probe_kernel_ktls() -> bool {
             if set_tcp_ulp_tls(fd).is_err() {
                 return false;
             }
+            // For TLS 1.3, install each direction twice to verify kernel key-replacement
+            // support (required for KeyUpdate; Linux 6.6 rejects the second call with EBUSY).
+            let passes = if version == TLS_1_3_VERSION { 2 } else { 1 };
             for direction in [TLS_TX, TLS_RX] {
-                let res = match cipher {
-                    TLS_CIPHER_AES_GCM_128 => {
-                        let info = Tls12CryptoInfoAesGcm128 {
-                            info: TlsCryptoInfo {
-                                version,
-                                cipher_type: TLS_CIPHER_AES_GCM_128,
-                            },
-                            iv: [0; 8],
-                            key: [0; 16],
-                            salt: [0; 4],
-                            rec_seq: [0; 8],
-                        };
-                        setsockopt_tls(fd, direction, &info)
+                for pass in 0..passes {
+                    let key_byte = pass as u8;
+                    let res = match cipher {
+                        TLS_CIPHER_AES_GCM_128 => {
+                            let info = Tls12CryptoInfoAesGcm128 {
+                                info: TlsCryptoInfo {
+                                    version,
+                                    cipher_type: TLS_CIPHER_AES_GCM_128,
+                                },
+                                iv: [0; 8],
+                                key: [key_byte; 16],
+                                salt: [0; 4],
+                                rec_seq: [0; 8],
+                            };
+                            setsockopt_tls(fd, direction, &info)
+                        }
+                        TLS_CIPHER_AES_GCM_256 => {
+                            let info = Tls12CryptoInfoAesGcm256 {
+                                info: TlsCryptoInfo {
+                                    version,
+                                    cipher_type: TLS_CIPHER_AES_GCM_256,
+                                },
+                                iv: [0; 8],
+                                key: [key_byte; 32],
+                                salt: [0; 4],
+                                rec_seq: [0; 8],
+                            };
+                            setsockopt_tls(fd, direction, &info)
+                        }
+                        TLS_CIPHER_CHACHA20_POLY1305 => {
+                            let info = Tls12CryptoInfoChacha20Poly1305 {
+                                info: TlsCryptoInfo {
+                                    version,
+                                    cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
+                                },
+                                iv: [0; 12],
+                                key: [key_byte; 32],
+                                rec_seq: [0; 8],
+                            };
+                            setsockopt_tls(fd, direction, &info)
+                        }
+                        _ => unreachable!(),
+                    };
+                    if res.is_err() {
+                        return false;
                     }
-                    TLS_CIPHER_AES_GCM_256 => {
-                        let info = Tls12CryptoInfoAesGcm256 {
-                            info: TlsCryptoInfo {
-                                version,
-                                cipher_type: TLS_CIPHER_AES_GCM_256,
-                            },
-                            iv: [0; 8],
-                            key: [0; 32],
-                            salt: [0; 4],
-                            rec_seq: [0; 8],
-                        };
-                        setsockopt_tls(fd, direction, &info)
-                    }
-                    TLS_CIPHER_CHACHA20_POLY1305 => {
-                        let info = Tls12CryptoInfoChacha20Poly1305 {
-                            info: TlsCryptoInfo {
-                                version,
-                                cipher_type: TLS_CIPHER_CHACHA20_POLY1305,
-                            },
-                            iv: [0; 12],
-                            key: [0; 32],
-                            rec_seq: [0; 8],
-                        };
-                        setsockopt_tls(fd, direction, &info)
-                    }
-                    _ => unreachable!(),
-                };
-                if res.is_err() {
-                    return false;
                 }
             }
         }
@@ -870,7 +1067,7 @@ fn install_ktls_direction(
     }
 }
 
-fn send_tls_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<()> {
+fn send_tls_record_partial(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<usize> {
     let mut iov = libc::iovec {
         iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
@@ -895,12 +1092,16 @@ fn send_tls_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result<()>
         (*hdr).cmsg_len = libc::CMSG_LEN(1) as _;
         *libc::CMSG_DATA(hdr) = record_type;
     }
-    // SAFETY: fd is live and msghdr references live stack buffers.
-    let sent =
-        unsafe { libc::sendmsg(fd, &raw const msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
-    if sent < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    loop {
+        // SAFETY: fd is live and msghdr references live stack buffers.
+        let sent =
+            unsafe { libc::sendmsg(fd, &raw const msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if sent >= 0 {
+            return Ok(sent as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
 }

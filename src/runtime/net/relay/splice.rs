@@ -256,6 +256,18 @@ async fn peek_raw(io: &dyn RawIo, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 #[cfg(target_os = "linux")]
+async fn flush_ktls_tx_control(io: &dyn RawIo) -> io::Result<()> {
+    while io.has_ktls_pending_tx_control() {
+        async_io_raw(io, Interest::WRITABLE, || {
+            io.try_flush_ktls_tx_control()?;
+            Ok(1)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 async fn direction<C: Calls>(
     source: Arc<dyn RawIo>,
     target: Arc<dyn RawIo>,
@@ -299,7 +311,13 @@ async fn direction<C: Calls>(
                     ktls_pending.clear();
                     match source.handle_ktls_rx_control(&mut ktls_pending) {
                         Ok(true) => {
+                            if source.has_ktls_pending_tx_control() {
+                                flush_ktls_tx_control(&*source)
+                                    .await
+                                    .map_err(|err| super::relay_io_error("write", err))?;
+                            }
                             if !ktls_pending.is_empty() {
+                                source.received(ktls_pending.len());
                                 observe(
                                     &ktls_pending
                                         [..ktls_pending.len().min(super::FIRST_CHUNK_PEEK)],
@@ -307,11 +325,22 @@ async fn direction<C: Calls>(
                                 write
                                     .write_all(&ktls_pending)
                                     .await
-                                    .map_err(|e| super::relay_io_error("write", e))?;
+                                    .map_err(|err| super::relay_io_error("write", err))?;
                                 break;
                             }
                         }
-                        Ok(false) | Err(_) => break,
+                        Ok(false) => {
+                            drop(pipe);
+                            return write
+                                .shutdown()
+                                .await
+                                .map_err(|err| super::relay_io_error("shutdown", err));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(err) => {
+                            pipe.mark_io_error();
+                            return Err(super::relay_io_error("read", err));
+                        }
                     }
                 }
                 _ => break,
@@ -320,6 +349,7 @@ async fn direction<C: Calls>(
     }
     let mut ktls_pending = Vec::new();
     let source_is_ktls = source.is_ktls();
+    let target_is_ktls = target.is_ktls();
     loop {
         debug_assert_eq!(pipe.buffered_bytes(), 0);
         let filled = async_io_raw(&*source, Interest::READABLE, || {
@@ -341,6 +371,16 @@ async fn direction<C: Calls>(
         .await;
         let count = match filled {
             Ok(0) => {
+                if source_is_ktls && !source.ktls_rx_eof() {
+                    pipe.mark_io_error();
+                    return Err(super::relay_io_error(
+                        "read",
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed TLS connection without close_notify",
+                        ),
+                    ));
+                }
                 // Pipe is clean (0 buffered bytes, no error): return it before shutdown.
                 drop(pipe);
                 return write
@@ -356,7 +396,13 @@ async fn direction<C: Calls>(
                 ktls_pending.clear();
                 match source.handle_ktls_rx_control(&mut ktls_pending) {
                     Ok(true) => {
+                        if source.has_ktls_pending_tx_control() {
+                            flush_ktls_tx_control(&*source)
+                                .await
+                                .map_err(|err| super::relay_io_error("write", err))?;
+                        }
                         if !ktls_pending.is_empty() {
+                            source.received(ktls_pending.len());
                             write
                                 .write_all(&ktls_pending)
                                 .await
@@ -395,6 +441,11 @@ async fn direction<C: Calls>(
         };
         source.received(count);
         while pipe.buffered_bytes() > 0 {
+            if target_is_ktls && target.has_ktls_pending_tx_control() {
+                flush_ktls_tx_control(&*target)
+                    .await
+                    .map_err(|e| super::relay_io_error("write", e))?;
+            }
             let drained = async_io_raw(&*target, Interest::WRITABLE, || {
                 let result =
                     calls.splice(Step::Write, pipe_read_fd, target_fd, pipe.buffered_bytes());

@@ -807,3 +807,134 @@ async fn ktls_tls13_stream_splices_bidirectionally_and_handles_control_records()
     assert_eq!(server_received, payload);
     assert_eq!(client_reply, expected_reply);
 }
+
+#[tokio::test]
+async fn ktls_tls13_rejects_unauthenticated_tcp_eof_and_handles_early_close_notify() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["ktls-eof.example.test".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    let server_config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key.into())
+        .unwrap(),
+    );
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+    // 1. Peer closes TCP immediately without sending TLS close_notify:
+    // both direct AsyncRead on KtlsStream and raw splice direction must fail with UnexpectedEof.
+    let (mut peer, client) = pair().await;
+    let (remote_tcp, origin_tcp) = pair().await;
+    let trunc_acceptor = acceptor.clone();
+    let trunc_server = tokio::spawn(async move {
+        let mut tls_server = trunc_acceptor.accept(origin_tcp).await.unwrap();
+        tls_server.write_all(b"partial-payload").await.unwrap();
+        tls_server.flush().await.unwrap();
+        // Drop without calling shutdown() -> TCP FIN without TLS close_notify.
+        drop(tls_server);
+    });
+    let remote_tls = spike_transport::wrap_tls_stream_proxy_configured(
+        AnyStream::new(remote_tcp),
+        "ktls-eof.example.test",
+        Some("ktls-eof.example.test"),
+        true,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let reader_task = tokio::spawn(async move {
+        let _ = peer.shutdown().await;
+        let mut buf = Vec::new();
+        let _ = peer.read_to_end(&mut buf).await;
+        buf
+    });
+    let trunc_err = match prepare(&client, &remote_tls) {
+        Some(pipes) => {
+            let mut tasks = tasks_with(client, remote_tls, pipes, Kernel, Default::default());
+            let dir_res = tokio::time::timeout(Duration::from_secs(5), &mut tasks.remote_to_client)
+                .await
+                .expect("truncated kTLS splice timed out")
+                .unwrap();
+            tasks.client_to_remote.abort();
+            let _ = (&mut tasks.client_to_remote).await;
+            dir_res.expect_err("unauthenticated TCP EOF must not look like clean TLS EOF")
+        }
+        None => {
+            // Userspace rustls fallback path: verify direct read_to_end returns UnexpectedEof.
+            drop(client);
+            let mut remote_tls = remote_tls;
+            let mut buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), remote_tls.read_to_end(&mut buf))
+                .await
+                .expect("truncated TLS read timed out")
+                .expect_err("unauthenticated TCP EOF must fail with UnexpectedEof")
+        }
+    };
+    trunc_server.await.unwrap();
+    let _ = reader_task.await;
+    assert_eq!(
+        trunc_err.kind(),
+        io::ErrorKind::UnexpectedEof,
+        "expected UnexpectedEof, got: {trunc_err}"
+    );
+
+    // 2. Peer sends close_notify before any application data while keeping TCP open:
+    // first_chunk peek path must shut down cleanly instead of hanging.
+    let (mut peer, client) = pair().await;
+    let (remote_tcp, origin_tcp) = pair().await;
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let close_server = tokio::spawn(async move {
+        let mut tls_server = acceptor.accept(origin_tcp).await.unwrap();
+        tls_server.shutdown().await.unwrap();
+        // Keep TCP socket open until client observes clean EOF.
+        let _ = release_rx.await;
+    });
+    let remote_tls = spike_transport::wrap_tls_stream_proxy_configured(
+        AnyStream::new(remote_tcp),
+        "ktls-eof.example.test",
+        Some("ktls-eof.example.test"),
+        true,
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    let observed = Arc::new(AtomicBool::new(false));
+    let observed_clone = Arc::clone(&observed);
+    let observers = RelayObservers {
+        upload: None,
+        download: Some(Box::new(move |_| {
+            observed_clone.store(true, Ordering::SeqCst);
+        })),
+    };
+    let mut dir = match prepare(&client, &remote_tls) {
+        Some(pipes) => tokio::spawn(async move {
+            finish_relay_tasks(tasks_with(client, remote_tls, pipes, Kernel, observers)).await
+        }),
+        None => tokio::spawn(async move { relay_copy(client, remote_tls, observers).await }),
+    };
+    let client_eof = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = Vec::new();
+        peer.read_to_end(&mut buf).await.unwrap();
+        peer.shutdown().await.unwrap();
+        buf
+    })
+    .await
+    .expect("peer close_notify with open TCP must not hang first_chunk peek");
+    assert!(client_eof.is_empty());
+    let _ = release_tx.send(());
+    let rel_res = tokio::time::timeout(Duration::from_secs(5), &mut dir)
+        .await
+        .expect("relay did not exit after close_notify")
+        .unwrap();
+    rel_res.unwrap();
+    close_server.await.unwrap();
+}
