@@ -709,6 +709,7 @@ pub(super) struct SharedStack {
     state: Mutex<StackState>,
     notify: tokio::sync::Notify,
     dirty: std::sync::atomic::AtomicBool,
+    accepting: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     lock_count: std::sync::atomic::AtomicUsize,
 }
@@ -740,9 +741,19 @@ impl SharedStack {
             )?),
             notify: tokio::sync::Notify::new(),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            accepting: std::sync::atomic::AtomicBool::new(true),
             #[cfg(test)]
             lock_count: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn is_accepting(&self) -> bool {
+        self.accepting.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn stop_accepting(&self) {
+        self.accepting
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn lock(&self) -> io::Result<MutexGuard<'_, StackState>> {

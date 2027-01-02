@@ -389,6 +389,7 @@ pub(super) fn plan_vnet_tx_tcp_gso(
     let combined_flags = first.flags | (last_flags & TCP_FLAG_PSH);
     ip_tcp_hdr[first.tcp_offset + 13] = combined_flags;
 
+    let combined_tcp_len = (first.hdr_total - first.tcp_offset) + total_payload;
     let (gso_type, csum_start) = if first.is_v4 {
         let total_len = u16::try_from(first.hdr_total + total_payload).ok()?;
         ip_tcp_hdr[2..4].copy_from_slice(&total_len.to_be_bytes());
@@ -396,11 +397,14 @@ pub(super) fn plan_vnet_tx_tcp_gso(
         let ip_csum = internet_checksum(&[&ip_tcp_hdr[..first.tcp_offset]]);
         ip_tcp_hdr[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
-        // Linux SKB_GSO_TCPV4 expects the IPv4 pseudo-header checksum with len=0.
+        // Linux `tcp_gso_segment` adjusts `th->check` from the super-frame's
+        // combined TCP length down to each segment's length, so seed the IPv4
+        // pseudo-header with `combined_tcp_len`.
         let mut pseudo = [0_u8; 12];
         pseudo[0..4].copy_from_slice(&ip_tcp_hdr[12..16]);
         pseudo[4..8].copy_from_slice(&ip_tcp_hdr[16..20]);
         pseudo[9] = IPPROTO_TCP;
+        pseudo[10..12].copy_from_slice(&u16::try_from(combined_tcp_len).ok()?.to_be_bytes());
         let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
         ip_tcp_hdr[first.tcp_offset + 16..first.tcp_offset + 18]
             .copy_from_slice(&pseudo_csum.to_be_bytes());
@@ -412,10 +416,11 @@ pub(super) fn plan_vnet_tx_tcp_gso(
         let payload_len = u16::try_from((first.hdr_total - 40) + total_payload).ok()?;
         ip_tcp_hdr[4..6].copy_from_slice(&payload_len.to_be_bytes());
 
-        // Linux SKB_GSO_TCPV6 expects the IPv6 pseudo-header checksum with len=0.
+        // Seed the IPv6 pseudo-header with `combined_tcp_len` for `tcp_gso_segment`.
         let mut pseudo = [0_u8; 40];
         pseudo[0..16].copy_from_slice(&ip_tcp_hdr[8..24]);
         pseudo[16..32].copy_from_slice(&ip_tcp_hdr[24..40]);
+        pseudo[32..36].copy_from_slice(&u32::try_from(combined_tcp_len).ok()?.to_be_bytes());
         pseudo[39] = IPPROTO_TCP;
         let pseudo_csum = fold_internet_checksum(internet_checksum_sum(&pseudo));
         ip_tcp_hdr[40 + 16..40 + 18].copy_from_slice(&pseudo_csum.to_be_bytes());
@@ -2338,6 +2343,16 @@ mod tests {
         }
         assert_eq!(wire.len(), plan.wire_len());
 
+        // Verify the CHECKSUM_PARTIAL seed encodes the full combined TCP length.
+        let mut completed_v4 = wire[VIRTIO_NET_HDR_LEN..].to_vec();
+        complete_partial_checksum(&mut completed_v4, 20, usize::from(TCP_CSUM_OFFSET)).unwrap();
+        let combined_v4_ip = Ipv4Packet::new_checked(&completed_v4).unwrap();
+        assert!(combined_v4_ip.verify_checksum());
+        let combined_v4_tcp = TcpPacket::new_checked(combined_v4_ip.payload()).unwrap();
+        assert!(
+            combined_v4_tcp.verify_checksum(&IpAddress::Ipv4(V4_SRC), &IpAddress::Ipv4(V4_DST))
+        );
+
         let mut split = Vec::new();
         strip_and_split_vnet_rx(&wire, &mut |seg| split.push(seg)).unwrap();
         assert_eq!(split.len(), 3);
@@ -2376,6 +2391,15 @@ mod tests {
         for pkt in v6_queue.iter().take(v6_plan.segment_count) {
             v6_wire.extend_from_slice(&pkt[v6_plan.hdr_total..]);
         }
+        // Verify the IPv6 CHECKSUM_PARTIAL seed encodes the full combined TCP length.
+        let mut completed_v6 = v6_wire[VIRTIO_NET_HDR_LEN..].to_vec();
+        complete_partial_checksum(&mut completed_v6, 40, usize::from(TCP_CSUM_OFFSET)).unwrap();
+        let combined_v6_ip = Ipv6Packet::new_checked(&completed_v6).unwrap();
+        let combined_v6_tcp = TcpPacket::new_checked(combined_v6_ip.payload()).unwrap();
+        assert!(
+            combined_v6_tcp.verify_checksum(&IpAddress::Ipv6(V6_SRC), &IpAddress::Ipv6(V6_DST))
+        );
+
         let mut v6_split = Vec::new();
         strip_and_split_vnet_rx(&v6_wire, &mut |seg| v6_split.push(seg)).unwrap();
         assert_eq!(v6_split.len(), 2);

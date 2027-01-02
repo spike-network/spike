@@ -311,19 +311,28 @@ impl TunTcpRuntime {
                         TunPacketSink::new(packet_tx.clone(), config.mtu as usize),
                     );
             let per_queue_wide_budget =
-                (TCP_WIDE_RECEIVE_BUDGET / queue_count).max(64 * 1024 * 1024);
+                (TCP_WIDE_RECEIVE_BUDGET / queue_count).max(TCP_WIDE_FLOW_BUFFER_BYTES);
+            let stacks: Arc<[Arc<SharedStack>]> = queues
+                .iter()
+                .map(|queue| {
+                    SharedStack::with_checksum_offload_and_budget(
+                        &config,
+                        queue.vnet_csum_offload(),
+                        per_queue_wide_budget,
+                    )
+                    .map(Arc::new)
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into();
+            let shared_fragments =
+                (queue_count > 1).then(|| Arc::new(SharedFragmentReassemblers::default()));
             let readiness_guard = Arc::new(readiness_guard);
             let mut packet_rx = Some(packet_rx);
             #[cfg(target_os = "macos")]
             let mut host_tun = Some(host_tun);
             let mut commands = Vec::with_capacity(queue_count);
             let mut tasks = Vec::with_capacity(queue_count);
-            for queue in queues {
-                let shared = Arc::new(SharedStack::with_checksum_offload_and_budget(
-                    &config,
-                    queue.vnet_csum_offload(),
-                    per_queue_wide_budget,
-                )?);
+            for (queue_index, queue) in queues.into_iter().enumerate() {
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
                 let udp_outbound = match packet_rx.take() {
                     Some(rx) => rx,
@@ -331,6 +340,11 @@ impl TunTcpRuntime {
                         let (_, closed_rx) = mpsc::channel(1);
                         closed_rx
                     }
+                };
+                let queue_stacks = Arc::clone(&stacks);
+                let queue_fragments = match &shared_fragments {
+                    Some(shared) => DriverFragments::Shared(Arc::clone(shared)),
+                    None => DriverFragments::Local(FragmentReassemblers::default()),
                 };
                 let queue_state = Arc::clone(&state);
                 let queue_semaphore = Arc::clone(&semaphore);
@@ -348,7 +362,9 @@ impl TunTcpRuntime {
                     let _host_tun = queue_host_tun;
                     run_tun_driver(
                         queue,
-                        shared,
+                        queue_stacks,
+                        queue_index,
+                        queue_fragments,
                         queue_semaphore,
                         move || {
                             let snapshot = queue_state.load();
@@ -461,15 +477,137 @@ impl TunTcpRuntime {
     }
 }
 
-struct IngressDispatchContext<'a> {
+#[derive(Default)]
+struct FragmentReassemblers {
+    ipv4: Ipv4FragmentReassembler,
+    ipv6: Ipv6FragmentReassembler,
+}
+
+#[derive(Default)]
+struct SharedFragmentReassemblers {
+    active: std::sync::atomic::AtomicBool,
+    inner: Mutex<FragmentReassemblers>,
+}
+
+enum DriverFragments {
+    Local(FragmentReassemblers),
+    Shared(Arc<SharedFragmentReassemblers>),
+}
+
+impl DriverFragments {
+    fn prune_expired(&mut self, now: Instant) {
+        match self {
+            Self::Local(frags) => {
+                frags.ipv4.prune_expired(now);
+                frags.ipv6.prune_expired(now);
+            }
+            Self::Shared(shared) => {
+                if !shared.active.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(mut guard) = shared.inner.lock() {
+                    guard.ipv4.prune_expired(now);
+                    guard.ipv6.prune_expired(now);
+                }
+            }
+        }
+    }
+}
+
+trait FragmentStore {
+    fn push_ipv4(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str>;
+    fn push_ipv6(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str>;
+}
+
+impl FragmentStore for DriverFragments {
+    fn push_ipv4(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+        match self {
+            Self::Local(frags) => frags.ipv4.push(packet, now),
+            Self::Shared(shared) => {
+                shared
+                    .active
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut guard = shared
+                    .inner
+                    .lock()
+                    .map_err(|_| "TUN fragment reassembler lock poisoned")?;
+                guard.ipv4.push(packet, now)
+            }
+        }
+    }
+
+    fn push_ipv6(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+        match self {
+            Self::Local(frags) => frags.ipv6.push(packet, now),
+            Self::Shared(shared) => {
+                shared
+                    .active
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut guard = shared
+                    .inner
+                    .lock()
+                    .map_err(|_| "TUN fragment reassembler lock poisoned")?;
+                guard.ipv6.push(packet, now)
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "bench-internals"))]
+impl FragmentStore for (&mut Ipv4FragmentReassembler, &mut Ipv6FragmentReassembler) {
+    fn push_ipv4(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+        self.0.push(packet, now)
+    }
+
+    fn push_ipv6(
+        &mut self,
+        packet: Vec<u8>,
+        now: Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, &'static str> {
+        self.1.push(packet, now)
+    }
+}
+
+/// Maps a TCP flow deterministically to its owning `SharedStack` so both
+/// unfragmented handshakes and reassembled IP fragments always reach the same
+/// socket regardless of which Linux TUN queue received them.
+fn flow_stack_index(flow: &FlowKey, stack_count: usize) -> usize {
+    if stack_count <= 1 {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    flow.hash(&mut hasher);
+    (hasher.finish() as usize) % stack_count
+}
+
+struct IngressDispatchContext<'a, F: FragmentStore> {
     ip_rewrite: &'a IpRewriteRules,
     metrics: &'a RuntimeMetrics,
     mtu: usize,
     ipv6_enabled: bool,
     udp_tx: &'a mpsc::Sender<TunUdpDatagram>,
     icmp_tx: &'a mpsc::Sender<TunIcmpPacket>,
-    ipv4_fragments: &'a mut Ipv4FragmentReassembler,
-    ipv6_fragments: &'a mut Ipv6FragmentReassembler,
+    fragments: &'a mut F,
     accepting: bool,
 }
 
@@ -482,8 +620,8 @@ enum PacketRoute {
     Handled(Option<Vec<u8>>),
 }
 
-fn route_ingress_packet(
-    ctx: &mut IngressDispatchContext<'_>,
+fn route_ingress_packet<F: FragmentStore>(
+    ctx: &mut IngressDispatchContext<'_, F>,
     mut packet: Vec<u8>,
     now: Instant,
 ) -> PacketRoute {
@@ -504,7 +642,7 @@ fn route_ingress_packet(
 
     let classified = match classify_packet(&packet) {
         Ok(ClassifiedPacket::Fragment(IpVersion::V4)) => {
-            match ctx.ipv4_fragments.push(packet, now) {
+            match ctx.fragments.push_ipv4(packet, now) {
                 Ok(Some(reassembled)) => {
                     packet = reassembled;
                     match classify_packet(&packet) {
@@ -523,7 +661,7 @@ fn route_ingress_packet(
             }
         }
         Ok(ClassifiedPacket::Fragment(IpVersion::V6)) => {
-            match ctx.ipv6_fragments.push(packet, now) {
+            match ctx.fragments.push_ipv6(packet, now) {
                 Ok(Some(reassembled)) => {
                     packet = reassembled;
                     match classify_packet(&packet) {
@@ -685,6 +823,7 @@ impl TunPacketIngress<'_> {
             mtu,
             ipv6_enabled,
         } = self;
+        let mut fragments = (ipv4_fragments, ipv6_fragments);
         let mut ctx = IngressDispatchContext {
             ip_rewrite,
             metrics,
@@ -692,8 +831,7 @@ impl TunPacketIngress<'_> {
             ipv6_enabled,
             udp_tx,
             icmp_tx,
-            ipv4_fragments,
-            ipv6_fragments,
+            fragments: &mut fragments,
             accepting,
         };
         match route_ingress_packet(&mut ctx, packet, now) {
@@ -904,14 +1042,18 @@ fn take_frame(
     target_os = "macos",
     windows
 ))]
+#[allow(clippy::too_many_arguments)]
 async fn run_tun_driver(
     device: TunDevice,
-    shared: Arc<SharedStack>,
+    stacks: Arc<[Arc<SharedStack>]>,
+    queue_index: usize,
+    mut fragments: DriverFragments,
     semaphore: Arc<Semaphore>,
     load_policy: impl Fn() -> TunIngressPolicy,
     channels: DriverChannels,
     config: TunDriverConfig,
 ) -> Result<()> {
+    let shared = Arc::clone(&stacks[queue_index]);
     let TunDriverConfig {
         mtu,
         ipv6_enabled,
@@ -937,12 +1079,12 @@ async fn run_tun_driver(
     } = channels;
     let mut read_buffer = vec![0; framing.read_buffer_len(mtu)];
     let mut batch = DriverBatchBuffers::new(TUN_READ_BATCH, TUN_WRITE_BATCH);
+    let mut cross_queue_tcp: Vec<Vec<(ClassifiedTcp, Vec<u8>)>> =
+        (0..stacks.len()).map(|_| Vec::new()).collect();
     let mut accepting = true;
     let mut udp_outbound_open = true;
     let mut pending_udp_outbound = None;
     let mut egress_scheduler = TunEgressScheduler::default();
-    let mut ipv4_fragments = Ipv4FragmentReassembler::default();
-    let mut ipv6_fragments = Ipv6FragmentReassembler::default();
     let mut read_retry = TunIoRetry::default();
     let mut write_retry = TunIoRetry::default();
     let mut bridge_dropped = 0_u64;
@@ -972,8 +1114,7 @@ async fn run_tun_driver(
         }
         if !stack_synced || shared.is_dirty() {
             let now = Instant::now();
-            ipv4_fragments.prune_expired(now);
-            ipv6_fragments.prune_expired(now);
+            fragments.prune_expired(now);
             let outcome = shared.lock()?.sync_driver_turn(
                 &shared,
                 now,
@@ -1017,6 +1158,7 @@ async fn run_tun_driver(
                 match command {
                     Some(DriverCommand::StopAccepting(acknowledge)) => {
                         accepting = false;
+                        shared.stop_accepting();
                         shared.lock()?.abort_unaccepted();
                         shared.notify_one();
                         let _ = acknowledge.send(());
@@ -1053,6 +1195,7 @@ async fn run_tun_driver(
                             None => break,
                         }
                     }
+                    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
                     if class == TunEgressClass::Tcp && batch.tx_queue().len() >= 2 {
                         match readiness.try_io(|inner| inner.get_ref().write_tcp_gso_batch(batch.tx_queue())) {
                             Ok(Ok(Some(coalesced))) => {
@@ -1156,8 +1299,7 @@ async fn run_tun_driver(
                 let mut readiness = readiness.with_context(|| format!("wait for {platform} TUN packet"))?;
                 let batch_now = Instant::now();
                 let policy = load_policy();
-                ipv4_fragments.prune_expired(batch_now);
-                ipv6_fragments.prune_expired(batch_now);
+                fragments.prune_expired(batch_now);
                 let mut dispatch = IngressDispatchContext {
                     ip_rewrite: &policy.ip_rewrite,
                     metrics: &metrics,
@@ -1165,8 +1307,7 @@ async fn run_tun_driver(
                     ipv6_enabled,
                     udp_tx: &udp_tx,
                     icmp_tx: &icmp_tx,
-                    ipv4_fragments: &mut ipv4_fragments,
-                    ipv6_fragments: &mut ipv6_fragments,
+                    fragments: &mut fragments,
                     accepting,
                 };
                 // Read, classify, and stage up to one batch without locking
@@ -1190,7 +1331,12 @@ async fn run_tun_driver(
                                             batch.stage_rewrite(response);
                                         }
                                         PacketRoute::Tcp { parsed, packet } => {
-                                            batch.stage_tcp(parsed, packet);
+                                            let owner = flow_stack_index(&parsed.flow, stacks.len());
+                                            if owner == queue_index {
+                                                batch.stage_tcp(parsed, packet);
+                                            } else {
+                                                cross_queue_tcp[owner].push((parsed, packet));
+                                            }
                                         }
                                         PacketRoute::Handled(Some(unused)) => {
                                             batch.recycle_local(unused, mtu);
@@ -1221,6 +1367,27 @@ async fn run_tun_driver(
                         }
                         Err(_) => break,
                     }
+                }
+                for (owner, staged) in cross_queue_tcp.iter_mut().enumerate() {
+                    if staged.is_empty() {
+                        continue;
+                    }
+                    let target_stack = &stacks[owner];
+                    {
+                        let mut state = target_stack.lock()?;
+                        let target_accepting = target_stack.is_accepting();
+                        let smol_now = state.smol_now(batch_now);
+                        for (parsed, packet) in staged.drain(..) {
+                            state.admit_and_enqueue_tcp(
+                                parsed,
+                                packet,
+                                &semaphore,
+                                target_accepting,
+                                smol_now,
+                            );
+                        }
+                    }
+                    target_stack.notify_one();
                 }
                 if batch.has_staged_ingress() {
                     let outcome = shared.lock()?.commit_ingress_batch(

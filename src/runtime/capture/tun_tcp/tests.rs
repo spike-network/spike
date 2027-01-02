@@ -520,7 +520,9 @@ async fn ip_rewrite_driver_writes_replies_and_loads_changed_rules_without_forwar
     let active = Arc::clone(&rules);
     let driver = tokio::spawn(run_tun_driver(
         device,
-        Arc::clone(&shared),
+        Arc::from([Arc::clone(&shared)]),
+        0,
+        DriverFragments::Local(FragmentReassemblers::default()),
         Arc::clone(&semaphore),
         move || TunIngressPolicy {
             udp_priority: true,
@@ -1472,6 +1474,7 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
     assert_eq!(batch.local_buffer_count(), seeded);
 
     let batch_now = Instant::now();
+    let mut fragments = (&mut ipv4_fragments, &mut ipv6_fragments);
     let mut dispatch = IngressDispatchContext {
         ip_rewrite: &rules,
         metrics: &metrics,
@@ -1479,8 +1482,7 @@ fn batched_ingress_processes_32_tcp_packets_in_one_lock_and_recycles_dropped_buf
         ipv6_enabled: false,
         udp_tx: &udp_tx,
         icmp_tx: &icmp_tx,
-        ipv4_fragments: &mut ipv4_fragments,
-        ipv6_fragments: &mut ipv6_fragments,
+        fragments: &mut fragments,
         accepting: true,
     };
 
@@ -1645,7 +1647,9 @@ async fn driver_batches_32_packet_rw_cycle_without_per_packet_locks() {
 
         let driver = tokio::spawn(run_tun_driver(
             device,
-            Arc::clone(&shared),
+            Arc::from([Arc::clone(&shared)]),
+            0,
+            DriverFragments::Local(FragmentReassemblers::default()),
             Arc::clone(&semaphore),
             || TunIngressPolicy {
                 udp_priority: true,

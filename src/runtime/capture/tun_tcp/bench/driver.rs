@@ -144,7 +144,9 @@ pub fn run(scenario: Scenario, idle_flows: usize, duration: Duration) -> Report 
     let ip_rewrite = Arc::new(IpRewriteRules::default());
     let driver = runtime.spawn(run_tun_driver(
         device,
-        shared,
+        Arc::from([shared]),
+        0,
+        DriverFragments::Local(FragmentReassemblers::default()),
         semaphore,
         move || TunIngressPolicy {
             udp_priority: true,

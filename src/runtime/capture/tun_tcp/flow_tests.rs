@@ -884,7 +884,9 @@ async fn driver_yields_to_tasks_it_wakes_during_a_packet_burst() {
     let (_commands, commands) = mpsc::unbounded_channel();
     let driver = tokio::spawn(run_tun_driver(
         device,
-        Arc::new(SharedStack::new(&config).unwrap()),
+        Arc::from([Arc::new(SharedStack::new(&config).unwrap())]),
+        0,
+        DriverFragments::Local(FragmentReassemblers::default()),
         Arc::new(Semaphore::new(1)),
         || TunIngressPolicy {
             udp_priority: true,
