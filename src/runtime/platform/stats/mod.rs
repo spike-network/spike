@@ -46,6 +46,7 @@ mod interface_udp;
 #[cfg(test)]
 mod wake_tests;
 pub(crate) use interface_traffic::InterfaceTrafficSnapshot;
+pub(crate) use interface_udp::CachedUdpTargetMeter;
 pub(crate) use spike_transport::MeteredUdpSocket;
 
 pub(crate) const LATENCY_BUCKETS_MS: [u64; 12] = [

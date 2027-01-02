@@ -1,3 +1,4 @@
+use arc_swap::ArcSwap;
 use spike_transport::{
     CounterResolution, PhysicalTrafficCounters, PhysicalTrafficSnapshot, StreamTrafficObserver,
 };
@@ -12,9 +13,10 @@ const MAX_INTERFACE_TRAFFIC_KEYS: usize = 128;
 /// taken from verified OS socket metadata or route decisions, not configuration.
 #[derive(Debug, Default)]
 pub(super) struct InterfaceTraffic {
-    interfaces: Mutex<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
+    interfaces: ArcSwap<BTreeMap<String, Arc<PhysicalTrafficCounters>>>,
+    insert_lock: Mutex<()>,
     unattributed: Arc<PhysicalTrafficCounters>,
-    udp_unattributed: PhysicalTrafficCounters,
+    udp_unattributed: Arc<PhysicalTrafficCounters>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -26,11 +28,9 @@ pub struct InterfaceTrafficSnapshot {
 
 impl InterfaceTraffic {
     pub(super) fn snapshot(&self) -> InterfaceTrafficSnapshot {
+        let interfaces = self.interfaces.load();
         InterfaceTrafficSnapshot {
-            interfaces: self
-                .interfaces
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            interfaces: interfaces
                 .iter()
                 .map(|(name, counters)| (name.clone(), counters.snapshot()))
                 .collect(),
@@ -40,20 +40,34 @@ impl InterfaceTraffic {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
-    fn counters_for_interface(&self, name: &str) -> Option<Arc<PhysicalTrafficCounters>> {
-        let mut interfaces = self
-            .interfaces
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(counters) = interfaces.get(name) {
+    pub(super) fn counters_for_interface(
+        &self,
+        name: &str,
+    ) -> Option<Arc<PhysicalTrafficCounters>> {
+        if let Some(counters) = self.interfaces.load().get(name) {
             return Some(Arc::clone(counters));
         }
-        if interfaces.len() == MAX_INTERFACE_TRAFFIC_KEYS {
+        let _guard = self
+            .insert_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.interfaces.load();
+        if let Some(counters) = current.get(name) {
+            return Some(Arc::clone(counters));
+        }
+        if current.len() == MAX_INTERFACE_TRAFFIC_KEYS {
             return None;
         }
         let counters = Arc::new(PhysicalTrafficCounters::default());
-        interfaces.insert(name.to_owned(), Arc::clone(&counters));
+        let mut next = (**current).clone();
+        next.insert(name.to_owned(), Arc::clone(&counters));
+        self.interfaces.store(Arc::new(next));
         Some(counters)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub(super) fn udp_unattributed_counters(&self) -> Arc<PhysicalTrafficCounters> {
+        Arc::clone(&self.udp_unattributed)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]

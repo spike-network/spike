@@ -268,6 +268,17 @@ where
                 IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             };
             let udp = tokio::net::UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            let sock_ref = socket2::SockRef::from(&udp);
+            for bytes in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+                if sock_ref.set_recv_buffer_size(bytes).is_ok() {
+                    break;
+                }
+            }
+            for bytes in [4 * 1024 * 1024, 2 * 1024 * 1024] {
+                if sock_ref.set_send_buffer_size(bytes).is_ok() {
+                    break;
+                }
+            }
             // Metadata must be enabled before a client can queue its first packet.
             // Dropping this borrowed receiver leaves the socket options enabled.
             let _ = engine.runtime_metrics().meter_udp_socket(&udp);

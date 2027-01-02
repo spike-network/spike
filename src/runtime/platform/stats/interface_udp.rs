@@ -1,12 +1,41 @@
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use super::interface_traffic::{InterfaceTraffic, socket_interface};
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use arc_swap::ArcSwapOption;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use spike_transport::PhysicalTrafficCounters;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use std::sync::Arc;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+const UDP_COUNTER_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+struct CachedUdpCounters {
+    counters: Arc<PhysicalTrafficCounters>,
+    resolved_at: Instant,
+}
+
+/// Lock-free per-target physical counter cache for repeated UDP replies to a
+/// fixed destination (such as a SOCKS5 UDP associate client).
+#[derive(Clone, Default)]
+pub(crate) struct CachedUdpTargetMeter {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    cached: Arc<ArcSwapOption<CachedUdpCounters>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl InterfaceTraffic {
-    fn observe_udp_sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
+    fn resolve_udp_sent_counters(
+        &self,
+        socket: &UdpSocket,
+        destination: Option<SocketAddr>,
+    ) -> Arc<PhysicalTrafficCounters> {
         #[cfg(unix)]
         let interface = {
             use std::os::fd::AsFd;
@@ -17,7 +46,44 @@ impl InterfaceTraffic {
             use std::os::windows::io::AsSocket;
             socket_interface(socket.as_socket(), destination)
         };
-        self.record_udp(interface, bytes, false);
+        interface
+            .and_then(|name| self.counters_for_interface(&name))
+            .unwrap_or_else(|| self.udp_unattributed_counters())
+    }
+
+    fn observe_udp_sent(&self, socket: &UdpSocket, destination: Option<SocketAddr>, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.resolve_udp_sent_counters(socket, destination)
+            .sent(bytes);
+    }
+
+    fn observe_udp_sent_cached(
+        &self,
+        socket: &UdpSocket,
+        destination: SocketAddr,
+        bytes: usize,
+        cache: &CachedUdpTargetMeter,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let guard = cache.cached.load();
+        if let Some(cached) = guard.as_deref()
+            && now.saturating_duration_since(cached.resolved_at) < UDP_COUNTER_CACHE_TTL
+        {
+            cached.counters.sent(bytes);
+            return;
+        }
+        drop(guard);
+        let counters = self.resolve_udp_sent_counters(socket, Some(destination));
+        counters.sent(bytes);
+        cache.cached.store(Some(Arc::new(CachedUdpCounters {
+            counters,
+            resolved_at: now,
+        })));
     }
 }
 
@@ -37,16 +103,19 @@ impl spike_transport::UdpTrafficObserver for InterfaceTraffic {
 }
 
 impl super::RuntimeMetrics {
-    pub(crate) fn try_send_udp_to(
+    pub(crate) fn try_send_udp_to_cached(
         &self,
         socket: &UdpSocket,
         buffer: &[u8],
         destination: SocketAddr,
+        cache: &CachedUdpTargetMeter,
     ) -> io::Result<usize> {
         let bytes = socket.try_send_to(buffer, destination)?;
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         self.interface_traffic
-            .observe_udp_sent(socket, Some(destination), bytes);
+            .observe_udp_sent_cached(socket, destination, bytes, cache);
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let _ = cache;
         Ok(bytes)
     }
 }
@@ -177,11 +246,12 @@ mod tests {
             let socket = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
             let peer = UdpSocket::bind(SocketAddr::new(address, 0)).await.unwrap();
             let destination = peer.local_addr().unwrap();
+            let cache = CachedUdpTargetMeter::default();
             socket.writable().await.unwrap();
             let before = metrics.interface_traffic_snapshot();
             assert!(
                 metrics
-                    .try_send_udp_to(&socket, &vec![0; 65536], destination)
+                    .try_send_udp_to_cached(&socket, &vec![0; 65536], destination, &cache)
                     .is_err()
             );
             assert_eq!(metrics.interface_traffic_snapshot(), before);
@@ -189,7 +259,7 @@ mod tests {
             for payload in [b"".as_slice(), b"framed"] {
                 assert_eq!(
                     metrics
-                        .try_send_udp_to(&socket, payload, destination)
+                        .try_send_udp_to_cached(&socket, payload, destination, &cache)
                         .unwrap(),
                     payload.len()
                 );

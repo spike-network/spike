@@ -172,6 +172,7 @@ impl TypedCachedRoute {
                 socket: Arc::clone(sock),
                 client: from,
                 metrics: engine.runtime_metrics(),
+                meter: Default::default(),
                 activity: ctx.activity.clone(),
             },
             // The session may later carry other destinations of the same

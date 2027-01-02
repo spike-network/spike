@@ -448,6 +448,7 @@ pub(crate) enum UdpReplySink {
         socket: Arc<UdpSocket>,
         client: SocketAddr,
         metrics: Arc<crate::runtime::stats::RuntimeMetrics>,
+        meter: crate::runtime::stats::CachedUdpTargetMeter,
         activity: crate::runtime::stats::activity::ConnectionActivity,
     },
     Channel(mpsc::Sender<UdpSessionPacket>),
@@ -461,10 +462,13 @@ impl UdpReplySink {
                 socket,
                 client,
                 metrics,
+                meter,
                 activity,
             } => {
                 let packet = encode_socks5_udp(host, port, payload)?;
-                send_socks5_reply(socket, metrics, activity, *client, &packet, &host, port)
+                send_socks5_reply(
+                    socket, metrics, meter, activity, *client, &packet, &host, port,
+                )
             }
             Self::Channel(sender) => {
                 send_channel_reply(sender, (host.to_string(), port, payload.to_vec()))
@@ -490,10 +494,12 @@ impl UdpReplySink {
                 socket,
                 client,
                 metrics,
+                meter,
                 activity,
             } => send_socks5_reply(
                 socket,
                 metrics,
+                meter,
                 activity,
                 *client,
                 &encode_socks5_udp_from(source, payload),
@@ -511,16 +517,18 @@ impl UdpReplySink {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_socks5_reply(
     socket: &UdpSocket,
     metrics: &crate::runtime::stats::RuntimeMetrics,
+    meter: &crate::runtime::stats::CachedUdpTargetMeter,
     activity: &crate::runtime::stats::activity::ConnectionActivity,
     client: SocketAddr,
     packet: &[u8],
     host: &dyn std::fmt::Display,
     port: u16,
 ) -> Result<()> {
-    match metrics.try_send_udp_to(socket, packet, client) {
+    match metrics.try_send_udp_to_cached(socket, packet, client, meter) {
         Ok(written) if written == packet.len() => {
             activity.mark();
         }
@@ -645,6 +653,7 @@ mod reply_sink_tests {
             socket: sender_socket,
             client: client_socket.local_addr().unwrap(),
             metrics: crate::runtime::stats::RuntimeMetrics::new(),
+            meter: Default::default(),
             activity,
         };
         tokio::time::timeout(

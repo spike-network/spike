@@ -156,7 +156,9 @@ impl TproxyUdpSourceSocket {
 #[cfg(any(target_os = "linux", test))]
 const TPROXY_UDP_REPLY_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const MAX_TPROXY_UDP_REPLY_SOURCES: usize = 64;
+const TPROXY_UDP_LISTENER_RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_TPROXY_UDP_REPLY_SOURCES: usize = 1024;
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +247,38 @@ fn set_send_buffer_size_force(socket: &Socket, requested_bytes: usize) -> std::i
 }
 
 #[cfg(target_os = "linux")]
+fn set_recv_buffer_size_force(socket: &Socket, requested_bytes: usize) -> std::io::Result<()> {
+    let requested_bytes = libc::c_int::try_from(requested_bytes).unwrap_or(libc::c_int::MAX);
+    // SAFETY: socket is an open descriptor, and requested_bytes points to an
+    // initialized c_int for the duration of setsockopt.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            (&raw const requested_bytes).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_tproxy_listener_recv_buffer(socket: &Socket) {
+    if set_recv_buffer_size_force(socket, TPROXY_UDP_LISTENER_RECV_BUFFER_BYTES).is_err()
+        && socket
+            .set_recv_buffer_size(TPROXY_UDP_LISTENER_RECV_BUFFER_BYTES)
+            .is_err()
+    {
+        let _ = socket.set_recv_buffer_size(TPROXY_UDP_REPLY_SEND_BUFFER_BYTES);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn configure_tproxy_reply_send_buffer(socket: &Socket) {
     let config = apply_reply_send_buffer(
         TPROXY_UDP_REPLY_SEND_BUFFER_BYTES,
@@ -314,6 +348,21 @@ struct CachedTproxyUdpReplySocket {
 impl TproxyUdpReplyPool {
     #[cfg(target_os = "linux")]
     fn get_or_bind_socket(&self, source: SocketAddr) -> Result<Arc<TproxyUdpSourceSocket>> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.sequence = state.sequence.saturating_add(1);
+            let sequence = state.sequence;
+            if let Some(cached) = state.sockets.get_mut(&source) {
+                cached.last_used = sequence;
+                return Ok(Arc::clone(&cached.socket));
+            }
+        }
+        // Perform socket creation and bind outside the pool mutex so concurrent
+        // lookups never stall on kernel syscalls.
+        let socket = Arc::new(TproxyUdpSourceSocket::bind(source)?);
         let mut state = self
             .state
             .lock()
@@ -333,7 +382,6 @@ impl TproxyUdpReplyPool {
         {
             state.sockets.remove(&oldest);
         }
-        let socket = Arc::new(TproxyUdpSourceSocket::bind(source)?);
         state.sockets.insert(
             source,
             CachedTproxyUdpReplySocket {
@@ -470,6 +518,7 @@ pub(crate) fn bind_transparent_udp(address: SocketAddr) -> Result<UdpSocket> {
         set_bool_socket_option(socket.as_raw_fd(), level, option, true)
             .with_context(|| format!("enable {label} on transparent UDP listener"))?;
     }
+    configure_tproxy_listener_recv_buffer(&socket);
     socket
         .bind(&SockAddr::from(address))
         .with_context(|| format!("bind transparent UDP listener at {address}"))?;
