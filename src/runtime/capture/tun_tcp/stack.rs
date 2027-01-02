@@ -94,6 +94,8 @@ pub(super) struct StackState {
     pub(super) lingering: usize,
     /// Bytes held by open flows' wide receive buffers.
     pub(super) wide_receive_bytes: usize,
+    /// Per-stack budget for wide receive/send buffers (sharded across queues).
+    wide_receive_budget: usize,
     pub(super) started: Instant,
 }
 
@@ -107,9 +109,18 @@ impl StackState {
         Self::with_checksum_offload(config, false)
     }
 
+    #[cfg(test)]
     pub(super) fn with_checksum_offload(
         config: &TunDeviceConfig,
         checksum_offload: bool,
+    ) -> Result<Self> {
+        Self::with_checksum_offload_and_budget(config, checksum_offload, TCP_WIDE_RECEIVE_BUDGET)
+    }
+
+    pub(super) fn with_checksum_offload_and_budget(
+        config: &TunDeviceConfig,
+        checksum_offload: bool,
+        wide_receive_budget: usize,
     ) -> Result<Self> {
         let mut device = QueueDevice::with_checksum_offload(config.mtu as usize, checksum_offload);
         let mut interface_config = InterfaceConfig::new(HardwareAddress::Ip);
@@ -151,6 +162,7 @@ impl StackState {
             timers: BTreeSet::new(),
             lingering: 0,
             wide_receive_bytes: 0,
+            wide_receive_budget,
             started: Instant::now(),
         })
     }
@@ -181,7 +193,7 @@ impl StackState {
         now: SmolInstant,
     ) -> Result<()> {
         let wide_receive =
-            self.wide_receive_bytes + TCP_WIDE_FLOW_BUFFER_BYTES <= TCP_WIDE_RECEIVE_BUDGET;
+            self.wide_receive_bytes + TCP_WIDE_FLOW_BUFFER_BYTES <= self.wide_receive_budget;
         let buffer_size = if wide_receive {
             TCP_WIDE_RECEIVE_BUFFER_SIZE
         } else {
@@ -707,12 +719,25 @@ impl SharedStack {
         Self::with_checksum_offload(config, false)
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn with_checksum_offload(
         config: &TunDeviceConfig,
         checksum_offload: bool,
     ) -> Result<Self> {
+        Self::with_checksum_offload_and_budget(config, checksum_offload, TCP_WIDE_RECEIVE_BUDGET)
+    }
+
+    pub(super) fn with_checksum_offload_and_budget(
+        config: &TunDeviceConfig,
+        checksum_offload: bool,
+        wide_receive_budget: usize,
+    ) -> Result<Self> {
         Ok(Self {
-            state: Mutex::new(StackState::with_checksum_offload(config, checksum_offload)?),
+            state: Mutex::new(StackState::with_checksum_offload_and_budget(
+                config,
+                checksum_offload,
+                wide_receive_budget,
+            )?),
             notify: tokio::sync::Notify::new(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

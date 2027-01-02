@@ -251,14 +251,15 @@ struct TunDriverConfig {
     metrics: Arc<RuntimeMetrics>,
 }
 
-/// Owns the TUN queue task. New handshakes can be stopped independently from
-/// the driver so established streams continue to drain during runtime shutdown.
+/// Owns one or more sharded TUN queue tasks. New handshakes can be stopped
+/// independently from the drivers so established streams continue to drain
+/// during runtime shutdown.
 pub(crate) struct TunTcpRuntime {
     accepted: mpsc::UnboundedReceiver<TunAcceptedConnection>,
     udp_io: Option<TunUdpIo>,
     icmp_runtime: Option<TunIcmpRuntime>,
-    commands: mpsc::UnboundedSender<DriverCommand>,
-    task: JoinHandle<Result<()>>,
+    commands: Vec<mpsc::UnboundedSender<DriverCommand>>,
+    tasks: Vec<JoinHandle<Result<()>>>,
     accepting: bool,
 }
 
@@ -278,23 +279,22 @@ impl TunTcpRuntime {
             windows
         ))]
         {
-            #[cfg(unix)]
-            device
-                .enable_nonblocking_io()
-                .context("put TUN queue in nonblocking mode")?;
             let config = device.config().clone();
+            let queues = device.into_queues();
+            let queue_count = queues.len().max(1);
+            #[cfg(unix)]
+            for queue in &queues {
+                queue
+                    .enable_nonblocking_io()
+                    .context("put TUN queue in nonblocking mode")?;
+            }
             #[cfg(target_os = "macos")]
             crate::runtime::capture::peer_host::HostPassthrough::for_metrics(&metrics)
                 .set_physical(physical);
-            let shared = Arc::new(SharedStack::with_checksum_offload(
-                &config,
-                device.vnet_csum_offload(),
-            )?);
             let (accepted_tx, accepted) = mpsc::unbounded_channel();
             let (udp_tx, udp_incoming) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (packet_tx, packet_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
             let (icmp_tx, icmp_rx) = mpsc::channel(UDP_PACKET_CHANNEL_SIZE);
-            let (commands, command_rx) = mpsc::unbounded_channel();
             let ipv6_enabled = config.ipv6_address.is_some();
             let icmp_runtime = TunIcmpRuntime::start(
                 icmp_rx,
@@ -310,36 +310,71 @@ impl TunTcpRuntime {
                         config.name.clone(),
                         TunPacketSink::new(packet_tx.clone(), config.mtu as usize),
                     );
-            let task = tokio::spawn(async move {
-                let _readiness_guard = readiness_guard;
+            let per_queue_wide_budget =
+                (TCP_WIDE_RECEIVE_BUDGET / queue_count).max(64 * 1024 * 1024);
+            let readiness_guard = Arc::new(readiness_guard);
+            let mut packet_rx = Some(packet_rx);
+            #[cfg(target_os = "macos")]
+            let mut host_tun = Some(host_tun);
+            let mut commands = Vec::with_capacity(queue_count);
+            let mut tasks = Vec::with_capacity(queue_count);
+            for queue in queues {
+                let shared = Arc::new(SharedStack::with_checksum_offload_and_budget(
+                    &config,
+                    queue.vnet_csum_offload(),
+                    per_queue_wide_budget,
+                )?);
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                let udp_outbound = match packet_rx.take() {
+                    Some(rx) => rx,
+                    None => {
+                        let (_, closed_rx) = mpsc::channel(1);
+                        closed_rx
+                    }
+                };
+                let queue_state = Arc::clone(&state);
+                let queue_semaphore = Arc::clone(&semaphore);
+                let queue_accepted = accepted_tx.clone();
+                let queue_udp = udp_tx.clone();
+                let queue_icmp = icmp_tx.clone();
+                let queue_metrics = Arc::clone(&metrics);
+                let queue_guard = Arc::clone(&readiness_guard);
                 #[cfg(target_os = "macos")]
-                let _host_tun = host_tun;
-                run_tun_driver(
-                    device,
-                    shared,
-                    semaphore,
-                    move || {
-                        let snapshot = state.load();
-                        TunIngressPolicy {
-                            udp_priority: snapshot.general().udp_priority,
-                            ip_rewrite: Arc::clone(snapshot.ip_rewrite()),
-                        }
-                    },
-                    DriverChannels {
-                        accepted: accepted_tx,
-                        udp_incoming: udp_tx,
-                        udp_outbound: packet_rx,
-                        icmp_incoming: icmp_tx,
-                        commands: command_rx,
-                    },
-                    TunDriverConfig {
-                        mtu: config.mtu as usize,
-                        ipv6_enabled,
-                        metrics,
-                    },
-                )
-                .await
-            });
+                let queue_host_tun = host_tun.take();
+                let mtu = config.mtu as usize;
+                let task = tokio::spawn(async move {
+                    let _readiness_guard = queue_guard;
+                    #[cfg(target_os = "macos")]
+                    let _host_tun = queue_host_tun;
+                    run_tun_driver(
+                        queue,
+                        shared,
+                        queue_semaphore,
+                        move || {
+                            let snapshot = queue_state.load();
+                            TunIngressPolicy {
+                                udp_priority: snapshot.general().udp_priority,
+                                ip_rewrite: Arc::clone(snapshot.ip_rewrite()),
+                            }
+                        },
+                        DriverChannels {
+                            accepted: queue_accepted,
+                            udp_incoming: queue_udp,
+                            udp_outbound,
+                            icmp_incoming: queue_icmp,
+                            commands: cmd_rx,
+                        },
+                        TunDriverConfig {
+                            mtu,
+                            ipv6_enabled,
+                            metrics: queue_metrics,
+                        },
+                    )
+                    .await
+                });
+                commands.push(cmd_tx);
+                tasks.push(task);
+            }
             Ok(Self {
                 accepted,
                 udp_io: Some(TunUdpIo {
@@ -348,7 +383,7 @@ impl TunTcpRuntime {
                 }),
                 icmp_runtime,
                 commands,
-                task,
+                tasks,
                 accepting: true,
             })
         }
@@ -384,22 +419,43 @@ impl TunTcpRuntime {
         if !self.accepting {
             return Ok(());
         }
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.commands
-            .send(DriverCommand::StopAccepting(acknowledge))
-            .map_err(|_| anyhow::anyhow!("Linux TUN driver stopped unexpectedly"))?;
-        acknowledged
-            .await
-            .context("Linux TUN driver stopped before quiescing new flows")?;
+        let mut acknowledgements = Vec::with_capacity(self.commands.len());
+        for command_tx in &self.commands {
+            let (acknowledge, acknowledged) = oneshot::channel();
+            command_tx
+                .send(DriverCommand::StopAccepting(acknowledge))
+                .map_err(|_| anyhow::anyhow!("Linux TUN driver stopped unexpectedly"))?;
+            acknowledgements.push(acknowledged);
+        }
+        for acknowledged in acknowledgements {
+            acknowledged
+                .await
+                .context("Linux TUN driver stopped before quiescing new flows")?;
+        }
         self.accepting = false;
         Ok(())
     }
 
     pub(crate) async fn shutdown(self) -> Result<()> {
-        let _ = self.commands.send(DriverCommand::Shutdown);
-        self.task.await.context("join Linux TUN driver task")??;
+        for command_tx in &self.commands {
+            let _ = command_tx.send(DriverCommand::Shutdown);
+        }
+        let mut first_error = None;
+        for task in self.tasks {
+            match task.await.context("join Linux TUN driver task") {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) | Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
         if let Some(runtime) = self.icmp_runtime {
             runtime.shutdown().await?;
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }

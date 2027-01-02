@@ -99,6 +99,8 @@ mod packet_tunnel_socket_tests {
             config: TunDeviceConfig::default(),
             file: unsafe { std::fs::File::from_raw_fd(sockets[0]) },
             created: false,
+            #[cfg(any(target_os = "linux", test, feature = "bench-internals"))]
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::Utun,
             platform: "test",
         };
@@ -568,6 +570,8 @@ pub struct TunDevice {
     vnet_rx: Option<std::sync::Mutex<vnet::VnetRxBuffer>>,
     #[cfg(target_os = "linux")]
     vnet_csum_offload: bool,
+    #[cfg(any(target_os = "linux", test, feature = "bench-internals"))]
+    extra_queues: Vec<TunDevice>,
     #[cfg(windows)]
     pipe: packet_pipe::PacketPipe,
     #[cfg(any(
@@ -591,8 +595,9 @@ impl TunDevice {
         config.validate().map_err(anyhow::Error::msg)?;
         #[cfg(target_os = "linux")]
         {
-            let (file, created, vnet_hdr, vnet_offload) =
-                linux::open_named_tun(&config.name)?.into_parts();
+            let mut opened =
+                linux::open_named_tun_queues(&config.name, linux::default_tun_queue_count())?;
+            let (file, created, vnet_hdr, vnet_offload) = opened.remove(0).into_parts();
             let link = linux::LinuxLinkOps;
             prepare_link(&link, &config, created).with_context(|| {
                 if created {
@@ -602,12 +607,35 @@ impl TunDevice {
                 }
             })?;
             let vnet_csum_offload = vnet_hdr && (vnet_offload & libc::TUN_F_CSUM != 0);
+            let extra_queues: Vec<TunDevice> = opened
+                .into_iter()
+                .map(|queue| {
+                    let (q_file, q_created, q_vnet_hdr, q_vnet_offload) = queue.into_parts();
+                    let q_csum_offload = q_vnet_hdr && (q_vnet_offload & libc::TUN_F_CSUM != 0);
+                    Self {
+                        config: config.clone(),
+                        file: q_file,
+                        created: q_created,
+                        vnet_rx: q_vnet_hdr.then(|| {
+                            std::sync::Mutex::new(vnet::VnetRxBuffer::with_skip_tcp_checksum(
+                                q_csum_offload,
+                            ))
+                        }),
+                        vnet_csum_offload: q_csum_offload,
+                        extra_queues: Vec::new(),
+                        framing: TunPacketFraming::RawIp,
+                        platform: "Linux",
+                    }
+                })
+                .collect();
+            let queue_count = 1 + extra_queues.len();
             tracing::info!(
                 interface = %config.name,
                 mtu = config.mtu,
                 ipv4_address = %config.ipv4_address,
                 ipv6_address = config.ipv6_address.map(|address| address.to_string()),
                 created,
+                queues = queue_count,
                 vnet_hdr,
                 vnet_offload = format_args!("{vnet_offload:#x}"),
                 vnet_csum_offload,
@@ -623,6 +651,7 @@ impl TunDevice {
                     ))
                 }),
                 vnet_csum_offload,
+                extra_queues,
                 framing: TunPacketFraming::RawIp,
                 platform: "Linux",
             })
@@ -648,6 +677,8 @@ impl TunDevice {
                 config,
                 file,
                 created: true,
+                #[cfg(any(test, feature = "bench-internals"))]
+                extra_queues: Vec::new(),
                 framing: TunPacketFraming::Utun,
                 platform: "macOS",
             })
@@ -678,6 +709,8 @@ impl TunDevice {
             config,
             file,
             created: false,
+            #[cfg(any(test, feature = "bench-internals"))]
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::Utun,
             platform: "macOS",
         })
@@ -746,6 +779,8 @@ impl TunDevice {
             config,
             file: std::fs::File::from(std::os::fd::OwnedFd::from(socket)),
             created: false,
+            #[cfg(any(test, feature = "bench-internals"))]
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::RawIp,
             platform: "Network Extension",
         })
@@ -773,6 +808,8 @@ impl TunDevice {
             config,
             file,
             created: false,
+            #[cfg(any(test, feature = "bench-internals"))]
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::RawIp,
             platform: "Android",
         })
@@ -792,6 +829,8 @@ impl TunDevice {
         Ok(Self {
             config,
             pipe,
+            #[cfg(any(test, feature = "bench-internals"))]
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::RawIp,
             platform: "Windows",
         })
@@ -842,10 +881,32 @@ impl TunDevice {
             vnet_rx: None,
             #[cfg(target_os = "linux")]
             vnet_csum_offload: false,
+            extra_queues: Vec::new(),
             framing: TunPacketFraming::RawIp,
             platform: "socket pair",
         };
         Ok((device, peer))
+    }
+
+    #[cfg(any(target_os = "linux", test, feature = "bench-internals"))]
+    pub(crate) fn into_queues(mut self) -> Vec<Self> {
+        let extra = std::mem::take(&mut self.extra_queues);
+        let mut queues = Vec::with_capacity(1 + extra.len());
+        queues.push(self);
+        queues.extend(extra);
+        queues
+    }
+
+    #[cfg(not(any(target_os = "linux", test, feature = "bench-internals")))]
+    pub(crate) fn into_queues(self) -> Vec<Self> {
+        vec![self]
+    }
+
+    #[cfg(any(test, feature = "bench-internals"))]
+    #[allow(dead_code)]
+    pub(crate) fn with_extra_queues(mut self, extra: Vec<Self>) -> Self {
+        self.extra_queues = extra;
+        self
     }
 
     pub fn config(&self) -> &TunDeviceConfig {

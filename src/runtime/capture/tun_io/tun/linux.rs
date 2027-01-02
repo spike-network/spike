@@ -121,25 +121,162 @@ impl LinkOps for LinuxLinkOps {
     }
 }
 
-pub(super) fn open_named_tun(name: &str) -> Result<OpenedLinuxTun> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open("/dev/net/tun")
-        .context("open /dev/net/tun (expose the device and grant the process read/write access)")?;
-    let (created, vnet_hdr) = attach_or_create_tun(&file, name)?;
+const MAX_LINUX_TUN_QUEUES: usize = 8;
+
+pub(super) fn default_tun_queue_count() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, MAX_LINUX_TUN_QUEUES)
+}
+
+pub(super) fn open_named_tun_queues(
+    name: &str,
+    desired_queues: usize,
+) -> Result<Vec<OpenedLinuxTun>> {
+    let desired_queues = desired_queues.max(1);
+    let file = open_tun_fd()?;
+    let (created, vnet_hdr, multi_queue) = if desired_queues > 1 {
+        attach_or_create_multi_queue_tun(&file, name)?
+    } else {
+        let (created, vnet_hdr) = attach_or_create_tun(&file, name)?;
+        (created, vnet_hdr, false)
+    };
     let vnet_offload = if vnet_hdr {
         configure_vnet_offloads(&file, name)
     } else {
         0
     };
-    Ok(OpenedLinuxTun {
+    let mut queues = Vec::with_capacity(if multi_queue { desired_queues } else { 1 });
+    queues.push(OpenedLinuxTun {
         file,
         created,
         vnet_hdr,
         vnet_offload,
-    })
+    });
+    if multi_queue && desired_queues > 1 {
+        let extra_flags = libc::IFF_TUN
+            | libc::IFF_NO_PI
+            | libc::IFF_MULTI_QUEUE
+            | if vnet_hdr { libc::IFF_VNET_HDR } else { 0 };
+        for queue_index in 1..desired_queues {
+            let extra_file = match open_tun_fd() {
+                Ok(file) => file,
+                Err(error) => {
+                    tracing::debug!(
+                        interface = %name,
+                        queue_index,
+                        error = %error,
+                        "stopping Linux TUN multi-queue attachment after /dev/net/tun open error"
+                    );
+                    break;
+                }
+            };
+            match set_tun_interface(&extra_file, name, extra_flags) {
+                Ok(actual_name) if actual_name == name => {
+                    let offload = if vnet_hdr {
+                        configure_vnet_offloads(&extra_file, name)
+                    } else {
+                        0
+                    };
+                    queues.push(OpenedLinuxTun {
+                        file: extra_file,
+                        created: false,
+                        vnet_hdr,
+                        vnet_offload: offload,
+                    });
+                }
+                Ok(actual_name) => {
+                    tracing::debug!(
+                        interface = %name,
+                        actual_name = %actual_name,
+                        queue_index,
+                        "stopping Linux TUN multi-queue attachment after unexpected interface name"
+                    );
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        interface = %name,
+                        queue_index,
+                        %error,
+                        "stopping Linux TUN multi-queue attachment after TUNSETIFF error"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(queues)
+}
+
+fn open_tun_fd() -> Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/net/tun")
+        .context("open /dev/net/tun (expose the device and grant the process read/write access)")
+}
+
+fn attach_or_create_multi_queue_tun(
+    file: &std::fs::File,
+    name: &str,
+) -> Result<(bool, bool, bool)> {
+    let base_mq = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_MULTI_QUEUE;
+    let create_mq_vnet = base_mq | libc::IFF_TUN_EXCL | libc::IFF_VNET_HDR;
+    match set_tun_interface(file, name, create_mq_vnet) {
+        Ok(actual_name) => {
+            ensure!(actual_name == name, "kernel created unexpected TUN {actual_name}");
+            Ok((true, true, true))
+        }
+        Err(error) if is_already_exists(&error) => attach_existing_multi_queue_tun(file, name),
+        Err(error) if is_vnet_unsupported(&error) => {
+            match set_tun_interface(file, name, base_mq | libc::IFF_TUN_EXCL) {
+                Ok(actual_name) => {
+                    ensure!(actual_name == name, "kernel created unexpected TUN {actual_name}");
+                    Ok((true, false, true))
+                }
+                Err(plain_err) if is_already_exists(&plain_err) => {
+                    attach_existing_multi_queue_tun(file, name)
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        interface = %name,
+                        %error,
+                        "TUNSETIFF with IFF_MULTI_QUEUE unsupported; falling back to single queue"
+                    );
+                    let (created, vnet_hdr) = attach_or_create_tun(file, name)?;
+                    Ok((created, vnet_hdr, false))
+                }
+            }
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "create TUN {name} with TUNSETIFF (CAP_NET_ADMIN is required in this network namespace)"
+            )
+        }),
+    }
+}
+
+fn attach_existing_multi_queue_tun(file: &std::fs::File, name: &str) -> Result<(bool, bool, bool)> {
+    let base_mq = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_MULTI_QUEUE;
+    if let Ok(actual_name) = set_tun_interface(file, name, base_mq | libc::IFF_VNET_HDR) {
+        ensure!(
+            actual_name == name,
+            "kernel attached unexpected TUN {actual_name}"
+        );
+        return Ok((false, true, true));
+    }
+    if let Ok(actual_name) = set_tun_interface(file, name, base_mq) {
+        ensure!(
+            actual_name == name,
+            "kernel attached unexpected TUN {actual_name}"
+        );
+        return Ok((false, false, true));
+    }
+    let (created, vnet_hdr) = attach_existing_tun(file, name, true)?;
+    Ok((created, vnet_hdr, false))
 }
 
 fn attach_or_create_tun(file: &std::fs::File, name: &str) -> Result<(bool, bool)> {
